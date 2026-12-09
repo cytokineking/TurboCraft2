@@ -1,3 +1,8 @@
+# Portions Copyright (c) 2026 Martin Pacesa, University of Zurich, and the BindCraft2 contributors (see LICENSES/BindCraft2-SAL.txt).
+# Modifications and additions Copyright (c) 2026 Ariax Bio, LLC (see LICENSE).
+# SPDX-License-Identifier: LicenseRef-BindCraft2-SAL AND LicenseRef-AriaxBio-SAL-1.0
+import contextlib
+import contextvars
 import functools
 import inspect
 import biotite.structure as struc
@@ -50,21 +55,53 @@ def reads_unbound_binder(name: str, design_filter: DesignFilter) -> bool:
 def validates_unbound_binder(design_filters: dict[str, DesignFilter]) -> bool:
     return any(reads_unbound_binder(name, design_filter) for name, design_filter in design_filters.items())
 
+_FILTER_PASS_CACHE: contextvars.ContextVar[dict | None] = contextvars.ContextVar('tc2_filter_pass_cache', default=None)
+
+@contextlib.contextmanager
+def _filter_pass_cache():
+    from bindcraft.af import accel
+    if not accel.fast_kernels_enabled():
+        yield None
+        return
+    existing = _FILTER_PASS_CACHE.get()
+    if existing is not None:
+        yield existing
+        return
+    cache: dict = {}
+    token = _FILTER_PASS_CACHE.set(cache)
+    try:
+        yield cache
+    finally:
+        _FILTER_PASS_CACHE.reset(token)
+
+def _complex_cache_identity(protein_complex: dict[str, Protein]) -> tuple[tuple[str, int], ...]:
+    return tuple((name, id(protein_complex[name])) for name in sorted(protein_complex))
+
+def _freeze_cached_value(value):
+    if isinstance(value, np.ndarray):
+        value.setflags(write=False)
+    return value
+
+def _cache_store(cache: dict, cache_key, protein_complex: dict[str, Protein], value) -> None:
+    # Retain strong references to keyed Protein objects so Python cannot recycle id()s during the pass.
+    cache[cache_key] = (_freeze_cached_value(value), tuple(protein_complex.values()))
+
 def evaluate_design_filters(filters: dict[str, DesignFilter], protein_states: ProteinStates, predictions: StructurePredictions) -> tuple[bool | list[str], dict[str, float]]:
     metrics: dict[str, float] = {}
     failed_filters = []
-    for name, design_filter in filters.items():
-        value = design_filter.function(protein_states, predictions) if design_filter.required_states <= set(protein_states) & set(predictions) else None
-        if value is None:
-            if design_filter.mandatory:
-                failed_filters.append(f'{name} (not measured)')
-            continue
-        metrics[name] = float(value)
-        if design_filter.threshold is None:
-            continue
-        passed = metrics[name] >= design_filter.threshold if design_filter.higher else metrics[name] <= design_filter.threshold
-        if not passed:
-            failed_filters.append(name)
+    with _filter_pass_cache():
+        for name, design_filter in filters.items():
+            value = design_filter.function(protein_states, predictions) if design_filter.required_states <= set(protein_states) & set(predictions) else None
+            if value is None:
+                if design_filter.mandatory:
+                    failed_filters.append(f'{name} (not measured)')
+                continue
+            metrics[name] = float(value)
+            if design_filter.threshold is None:
+                continue
+            passed = metrics[name] >= design_filter.threshold if design_filter.higher else metrics[name] <= design_filter.threshold
+            if not passed:
+                failed_filters.append(name)
     return True if not failed_filters else failed_filters, metrics
 
 def passes_design_filters(filters: dict[str, DesignFilter], protein_states: ProteinStates, predictions: StructurePredictions) -> bool | list[str]:
@@ -106,8 +143,15 @@ def binder_target_contact_masks(binder: Protein, target: Protein, cutoff: float=
     return contact.any(-1).reshape(len(binder), -1).any(-1), contact.any(0).reshape(len(target), -1).any(-1)
 
 def binder_assembly_contact_masks(protein_complex: dict[str, Protein], binder: str, target: str, cutoff: float=4.0) -> tuple[jnp.ndarray, jnp.ndarray]:
+    cache = _FILTER_PASS_CACHE.get()
+    cache_key = ('contacts', _complex_cache_identity(protein_complex), binder, target, float(cutoff)) if cache is not None else None
+    if cache is not None and cache_key in cache:
+        return cache[cache_key][0]
     contact_masks = [binder_target_contact_masks(protein_complex[name], protein_complex[target], cutoff) for name in binder_copy_chains(protein_complex, binder)]
-    return jnp.concatenate([binder_mask for binder_mask, _ in contact_masks]), jnp.stack([target_mask for _, target_mask in contact_masks]).any(0)
+    result = (jnp.concatenate([binder_mask for binder_mask, _ in contact_masks]), jnp.stack([target_mask for _, target_mask in contact_masks]).any(0))
+    if cache is not None:
+        _cache_store(cache, cache_key, protein_complex, result)
+    return result
 
 @filter_metric('Interface_Residues')
 @filter_metric('Interface_Residues_detarget')
@@ -230,8 +274,14 @@ def binder_one_letter_sequence(protein: Protein) -> np.ndarray:
     return np.array([AMINO_ACIDS[index] for index in np.asarray(protein.sequence.argmax(-1))])
 
 def residue_solvent_accessible_area(protein_complex: dict[str, Protein], chains: tuple[str, ...] | None=None) -> np.ndarray | None:
+    cache = _FILTER_PASS_CACHE.get()
+    cache_key = ('sasa', _complex_cache_identity(protein_complex), tuple(chains) if chains is not None else None) if cache is not None else None
+    if cache is not None and cache_key in cache:
+        return cache[cache_key][0]
     atom_array = build_atom_array(protein_complex)
     if atom_array is None:
+        if cache is not None:
+            _cache_store(cache, cache_key, protein_complex, None)
         return None
     try:
         per_atom_area = struc.sasa(atom_array, probe_radius=1.4, point_number=SASA_PROBE_POINTS)
@@ -245,10 +295,14 @@ def residue_solvent_accessible_area(protein_complex: dict[str, Protein], chains:
                                    vdw_radii='Single')
     per_residue_area = struc.apply_residue_wise(atom_array, np.nan_to_num(per_atom_area), np.sum)
     if chains is None:
-        return per_residue_area
-    chain_letters = output_chain_letters(protein_complex)
-    residue_chains = atom_array.chain_id[struc.get_residue_starts(atom_array)]
-    return per_residue_area[np.isin(residue_chains, [chain_letters[chain] for chain in chains])]
+        result = per_residue_area
+    else:
+        chain_letters = output_chain_letters(protein_complex)
+        residue_chains = atom_array.chain_id[struc.get_residue_starts(atom_array)]
+        result = per_residue_area[np.isin(residue_chains, [chain_letters[chain] for chain in chains])]
+    if cache is not None:
+        _cache_store(cache, cache_key, protein_complex, result)
+    return result
 
 @filter_metric('Interface_BuriedArea')
 def interface_buried_area_metric(protein_states: ProteinStates, predictions: StructurePredictions, prediction_state: str='complex', binder: str='binder') -> float | None:
@@ -305,9 +359,16 @@ def secondary_structure_symbols(annotation: np.ndarray) -> np.ndarray:
     return annotation if annotation.dtype.kind == 'U' else struc.PSeaElement.to_symbols(annotation)
 
 def binder_secondary_structure(protein_complex: dict[str, Protein], binder: str) -> np.ndarray | None:
+    cache = _FILTER_PASS_CACHE.get()
+    cache_key = ('sse', _complex_cache_identity(protein_complex), binder) if cache is not None else None
+    if cache is not None and cache_key in cache:
+        return cache[cache_key][0]
     atom_arrays = (build_atom_array({chain: protein_complex[chain]}) for chain in binder_copy_chains(protein_complex, binder))
     annotations = [secondary_structure_symbols(struc.annotate_sse(atom_array)) for atom_array in atom_arrays if atom_array is not None]
-    return np.concatenate(annotations) if annotations else None
+    result = np.concatenate(annotations) if annotations else None
+    if cache is not None:
+        _cache_store(cache, cache_key, protein_complex, result)
+    return result
 
 def secondary_structure_fraction(protein_states: ProteinStates, predictions: StructurePredictions, secondary_structure_code: str, prediction_state: str, binder: str) -> float | None:
     secondary_structure = binder_secondary_structure(predictions[resolve_prediction_state(predictions, prediction_state)].protein_complex, binder)

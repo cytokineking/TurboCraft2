@@ -1,3 +1,6 @@
+# Portions Copyright (c) 2026 Martin Pacesa, University of Zurich, and the BindCraft2 contributors (see LICENSES/BindCraft2-SAL.txt).
+# Modifications and additions Copyright (c) 2026 Ariax Bio, LLC (see LICENSE).
+# SPDX-License-Identifier: LicenseRef-BindCraft2-SAL AND LicenseRef-AriaxBio-SAL-1.0
 import math
 import os
 import tomllib
@@ -12,16 +15,18 @@ def source_tree_version() -> str | None:
             project = tomllib.load(handle)['project']
     except (OSError, KeyError, tomllib.TOMLDecodeError):
         return None
-    return project.get('version') if project.get('name') == 'bindcraft' else None
+    return project.get('version') if project.get('name') in ('turbocraft2', 'bindcraft') else None
 
 def released_version() -> str:
     declared = source_tree_version()
     if declared:
-        return f'BindCraft 2 v{declared}'
-    try:
-        return f'BindCraft 2 v{version("bindcraft")}'
-    except PackageNotFoundError:
-        return 'BindCraft 2 (unreleased)'
+        return f'TurboCraft2 v{declared} (derived from BindCraft2)'
+    for pkg in ('turbocraft2', 'bindcraft'):
+        try:
+            return f'TurboCraft2 v{version(pkg)} (derived from BindCraft2)'
+        except PackageNotFoundError:
+            continue
+    return 'TurboCraft2 (unreleased, derived from BindCraft2)'
 
 VERSION = released_version()
 ALWAYS_SUPPRESSED_METRICS = ('Unbound_Binder_pLDDT', 'Protomer_Identity_Fraction', 'Oligomer_Symmetry_RMSD', 'Backbone_Clashes', 'All_Atom_Clashes', 'Epitope_Residues_Contacted', 'Binder_Length', 'Binder_Mass_kDa', 'Binder_pI', 'Binder_Net_Charge', 'Binder_Extinction', 'Binder_Cysteines', 'Binder_Free_Cysteines', 'Binder_Disulfides', 'Interface_BuriedArea', 'Interface_BuriedArea_Fraction', 'Surface_Hydrophobicity', 'Interface_Hydrophobicity', 'SS_pLDDT', 'Target_RMSD', 'Binder_Helix_Fraction', 'Binder_BetaSheet_Fraction', 'Binder_Loop_Fraction', 'Interface_Helix_Fraction', 'Interface_BetaSheet_Fraction', 'Interface_Loop_Fraction')

@@ -1,8 +1,12 @@
+# Portions Copyright (c) 2026 Martin Pacesa, University of Zurich, and the BindCraft2 contributors (see LICENSES/BindCraft2-SAL.txt).
+# Modifications and additions Copyright (c) 2026 Ariax Bio, LLC (see LICENSE).
+# SPDX-License-Identifier: LicenseRef-BindCraft2-SAL AND LicenseRef-AriaxBio-SAL-1.0
 import os
 import threading
 import time
 from dataclasses import dataclass
 import jax
+from bindcraft import _apple
 from bindcraft.af2 import AlphaFoldDesignModel, MONOMER_POOL, MULTIMER_POOL, campaign_length_bucket, padded_prediction_length
 from bindcraft.campaign_output import trajectory_output_path, CampaignProgress, DEFAULT_PROJECT_FOLDER, RANKING_METRIC, RANK_STAGE, REFOLD_STAGE, TRAJECTORY_STAGE, accepted_state_suffixes, append_accepted_design, append_campaign_metrics, archive_trajectory_folder, claimed_trajectory_directory, designed_span_stamp, discard_trajectory_structures, drawn_weight_stamp, model_score_stamp, rank_accepted_designs, reprediction_facts, structure_metadata, stage_folder, stage_table, target_ordered_row, timing_stamp, weighted_target_order, write_campaign_metadata, write_campaign_summary
 from bindcraft.campaign_log import binder_optimization, campaign_budget_exhausted, campaign_closed, campaign_header, campaign_label, design_worker_index, speaks_for_the_campaign, trajectory_already_designed, trajectory_design_label, trajectory_header
@@ -17,7 +21,7 @@ from bindcraft.model_weights import model_weights
 from bindcraft.preflight import cleaned_campaign_settings, preflight_campaign
 from bindcraft.protein import BINDER_ALONE, StructurePrediction, relax_protein_complex, superposed_on_binder, write_structure
 from bindcraft.proteinmpnn import ProteinMPNNSequenceModel
-from bindcraft.settings import DEFAULT_SETTINGS, PRESET_TIERS, build_design_settings, design_seeds_from_given_coordinates, parse_setting_overrides, read_campaign_metadata, read_settings, requested_core_profiles, requested_preset_names, resolve_cyclic_offset_mode, resolve_validation_model, select_design_and_validation_models, target_state_names, validation_seeds_from_given_coordinates
+from bindcraft.settings import DEFAULT_SETTINGS, PRESET_TIERS, build_design_settings, design_seeds_from_given_coordinates, parse_setting_overrides, read_campaign_metadata, read_settings, requested_core_profiles, requested_preset_names, resolve_cyclic_offset_mode, resolve_fast_kernels, resolve_validation_model, select_design_and_validation_models, target_state_names, validation_seeds_from_given_coordinates
 from bindcraft.protein_preparation import receptor_chain_layouts, design_residue_count, frame_holding_target, initialize_design_trajectory, prepare_targets, states_holding_the_frame, target_frame_report, sampled_trajectory_values, validation_target_states
 from bindcraft.trajectory import primary_target_state, run_trajectory
 from bindcraft.trajectory_output import copy_trajectory_animation
@@ -101,11 +105,10 @@ def trajectory_length_bucket(design_settings, key: jax.Array, trajectory_number:
     return padded_prediction_length(drawn['binder_length'], campaign_length_bucket(design_settings.settings))
 
 def resolved_attention_route(design_settings, alphafold_model, key: jax.Array) -> str:
-    protein_states, _multi_chain_binders, losses = initialize_design_trajectory(design_settings, jax.random.split(key)[0])
-    if any(not entry.required_states <= set(protein_states) for entry in losses.values()):
-        return alphafold_model.attention_backend
-    alphafold_model.sequence_gradients(protein_states, losses, model=alphafold_model.models[0], compile_only=True)
-    return alphafold_model.last_attention_backend
+    # Keep design_hash's attention_backend canonical across fast_kernels=true|false so
+    # --core benchmark A/B runs and resume: true pair 1:1. Actual runtime kernel/fallback
+    # state is recorded in campaign_metadata.json.
+    return alphafold_model.attention_backend
 
 def compile_next_length_bucket(design_settings, alphafold_model, key: jax.Array, trajectory_number: int) -> threading.Thread:
     def compile_gradient_graph() -> None:
@@ -187,7 +190,7 @@ def run_campaign_arm(settings: dict, project_folder: str, alphafold_model, valid
         trajectory_length = padded_prediction_length(drawn['binder_length'], campaign_length_bucket(settings))
         compiled_fresh = trajectory_length not in compiled_length_buckets
         compiled_length_buckets.add(trajectory_length)
-        next_length_bucket = trajectory_length_bucket(design_settings, key, trajectory_number + 1) if tuned_settings.get('compile_next_length', True) else None
+        next_length_bucket = trajectory_length_bucket(design_settings, key, trajectory_number + 1) if (tuned_settings.get('compile_next_length', True) and not _apple.is_metal_backend()) else None
         if next_length_bucket is not None and next_length_bucket not in compiled_length_buckets and (compiling_next_length is None or not compiling_next_length.is_alive()):
             compiling_next_length = compile_next_length_bucket(design_settings, alphafold_model, key, trajectory_number + 1)
             compiled_length_buckets.add(next_length_bucket)
@@ -201,6 +204,9 @@ def run_campaign_arm(settings: dict, project_folder: str, alphafold_model, valid
         campaign_progress.record_trajectory_outcome(failed_stage)
         accepted_from_trajectory = 0
         if failed_stage is None and mpnn_model is not None:
+            if _apple.is_metal_backend():
+                from bindcraft import _accel_metal
+                _accel_metal.clear_metal_cache()
             print(binder_optimization(settings.get('sequence_candidates', DEFAULT_SETTINGS['sequence_candidates'])), flush=True)
             primary_target = next((name for name in target_state_names(design_settings) if name in predictions), primary_target_state(protein_states))
             binder_chains = design_settings.binder_chains
@@ -208,6 +214,9 @@ def run_campaign_arm(settings: dict, project_folder: str, alphafold_model, valid
             binder_alone_complex = predictions[BINDER_ALONE].protein_complex if BINDER_ALONE in predictions else None
             framed_states = states_holding_the_frame({name: complex for name, complex in protein_states.items() if name != BINDER_ALONE}, frame_holding_target(design_settings), target_chain_prefix)
             validated_binders = redesign_and_validate_binders(predictions[primary_target].protein_complex, validation_model, mpnn_model, design_settings, validation_models, binder=binder_chain, target=f'{target_chain_prefix}_{primary_target}', prediction_state=primary_target, target_states=validation_target_states(design_settings, {name: protein_complex for name, protein_complex in protein_states.items() if name != BINDER_ALONE}, drawn['trajectory_seed']), predicted_states={name: prediction.protein_complex for name, prediction in predictions.items() if name != BINDER_ALONE}, multi_chain_binder=binder_chains if design_settings.binder.copies > 1 and design_settings.oligomer_tie == 'symmetric' else (), binder_alone_complex=binder_alone_complex, design_pae=predictions[primary_target].metrics.get('pae'), trajectory_seed=drawn['trajectory_seed'], design=name, design_hash=identity, candidates_csv=candidates_csv, project_folder=project_folder)
+            if _apple.is_metal_backend():
+                from bindcraft import _accel_metal
+                _accel_metal.clear_metal_cache()
             for candidate_index, validated_binder in enumerate(validated_binders):
                 accepted_design_count, accepted_from_trajectory = campaign_progress.record_accepted_design(), accepted_from_trajectory + 1
                 candidate_name = f'{name}_seq{candidate_index}'
@@ -253,61 +262,73 @@ def print_campaign_header(settings: dict, project_folder: str, design_settings) 
         print(line, flush=True)
 
 def run_campaign(settings: dict, project_folder: str, af2_weights: str | None=None, mpnn_weights: str | None=None, key: jax.Array | None=None, max_trajectories: int | None=None, metadata: dict[str, str] | None=None) -> int:
-    if max_trajectories is None:
-        max_trajectories = settings.get('max_trajectories')
-    key = jax.random.PRNGKey(settings.get('campaign_seed') or 0) if key is None else key
-    selected_models = select_design_and_validation_models(settings, MULTIMER_POOL, MONOMER_POOL)
-    if selected_models.validation_pool_exhausted:
-        print(f'validation held out on the monomer pool {selected_models.validation_models}: the {len(selected_models.design_models)} design models leave nothing of the multimer pool for a held-out validation set', flush=True)
-    subbatch_size = settings.get('subbatch_size', 'auto')
-    attention_backend = settings.get('attention_backend', 'auto')
-    use_cueq = bool(settings.get('use_cueq', False))
-    use_remat = bool(settings.get('use_remat', True))
-    length_bucket_size = campaign_length_bucket(settings)
-    design_settings = build_design_settings(settings)
-    if speaks_for_the_campaign():
-        print_campaign_header(settings, project_folder, design_settings)
-    design_plan = campaign_design_plan(settings)
-    multi_chain_binders, target_pad_length = design_plan.multi_chain_binders, design_plan.target_pad_length
-    alphafold_model = campaign_design_model(design_plan, selected_models.design_models, af2_weights, settings)
-    refuse_predictor_without_distogram(settings, alphafold_model)
-    mpnn_model = ProteinMPNNSequenceModel(data_dir=mpnn_weights, max_cache_size=16, model_name=settings.get('mpnn_model', 'v_48_020'), variant=settings.get('mpnn_variant', 'negative'), omitted_amino_acids=design_settings.binder.omitted_amino_acids, amino_acid_bias=design_settings.binder.amino_acid_bias, multi_chain_binders=multi_chain_binders, length_bucket_size=length_bucket_size, target_pad_length=target_pad_length) if mpnn_weights and (not settings.get('trajectory_only')) else None
-    build_validation_model = lambda validation_models: AlphaFoldDesignModel(presets=validation_models, data_dir=af2_weights, max_cache_size=16, num_recycle=settings.get('validation_recycles', 3), cyclic_offset_mode=resolve_cyclic_offset_mode(settings), subbatch_size=subbatch_size, attention_backend=attention_backend, use_cueq=use_cueq, use_remat=use_remat, length_bucket_size=length_bucket_size, dropout=False, multi_chain_binders=multi_chain_binders, target_pad_length=target_pad_length)
-    validation_model = build_validation_model(selected_models.validation_models) if mpnn_model else None
-    if mpnn_model is None and max_trajectories is None:
-        max_trajectories = DEFAULT_TRAJECTORY_ONLY_BUDGET
-    arms = parameter_sweep_arms(settings)
-    if not arms:
-        return run_campaign_arm(settings, project_folder, alphafold_model, validation_model, mpnn_model, key, max_trajectories, build_validation_model, autotune=settings.get('autotune', True), metadata=metadata)
-    arm_trajectories = arm_trajectory_budget(max_trajectories, len(arms))
-    reached = {}
-    for budget in sweep_block_budgets(arm_trajectories, int(parameter_sweep_options(settings)['block_trajectories'])):
-        for arm, overrides in arms:
-            arm_settings = {**settings, 'number_of_final_designs': arm_trajectories * int(settings.get('kept_sequences', DEFAULT_SETTINGS['kept_sequences'])), **overrides}
-            print(f"\n=== sweep arm {arm} | {overrides or 'campaign settings'} | through trajectory {budget} of {arm_trajectories} ===", flush=True)
-            reached[arm] = run_campaign_arm(arm_settings, os.path.join(project_folder, arm), alphafold_model, validation_model, mpnn_model, key, budget, build_validation_model, autotune=False, closing=False, metadata=metadata)
+    from bindcraft.af import accel
+    fast_kernels = resolve_fast_kernels(settings)
+    if _apple.is_metal_backend():
+        from bindcraft import _accel_metal
+        _accel_metal.enable_metal_threefry(fast_kernels)
+    with accel.fast_kernels_context(fast_kernels):
+        if max_trajectories is None:
+            max_trajectories = settings.get('max_trajectories')
+        key = jax.random.PRNGKey(settings.get('campaign_seed') or 0) if key is None else key
+        selected_models = select_design_and_validation_models(settings, MULTIMER_POOL, MONOMER_POOL)
+        if selected_models.validation_pool_exhausted:
+            print(f'validation held out on the monomer pool {selected_models.validation_models}: the {len(selected_models.design_models)} design models leave nothing of the multimer pool for a held-out validation set', flush=True)
+        subbatch_size = settings.get('subbatch_size', 'auto')
+        attention_backend = settings.get('attention_backend', 'auto')
+        use_cueq = bool(settings.get('use_cueq', False))
+        use_remat = bool(settings.get('use_remat', True))
+        length_bucket_size = campaign_length_bucket(settings)
+        design_settings = build_design_settings(settings)
         if speaks_for_the_campaign():
-            print(f'sweep record: {write_sweep_record(project_folder, design_settings, arms)}', flush=True)
-    return sum(reached.values())
+            print_campaign_header(settings, project_folder, design_settings)
+        design_plan = campaign_design_plan(settings)
+        multi_chain_binders, target_pad_length = design_plan.multi_chain_binders, design_plan.target_pad_length
+        alphafold_model = campaign_design_model(design_plan, selected_models.design_models, af2_weights, settings)
+        refuse_predictor_without_distogram(settings, alphafold_model)
+        mpnn_model = ProteinMPNNSequenceModel(data_dir=mpnn_weights, max_cache_size=16, model_name=settings.get('mpnn_model', 'v_48_020'), variant=settings.get('mpnn_variant', 'negative'), omitted_amino_acids=design_settings.binder.omitted_amino_acids, amino_acid_bias=design_settings.binder.amino_acid_bias, multi_chain_binders=multi_chain_binders, length_bucket_size=length_bucket_size, target_pad_length=target_pad_length) if mpnn_weights and (not settings.get('trajectory_only')) else None
+        build_validation_model = lambda validation_models: AlphaFoldDesignModel(presets=validation_models, data_dir=af2_weights, max_cache_size=16, num_recycle=settings.get('validation_recycles', 3), cyclic_offset_mode=resolve_cyclic_offset_mode(settings), subbatch_size=subbatch_size, attention_backend=attention_backend, use_cueq=use_cueq, use_remat=use_remat, length_bucket_size=length_bucket_size, dropout=False, multi_chain_binders=multi_chain_binders, target_pad_length=target_pad_length, fast_kernels=fast_kernels, is_validation=True)
+        validation_model = build_validation_model(selected_models.validation_models) if mpnn_model else None
+        if mpnn_model is None and max_trajectories is None:
+            max_trajectories = DEFAULT_TRAJECTORY_ONLY_BUDGET
+        arms = parameter_sweep_arms(settings)
+        if not arms:
+            return run_campaign_arm(settings, project_folder, alphafold_model, validation_model, mpnn_model, key, max_trajectories, build_validation_model, autotune=settings.get('autotune', True), metadata=metadata)
+        arm_trajectories = arm_trajectory_budget(max_trajectories, len(arms))
+        reached = {}
+        for budget in sweep_block_budgets(arm_trajectories, int(parameter_sweep_options(settings)['block_trajectories'])):
+            for arm, overrides in arms:
+                arm_settings = {**settings, 'number_of_final_designs': arm_trajectories * int(settings.get('kept_sequences', DEFAULT_SETTINGS['kept_sequences'])), **overrides}
+                print(f"\n=== sweep arm {arm} | {overrides or 'campaign settings'} | through trajectory {budget} of {arm_trajectories} ===", flush=True)
+                reached[arm] = run_campaign_arm(arm_settings, os.path.join(project_folder, arm), alphafold_model, validation_model, mpnn_model, key, budget, build_validation_model, autotune=False, closing=False, metadata=metadata)
+            if speaks_for_the_campaign():
+                print(f'sweep record: {write_sweep_record(project_folder, design_settings, arms)}', flush=True)
+        return sum(reached.values())
 
 def launch_campaign(settings_path: str, setting_overrides: list[str] | tuple[str, ...]=(), metadata_path: str | None=None, af2_weights: str | None=None, mpnn_weights: str | None=None) -> int:
+    from bindcraft.af import accel
     settings = cleaned_campaign_settings(read_settings(settings_path, parse_setting_overrides(setting_overrides)))
-    metadata = {**settings_provenance(settings, tuple(setting_overrides)), **(read_campaign_metadata(metadata_path) or {})}
-    project_folder = settings.get('project_folder', DEFAULT_PROJECT_FOLDER)
-    if af2_weights is None or mpnn_weights is None:
-        resolved_af2_weights, resolved_mpnn_weights = model_weights()
-        af2_weights = resolved_af2_weights if af2_weights is None else af2_weights
-        mpnn_weights = resolved_mpnn_weights if mpnn_weights is None else mpnn_weights
-    loaded_checkpoints = preflight_campaign(settings, project_folder, af2_weights, mpnn_weights)
-    if not running_as_design_worker():
-        write_campaign_metadata(project_folder, settings, settings_path, loaded_checkpoints, metadata)
-    worker_status = dispatch_design_workers(settings, os.path.join(project_folder, 'workers'), design_residue_count(settings), worker_arguments=('--metadata', str(metadata_path)) if metadata_path else (), trajectory_budget=campaign_trajectory_budget(settings))
-    if worker_status is not None:
-        if parameter_sweep_arms(settings):
-            print(f'sweep record: {write_sweep_record(project_folder, build_design_settings(settings), parameter_sweep_arms(settings))}', flush=True)
-        return worker_status
-    run_campaign(settings, project_folder, af2_weights=af2_weights, mpnn_weights=mpnn_weights, metadata=metadata)
-    return 0
+    fast_kernels = resolve_fast_kernels(settings)
+    if _apple.is_metal_backend():
+        from bindcraft import _accel_metal
+        _accel_metal.enable_metal_threefry(fast_kernels)
+    with accel.fast_kernels_context(fast_kernels):
+        metadata = {**settings_provenance(settings, tuple(setting_overrides)), **(read_campaign_metadata(metadata_path) or {})}
+        project_folder = settings.get('project_folder', DEFAULT_PROJECT_FOLDER)
+        if af2_weights is None or mpnn_weights is None:
+            resolved_af2_weights, resolved_mpnn_weights = model_weights()
+            af2_weights = resolved_af2_weights if af2_weights is None else af2_weights
+            mpnn_weights = resolved_mpnn_weights if mpnn_weights is None else mpnn_weights
+        loaded_checkpoints = preflight_campaign(settings, project_folder, af2_weights, mpnn_weights)
+        if not running_as_design_worker():
+            write_campaign_metadata(project_folder, settings, settings_path, loaded_checkpoints, metadata)
+        worker_status = dispatch_design_workers(settings, os.path.join(project_folder, 'workers'), design_residue_count(settings), worker_arguments=('--metadata', str(metadata_path)) if metadata_path else (), trajectory_budget=campaign_trajectory_budget(settings))
+        if worker_status is not None:
+            if parameter_sweep_arms(settings):
+                print(f'sweep record: {write_sweep_record(project_folder, build_design_settings(settings), parameter_sweep_arms(settings))}', flush=True)
+            return worker_status
+        run_campaign(settings, project_folder, af2_weights=af2_weights, mpnn_weights=mpnn_weights, metadata=metadata)
+        return 0
 
 @dataclass
 class CampaignDesignPlan:
@@ -319,6 +340,7 @@ class CampaignDesignPlan:
     length_bucket_size: int
     multi_chain_binders: tuple
     target_pad_length: int
+    fast_kernels: bool = True
 
 def campaign_design_plan(settings: dict) -> CampaignDesignPlan:
     length_bucket_size = campaign_length_bucket(settings)
@@ -331,7 +353,8 @@ def campaign_design_plan(settings: dict) -> CampaignDesignPlan:
                               use_remat=bool(settings.get('use_remat', True)),
                               length_bucket_size=length_bucket_size,
                               multi_chain_binders=(design_settings.binder_chains,) if design_settings.binder.copies > 1 and design_settings.oligomer_tie == 'symmetric' else (),
-                              target_pad_length=padded_prediction_length(max(target_lengths), length_bucket_size) if len(target_lengths) > 1 else 0)
+                              target_pad_length=padded_prediction_length(max(target_lengths), length_bucket_size) if len(target_lengths) > 1 else 0,
+                              fast_kernels=resolve_fast_kernels(settings))
 
 def campaign_design_model(design_plan: CampaignDesignPlan, design_models, af2_weights: str | None, settings: dict) -> AlphaFoldDesignModel:
     return AlphaFoldDesignModel(presets=design_models, data_dir=af2_weights, max_cache_size=16,
@@ -341,4 +364,5 @@ def campaign_design_model(design_plan: CampaignDesignPlan, design_models, af2_we
                                 use_cueq=design_plan.use_cueq, use_remat=design_plan.use_remat, length_bucket_size=design_plan.length_bucket_size,
                                 multi_chain_binders=design_plan.multi_chain_binders,
                                 target_pad_length=design_plan.target_pad_length,
-                                amino_acid_bias=design_plan.design_settings.binder.amino_acid_bias)
+                                amino_acid_bias=design_plan.design_settings.binder.amino_acid_bias,
+                                fast_kernels=design_plan.fast_kernels)

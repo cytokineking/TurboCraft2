@@ -1,3 +1,6 @@
+# Portions Copyright (c) 2026 Martin Pacesa, University of Zurich, and the BindCraft2 contributors (see LICENSES/BindCraft2-SAL.txt).
+# Modifications and additions Copyright (c) 2026 Ariax Bio, LLC (see LICENSE).
+# SPDX-License-Identifier: LicenseRef-BindCraft2-SAL AND LicenseRef-AriaxBio-SAL-1.0
 import hashlib
 import numpy as np
 from bindcraft.protein import ATOM_INDEX, Protein
@@ -12,7 +15,7 @@ EXCLUDED_SETTING_NAMES = (
     'mpnn_', 'induced_fit_mpnn_', 'multitarget_tied_redesign', 'redesign_interface', 'sequence_candidates',
     'kept_sequences', 'enough_passing_sequences', 'number_of_final_designs', 'trajectory_only', 'validation_',
     '*autotune',
-    'attention_backend', 'subbatch_size', 'use_cueq', 'gpu_ids', 'auto_multi_gpu', 'design_workers',
+    'attention_backend', 'fast_kernels', 'subbatch_size', 'use_cueq', 'gpu_ids', 'auto_multi_gpu', 'design_workers',
     'workers_per_gpu', 'max_workers_per_gpu', 'worker_launch_stagger', 'max_trajectories', 'resume')
 EXCLUDED_TARGET_SETTING_NAMES = ('target_path',)
 

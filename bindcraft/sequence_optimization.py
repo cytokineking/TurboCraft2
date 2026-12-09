@@ -1,3 +1,6 @@
+# Portions Copyright (c) 2026 Martin Pacesa, University of Zurich, and the BindCraft2 contributors (see LICENSES/BindCraft2-SAL.txt).
+# Modifications and additions Copyright (c) 2026 Ariax Bio, LLC (see LICENSE).
+# SPDX-License-Identifier: LicenseRef-BindCraft2-SAL AND LicenseRef-AriaxBio-SAL-1.0
 from typing import Callable, Protocol, runtime_checkable
 import jax
 import jax.numpy as jnp
@@ -71,6 +74,7 @@ class GradientSequenceOptimizer(SequenceOptimizer):
         self.multi_chain_binders = multi_chain_binders
         self.combine_state_gradients = combine_state_gradients
         self.designed_chain_cache: dict[tuple[str, ...], tuple[str, ...]] = {}
+        self._compiled_update_fns: dict[tuple, Callable] = {}
 
     def _sequence_parameters_at_step(self, sequence_update_count: int) -> tuple[Array, Array, Array]:
         raise NotImplementedError
@@ -79,29 +83,106 @@ class GradientSequenceOptimizer(SequenceOptimizer):
         softmax_weight, one_hot_weight, temperature = self._sequence_parameters_at_step(self.sequence_update_count)
         return softmax_weight, one_hot_weight, temperature, self.logit_scale
 
+    def _get_compiled_update_fn(self, designed_chain_names: tuple[str, ...], chain_lengths: tuple[int, ...], seq_dtypes: tuple, active_multi_chain_binders: tuple[tuple[str, ...], ...]) -> Callable:
+        key = (designed_chain_names, chain_lengths, seq_dtypes, active_multi_chain_binders)
+        fn = self._compiled_update_fns.get(key)
+        if fn is None:
+            gradient_transform = self.gradient_transform
+            combine_state_gradients = self.combine_state_gradients
+            dtype_map = dict(zip(designed_chain_names, seq_dtypes))
+
+            @jax.jit
+            def _jit_step(sequence_logits, stacked_gradients, design_masks, optimizer_state, softmax_weight, temperature):
+                chain_gradients = {name: combine_state_gradients(grad_stack) for name, grad_stack in stacked_gradients.items()}
+                for binder_chain_names in active_multi_chain_binders:
+                    shared_grad = combine_state_gradients(jnp.stack([chain_gradients[c] for c in binder_chain_names]))
+                    for c in binder_chain_names:
+                        chain_gradients[c] = shared_grad
+                masked_chain_gradients = {
+                    name: jnp.where(design_masks[name][:, None], chain_gradients[name].astype(jnp.float32), 0.0)
+                    for name in designed_chain_names
+                }
+                normalized_gradient = normalize_sequence_gradient(
+                    jnp.concatenate([masked_chain_gradients[name] for name in designed_chain_names], axis=0)
+                )
+                normalized_gradient = normalized_gradient * (1.0 - softmax_weight + softmax_weight * temperature)
+                scaled_chain_gradients = {
+                    name: chain_arrays['flat']
+                    for name, chain_arrays in split_residue_arrays_by_chain(designed_chain_names, chain_lengths, flat=normalized_gradient).items()
+                }
+                updates, new_optimizer_state = gradient_transform.update(scaled_chain_gradients, optimizer_state, sequence_logits)
+                updated_sequences = {
+                    name: jnp.where(
+                        omitted_amino_acid_mask(sequence_logits[name]),
+                        OMITTED_AMINO_ACID_LOGIT,
+                        sequence_logits[name] + updates[name],
+                    ).astype(dtype_map[name])
+                    for name in designed_chain_names
+                }
+                return updated_sequences, new_optimizer_state
+
+            self._compiled_update_fns[key] = fn = _jit_step
+        return fn
+
     def update_sequence(self, protein_states: ProteinStates, accumulated_gradients: dict[str, list[Array]]) -> ProteinStates:
         chain_names, shared_chains = collect_shared_chains(protein_states)
         designed_chain_names = self.designed_chain_cache.get(chain_names)
         if designed_chain_names is None:
             designed_chain_names = tuple(name for name in chain_names if bool(has_residue_flag(shared_chains[name].flags, ResidueFlags.DESIGN).any()))
             self.designed_chain_cache[chain_names] = designed_chain_names
-        chain_gradients = combine_sequence_gradients(accumulated_gradients, self.combine_state_gradients)
-        for binder_chain_names in self.multi_chain_binders:
-            shared_chain_gradient = self.combine_state_gradients(jnp.stack([chain_gradients[chain_name] for chain_name in binder_chain_names]))
-            chain_gradients.update({name: shared_chain_gradient for name in binder_chain_names})
+        if not designed_chain_names:
+            self.sequence_update_count += 1
+            return protein_states
         sequence_logits = {name: shared_chains[name].sequence.astype(jnp.float32) for name in designed_chain_names}
         if self.optimizer_state is None:
             self.optimizer_state = self.gradient_transform.init(sequence_logits)
         softmax_weight, _, temperature = self._sequence_parameters_at_step(self.sequence_update_count)
-        masked_chain_gradients = {name: jnp.where(has_residue_flag(shared_chains[name].flags, ResidueFlags.DESIGN)[:, None], chain_gradients[name].astype(jnp.float32), 0.0) for name in designed_chain_names}
+        needed_grad_names = set(designed_chain_names)
+        for binder_chain_names in self.multi_chain_binders:
+            needed_grad_names.update(binder_chain_names)
+        stacked_gradients = {
+            name: jnp.stack(accumulated_gradients[name])
+            for name in sorted(needed_grad_names)
+            if name in accumulated_gradients
+        }
+        design_masks = {name: has_residue_flag(shared_chains[name].flags, ResidueFlags.DESIGN) for name in designed_chain_names}
         chain_lengths = tuple(len(shared_chains[name]) for name in designed_chain_names)
-        normalized_gradient = normalize_sequence_gradient(jnp.concatenate([masked_chain_gradients[name] for name in designed_chain_names], axis=0))
-        normalized_gradient = normalized_gradient * (1.0 - softmax_weight + softmax_weight * temperature)
-        scaled_chain_gradients = {name: chain_arrays['flat'] for name, chain_arrays in split_residue_arrays_by_chain(designed_chain_names, chain_lengths, flat=normalized_gradient).items()}
-        updates, self.optimizer_state = self.gradient_transform.update(scaled_chain_gradients, self.optimizer_state, sequence_logits)
-        updated_logits = {name: jnp.where(omitted_amino_acid_mask(sequence_logits[name]), OMITTED_AMINO_ACID_LOGIT, sequence_logits[name] + updates[name]) for name in designed_chain_names}
+        seq_dtypes = tuple(shared_chains[name].sequence.dtype for name in designed_chain_names)
+        from bindcraft.af import accel
+        if accel.fast_kernels_enabled():
+            step_fn = self._get_compiled_update_fn(designed_chain_names, chain_lengths, seq_dtypes, self.multi_chain_binders)
+            updated_sequences, self.optimizer_state = step_fn(
+                sequence_logits, stacked_gradients, design_masks, self.optimizer_state, softmax_weight, temperature
+            )
+        else:
+            chain_gradients = {name: self.combine_state_gradients(grad_stack) for name, grad_stack in stacked_gradients.items()}
+            for binder_chain_names in self.multi_chain_binders:
+                shared_grad = self.combine_state_gradients(jnp.stack([chain_gradients[c] for c in binder_chain_names]))
+                for c in binder_chain_names:
+                    chain_gradients[c] = shared_grad
+            masked_chain_gradients = {
+                name: jnp.where(design_masks[name][:, None], chain_gradients[name].astype(jnp.float32), 0.0)
+                for name in designed_chain_names
+            }
+            normalized_gradient = normalize_sequence_gradient(
+                jnp.concatenate([masked_chain_gradients[name] for name in designed_chain_names], axis=0)
+            )
+            normalized_gradient = normalized_gradient * (1.0 - softmax_weight + softmax_weight * temperature)
+            scaled_chain_gradients = {
+                name: chain_arrays['flat']
+                for name, chain_arrays in split_residue_arrays_by_chain(designed_chain_names, chain_lengths, flat=normalized_gradient).items()
+            }
+            updates, self.optimizer_state = self.gradient_transform.update(scaled_chain_gradients, self.optimizer_state, sequence_logits)
+            updated_sequences = {
+                name: jnp.where(
+                    omitted_amino_acid_mask(sequence_logits[name]),
+                    OMITTED_AMINO_ACID_LOGIT,
+                    sequence_logits[name] + updates[name],
+                ).astype(shared_chains[name].sequence.dtype)
+                for name in designed_chain_names
+            }
         self.sequence_update_count += 1
-        updated_chains = {name: shared_chains[name].replace(sequence=updated_logits[name].astype(shared_chains[name].sequence.dtype)) for name in designed_chain_names}
+        updated_chains = {name: shared_chains[name].replace(sequence=updated_sequences[name]) for name in designed_chain_names}
         return update_shared_sequences(protein_states, updated_chains)
 
 class LogitSequenceOptimizer(GradientSequenceOptimizer):

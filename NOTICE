@@ -1,0 +1,121 @@
+TurboCraft2 — Provenance, Attribution & Third-Party Notices
+===========================================================
+
+TurboCraft2 is an independent hardware-accelerated derivative fork maintained by
+Ariax Bio, LLC and derived from upstream PacesaLab/BindCraft2
+(commit b972681f4910fd4e343f06b70d6b86cde0b22896). TurboCraft2 is not affiliated
+with, endorsed by, or officially associated with the University of Zurich or the
+BindCraft2 authors. "BindCraft2" is a trademark of the University of Zurich.
+
+IMPORTANT — DUAL SOURCE-AVAILABLE LICENSING:
+Each component's license applies to the material it covers, and any use
+restricted by either license requires written authorization from each licensor
+whose restriction that use triggers:
+  - Ariax Bio, LLC additions & modifications -> `LICENSE`
+    (Ariax Bio Source-Available License 1.0, `LicenseRef-AriaxBio-SAL-1.0`;
+     commercial licensing: licensing@ariax.bio)
+  - Upstream BindCraft2 codebase -> `LICENSES/BindCraft2-SAL.txt`
+    (BindCraft2 Source-Available License (Hosting-Restricted),
+     `LicenseRef-BindCraft2-SAL`, preserved verbatim)
+  - Third-party components -> respective licenses in `LICENSES/` below.
+
+1. TurboCraft2 Additions & Modifications (Ariax Bio, LLC)
+---------------------------------------------------------
+- Licensor / Copyright: Copyright (c) 2026 Ariax Bio, LLC
+- License: Ariax Bio Source-Available License 1.0
+  (`SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.0`) — verbatim in `LICENSE`.
+- Commercial licensing inquiries: licensing@ariax.bio
+- Covered newly authored files (`LicenseRef-AriaxBio-SAL-1.0`):
+    - LICENSE (Ariax Bio Source-Available License 1.0)
+    - NOTICE
+    - bindcraft/_accel_cuda.py (derived in part from FreeBindCraft CUDA utilities,
+      https://github.com/cytokineking/FreeBindCraft, Ariax Bio, LLC,
+      LicenseRef-AriaxBio-SAL-1.0; earlier commits under Elastic License 2.0)
+    - bindcraft/_accel_metal.py (derived in part from FreeBindCraft Metal utilities,
+      https://github.com/cytokineking/FreeBindCraft, Ariax Bio, LLC,
+      LicenseRef-AriaxBio-SAL-1.0; earlier commits under Elastic License 2.0)
+    - bindcraft/_apple.py
+    - docs/source/benchmarks.md and docs/.assets/turbocraft2_*.svg
+    - .dockerignore
+    - tests/test_monomer_model_input_indices.py (and the associated monomer
+      chain-break padding fix in bindcraft/af2.py: ported from Aaron Ring's
+      BindCraft2-SAL tree at commit cf01474fba614b11747ecd4a26c2a87895d3d108;
+      Ariax Bio, LLC contributions governed by LICENSE while any pre-existing
+      BindCraft2-SAL terms at that revision remain unaffected)
+    - tests/test_padded_gradient_parity.py
+    - tests/test_turbocraft2_parity.py
+- Covered modified upstream files (`LicenseRef-BindCraft2-SAL AND LicenseRef-AriaxBio-SAL-1.0`
+  for source/scripts; upstream BindCraft2 content remains governed by
+  `LICENSES/BindCraft2-SAL.txt` while Ariax Bio, LLC's additions and
+  modifications are governed by `LICENSE`):
+    - README.md, README_licensing_section.md, bindcraft.ipynb, .gitignore,
+      install.sh, pyproject.toml, settings/core/default.json,
+      settings/core/reference.json, docs/source/conf.py, docs/source/examples.md,
+      docs/source/index.rst, docs/source/installation.md
+    - bindcraft/__init__.py, bindcraft/af/accel.py, bindcraft/af2.py,
+      bindcraft/campaign.py, bindcraft/campaign_log.py, bindcraft/campaign_output.py,
+      bindcraft/cli.py, bindcraft/design_identity.py, bindcraft/design_workers.py,
+      bindcraft/filters.py, bindcraft/prediction.py, bindcraft/preflight.py,
+      bindcraft/protein.py, bindcraft/selfcheck.py, bindcraft/sequence_optimization.py,
+      bindcraft/settings.py, bindcraft/target_schedule.py, bindcraft/trajectory.py,
+      bindcraft/trajectory_output.py
+    - Modified AlphaFold 2 files listed in Section 3 below
+      (`Apache-2.0 AND LicenseRef-AriaxBio-SAL-1.0`: Ariax Bio, LLC modifications
+      are governed by `LICENSE`; underlying DeepMind code remains governed by
+      Apache-2.0).
+
+2. Upstream BindCraft2 Base
+---------------------------
+- Origin: https://github.com/PacesaLab/BindCraft2 @ b972681f4910fd4e343f06b70d6b86cde0b22896
+- Copyright (c) 2026 Martin Pacesa, University of Zurich, and the BindCraft2 contributors
+- License: BindCraft2 Source-Available License (Hosting-Restricted)
+  (`LicenseRef-BindCraft2-SAL`) — preserved verbatim in `LICENSES/BindCraft2-SAL.txt`.
+  All upstream BindCraft2 hosting and naming restrictions apply in full to the
+  upstream BindCraft2 codebase.
+
+3. AlphaFold 2 & ColabDesign (Vendored under bindcraft/af/alphafold/)
+---------------------------------------------------------------------
+- AlphaFold 2: Copyright 2021 DeepMind Technologies Limited.
+  Licensed under the Apache License, Version 2.0 (`LICENSES/Apache-2.0.txt`).
+  Pursuant to Apache-2.0 Section 4(b), the following files carry modifications
+  authored by Ariax Bio, LLC for TurboCraft2 (dispatch hooks, dead extra-MSA
+  short-circuit, cuEquivariance TriMul fixes, and Metal quaternion decomposition):
+    - bindcraft/af/alphafold/model/common_modules.py
+    - bindcraft/af/alphafold/model/modules.py
+    - bindcraft/af/alphafold/model/modules_multimer.py
+    - bindcraft/af/alphafold/model/quat_affine.py
+- ColabDesign: Incorporated via upstream BindCraft2. Upstream BindCraft2's
+  `LICENSES/BindCraft2-SAL.txt` identifies ColabDesign as Apache-2.0, while the
+  upstream ColabDesign repository root distributes `LICENSE.txt` under THE
+  BEER-WARE LICENSE (Revision 42) (`LICENSES/ColabDesign-BEERWARE.txt`). Both
+  notices are preserved here transparently.
+- AlphaFold 2 Model Parameters: Not distributed with this repository; downloaded
+  separately under Creative Commons Attribution 4.0 International (CC BY 4.0,
+  Copyright 2021 DeepMind Technologies Limited). These downloaded third-party
+  parameters are governed solely by CC-BY-4.0 and are not claimed as Licensor
+  weights under `LICENSE`.
+
+4. ProteinMPNN & HyperMPNN
+--------------------------
+- ProteinMPNN: Copyright (c) 2022 Justas Dauparas (MIT License).
+- HyperMPNN: Copyright (c) 2024 Meiler Lab (MIT License).
+- Weights bundled via upstream BindCraft2 under `bindcraft/weights/proteinmpnn/`.
+- License: MIT License (`LICENSES/MIT.txt`).
+
+5. Metal Cyclic Jacobi Alignment Helper
+---------------------------------------
+- File: `bindcraft/_metal_alignment.py`
+- Copyright (c) 2024 Martin Pacesa; Adaptations Copyright (c) 2026 Aaron Ring
+- Adapted from FreeBindCraft `functions/metal_utils.py` at commit
+  `c88c0b4f99302ad6d878f446441c51cb384a818e` (v1.0.6), originally published
+  under the MIT License (`LICENSES/MIT.txt`).
+
+6. External Optional Runtime Dependencies (Not Vendored)
+--------------------------------------------------------
+- `cuequivariance-jax` (Apache-2.0, Copyright NVIDIA CORPORATION & AFFILIATES)
+  and `cuequivariance-ops-cu{12,13}` / `cuequivariance-ops-jax-cu{12,13}`
+  (License Agreement for NVIDIA Math Libraries Software Development Kits,
+  `LicenseRef-NvidiaProprietary`; automatic cuDNN/stock fallback if omitted).
+- `metaljax` (`0.11.9+fbc3` / `0.11.9+fbc4`): https://github.com/cytokineking/metaljax
+  (upstream: https://github.com/eterevsky/metaljax), distributed separately under
+  Apache-2.0 with vendored Apple `MLX` under MIT (`Copyright (c) 2023 Apple Inc.`).

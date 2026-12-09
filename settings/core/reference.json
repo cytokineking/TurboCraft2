@@ -78,6 +78,7 @@
         "higher": false
       }
     },
+    "fast_kernels": true,
     "fold_switch_delta": null,
     "forced_targeting": false,
     "forced_targeting_shell": null,

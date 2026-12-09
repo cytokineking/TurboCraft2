@@ -11,6 +11,12 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+#
+# Modifications Copyright (c) 2026 Ariax Bio, LLC.
+# SPDX-License-Identifier: Apache-2.0 AND LicenseRef-AriaxBio-SAL-1.0
+# Modified for TurboCraft2 (hardware-accelerated LayerNorm dispatch hook);
+# Ariax Bio, LLC modifications are governed by LICENSE; underlying
+# AlphaFold 2 code remains governed by the Apache License, Version 2.0 above.
 
 """A collection of common Haiku modules for use in protein folding."""
 import numbers
@@ -155,6 +161,11 @@ class LayerNorm(hk.LayerNorm):
     self._temp_create_offset = create_offset
 
   def __call__(self, x: jnp.ndarray) -> jnp.ndarray:
+    from bindcraft.af import accel
+    fast = accel.fast_layernorm_forward(self, x)
+    if fast is not None:
+      return fast
+
     is_bf16 = (x.dtype == jnp.bfloat16)
     if is_bf16:
       x = x.astype(jnp.float32)

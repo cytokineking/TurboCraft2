@@ -6,6 +6,7 @@
   "validation_crop_flank": 5,
   "autotune": true,
   "attention_backend": "auto",
+  "fast_kernels": true,
   "use_cueq": false,
   "use_remat": true,
   "subbatch_size": "auto",

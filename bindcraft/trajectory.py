@@ -1,3 +1,6 @@
+# Portions Copyright (c) 2026 Martin Pacesa, University of Zurich, and the BindCraft2 contributors (see LICENSES/BindCraft2-SAL.txt).
+# Modifications and additions Copyright (c) 2026 Ariax Bio, LLC (see LICENSE).
+# SPDX-License-Identifier: LicenseRef-BindCraft2-SAL AND LicenseRef-AriaxBio-SAL-1.0
 import math
 import jax
 from typing import Callable, NamedTuple
@@ -128,7 +131,11 @@ def run_gradient_design_stage(protein_states: ProteinStates, design_model: Diffe
         predictions, chain_gradients, graph_design_loss = design_model.sequence_gradients(active_protein_states, active_losses, softmax_weight=softmax_weight, one_hot_weight=one_hot_weight, temperature=temperature, logit_scale=logit_scale, reference_predictions=reference_predictions)
         design_loss = float(graph_design_loss)
         if not math.isfinite(design_loss):
-            design_loss = float(weighted_design_loss(active_losses, active_protein_states, {**predictions, **(reference_predictions or {})}))
+            try:
+                design_loss = float(weighted_design_loss(active_losses, active_protein_states, {**predictions, **(reference_predictions or {})}))
+            except KeyError as missing_metric:
+                if missing_metric.args != ('distogram',):
+                    raise
         if not math.isfinite(design_loss):
             break
         measured_predictions = predictions
@@ -147,7 +154,10 @@ def run_gradient_design_stage(protein_states: ProteinStates, design_model: Diffe
                 record_sequence_update(sequence_updates, predictions)
             if refresh_reference_predictions is not None:
                 reference_predictions = refresh_reference_predictions(protein_states, sequence_updates, sequence_optimizer) or reference_predictions
-    return (best_protein_states, best_predictions) if best_predictions is not None else (protein_states, measured_predictions)
+    winning_states, winning_predictions = (best_protein_states, best_predictions) if best_predictions is not None else (protein_states, measured_predictions)
+    if winning_predictions is not None:
+        winning_predictions = {name: pred.materialize() if hasattr(pred, 'materialize') else pred for name, pred in winning_predictions.items()}
+    return winning_states, winning_predictions
 
 def run_sequence_mutation_stage(protein_states: ProteinStates, design_model: ProteinPredictor, losses: dict[str, DesignLoss], mutation_sampler: SequenceMutationSampler, design_schedule: DesignSchedule, record_sequence_update: Callable[[int, StructurePredictions], None] | None=None, reference_predictions: StructurePredictions | None=None, refresh_reference_predictions: Callable[..., StructurePredictions | None] | None=None) -> tuple[ProteinStates, StructurePredictions]:
     predictions, initial_sequence_scored = None, False

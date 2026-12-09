@@ -1,3 +1,6 @@
+# Portions Copyright (c) 2026 Martin Pacesa, University of Zurich, and the BindCraft2 contributors (see LICENSES/BindCraft2-SAL.txt).
+# Modifications and additions Copyright (c) 2026 Ariax Bio, LLC (see LICENSE).
+# SPDX-License-Identifier: LicenseRef-BindCraft2-SAL AND LicenseRef-AriaxBio-SAL-1.0
 import fcntl
 import functools
 import hashlib
@@ -17,6 +20,7 @@ from datetime import datetime, timezone
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 from collections import Counter
+from collections.abc import Mapping
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -484,10 +488,12 @@ def source_revision() -> str:
     try:
         revision = subprocess.run(['git', '-C', source_tree, 'rev-parse', 'HEAD'], capture_output=True, text=True, check=True).stdout.strip()
     except (OSError, subprocess.CalledProcessError):
-        try:
-            return f'bindcraft {version("bindcraft")}'
-        except PackageNotFoundError:
-            return 'unknown source'
+        for pkg in ('turbocraft2', 'bindcraft'):
+            try:
+                return f'{pkg} {version(pkg)}'
+            except PackageNotFoundError:
+                continue
+        return 'unknown source'
     uncommitted = subprocess.run(['git', '-C', source_tree, 'status', '--porcelain'], capture_output=True, text=True).stdout.strip()
     return f'{revision}-dirty' if uncommitted else revision
 
@@ -497,7 +503,7 @@ def campaign_modality_switches(settings: dict) -> tuple[str, ...]:
     return tuple(feature.switch for feature in requested_campaign_features(settings) if feature.switch) + modality_loss_weight_axes(settings)
 
 def json_compatible(value):
-    if isinstance(value, dict):
+    if isinstance(value, Mapping):
         return {name: json_compatible(item) for name, item in value.items()}
     if isinstance(value, (list, tuple)):
         return [json_compatible(item) for item in value]
@@ -568,9 +574,14 @@ def checkpoint_digest(path: str) -> str:
         return hashlib.file_digest(checkpoint_file, 'sha256').hexdigest()
 
 def write_campaign_metadata(project_folder: str, settings: dict, settings_path: str, checkpoint_paths: tuple[str, ...], metadata: dict[str, str] | None=None) -> str:
-    from bindcraft.settings import resolved_campaign_facts
+    from bindcraft.af import accel
+    from bindcraft.settings import resolve_fast_kernels, resolved_campaign_facts
     lengths = sampled_binder_lengths(settings)
-    record = {'version': VERSION, 'revision': source_revision(), 'settings_path': str(Path(settings_path).resolve()), 'settings': settings, 'resolved': resolved_campaign_facts(settings), **({'sampled_binder_lengths': length_choices(lengths)} if lengths else {}), 'settings_digest': settings_digest(settings), 'checkpoints': {path: checkpoint_digest(path) for path in checkpoint_paths}, **({'metadata': metadata} if metadata else {})}
+    runtime_info = accel.runtime_kernel_summary(
+        fast_kernels=resolve_fast_kernels(settings),
+        attention_backend=settings.get('attention_backend'),
+    )
+    record = {'version': VERSION, 'revision': source_revision(), 'settings_path': str(Path(settings_path).resolve()), 'settings': settings, 'resolved': resolved_campaign_facts(settings), 'runtime': runtime_info, **({'sampled_binder_lengths': length_choices(lengths)} if lengths else {}), 'settings_digest': settings_digest(settings), 'checkpoints': {path: checkpoint_digest(path) for path in checkpoint_paths}, **({'metadata': metadata} if metadata else {})}
     record_text = json.dumps(json_compatible(record), indent=2, sort_keys=True)
     os.makedirs(project_folder, exist_ok=True)
     metadata_path = os.path.join(project_folder, f'{CAMPAIGN_METADATA_NAME}.json')

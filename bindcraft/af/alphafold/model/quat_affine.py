@@ -11,6 +11,12 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+#
+# Modifications Copyright (c) 2026 Ariax Bio, LLC.
+# SPDX-License-Identifier: Apache-2.0 AND LicenseRef-AriaxBio-SAL-1.0
+# Modified for TurboCraft2 (Apple Silicon Metal quaternion decomposition hook);
+# Ariax Bio, LLC modifications are governed by LICENSE; underlying
+# AlphaFold 2 code remains governed by the Apache License, Version 2.0 above.
 
 """Quaternion geometry modules.
 
@@ -94,6 +100,14 @@ def rot_to_quat(rot, unstack_inputs=False):
   Returns:
     Quaternion as (..., 4) tensor.
   """
+  from bindcraft._apple import is_metal_backend, metal_requested
+
+  if metal_requested() and is_metal_backend():
+    from bindcraft._metal_alignment import largest_eigenvector, quaternion_matrix
+    if not unstack_inputs:
+      rot = jnp.stack([jnp.stack(row, axis=-1) for row in rot], axis=-2)
+    return largest_eigenvector(quaternion_matrix(rot) / 3.)
+
   if unstack_inputs:
     rot = [jnp.moveaxis(x, -1, 0) for x in jnp.moveaxis(rot, -2, 0)]
 

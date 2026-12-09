@@ -1,0 +1,92 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 424" width="1120" height="424" role="img" aria-label="TurboCraft2 Apple Silicon M5 Max Metal step latencies and speedups across Small, Medium, and Large workloads">
+<defs>
+  <linearGradient id="tc2GradV" x1="0" y1="1" x2="0" y2="0">    <stop offset="0%" stop-color="#0d9488"/>    <stop offset="100%" stop-color="#14b8a6"/>  </linearGradient>
+</defs>
+<rect x="0" y="0" width="1120" height="424" rx="12" fill="#ffffff"/>
+<text x="24" y="34" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="19" font-weight="700" fill="#0f172a">Apple Silicon Acceleration (M5 Max · 128 GiB Unified · Metal)</text>
+<text x="24" y="54" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="12" fill="#475569">Warm per-step latency in seconds (lower is better) · independent zero-anchored scales per complex size</text>
+<rect x="690" y="23" width="12" height="12" rx="2.5" fill="#94a3b8"/>
+<text x="708" y="33" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="11.5" font-weight="500" fill="#475569">Metal Baseline (fk=off)</text>
+<rect x="862" y="23" width="12" height="12" rx="2.5" fill="url(#tc2GradV)"/>
+<text x="880" y="33" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="11.5" font-weight="600" fill="#0f172a">TurboCraft2 Metal (NAX + PG4)</text>
+<rect x="20" y="72" width="348" height="266" rx="10" fill="#f8fafc" stroke="#e2e8f0" stroke-width="1"/>
+<text x="36" y="97" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="14" font-weight="700" fill="#0f172a">Small · 179 aa</text>
+<text x="36" y="114" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="11" fill="#475569">hPDL1 + 64 aa binder</text>
+<line x1="68.0" y1="300.0" x2="352.0" y2="300.0" stroke="#cbd5e1" stroke-width="1"/>
+<text x="61.0" y="303.5" text-anchor="end" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="10.2" fill="#64748b">0.0s</text>
+<line x1="68.0" y1="268.8" x2="352.0" y2="268.8" stroke="#e2e8f0" stroke-width="1"/>
+<text x="61.0" y="272.3" text-anchor="end" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="10.2" fill="#64748b">0.5s</text>
+<line x1="68.0" y1="237.6" x2="352.0" y2="237.6" stroke="#e2e8f0" stroke-width="1"/>
+<text x="61.0" y="241.1" text-anchor="end" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="10.2" fill="#64748b">1.0s</text>
+<line x1="68.0" y1="206.4" x2="352.0" y2="206.4" stroke="#e2e8f0" stroke-width="1"/>
+<text x="61.0" y="209.9" text-anchor="end" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="10.2" fill="#64748b">1.5s</text>
+<line x1="68.0" y1="175.2" x2="352.0" y2="175.2" stroke="#e2e8f0" stroke-width="1"/>
+<text x="61.0" y="178.7" text-anchor="end" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="10.2" fill="#64748b">2.0s</text>
+<line x1="68.0" y1="144.0" x2="352.0" y2="144.0" stroke="#e2e8f0" stroke-width="1"/>
+<text x="61.0" y="147.5" text-anchor="end" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="10.2" fill="#64748b">2.5s</text>
+<text x="144.7" y="318" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="11.5" font-weight="600" fill="#0f172a">Design Grad</text>
+<rect x="97.7" y="172.7" width="42.0" height="127.3" rx="3.5" fill="#94a3b8"/>
+<text x="118.7" y="167.7" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="10.5" font-weight="600" fill="#475569">2.04s</text>
+<rect x="149.7" y="248.8" width="42.0" height="51.2" rx="3.5" fill="url(#tc2GradV)"/>
+<text x="170.7" y="243.8" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="10.8" font-weight="700" fill="#0f766e">0.82s</text>
+<rect x="143.7" y="209.8" width="54.0" height="20.0" rx="10.0" fill="#ecfdf5" stroke="#6ee7b7" stroke-width="1"/><text x="170.7" y="223.7" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="11.0" font-weight="700" fill="#047857">2.49×</text>
+<text x="275.3" y="318" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="11.5" font-weight="600" fill="#0f172a">3-Rec Val</text>
+<rect x="228.3" y="180.9" width="42.0" height="119.1" rx="3.5" fill="#94a3b8"/>
+<text x="249.3" y="175.9" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="10.5" font-weight="600" fill="#475569">1.91s</text>
+<rect x="280.3" y="248.3" width="42.0" height="51.7" rx="3.5" fill="url(#tc2GradV)"/>
+<text x="301.3" y="243.3" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="10.8" font-weight="700" fill="#0f766e">0.83s</text>
+<rect x="274.3" y="209.3" width="54.0" height="20.0" rx="10.0" fill="#ecfdf5" stroke="#6ee7b7" stroke-width="1"/><text x="301.3" y="223.1" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="11.0" font-weight="700" fill="#047857">2.30×</text>
+<rect x="386" y="72" width="348" height="266" rx="10" fill="#f8fafc" stroke="#e2e8f0" stroke-width="1"/>
+<text x="402" y="97" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="14" font-weight="700" fill="#0f172a">Medium · 457 aa</text>
+<text x="402" y="114" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="11" fill="#475569">hIL-2R + 70 aa binder</text>
+<line x1="434.0" y1="300.0" x2="718.0" y2="300.0" stroke="#cbd5e1" stroke-width="1"/>
+<text x="427.0" y="303.5" text-anchor="end" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="10.2" fill="#64748b">0s</text>
+<line x1="434.0" y1="261.0" x2="718.0" y2="261.0" stroke="#e2e8f0" stroke-width="1"/>
+<text x="427.0" y="264.5" text-anchor="end" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="10.2" fill="#64748b">9s</text>
+<line x1="434.0" y1="222.0" x2="718.0" y2="222.0" stroke="#e2e8f0" stroke-width="1"/>
+<text x="427.0" y="225.5" text-anchor="end" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="10.2" fill="#64748b">18s</text>
+<line x1="434.0" y1="183.0" x2="718.0" y2="183.0" stroke="#e2e8f0" stroke-width="1"/>
+<text x="427.0" y="186.5" text-anchor="end" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="10.2" fill="#64748b">27s</text>
+<line x1="434.0" y1="144.0" x2="718.0" y2="144.0" stroke="#e2e8f0" stroke-width="1"/>
+<text x="427.0" y="147.5" text-anchor="end" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="10.2" fill="#64748b">36s</text>
+<text x="510.7" y="318" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="11.5" font-weight="600" fill="#0f172a">Design Grad</text>
+<rect x="463.7" y="164.6" width="42.0" height="135.4" rx="3.5" fill="#94a3b8"/>
+<text x="484.7" y="159.6" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="10.5" font-weight="600" fill="#475569">31.3s</text>
+<rect x="515.7" y="268.3" width="42.0" height="31.7" rx="3.5" fill="url(#tc2GradV)"/>
+<text x="536.7" y="263.3" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="10.8" font-weight="700" fill="#0f766e">7.3s</text>
+<rect x="509.7" y="226.0" width="54.0" height="20.0" rx="10.0" fill="#ecfdf5" stroke="#6ee7b7" stroke-width="1"/><text x="536.7" y="239.8" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="11.0" font-weight="700" fill="#047857">4.28×</text>
+<text x="641.3" y="318" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="11.5" font-weight="600" fill="#0f172a">3-Rec Val</text>
+<rect x="594.3" y="220.7" width="42.0" height="79.3" rx="3.5" fill="#94a3b8"/>
+<text x="615.3" y="215.7" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="10.5" font-weight="600" fill="#475569">18.3s</text>
+<rect x="646.3" y="273.5" width="42.0" height="26.5" rx="3.5" fill="url(#tc2GradV)"/>
+<text x="667.3" y="268.5" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="10.8" font-weight="700" fill="#0f766e">6.1s</text>
+<rect x="640.3" y="226.0" width="54.0" height="20.0" rx="10.0" fill="#ecfdf5" stroke="#6ee7b7" stroke-width="1"/><text x="667.3" y="239.8" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="11.0" font-weight="700" fill="#047857">2.99×</text>
+<rect x="752" y="72" width="348" height="266" rx="10" fill="#f8fafc" stroke="#e2e8f0" stroke-width="1"/>
+<text x="768" y="97" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="14" font-weight="700" fill="#0f172a">Large · 617 aa</text>
+<text x="768" y="114" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="11" fill="#475569">hIL-2R + scFv</text>
+<line x1="800.0" y1="300.0" x2="1084.0" y2="300.0" stroke="#cbd5e1" stroke-width="1"/>
+<text x="793.0" y="303.5" text-anchor="end" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="10.2" fill="#64748b">0s</text>
+<line x1="800.0" y1="261.0" x2="1084.0" y2="261.0" stroke="#e2e8f0" stroke-width="1"/>
+<text x="793.0" y="264.5" text-anchor="end" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="10.2" fill="#64748b">40s</text>
+<line x1="800.0" y1="222.0" x2="1084.0" y2="222.0" stroke="#e2e8f0" stroke-width="1"/>
+<text x="793.0" y="225.5" text-anchor="end" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="10.2" fill="#64748b">80s</text>
+<line x1="800.0" y1="183.0" x2="1084.0" y2="183.0" stroke="#e2e8f0" stroke-width="1"/>
+<text x="793.0" y="186.5" text-anchor="end" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="10.2" fill="#64748b">120s</text>
+<line x1="800.0" y1="144.0" x2="1084.0" y2="144.0" stroke="#e2e8f0" stroke-width="1"/>
+<text x="793.0" y="147.5" text-anchor="end" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="10.2" fill="#64748b">160s</text>
+<text x="876.7" y="318" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="11.5" font-weight="600" fill="#0f172a">Design Grad</text>
+<rect x="829.7" y="164.8" width="42.0" height="135.2" rx="3.5" fill="#94a3b8"/>
+<text x="850.7" y="159.8" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="10.5" font-weight="600" fill="#475569">138.6s</text>
+<rect x="881.7" y="285.8" width="42.0" height="14.2" rx="3.5" fill="url(#tc2GradV)"/>
+<text x="902.7" y="280.8" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="10.8" font-weight="700" fill="#0f766e">14.6s</text>
+<rect x="875.7" y="226.0" width="54.0" height="20.0" rx="10.0" fill="#ecfdf5" stroke="#6ee7b7" stroke-width="1"/><text x="902.7" y="239.8" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="11.0" font-weight="700" fill="#047857">9.51×</text>
+<text x="1007.3" y="318" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="11.5" font-weight="600" fill="#0f172a">3-Rec Val</text>
+<rect x="960.3" y="175.9" width="42.0" height="124.1" rx="3.5" fill="#94a3b8"/>
+<text x="981.3" y="170.9" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="10.5" font-weight="600" fill="#475569">127.3s</text>
+<rect x="1012.3" y="289.3" width="42.0" height="10.7" rx="3.5" fill="url(#tc2GradV)"/>
+<text x="1033.3" y="284.3" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="10.8" font-weight="700" fill="#0f766e">11.0s</text>
+<rect x="1006.3" y="226.0" width="54.0" height="20.0" rx="10.0" fill="#ecfdf5" stroke="#6ee7b7" stroke-width="1"/><text x="1033.3" y="239.8" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="11.0" font-weight="700" fill="#047857">11.60×</text>
+<rect x="20" y="352" width="1080" height="36" rx="8" fill="#f1f5f9" stroke="#e2e8f0" stroke-width="1"/>
+<text x="560" y="374" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="11.8" font-weight="600" fill="#0f172a">Peak Unified Memory (Metal):    Small 3.36 → 4.13 GiB (+23.2%)     ·     Medium 12.46 → 12.27 GiB (-1.5%)     ·     Large 24.72 → 15.51 GiB (-37.3%)</text>
+<text x="24" y="411" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="10.5" fill="#64748b">Measured on macOS (metaljax 0.11.9+fbc4, NAX caps=0x1f, unchunked). Medium &amp; Large combine M5 NAX Flash Triangle Attention with raising the unchunked ceiling from 384 to 1024 (M1–M4 stay at 384).</text>
+</svg>

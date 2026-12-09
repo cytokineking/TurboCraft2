@@ -11,6 +11,12 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+#
+# Modifications Copyright (c) 2026 Ariax Bio, LLC.
+# SPDX-License-Identifier: Apache-2.0 AND LicenseRef-AriaxBio-SAL-1.0
+# Modified for TurboCraft2 (dead extra-MSA short-circuit); Ariax Bio, LLC
+# modifications are governed by LICENSE; underlying AlphaFold 2 code
+# remains governed by the Apache License, Version 2.0 above.
 
 """Core modules, which have been refactored in AlphaFold-Multimer.
 
@@ -23,6 +29,7 @@ Lower-level modules up to EvoformerIteration are reused from modules.py.
 import functools
 from typing import Sequence
 
+from bindcraft.af import accel
 from bindcraft.af.alphafold.common import residue_constants
 from bindcraft.af.alphafold.model import all_atom_multimer
 from bindcraft.af.alphafold.model import common_modules
@@ -192,7 +199,8 @@ class AlphaFold(hk.Module):
           batch=recycled_batch,
           safe_key=safe_key)
         
-    ret = apply_network(prev=batch.pop("prev"), safe_key=safe_key)
+    with accel.fast_kernels_context(bool(self.global_config.get('fast_kernels', True))):
+      ret = apply_network(prev=batch.pop("prev"), safe_key=safe_key)
     ret["prev"] = get_prev(ret)
     
     if not return_representations:
@@ -364,10 +372,14 @@ class EmbeddingsAndEvoformer(hk.Module):
         pair_activations += template_act
 
       # Extra MSA stack.
-      (extra_msa_feat, extra_msa_mask) = create_extra_msa_feature(batch, c.num_extra_msa)
-      extra_msa_activations = common_modules.Linear(c.extra_msa_channel,
-                                                    name='extra_msa_activations')(extra_msa_feat).astype(dtype)
-      extra_msa_mask = extra_msa_mask.astype(dtype)
+      if gc.get('empty_extra_msa', False) and not hk.running_init():
+        extra_msa_activations = jnp.zeros((1, 1, 1), dtype=dtype)
+        extra_msa_mask = batch['extra_msa_mask'][:c.num_extra_msa].astype(dtype)
+      else:
+        (extra_msa_feat, extra_msa_mask) = create_extra_msa_feature(batch, c.num_extra_msa)
+        extra_msa_activations = common_modules.Linear(c.extra_msa_channel,
+                                                      name='extra_msa_activations')(extra_msa_feat).astype(dtype)
+        extra_msa_mask = extra_msa_mask.astype(dtype)
       extra_evoformer_input = {'msa': extra_msa_activations, 'pair': pair_activations}
       extra_masks = {'msa': extra_msa_mask, 'pair': mask_2d}
       extra_evoformer_iteration = modules.EvoformerIteration(c.evoformer, gc, is_extra_msa=True, name='extra_msa_stack')

@@ -1,3 +1,6 @@
+# Portions Copyright (c) 2026 Martin Pacesa, University of Zurich, and the BindCraft2 contributors (see LICENSES/BindCraft2-SAL.txt).
+# Modifications and additions Copyright (c) 2026 Ariax Bio, LLC (see LICENSE).
+# SPDX-License-Identifier: LicenseRef-BindCraft2-SAL AND LicenseRef-AriaxBio-SAL-1.0
 import csv
 import os
 import shutil
@@ -492,28 +495,33 @@ class TrajectoryRecorder:
         self.bound_complex: dict[str, Protein] | None = None
 
     def __call__(self, sequence_updates: int, predictions: StructurePredictions) -> None:
-        #induced fit case: rounds alternate bound/unbound
-        self.bound_complex = next((prediction.protein_complex for name, prediction in predictions.items() if name != BINDER_ALONE), self.bound_complex)
-        for name, prediction in predictions.items():
-            #induced fit case
-            written_complex = superposed_on_binder(prediction.protein_complex, self.bound_complex) if name == BINDER_ALONE and self.bound_complex else prediction.protein_complex
-            if self.keep_frames:
-                write_structure(written_complex, trajectory_output_path(self.trajectory_directory, f'{self.design_stage}_{sequence_updates:04d}_{name}.cif'), plddt=prediction.metrics.get('plddt'), metadata=structure_metadata('', prediction.metrics, state=name, stage=self.design_stage, round=str(sequence_updates)), residue_metrics=residue_confidence_tracks(predictions, name), receptor_chains=self.receptor_chains)
-            chain_names = sorted(prediction.protein_complex)
-            designed_chains = [chain for chain in chain_names if is_binder_chain(chain)]
-            _, one_hot_weight, temperature, logit_scale = self.sequence_parameters() if self.sequence_parameters else (1.0, 0.0, 1.0, 1.0)
-            designed_probabilities = jax.device_get([sequence_display_weights(prediction.protein_complex[chain].sequence, one_hot_weight, temperature, logit_scale) for chain in designed_chains]) if self.keep_sequences or self.keep_frames else []
-            if self.keep_sequences:
-                for chain, probabilities in zip(designed_chains, designed_probabilities):
-                    self.chain_sequence_history.setdefault(f'{name}.{chain}', []).append(probabilities)
-            if not self.keep_frames:
-                continue
-            backbone_atoms = np.concatenate([np.asarray(prediction.protein_complex[chain].atoms[:, [ATOM_INDEX[atom_name] for atom_name in ANIMATED_BACKBONE_ATOM_NAMES]], dtype=np.float32) for chain in chain_names])
-            aatype = np.concatenate([np.asarray(prediction.protein_complex[chain].sequence.argmax(-1), dtype=np.int16) for chain in chain_names])
-            residue_confidence = np.asarray(prediction.metrics['plddt'], dtype=np.float32) if 'plddt' in prediction.metrics else np.full(len(backbone_atoms), 0.75, dtype=np.float32)
-            sequence_probabilities = np.concatenate(designed_probabilities) if designed_probabilities else None
-            self.backbone_history.setdefault(name, []).append(TrajectoryFrame(backbone_atoms, residue_confidence, aatype, pae_panel(prediction.metrics.get('pae')), sequence_probabilities, self.design_stage, sequence_updates, [len(prediction.protein_complex[chain]) for chain in chain_names], chain_names))
-        recorded = jax.device_get({f'{name}.{key}': value for name, prediction in predictions.items() for key, value in prediction.metrics.items() if getattr(value, 'ndim', 0) == 0})
+        if self.keep_frames or self.keep_sequences:
+            #induced fit case: rounds alternate bound/unbound
+            self.bound_complex = next((prediction.protein_complex for name, prediction in predictions.items() if name != BINDER_ALONE), self.bound_complex)
+            for name, prediction in predictions.items():
+                if self.keep_frames:
+                    #induced fit case: superpose only when writing frames
+                    written_complex = superposed_on_binder(prediction.protein_complex, self.bound_complex) if name == BINDER_ALONE and self.bound_complex else prediction.protein_complex
+                    write_structure(written_complex, trajectory_output_path(self.trajectory_directory, f'{self.design_stage}_{sequence_updates:04d}_{name}.cif'), plddt=prediction.metrics.get('plddt'), metadata=structure_metadata('', prediction.metrics, state=name, stage=self.design_stage, round=str(sequence_updates)), residue_metrics=residue_confidence_tracks(predictions, name), receptor_chains=self.receptor_chains)
+                chain_names = sorted(prediction.protein_complex)
+                designed_chains = [chain for chain in chain_names if is_binder_chain(chain)]
+                _, one_hot_weight, temperature, logit_scale = self.sequence_parameters() if self.sequence_parameters else (1.0, 0.0, 1.0, 1.0)
+                designed_probabilities = jax.device_get([sequence_display_weights(prediction.protein_complex[chain].sequence, one_hot_weight, temperature, logit_scale) for chain in designed_chains])
+                if self.keep_sequences:
+                    for chain, probabilities in zip(designed_chains, designed_probabilities):
+                        self.chain_sequence_history.setdefault(f'{name}.{chain}', []).append(probabilities)
+                if not self.keep_frames:
+                    continue
+                backbone_atoms = np.concatenate([np.asarray(prediction.protein_complex[chain].atoms[:, [ATOM_INDEX[atom_name] for atom_name in ANIMATED_BACKBONE_ATOM_NAMES]], dtype=np.float32) for chain in chain_names])
+                aatype = np.concatenate([np.asarray(prediction.protein_complex[chain].sequence.argmax(-1), dtype=np.int16) for chain in chain_names])
+                residue_confidence = np.asarray(prediction.metrics['plddt'], dtype=np.float32) if 'plddt' in prediction.metrics else np.full(len(backbone_atoms), 0.75, dtype=np.float32)
+                sequence_probabilities = np.concatenate(designed_probabilities) if designed_probabilities else None
+                self.backbone_history.setdefault(name, []).append(TrajectoryFrame(backbone_atoms, residue_confidence, aatype, pae_panel(prediction.metrics.get('pae')), sequence_probabilities, self.design_stage, sequence_updates, [len(prediction.protein_complex[chain]) for chain in chain_names], chain_names))
+        recorded = jax.device_get({
+            f'{name}.{key}': value
+            for name, prediction in predictions.items()
+            for key, value in (prediction.scalar_metrics() if hasattr(prediction, 'scalar_metrics') else {k: v for k, v in prediction.metrics.items() if getattr(v, 'ndim', 0) == 0}).items()
+        })
         self.metric_rows.append({'phase': self.design_stage, 'round': sequence_updates, **{name: float(value) for name, value in recorded.items()}})
 
     def write_csv(self, path: str) -> None:

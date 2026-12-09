@@ -1,7 +1,10 @@
 #!/usr/bin/env bash
-# Install BC2 and everything it designs with: bash install.sh, then bindcraft design settings.json.
-# The accelerator is read off the driver; pass cuda13, cuda12, rocm or oneapi to name it instead,
-# and --no-weights to skip the one-time AlphaFold parameter download.
+# Portions Copyright (c) 2026 Martin Pacesa, University of Zurich, and the BindCraft2 contributors (see LICENSES/BindCraft2-SAL.txt).
+# Modifications and additions Copyright (c) 2026 Ariax Bio, LLC (see LICENSE).
+# SPDX-License-Identifier: LicenseRef-BindCraft2-SAL AND LicenseRef-AriaxBio-SAL-1.0
+# Install TurboCraft2 (an independent accelerated fork derived from BindCraft2):
+#   bash install.sh [metal|cuda13|cuda12|rocm] [--no-weights] [--no-backend-check]
+# Native Apple Silicon defaults to metal; elsewhere the accelerator is read off the driver.
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")"
 
@@ -10,14 +13,31 @@ UV_VERSION=0.12.13
 
 accelerator=""
 fetch_weights=1
+check_backend=1
 for argument in "$@"; do
   case "$argument" in
     --no-weights) fetch_weights=0 ;;
-    cuda13|cuda12|rocm) accelerator="$argument" ;;
-    cpu) echo "bindcraft: there is no CPU installation. A trajectory folds an AlphaFold ensemble hundreds of times, which is days of processor for an hour of card, so install where there is a GPU." >&2; exit 2 ;;
-    *) echo "usage: bash install.sh [cuda13|cuda12|rocm|oneapi] [--no-weights]" >&2; exit 2 ;;
+    --no-backend-check) check_backend=0 ;;
+    metal|cuda13|cuda12|rocm) accelerator="$argument" ;;
+    cpu) echo "turbocraft2: there is no CPU installation. A trajectory folds an AlphaFold ensemble hundreds of times, which is days of processor for an hour of card, so install where there is a GPU." >&2; exit 2 ;;
+    *) echo "usage: bash install.sh [metal|cuda13|cuda12|rocm] [--no-weights] [--no-backend-check]" >&2; exit 2 ;;
   esac
 done
+
+if [[ -z $accelerator || $accelerator == metal ]]; then
+  host_os=$(uname -s 2>/dev/null || true)
+  host_arch=""
+  if [[ $host_os == Darwin || $accelerator == metal ]]; then
+    host_arch=$(uname -m 2>/dev/null || true)
+  fi
+  if [[ -z $accelerator && $host_os == Darwin && $host_arch == arm64 ]]; then
+    accelerator=metal
+  fi
+  if [[ $accelerator == metal && ( $host_os != Darwin || $host_arch != arm64 ) ]]; then
+    echo "turbocraft2: Metal requires native arm64 macOS 14 or newer; use an Apple Silicon terminal and arm64 Python (not Rosetta)" >&2
+    exit 2
+  fi
+fi
 
 if [[ -z $accelerator ]]; then
   # nvidia-smi reports the newest CUDA its driver serves, which is what the jax wheels are built for.
@@ -34,13 +54,13 @@ if [[ -z $accelerator ]]; then
     #the machine doing the installing, so this installs for a GPU and says which one it assumed. What
     #it will not do is quietly fall back to the CPU wheels, which is an installation a hundred times
     #slower than the person running it expects with nothing afterwards to say so.
-    *) accelerator=cuda13; echo "bindcraft: no NVIDIA driver here, so installing for CUDA 13 on the assumption the GPU belongs to your job; pass cuda12 instead for a V100 or older" ;;
+    *) accelerator=cuda13; echo "turbocraft2: no NVIDIA driver here, so installing for CUDA 13 on the assumption the GPU belongs to your job; pass cuda12 instead for a V100 or older" ;;
   esac
   # CUDA 13 dropped every GPU below compute capability 7.5, and a driver serves 13 whatever card it
   # drives, so a Maxwell, Pascal or Volta card takes the CUDA 12 wheels however new its driver is.
   oldest_card=$(nvidia-smi --query-gpu=compute_cap --format=csv,noheader 2>/dev/null | sort -n | head -1 || true)
   if [[ $accelerator == cuda13 && -n $oldest_card ]] && awk "BEGIN{exit !($oldest_card < 7.5)}"; then
-    echo "bindcraft: compute capability $oldest_card is below the 7.5 CUDA 13 needs, installing CUDA 12"
+    echo "turbocraft2: compute capability $oldest_card is below the 7.5 CUDA 13 needs, installing CUDA 12"
     accelerator=cuda12
   fi
 fi
@@ -54,12 +74,12 @@ fetch_uv() {
     Linux-aarch64) uv_target=aarch64-unknown-linux-gnu ;;
     Darwin-arm64) uv_target=aarch64-apple-darwin ;;
     Darwin-x86_64) uv_target=x86_64-apple-darwin ;;
-    *) echo "bindcraft: no Python here can build an environment, and there is no uv build for $(uname -s)-$(uname -m) to build one with" >&2; exit 1 ;;
+    *) echo "turbocraft2: no Python here can build an environment, and there is no uv build for $(uname -s)-$(uname -m) to build one with" >&2; exit 1 ;;
   esac
   local release="https://github.com/astral-sh/uv/releases/download/$UV_VERSION/uv-$uv_target.tar.gz"
   local checksum=sha256sum
   command -v sha256sum > /dev/null || checksum="shasum -a 256"
-  echo "bindcraft: no Python here can build an environment, fetching uv $UV_VERSION from github.com/astral-sh/uv to build one"
+  echo "turbocraft2: no Python here can build an environment, fetching uv $UV_VERSION from github.com/astral-sh/uv to build one"
   mkdir -p .bindcraft-tools
   curl -fsSL "$release" -o ".bindcraft-tools/uv-$uv_target.tar.gz"
   curl -fsSL "$release.sha256" -o ".bindcraft-tools/uv-$uv_target.tar.gz.sha256"
@@ -107,42 +127,68 @@ builder=""
 if [[ -z $python && -n "${VIRTUAL_ENV:-}${CONDA_PREFIX:-}" ]]; then python=$(command -v python3 || true); fi
 if [[ -z $python && -x .venv/bin/python ]]; then python="$PWD/.venv/bin/python"; fi
 if [[ -z $python ]]; then
-  echo "bindcraft: no environment active, building one in ./.venv"
-  build_environment || { echo "bindcraft: could not build an environment here with uv, venv or conda" >&2; exit 1; }
-  echo "bindcraft: environment built by $builder"
+  echo "turbocraft2: no environment active, building one in ./.venv"
+  build_environment || { echo "turbocraft2: could not build an environment here with uv, venv or conda" >&2; exit 1; }
+  echo "turbocraft2: environment built by $builder"
   python="$PWD/.venv/bin/python"
 fi
 "$python" -c 'import sys; raise SystemExit(sys.version_info < (3, 12))' || {
-  echo "bindcraft: $("$python" -c 'import sys; print(sys.version.split()[0])') is active and BC2 needs $PYTHON_MINIMUM or newer; deactivate it and run this again to build an environment here" >&2
+  echo "turbocraft2: $("$python" -c 'import sys; print(sys.version.split()[0])') is active and TurboCraft2 needs $PYTHON_MINIMUM or newer; deactivate it and run this again to build an environment here" >&2
   exit 1
 }
+if [[ $accelerator == metal ]]; then
+  "$python" -c 'import platform, sys
+if sys.implementation.name != "cpython" or platform.system() != "Darwin" or platform.machine().lower() != "arm64":
+    sys.exit("turbocraft2: Metal requires native arm64 CPython 3.12 or newer on macOS; deactivate any Rosetta/x86_64 environment")
+ver_parts = [int(p) for p in (platform.mac_ver()[0] or "0").split(".") if p.isdigit()]
+macos_major = ver_parts[0] if ver_parts else 0
+if macos_major < 14:
+    sys.exit("turbocraft2: Metal requires macOS 14 or newer")
+darwin_parts = [int(p) for p in platform.release().split(".") if p.isdigit()]
+darwin_ver = tuple((darwin_parts + [0, 0])[:2])
+if darwin_ver >= (25, 6):
+    wheel_hint = "metaljax 0.11.9+fbc4 (macOS 26.6.2+, vendored MLX minos 26.6.2)"
+    if tuple((ver_parts + [0, 0, 0])[:3]) < (26, 6, 2):
+        sys.exit(f"turbocraft2: detected macOS {platform.mac_ver()[0]} (Darwin {platform.release()}); metaljax 0.11.9+fbc4 requires macOS 26.6.2 or newer — please update macOS before installing")
+else:
+    wheel_hint = "metaljax 0.11.9+fbc3 (macOS 14-15 / 26.0-26.5)"
+print(f"turbocraft2: Apple Silicon Darwin {platform.release()} -> {wheel_hint}")'
+fi
 
-echo "bindcraft: installing for $accelerator"
+echo "turbocraft2: installing for $accelerator"
 "$python" -m pip install --quiet --upgrade pip
+if [[ $accelerator == cuda12 ]]; then
+  "$python" -m pip uninstall -y -q jax-cuda13-plugin jax-cuda13-pjrt cuequivariance-ops-cu13 cuequivariance-ops-jax-cu13 2>/dev/null || true
+elif [[ $accelerator == cuda13 ]]; then
+  "$python" -m pip uninstall -y -q jax-cuda12-plugin jax-cuda12-pjrt cuequivariance-ops-cu12 cuequivariance-ops-jax-cu12 2>/dev/null || true
+fi
 "$python" -m pip install -e ".[$accelerator]"
 
-bindcraft="$(dirname "$python")/bindcraft"
-if [[ $fetch_weights == 1 ]]; then "$bindcraft" fetch-weights; fi
-"$bindcraft" --help > /dev/null
+turbocraft2="$(dirname "$python")/turbocraft2"
+if [[ $fetch_weights == 1 ]]; then "$turbocraft2" fetch-weights; fi
+"$turbocraft2" --help > /dev/null
 
 # pip, conda and uv all report success for an environment that is missing a module, and a campaign
 # is where that otherwise surfaces, so every module and every checkpoint is named here instead.
-if ! "$python" -m bindcraft.selfcheck "$accelerator"; then
-  echo "bindcraft: the installation is incomplete, see above" >&2
+selfcheck_arguments=("$accelerator")
+if [[ $fetch_weights == 0 ]]; then selfcheck_arguments+=(--shipped-only); fi
+if [[ $accelerator == metal && $check_backend == 1 ]]; then selfcheck_arguments+=(--check-backend); fi
+if ! "$python" -m bindcraft.selfcheck "${selfcheck_arguments[@]}"; then
+  echo "turbocraft2: the installation is incomplete, see above" >&2
   exit 1
 fi
 # Whether it also runs here is a different question: a login node with tight process limits cannot
 # start a JAX runtime while its compute nodes are fine, so this reports rather than refuses.
 if backend=$("$python" -c 'import jax; print(jax.default_backend(), len(jax.devices()))' 2>/dev/null); then
-  echo "bindcraft: jax runs here on ${backend% *}, ${backend#* } device(s)"
+  echo "turbocraft2: jax runs here on ${backend% *}, ${backend#* } device(s)"
   if [[ $accelerator == cuda* && ${backend% *} == cpu && -n $(nvidia-smi -L 2>/dev/null) ]]; then
-    echo "bindcraft: this machine has a GPU and jax did not take it, so a campaign here would run on the CPU" >&2
+    echo "turbocraft2: this machine has a GPU and jax did not take it, so a campaign here would run on the CPU" >&2
   fi
 else
-  echo "bindcraft: jax did not start here, which is normal on a login node; check inside your allocation with"
+  echo "turbocraft2: jax did not start here, which is normal on a login node; check inside your allocation with"
   echo "  python -c 'import jax; print(jax.devices())'"
 fi
 echo
-echo "bindcraft: installed, designing on $accelerator."
+echo "turbocraft2: installed, designing on $accelerator."
 [[ -n "${VIRTUAL_ENV:-}${CONDA_PREFIX:-}" ]] || echo "  source .venv/bin/activate            # once per terminal"
-echo "  bindcraft design examples/pdl1_denovo.json"
+echo "  turbocraft2 design examples/pdl1.json"

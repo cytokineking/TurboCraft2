@@ -1,3 +1,6 @@
+# Portions Copyright (c) 2026 Martin Pacesa, University of Zurich, and the BindCraft2 contributors (see LICENSES/BindCraft2-SAL.txt).
+# Modifications and additions Copyright (c) 2026 Ariax Bio, LLC (see LICENSE).
+# SPDX-License-Identifier: LicenseRef-BindCraft2-SAL AND LicenseRef-AriaxBio-SAL-1.0
 from typing import Callable, NamedTuple, Protocol, runtime_checkable
 import jax
 from jax import Array
@@ -172,10 +175,13 @@ class MultitargetSchedule(IterationLimitedDesignSchedule):
         target_name, _, objective = self.target_entries[self.active_target_index]
         if predictions is None or target_name not in predictions:
             return
-        self.latest_stage_predictions[target_name] = predictions[target_name]
-        peak, interface_confidence = (self.stage_peak_predictions.get(target_name), predictions[target_name].metrics['iptm'])
+        prediction = predictions[target_name]
+        if hasattr(prediction, 'materialize'):
+            prediction = prediction.materialize()
+        self.latest_stage_predictions[target_name] = prediction
+        peak, interface_confidence = (self.stage_peak_predictions.get(target_name), prediction.metrics['iptm'])
         if peak is None or (interface_confidence < peak.metrics['iptm'] if objective == 'detarget' else interface_confidence > peak.metrics['iptm']):
-            self.stage_peak_predictions[target_name] = predictions[target_name]
+            self.stage_peak_predictions[target_name] = prediction
 
     def should_update_sequence(self, protein_states: ProteinStates, predictions: StructurePredictions, accumulated_gradients: dict[str, list[Array]]) -> bool:
         self.record_stage_peak(predictions)

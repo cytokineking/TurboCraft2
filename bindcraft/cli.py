@@ -1,3 +1,6 @@
+# Portions Copyright (c) 2026 Martin Pacesa, University of Zurich, and the BindCraft2 contributors (see LICENSES/BindCraft2-SAL.txt).
+# Modifications and additions Copyright (c) 2026 Ariax Bio, LLC (see LICENSE).
+# SPDX-License-Identifier: LicenseRef-BindCraft2-SAL AND LicenseRef-AriaxBio-SAL-1.0
 import ast
 import importlib
 import json
@@ -178,16 +181,47 @@ def operator_compile_cache_root() -> str | None:
     except OSError:
         return None
 
+def compile_cache_namespace(card: str) -> str:
+    """Build a compile-cache directory key namespaced by GPU card, jaxlib, and cueq-ops-jax versions.
+
+    Pure stdlib (importlib.metadata) so JAX is never imported before JAX_COMPILATION_CACHE_DIR is set.
+    """
+    from importlib.metadata import PackageNotFoundError, version
+    try:
+        jaxlib_ver = version('jaxlib')
+    except PackageNotFoundError:
+        jaxlib_ver = 'unknown'
+    cueq_tag, cueq_ver = 'none', 'none'
+    order = (12, 13) if ('jax_plugins.xla_cuda12' in sys.modules and 'jax_plugins.xla_cuda13' not in sys.modules) else (13, 12)
+    for major in order:
+        try:
+            cueq_ver = version(f'cuequivariance-ops-jax-cu{major}')
+            cueq_tag = f'cu{major}'
+            break
+        except PackageNotFoundError:
+            continue
+    raw = f'{card}_jaxlib_{jaxlib_ver}_cueq_{cueq_tag}_{cueq_ver}'
+    return re.sub(r'[^A-Za-z0-9._-]+', '_', raw).strip('_')
+
 def use_campaign_compile_cache(settings_path: str, assignments: list[str]=()) -> str | None:
     if OPERATOR_COMPILATION_CACHE:
+        if 'jax' in sys.modules:
+            try:
+                sys.modules['jax'].config.update('jax_compilation_cache_dir', OPERATOR_COMPILATION_CACHE)
+            except Exception:
+                pass
         return OPERATOR_COMPILATION_CACHE
+    from bindcraft import _apple
+    if _apple.metal_requested():
+        return None
     card = design_card_name()
     if card is None:
         return None
+    cache_key = compile_cache_namespace(card)
     for root in (campaign_compile_cache_root(settings_path, assignments), operator_compile_cache_root()):
         if root is None:
             continue
-        compile_cache = os.path.join(root, re.sub(r'[^A-Za-z0-9]+', '_', card).strip('_'))
+        compile_cache = os.path.join(root, cache_key)
         try:
             os.makedirs(compile_cache, exist_ok=True)
         except OSError:
@@ -195,6 +229,11 @@ def use_campaign_compile_cache(settings_path: str, assignments: list[str]=()) ->
         if not os.access(compile_cache, os.W_OK):
             continue
         os.environ['JAX_COMPILATION_CACHE_DIR'] = compile_cache
+        if 'jax' in sys.modules:
+            try:
+                sys.modules['jax'].config.update('jax_compilation_cache_dir', compile_cache)
+            except Exception:
+                pass
         return compile_cache
     return None
 

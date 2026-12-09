@@ -1,19 +1,14 @@
 ## License
 
-BindCraft2 is released under the **BindCraft2 Source-Available License (Hosting-Restricted)**. See [LICENSE](./LICENSE) for the full text.
+TurboCraft2 is **source-available and free for academic research and internal commercial R&D and production** (including biotech and pharmaceutical drug discovery on your own hardware or private cloud), subject to each license's full terms. Under the **[Ariax Bio Source-Available License 1.0](./LICENSE)** (`LicenseRef-AriaxBio-SAL-1.0`), Ariax Bio also permits internally operated contracted design/CRO work (where the operator controls execution, exercises material scientific or professional judgment, prevents client access to the running environment, and delivers Outputs) and claims no ownership, royalties, or restrictions in Outputs (and upstream BindCraft2 permits delivering design outputs).
 
-In short:
+TurboCraft2 is an independent accelerated fork maintained by **Ariax Bio, LLC**, derived from BindCraft2 (not affiliated with or endorsed by the University of Zurich; `"BindCraft2"` is a trademark of the University of Zurich), and carries **two cumulative source-available licenses**:
 
-- **Free for everyone to use, including commercially.** Academics, companies, biotech, and pharma may run BindCraft2 for internal research, drug discovery, asset development, and any other purpose, locally or on their own infrastructure, at no cost.
-- **Modify and build on it freely.** You may modify the code, create derivative works, and redistribute source or binaries for others to run themselves.
-- **The one restriction is hosting.** You may not offer BindCraft2, or a service whose core functionality is derived from it, to third parties as a hosted, managed, or software-as-a-service offering without a separate commercial license from the copyright holders. To discuss a commercial hosting license, contact the Pacesa Lab at the University of Zurich.
-- **The name is protected.** You may state that your work is based on or compatible with BindCraft2, but you may not market a hosted service or derivative under the BindCraft2 name in a way that implies it is the original or officially associated with it.
+- **Ariax Bio Source-Available License 1.0 ([LICENSE](./LICENSE), `LicenseRef-AriaxBio-SAL-1.0`):** Governs Ariax Bio, LLC's additions and modifications in TurboCraft2 (CUDA/Metal acceleration modules, backend plumbing, pipeline optimizations, docs, charts, and tests).
+- **Upstream BindCraft2 Source-Available License ([LICENSES/BindCraft2-SAL.txt](./LICENSES/BindCraft2-SAL.txt), `LicenseRef-BindCraft2-SAL`):** Governs the upstream BindCraft2 codebase, including its Hosted Service and `"BindCraft2"` naming restrictions.
 
-This is a source-available license. It is **not** the standard MIT License and is not an OSI-approved open-source license.
+Each component's terms apply to the material it covers, and any use restricted by either license (such as providing third parties with hosted, API, agentic, or on-demand execution, or commercial-platform, BYOC/BYOL, or fee-licensed offerings) requires written authorization from each licensor whose restriction that use triggers (for Ariax Bio, LLC: `licensing@ariax.bio`). This summary does not replace the full license texts.
 
 ### Third-party components
 
-BindCraft2 builds on separately licensed third-party work, which remains governed by its own license terms and is **not** covered by the BindCraft2 hosting restriction:
-
-- **AlphaFold 2** (Apache License, Version 2.0) and the **ColabDesign** framework it is built on (Apache License, Version 2.0) — included in BindCraft2. The AlphaFold 2 model parameters are downloaded separately under their own terms.
-- **ProteinMPNN** (MIT License) and the **HyperMPNN** weights — shipped with BindCraft2 under their own terms; their sources are credited in the Acknowledgements.
+See [NOTICE](./NOTICE) and [LICENSES/](./LICENSES/) for full third-party attribution and license texts (BindCraft2 SAL, AlphaFold 2 Apache-2.0, downloaded AlphaFold 2 model parameters CC-BY-4.0, ColabDesign Beer-Ware rev 42 / upstream notice, ProteinMPNN & HyperMPNN MIT, and `bindcraft/_metal_alignment.py` MIT).

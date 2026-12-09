@@ -6,9 +6,9 @@
 # -- Project information -----------------------------------------------------
 # https://www.sphinx-doc.org/en/master/usage/configuration.html#project-information
 
-project = 'BindCraft2'
-copyright = '2026, Martin Pacesa'
-author = 'Martin Pacesa'
+project = 'TurboCraft2'
+copyright = '2026, Ariax Bio, LLC (derived from BindCraft2, Martin Pacesa)'
+author = 'Ariax Bio, LLC'
 
 # -- General configuration ---------------------------------------------------
 # https://www.sphinx-doc.org/en/master/usage/configuration.html#general-configuration
@@ -19,7 +19,6 @@ extensions = ["myst_parser",
 
 myst_heading_anchors = 6
 
-templates_path = ['_templates']
 exclude_patterns = ["readme.md", "readmelink.md", "readme_link.rst"]
 
 
@@ -60,7 +59,4 @@ source_suffix = {
     ".md": "markdown",
     }
 
-html_js_files = [
-    ('https://scripts.simpleanalyticscdn.com/latest.js', {'async': 'async', 'defer': 'defer'}),
-]
 suppress_warnings = ["myst.xref_missing"]

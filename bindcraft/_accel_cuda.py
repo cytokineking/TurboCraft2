@@ -1,0 +1,943 @@
+# Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
+# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.0
+# Governed by the Ariax Bio Source-Available License 1.0 (see LICENSE).
+# Derived in part from FreeBindCraft CUDA acceleration utilities (Ariax Bio, LLC)
+# for TurboCraft2, an independent accelerated fork derived from BindCraft2.
+
+"""Accelerated NVIDIA CUDA kernels and runtime setup for TurboCraft2."""
+from __future__ import annotations
+
+import ctypes
+import glob
+import hashlib
+import importlib.metadata
+import json
+import os
+import re
+import site
+import subprocess
+import sys
+import sysconfig
+import tempfile
+import warnings
+
+import jax
+import jax.numpy as jnp
+import numpy as np
+
+_FALSE_VALUES = frozenset({"0", "false", "f", "no", "n", "off"})
+_SELFTEST_SCHEMA_VERSION = "tc2_v2"
+
+_NVIDIA_LIBS_PRELOADED = False
+_CUEQ_SELFTEST_CACHE: dict[tuple[str, bool], bool] = {}
+_CUEQ_ACTIVE_PAD_KV8: dict[str, bool] = {}
+_MIXED_CUDA_WARNED = False
+
+# Empirically calibrated allocator-capped GiB tiers for true O(N^2) cueq_tri_attn unchunking
+# (from FreeBindCraft RTX PRO 6000 / H100 / A100 / L40 probes):
+#   < 14.5 GiB -> 384 (16 GB cards)
+#   14.5..22.0 -> 512 (24 GB cards; measured N=512 multimer grad peak ~8.75 GiB)
+#   22.0..42.0 -> 768 (32-48 GB cards; measured N=768 peak ~17.49 GiB)
+#   >= 42.0    -> 1024 (64-96+ GB cards; measured N=1024 peak ~29.63 GiB)
+CUDA_UNCHUNKED_TIERS_GIB: tuple[tuple[float, int], ...] = (
+    (14.5, 512),
+    (22.0, 768),
+    (42.0, 1024),
+)
+
+_EXPLICIT_NVIDIA_PRELOADS_BY_MAJOR: dict[int, tuple[tuple[tuple[str, ...], tuple[str, ...]], ...]] = {
+    13: (
+        (("cu13", "nvjitlink"), ("libnvJitLink.so.13",)),
+        (("cu13", "cuda_nvrtc"), ("libnvrtc-builtins.so.*", "libnvrtc.so.13")),
+        (("cu13", "cuda_runtime"), ("libcudart.so.13",)),
+        (("cu13", "cublas"), ("libcublasLt.so.13", "libcublas.so.13")),
+    ),
+    12: (
+        (("nvjitlink",), ("libnvJitLink.so.12",)),
+        (("cuda_nvrtc",), ("libnvrtc-builtins.so.*", "libnvrtc.so.12")),
+        (("cuda_runtime",), ("libcudart.so.12",)),
+        (("cublas",), ("libcublasLt.so.12", "libcublas.so.12")),
+    ),
+}
+
+
+def _env_disabled(name: str) -> bool:
+    return os.environ.get(name, "1").strip().lower() in _FALSE_VALUES
+
+
+def fast_kernels_enabled_env() -> bool:
+    """Return False when BC2_FAST_KERNELS=0 disables accelerated kernels via environment."""
+    return not _env_disabled("BC2_FAST_KERNELS")
+
+
+def _pkg_version(pkg: str) -> str | None:
+    try:
+        return importlib.metadata.version(pkg)
+    except Exception:
+        return None
+
+
+def installed_cuda_major() -> int | None:
+    """Detect the active/installed CUDA major (12 or 13), preferring loaded JAX plugins."""
+    global _MIXED_CUDA_WARNED
+    has_13 = bool(_pkg_version("jax-cuda13-plugin") or _pkg_version("cuequivariance-ops-jax-cu13"))
+    has_12 = bool(_pkg_version("jax-cuda12-plugin") or _pkg_version("cuequivariance-ops-jax-cu12"))
+    if has_13 and has_12 and not _MIXED_CUDA_WARNED:
+        _MIXED_CUDA_WARNED = True
+        warnings.warn(
+            "Both CUDA 12 and CUDA 13 JAX/cuEquivariance package metadata are present in this environment; "
+            "reinstall into a clean venv or uninstall the unused CUDA extra to avoid library mismatches.",
+            RuntimeWarning,
+        )
+    if "jax_plugins.xla_cuda12" in sys.modules and "jax_plugins.xla_cuda13" not in sys.modules:
+        return 12
+    if "jax_plugins.xla_cuda13" in sys.modules and "jax_plugins.xla_cuda12" not in sys.modules:
+        return 13
+    if has_13:
+        return 13
+    if has_12:
+        return 12
+    return None
+
+
+def installed_cueq_ops_jax_version() -> tuple[str, str]:
+    """Return (package_tag, version) matching the active CUDA major when available."""
+    preferred = installed_cuda_major()
+    order = (preferred, 13 if preferred == 12 else 12) if preferred in (12, 13) else (13, 12)
+    for major in order:
+        pkg = f"cuequivariance-ops-jax-cu{major}"
+        ver = _pkg_version(pkg)
+        if ver:
+            return f"cu{major}", ver
+    return "none", "none"
+
+
+def is_cuda_backend() -> bool:
+    """Return True when JAX's active default backend is an NVIDIA CUDA GPU."""
+    try:
+        backend = jax.default_backend().lower()
+    except Exception:
+        return False
+    if backend not in ("gpu", "cuda"):
+        return False
+    try:
+        devices = jax.devices()
+    except Exception:
+        return False
+    non_nvidia = ("metal", "amd", "radeon", "instinct", "rocm", "gfx")
+    for dev in devices:
+        if getattr(dev, "platform", "").lower() not in ("gpu", "cuda"):
+            continue
+        kind = getattr(dev, "device_kind", "").lower()
+        if any(marker in kind for marker in non_nvidia):
+            continue
+        return True
+    return False
+
+
+def cuda_compute_capability() -> tuple[int, int]:
+    """Return (major, minor) CUDA compute capability of device 0, or (0, 0) if unknown."""
+    if not is_cuda_backend():
+        return (0, 0)
+    try:
+        raw = getattr(jax.devices()[0], "compute_capability", None)
+        if raw is None:
+            return (0, 0)
+        if isinstance(raw, tuple) and len(raw) >= 2:
+            return (int(raw[0]), int(raw[1]))
+        parts = str(raw).strip().split(".")
+        if len(parts) >= 2:
+            return (int(parts[0]), int(parts[1]))
+    except Exception:
+        pass
+    return (0, 0)
+
+
+def _nvidia_driver_version() -> str | None:
+    try:
+        with open("/proc/driver/nvidia/version", "r", encoding="utf-8") as fh:
+            text = fh.read()
+        match = re.search(r"Kernel Module\s+(\d+(?:\.\d+)+)", text)
+        if match:
+            return match.group(1)
+    except OSError:
+        pass
+    try:
+        out = subprocess.check_output(
+            ["nvidia-smi", "--query-gpu=driver_version", "--format=csv,noheader"],
+            text=True,
+            timeout=5,
+            stderr=subprocess.DEVNULL,
+        ).strip()
+        return out.splitlines()[0].strip() if out else None
+    except Exception:
+        return None
+
+
+def _nvidia_package_roots() -> list[str]:
+    """Collect candidate `nvidia/` package parent directories across venv, conda, and site."""
+    roots: list[str] = []
+
+    def _add(path: str | None) -> None:
+        if path and os.path.isdir(path) and path not in roots:
+            roots.append(path)
+
+    try:
+        import nvidia  # type: ignore[import-not-found]
+        for path in getattr(nvidia, "__path__", ()):
+            _add(os.path.dirname(os.path.abspath(path)))
+    except Exception:
+        pass
+    paths = sysconfig.get_paths()
+    for key in ("purelib", "platlib"):
+        _add(paths.get(key))
+    try:
+        for path in site.getsitepackages():
+            _add(path)
+    except Exception:
+        pass
+    if getattr(site, "ENABLE_USER_SITE", False):
+        try:
+            _add(site.getusersitepackages())
+        except Exception:
+            pass
+    return roots
+
+
+def _preload_nvidia_pip_libs() -> int:
+    """Preload explicit pip-installed NVIDIA CUDA 12/13 shared libraries with RTLD_GLOBAL."""
+    global _NVIDIA_LIBS_PRELOADED
+    if _NVIDIA_LIBS_PRELOADED:
+        return 0
+
+    major = installed_cuda_major()
+    majors_to_try = (major,) if major in _EXPLICIT_NVIDIA_PRELOADS_BY_MAJOR else (13, 12)
+    roots = _nvidia_package_roots()
+    loaded = 0
+    nvrtc_loaded = False
+    rtld_global = getattr(ctypes, "RTLD_GLOBAL", 0)
+
+    for cuda_major in majors_to_try:
+        for subdirs, patterns in _EXPLICIT_NVIDIA_PRELOADS_BY_MAJOR[cuda_major]:
+            for pat in patterns:
+                matched_one = False
+                for root in roots:
+                    for sub in subdirs:
+                        lib_dir = os.path.join(root, "nvidia", sub, "lib")
+                        if not os.path.isdir(lib_dir):
+                            continue
+                        for so_path in sorted(glob.glob(os.path.join(lib_dir, pat))):
+                            base = os.path.basename(so_path)
+                            if ".alt" in base or not os.path.isfile(so_path):
+                                continue
+                            try:
+                                ctypes.CDLL(so_path, mode=rtld_global)
+                                loaded += 1
+                                if base.startswith("libnvrtc.so"):
+                                    nvrtc_loaded = True
+                                matched_one = True
+                                break
+                            except OSError:
+                                continue
+                        if matched_one:
+                            break
+                    if matched_one:
+                        break
+        if nvrtc_loaded:
+            break
+
+    _NVIDIA_LIBS_PRELOADED = True
+    return loaded
+
+
+def cuda_device_info() -> dict:
+    """Return metadata for the active CUDA GPU and installed cuEquivariance runtime."""
+    major = installed_cuda_major()
+    ops_tag, ops_ver = installed_cueq_ops_jax_version()
+    core_pkg = f"cuequivariance-ops-cu{major}" if major in (12, 13) else "cuequivariance-ops-cu12"
+    info = {
+        "is_cuda": is_cuda_backend(),
+        "cuda_major": major,
+        "device_kind": None,
+        "compute_capability": None,
+        "driver_version": _nvidia_driver_version(),
+        "jax_version": _pkg_version("jax"),
+        "jaxlib_version": _pkg_version("jaxlib"),
+        "cueq_version": _pkg_version("cuequivariance-jax"),
+        "cueq_ops_core_version": _pkg_version(core_pkg),
+        "cueq_ops_jax_tag": ops_tag,
+        "cueq_ops_jax_version": None if ops_ver == "none" else ops_ver,
+    }
+    if info["is_cuda"]:
+        try:
+            d0 = jax.devices()[0]
+            info["device_kind"] = getattr(d0, "device_kind", None)
+            cc = cuda_compute_capability()
+            if cc != (0, 0):
+                info["compute_capability"] = f"{cc[0]}.{cc[1]}"
+        except Exception:
+            pass
+    return info
+
+
+def effective_cuda_vram_gib() -> float:
+    """Estimate effective per-worker CUDA VRAM budget in GiB (0.0 if unknown).
+
+    Unlike upstream BC2's worker_memory_budget_bytes() which hardcodes 0.75 * 0.80 = 60%
+    when XLA_PYTHON_CLIENT_MEM_FRACTION is unset (even when preallocate=false), this
+    reads live JAX bytes_limit or nvidia-smi total VRAM and respects explicit fractions
+    without artificial 60% double-capping on single-worker runs.
+    """
+    total_gib = 0.0
+    from_jax_limit = False
+    if is_cuda_backend():
+        try:
+            stats = jax.devices()[0].memory_stats() or {}
+            b_lim = stats.get("bytes_limit")
+            if b_lim and int(b_lim) > 0:
+                total_gib = float(b_lim) / (1024.0 ** 3)
+                from_jax_limit = True
+        except Exception:
+            pass
+    if total_gib <= 0.0:
+        cmd = ["nvidia-smi", "--query-gpu=memory.total", "--format=csv,noheader,nounits"]
+        cvd = os.environ.get("CUDA_VISIBLE_DEVICES", "").strip()
+        if cvd:
+            first_dev = cvd.split(",", 1)[0].strip()
+            if first_dev and first_dev != "-1":
+                cmd.extend(["-i", first_dev])
+        try:
+            out = subprocess.check_output(
+                cmd, text=True, timeout=5, stderr=subprocess.DEVNULL
+            ).strip()
+            if out:
+                total_gib = float(out.splitlines()[0].strip()) / 1024.0
+        except Exception:
+            total_gib = 0.0
+    if total_gib <= 0.0:
+        return 0.0
+
+    frac_raw = (
+        os.environ.get("XLA_PYTHON_CLIENT_MEM_FRACTION")
+        or os.environ.get("XLA_CLIENT_MEM_FRACTION")
+        or ""
+    ).strip()
+    if not from_jax_limit:
+        frac = 0.75
+        if frac_raw:
+            try:
+                parsed = float(frac_raw)
+                if 0.0 < parsed <= 1.0:
+                    frac = parsed
+            except ValueError:
+                pass
+        total_gib *= frac
+    return total_gib
+
+
+def recommended_cuda_unchunked_max_len(effective_vram_gib: float | None = None) -> int:
+    """Choose unchunked length ceiling for true O(N^2) cueq_tri_attn by VRAM budget."""
+    override = os.environ.get("BC2_CUDA_MAX_UNCHUNKED_LEN", "").strip()
+    if override:
+        try:
+            return max(384, int(override))
+        except ValueError:
+            pass
+    gib = effective_cuda_vram_gib() if effective_vram_gib is None else float(effective_vram_gib)
+    if gib <= 0.0:
+        return 384
+    cap = 384
+    for min_gib, max_len in CUDA_UNCHUNKED_TIERS_GIB:
+        if gib >= min_gib:
+            cap = max_len
+    return cap
+
+
+def _pad_kv_multiple8(k, v, mask, bias):
+    """Pad S_kv to a multiple of 8 with mask=False for SM100f (cc 10.x) kernels."""
+    s_kv = int(k.shape[3])
+    rem = s_kv % 8
+    if rem == 0:
+        return k, v, mask, bias
+    pad = 8 - rem
+    k = jnp.pad(k, ((0, 0), (0, 0), (0, 0), (0, pad), (0, 0)))
+    v = jnp.pad(v, ((0, 0), (0, 0), (0, 0), (0, pad), (0, 0)))
+    mask = jnp.pad(mask, ((0, 0), (0, 0), (0, 0), (0, 0), (0, pad)), constant_values=False)
+    bias = jnp.pad(bias, ((0, 0), (0, 0), (0, 0), (0, 0), (0, pad)))
+    return k, v, mask, bias
+
+
+def _cos_sim(a, b) -> float:
+    af = np.asarray(a, dtype=np.float64).ravel()
+    bf = np.asarray(b, dtype=np.float64).ravel()
+    return float(np.dot(af, bf) / (np.linalg.norm(af) * np.linalg.norm(bf) + 1e-12))
+
+
+def _numpy_tri_attn_ref(q_np, k_np, v_np, b_np, mask_np, scale: float, w_loss):
+    """Pure-NumPy float64 reference forward + analytic backward for triangle attention."""
+    qf = np.asarray(q_np, dtype=np.float64)
+    kf = np.asarray(k_np, dtype=np.float64)
+    vf = np.asarray(v_np, dtype=np.float64)
+    bf = np.asarray(b_np, dtype=np.float64)
+    mf = np.asarray(mask_np, dtype=bool)
+    wf = np.asarray(w_loss, dtype=np.float64)
+
+    has_valid = np.any(mf, axis=-1, keepdims=True)
+    logits = np.einsum("nhqd,nhkd->nhqk", qf * scale, kf) + bf
+    logits = np.where(mf, logits, -1e9)
+    m = np.max(logits, axis=-1, keepdims=True)
+    e = np.exp(logits - m)
+    p = e / np.sum(e, axis=-1, keepdims=True)
+    out = np.where(has_valid, np.einsum("nhqk,nhkd->nhqd", p, vf), 0.0)
+
+    dout = np.where(has_valid, wf, 0.0)
+    loss = float(np.sum(out * wf))
+    dv = np.einsum("nhqk,nhqd->nhkd", p, dout)
+    dp = np.einsum("nhqd,nhkd->nhqk", dout, vf)
+    ds = p * (dp - np.sum(p * dp, axis=-1, keepdims=True))
+    ds = np.where(mf, ds, 0.0)
+    dq = np.einsum("nhqk,nhkd->nhqd", ds, kf) * scale
+    dk = np.einsum("nhqk,nhqd->nhkd", ds, qf) * scale
+    db = np.sum(ds, axis=0, keepdims=True)
+    return loss, out, (dq, dk, dv, db)
+
+
+def _selftest_cache_dir() -> str | None:
+    if _env_disabled("JAX_ENABLE_COMPILATION_CACHE") or _env_disabled("BC2_CUDA_SELFTEST_CACHE"):
+        return None
+    xdg = os.environ.get("XDG_CACHE_HOME", "").strip()
+    base = xdg if xdg else os.path.join(os.path.expanduser("~"), ".cache")
+    return os.path.join(base, "turbocraft2", f"cuda_selftest_{_SELFTEST_SCHEMA_VERSION}")
+
+
+def _selftest_fingerprint(backend_name: str, pad_kv8: bool) -> str:
+    info = cuda_device_info()
+    major = info.get("cuda_major")
+    cu_suffix = f"cu{major}" if major in (12, 13) else "cu12"
+    key = {
+        "schema": _SELFTEST_SCHEMA_VERSION,
+        "backend": backend_name,
+        "cuda_major": major,
+        "pad_kv8": bool(pad_kv8),
+        "device_kind": info.get("device_kind"),
+        "cc": info.get("compute_capability"),
+        "driver": info.get("driver_version"),
+        "jax": info.get("jax_version"),
+        "jaxlib": info.get("jaxlib_version"),
+        "jax_cuda_plugin": _pkg_version(f"jax-cuda{major}-plugin") if major else None,
+        "nvrtc": _pkg_version(f"nvidia-cuda-nvrtc-{cu_suffix}") or _pkg_version("nvidia-cuda-nvrtc"),
+        "cudnn": _pkg_version(f"nvidia-cudnn-{cu_suffix}") or _pkg_version("nvidia-cudnn"),
+        "cueq": _pkg_version("cuequivariance"),
+        "cueq_jax": info.get("cueq_version"),
+        "cueq_ops_core": info.get("cueq_ops_core_version"),
+        "cueq_ops_jax": info.get("cueq_ops_jax_version"),
+    }
+    return json.dumps(key, sort_keys=True)
+
+
+def _selftest_entry_path(fp: str) -> str | None:
+    cache_dir = _selftest_cache_dir()
+    if not cache_dir:
+        return None
+    digest = hashlib.sha256(fp.encode("utf-8")).hexdigest()[:24]
+    return os.path.join(cache_dir, f"{digest}.json")
+
+
+def _read_cached_selftest(fp: str) -> bool | None:
+    path = _selftest_entry_path(fp)
+    if not path or not os.path.isfile(path):
+        return None
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+        if isinstance(data, dict) and data.get("fingerprint") == fp and isinstance(data.get("passed"), bool):
+            return bool(data["passed"])
+    except Exception:
+        pass
+    return None
+
+
+def _write_cached_selftest(fp: str, passed: bool) -> None:
+    path = _selftest_entry_path(fp)
+    if not path:
+        return
+    try:
+        cache_dir = os.path.dirname(path)
+        os.makedirs(cache_dir, mode=0o700, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(dir=cache_dir, prefix=".selftest_", suffix=".tmp")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                json.dump({"fingerprint": fp, "passed": bool(passed)}, fh, indent=2, sort_keys=True)
+            os.replace(tmp, path)
+        finally:
+            if os.path.exists(tmp):
+                try:
+                    os.remove(tmp)
+                except OSError:
+                    pass
+    except Exception:
+        pass
+
+
+def _cueq_triangle_attention_guarded(cuex, q, k, v, tri_bias, tri_mask, scale: float, pad_kv8: bool):
+    """Run cuex.triangle_attention with exact all-masked-row guard and optional SM100f pad_kv8.
+
+    Shapes:
+      q, k, v: [1, B, H, S, D]
+      tri_bias: [1, 1, H, S, S]
+      tri_mask: [1, B, 1, 1, S] bool
+    Guarding all-False rows with a single safe dummy key column + output zero-masking
+    ensures finite LSE and exact 0 cotangent entering backward even when downstream passes
+    nonzero cotangents on dead/padded rows (preventing NaN/dBias leakage into live rows).
+    """
+    has_valid = jnp.any(tri_mask, axis=-1, keepdims=True)  # [1, B, 1, 1, 1]
+    fallback_col0 = jnp.zeros((1, 1, 1, 1, tri_mask.shape[-1]), dtype=jnp.bool_).at[..., 0].set(True)
+    safe_mask = jnp.where(has_valid, tri_mask, fallback_col0)
+    if pad_kv8:
+        tri_bias = tri_bias.astype(q.dtype)
+        k, v, safe_mask, tri_bias = _pad_kv_multiple8(k, v, safe_mask, tri_bias)
+    out, _, _ = cuex.triangle_attention(q, k, v, tri_bias, safe_mask, scale=scale)
+    return jnp.where(has_valid, out, jnp.zeros((), dtype=out.dtype))
+
+
+def _active_cuda_device_key() -> str:
+    try:
+        d0 = jax.devices()[0]
+        return f"{getattr(d0, 'device_kind', 'cuda')}:{getattr(d0, 'id', 0)}"
+    except Exception:
+        return "cuda:0"
+
+
+def _run_cueq_selftest_variant(cuex, pad_kv8: bool) -> tuple[bool, str]:
+    rng = np.random.default_rng(0)
+    s_len = 19  # odd length exercises non-multiple-of-8 & SM100f padding
+    n_rows = 3
+    n_valid = 2
+    n_heads = 4
+    mask_np = np.ones((1, n_rows, 1, 1, s_len), dtype=bool)
+    mask_np[:, 1, :, :, s_len - 4 :] = False  # partially masked row
+    mask_np[:, n_valid:, :, :, :] = False     # fully dead all-masked row
+    mask_j = jnp.asarray(mask_np)
+
+    for d_head in (32, 16):
+        scale = float(d_head) ** (-0.5)
+        q_j = jnp.asarray(rng.standard_normal((1, n_rows, n_heads, s_len, d_head)) * 0.2, dtype=jnp.bfloat16)
+        k_j = jnp.asarray(rng.standard_normal((1, n_rows, n_heads, s_len, d_head)) * 0.2, dtype=jnp.bfloat16)
+        v_j = jnp.asarray(rng.standard_normal((1, n_rows, n_heads, s_len, d_head)) * 0.2, dtype=jnp.bfloat16)
+        b_j = jnp.asarray(rng.standard_normal((1, 1, n_heads, s_len, s_len)) * 0.1, dtype=jnp.bfloat16)
+        # Nonzero cotangent on BOTH live and dead rows to validate dead-row isolation!
+        w_np = rng.standard_normal((n_rows, n_heads, s_len, d_head)).astype(np.float32) * 0.5
+        w_j = jnp.asarray(w_np[None, ...], dtype=jnp.float32)
+
+        def _loss_fn(qq, kk, vv, bb):
+            out = _cueq_triangle_attention_guarded(cuex, qq, kk, vv, bb, mask_j, scale, pad_kv8)
+            return jnp.sum(out.astype(jnp.float32) * w_j), out
+
+        (y, full_out), grads = jax.jit(
+            jax.value_and_grad(_loss_fn, argnums=(0, 1, 2, 3), has_aux=True)
+        )(q_j, k_j, v_j, b_j)
+
+        ref_y, ref_out, ref_grads = _numpy_tri_attn_ref(
+            np.asarray(q_j[0], dtype=np.float32),
+            np.asarray(k_j[0], dtype=np.float32),
+            np.asarray(v_j[0], dtype=np.float32),
+            np.asarray(b_j[0], dtype=np.float32),
+            mask_np[0],
+            scale=scale,
+            w_loss=w_np,
+        )
+        y_val = float(y)
+        max_abs_err = float(np.max(np.abs(np.asarray(full_out[0], dtype=np.float32) - ref_out)))
+        out_finite = bool(jnp.all(jnp.isfinite(full_out)))
+        grad_finite = all(bool(jnp.all(jnp.isfinite(g))) for g in grads)
+        dead_zero = float(np.max(np.abs(np.asarray(full_out[0, n_valid:], dtype=np.float32)))) == 0.0
+        grad_cos = [_cos_sim(np.asarray(g[0], dtype=np.float32), rg) for g, rg in zip(grads, ref_grads)]
+        case_ok = (
+            bool(jnp.isfinite(y))
+            and out_finite
+            and grad_finite
+            and dead_zero
+            and max_abs_err <= 5e-2
+            and abs(y_val - ref_y) <= max(2e-2, 5e-2 * abs(ref_y))
+            and all(c > 0.995 for c in grad_cos)
+        )
+        if not case_ok:
+            return False, (
+                f"pad_kv8={pad_kv8} d_head={d_head} y={y_val:.4f} ref_y={ref_y:.4f} max_abs_err={max_abs_err:.4e} "
+                f"out_finite={out_finite} grad_finite={grad_finite} dead_zero={dead_zero} "
+                f"grad_cos={[round(c, 5) for c in grad_cos]}"
+            )
+    return True, ""
+
+
+def cueq_tri_attn_available() -> bool:
+    """Return True if cuEquivariance 0.14+ CUDA triangle_attention passed fwd+bwd self-test."""
+    if _env_disabled("BC2_CUDA_FLASH_ATTN") or not is_cuda_backend():
+        return False
+
+    dev_key = _active_cuda_device_key()
+    cc = cuda_compute_capability()
+    # Volta (sm_70) and Turing (sm_75) lack BF16 FlashAttention support.
+    if cc[0] > 0 and cc[0] < 8:
+        return False
+    initial_pad_kv8 = cc[0] == 10
+    cache_key = (dev_key, initial_pad_kv8)
+    if cache_key in _CUEQ_SELFTEST_CACHE:
+        return _CUEQ_SELFTEST_CACHE[cache_key]
+
+    try:
+        _preload_nvidia_pip_libs()
+        import cuequivariance_jax as cuex
+        from cuequivariance_jax.triangle import _triangle_attention as ta_mod
+
+        if not getattr(ta_mod, "HAS_CUE_OPS_JAX", False):
+            _CUEQ_SELFTEST_CACHE[cache_key] = False
+            return False
+
+        candidates = (True,) if initial_pad_kv8 else (False, True)
+        fail_diag = ""
+        for pad_kv8 in candidates:
+            fp = _selftest_fingerprint("cueq_tri_attn", pad_kv8)
+            if _read_cached_selftest(fp) is True:
+                _CUEQ_ACTIVE_PAD_KV8[dev_key] = pad_kv8
+                _CUEQ_SELFTEST_CACHE[cache_key] = True
+                return True
+            with jax.ensure_compile_time_eval():
+                try:
+                    ok, diag = _run_cueq_selftest_variant(cuex, pad_kv8)
+                except Exception as exc:
+                    ok, diag = False, f"pad_kv8={pad_kv8} exc={exc!r}"
+            if ok:
+                _write_cached_selftest(fp, True)
+                _CUEQ_ACTIVE_PAD_KV8[dev_key] = pad_kv8
+                _CUEQ_SELFTEST_CACHE[cache_key] = True
+                return True
+            fail_diag = diag
+
+        _CUEQ_SELFTEST_CACHE[cache_key] = False
+        warnings.warn(
+            f"cuEquivariance CUDA triangle_attention self-test failed ({fail_diag}); "
+            "falling back to cuDNN/stock attention.",
+            RuntimeWarning,
+        )
+    except Exception as exc:
+        warnings.warn(
+            f"cuEquivariance CUDA triangle_attention unavailable ({exc!r}); "
+            "falling back to cuDNN/stock attention.",
+            RuntimeWarning,
+        )
+        _CUEQ_SELFTEST_CACHE[cache_key] = False
+    return False
+
+
+def cuda_attention_forward(attn_module, q_data, m_data, bias, nonbatched_bias=None):
+    """Fused QKVG + Tier-1 cuEquivariance Flash Triangle Attention + flat-2D output GEMM.
+
+    Returns None when the call should fall through to stock Attention.__call__
+    (e.g., Template cross-attention where q_data is not m_data or gating=False).
+    """
+    if not is_cuda_backend():
+        return None
+    if not (q_data is m_data and attn_module.config.gating):
+        return None
+    if q_data.ndim != 3 or q_data.dtype not in (jnp.bfloat16, jnp.float16):
+        return None
+
+    key_dim = attn_module.config.get("key_dim", int(q_data.shape[-1]))
+    value_dim = attn_module.config.get("value_dim", int(m_data.shape[-1]))
+    num_head = attn_module.config.num_head
+    if key_dim % num_head != 0 or value_dim % num_head != 0:
+        return None
+    kd = key_dim // num_head
+    vd = value_dim // num_head
+    if kd != vd:
+        return None
+
+    import haiku as hk
+    from bindcraft.af import accel
+    from bindcraft.af.alphafold.model.modules import glorot_uniform
+
+    bsz, n_qo, c_in = int(q_data.shape[0]), int(q_data.shape[1]), int(q_data.shape[2])
+    n_kv = int(m_data.shape[1])
+
+    q_weights = hk.get_parameter("query_w", shape=(c_in, num_head, kd), dtype=q_data.dtype, init=glorot_uniform())
+    k_weights = hk.get_parameter("key_w", shape=(c_in, num_head, kd), dtype=q_data.dtype, init=glorot_uniform())
+    v_weights = hk.get_parameter("value_w", shape=(c_in, num_head, vd), dtype=q_data.dtype, init=glorot_uniform())
+    gating_weights = hk.get_parameter(
+        "gating_w", shape=(c_in, num_head, vd), dtype=q_data.dtype, init=hk.initializers.Constant(0.0)
+    )
+    gating_bias = hk.get_parameter(
+        "gating_b", shape=(num_head, vd), dtype=q_data.dtype, init=hk.initializers.Constant(1.0)
+    )
+
+    w_all = jnp.concatenate([q_weights, k_weights, v_weights, gating_weights], axis=1).reshape(
+        (c_in, 4 * num_head * kd)
+    )
+    qkvg = jnp.matmul(q_data.reshape((bsz * n_qo, c_in)), w_all).reshape((bsz, n_qo, 4, num_head, kd))
+    gate_pre = qkvg[:, :, 3] + gating_bias
+
+    requested_backend = attn_module.global_config.get("attention_backend", "stock")
+    # Respect explicit fallback/reference attention routes ('chunked' during OOM recovery or 'stock').
+    allow_native_tri = requested_backend not in ("stock", "chunked")
+    use_cueq_tri = (
+        allow_native_tri
+        and nonbatched_bias is not None
+        and q_data.dtype == jnp.bfloat16
+        and bsz >= 32
+        and n_qo == n_kv
+        and n_qo >= 16
+        and kd in (16, 32)
+        and bias.ndim == 4
+        and bias.shape[1] == 1
+        and bias.shape[2] == 1
+        and bias.shape[3] == n_kv
+        and (bias.shape[0] == bsz or bias.shape[0] == 1)
+        and nonbatched_bias.ndim == 3
+        and nonbatched_bias.shape == (num_head, n_qo, n_kv)
+        and cueq_tri_attn_available()
+    )
+
+    scale = float(kd) ** (-0.5)
+    if use_cueq_tri:
+        import cuequivariance_jax as cuex
+
+        dev_key = _active_cuda_device_key()
+        pad_kv8 = bool(_CUEQ_ACTIVE_PAD_KV8.get(dev_key, False))
+        qkv = jnp.transpose(qkvg[:, :, :3], (2, 0, 3, 1, 4))  # [3, bsz, H, S, D]
+        q, k, v = qkv[0][None, ...], qkv[1][None, ...], qkv[2][None, ...]
+        tri_bias = nonbatched_bias[None, None, ...]  # [1, 1, H, S, S]
+        tri_mask = (bias > -1e4)[None, ...]  # [1, bsz_or_1, 1, 1, S_kv]
+        if tri_mask.shape[1] == 1 and bsz > 1:
+            tri_mask = jnp.broadcast_to(tri_mask, (1, bsz, 1, 1, n_kv))
+        out = _cueq_triangle_attention_guarded(
+            cuex, q, k, v, tri_bias, tri_mask, scale=scale, pad_kv8=pad_kv8
+        )
+        weighted_avg = jnp.transpose(out[0], (0, 2, 1, 3))  # [bsz, S_qo, H, D]
+    else:
+        # Apply query scaling exactly once before BC2's accel.attend (which uses scale=1.0).
+        q = qkvg[:, :, 0] * jnp.asarray(scale, dtype=q_data.dtype)
+        k = qkvg[:, :, 1]
+        v = qkvg[:, :, 2]
+        weighted_avg = accel.attend(
+            q,
+            k,
+            v,
+            bias,
+            nonbatched_bias,
+            backend=requested_backend,
+            chunk_size=attn_module.global_config.get("attention_chunk_size", 256),
+        )
+
+    weighted_avg = weighted_avg * jax.nn.sigmoid(gate_pre)
+
+    init = hk.initializers.Constant(0.0) if attn_module.global_config.zero_init else glorot_uniform()
+    o_weights = hk.get_parameter(
+        "output_w", shape=(num_head, vd, attn_module.output_dim), dtype=q_data.dtype, init=init
+    )
+    o_bias = hk.get_parameter(
+        "output_b", shape=(attn_module.output_dim,), dtype=q_data.dtype, init=hk.initializers.Constant(0.0)
+    )
+    return (
+        jnp.matmul(
+            weighted_avg.reshape((bsz * n_qo, num_head * vd)),
+            o_weights.reshape((num_head * vd, attn_module.output_dim)),
+        )
+        + o_bias
+    ).reshape((bsz, n_qo, attn_module.output_dim))
+
+
+def _linear_params(name: str, in_dim: int, out_dim: int, dtype, initializer: str = "linear", bias_init: float = 0.0):
+    import haiku as hk
+    from bindcraft.af.alphafold.model import common_modules
+
+    with hk.experimental.name_scope(name):
+        w_init = common_modules.get_initializer_scale(initializer, (in_dim,))
+        w = hk.get_parameter("weights", (in_dim, out_dim), dtype, w_init)
+        b = hk.get_parameter("bias", (out_dim,), dtype, hk.initializers.Constant(bias_init))
+    return w, b
+
+
+def cuda_tri_mul_forward(tm_module, left_act, left_mask):
+    """Pure-JAX/cuBLAS PG4 fused TriangleMultiplication (fused & unfused layouts).
+
+    Set BC2_CUDA_TRI_MUL_IMPL=cueq (or use_cueq=True) to select native cuEquivariance 0.14
+    TriMul for fused layouts; default 'pg4' runs zero-Triton PG4 + strided batched cuBLAS.
+    """
+    if not is_cuda_backend() or _env_disabled("BC2_CUDA_TRI_MUL"):
+        return None
+    c = tm_module.config
+    gc = tm_module.global_config
+    eq = str(c.equation).replace(" ", "")
+    if (
+        left_act.dtype not in (jnp.bfloat16, jnp.float16)
+        or left_act.ndim != 3
+        or left_act.shape[0] != left_act.shape[1]
+        or left_mask.ndim != 2
+        or left_mask.shape != left_act.shape[:2]
+        or eq not in ("ikc,jkc->ijc", "kjc,kic->ijc")
+    ):
+        return None
+
+    impl = os.environ.get("BC2_CUDA_TRI_MUL_IMPL", "pg4").strip().lower()
+    if (
+        (impl == "cueq" or gc.get("use_cueq", False))
+        and c.fuse_projection_weights
+        and int(c.num_intermediate_channel) == int(left_act.shape[-1])
+    ):
+        from bindcraft.af import accel
+        if accel.cueq_tri_mul_available():
+            _preload_nvidia_pip_libs()
+            return tm_module._cueq_triangle_multiplication(left_act, left_mask)
+
+    from bindcraft.af.alphafold.model import common_modules, modules, utils
+
+    n = int(left_act.shape[0])
+    c_in = int(left_act.shape[-1])
+    c_mid = int(c.num_intermediate_channel)
+    incoming = eq == "kjc,kic->ijc"
+
+    if c.fuse_projection_weights:
+        norm_act = modules._layer_norm(axis=-1, name="left_norm_input")(left_act)
+        w_p, b_p = _linear_params("projection", c_in, 2 * c_mid, norm_act.dtype, "linear", 0.0)
+        w_g, b_g = _linear_params("gate", c_in, 2 * c_mid, norm_act.dtype, utils.final_init(gc), 1.0)
+        w_pg = jnp.concatenate([w_p, w_g], axis=1)
+        b_pg = jnp.concatenate([b_p, b_g], axis=0)
+    else:
+        norm_act = common_modules.LayerNorm(
+            axis=[-1], create_scale=True, create_offset=True, name="layer_norm_input"
+        )(left_act)
+        w_lp, b_lp = _linear_params("left_projection", c_in, c_mid, norm_act.dtype, "linear", 0.0)
+        w_rp, b_rp = _linear_params("right_projection", c_in, c_mid, norm_act.dtype, "linear", 0.0)
+        w_lg, b_lg = _linear_params("left_gate", c_in, c_mid, norm_act.dtype, utils.final_init(gc), 1.0)
+        w_rg, b_rg = _linear_params("right_gate", c_in, c_mid, norm_act.dtype, utils.final_init(gc), 1.0)
+        w_pg = jnp.concatenate([w_lp, w_rp, w_lg, w_rg], axis=1)
+        b_pg = jnp.concatenate([b_lp, b_rp, b_lg, b_rg], axis=0)
+
+    norm_2d = norm_act.reshape((n * n, c_in))
+    pg = (jnp.matmul(norm_2d, w_pg) + b_pg).reshape((n, n, 4 * c_mid))
+    p, g = jnp.split(pg, 2, axis=-1)
+    ab = p * jax.nn.sigmoid(g) * left_mask[..., None].astype(norm_act.dtype)
+    ab_t = jnp.transpose(ab, (2, 0, 1))
+    a_t, b_t = ab_t[:c_mid], ab_t[c_mid:]
+    if incoming:
+        act_t = jnp.matmul(jnp.swapaxes(b_t, -1, -2), a_t)
+    else:
+        act_t = jnp.matmul(a_t, jnp.swapaxes(b_t, -1, -2))
+    act = jnp.transpose(act_t, (1, 2, 0))
+
+    if c.fuse_projection_weights:
+        act = modules._layer_norm(axis=-1, name="center_norm")(act)
+    else:
+        act = common_modules.LayerNorm(
+            axis=[-1], create_scale=True, create_offset=True, name="center_layer_norm"
+        )(act)
+
+    w_o, b_o = _linear_params("output_projection", c_mid, c_in, act.dtype, utils.final_init(gc), 0.0)
+    w_go, b_go = _linear_params("gating_linear", c_in, c_in, norm_act.dtype, utils.final_init(gc), 1.0)
+    out_2d = jnp.matmul(act.reshape((n * n, c_mid)), w_o) + b_o
+    go_2d = jax.nn.sigmoid(jnp.matmul(norm_2d, w_go) + b_go)
+    return (out_2d * go_2d).reshape((n, n, c_in))
+
+
+def flat_transition_forward(trans_module, act, mask):
+    """Flat-2D Transition GEMMs (shared by CUDA and Metal when unchunked)."""
+    if (
+        trans_module.global_config.subbatch_size is not None
+        or act.dtype not in (jnp.bfloat16, jnp.float16)
+        or act.ndim != 3
+    ):
+        return None
+    from bindcraft.af.alphafold.model import common_modules, utils
+
+    b, n, nc = int(act.shape[0]), int(act.shape[1]), int(act.shape[2])
+    num_intermediate = int(nc * trans_module.config.num_intermediate_factor)
+    act = common_modules.LayerNorm(
+        axis=[-1], create_scale=True, create_offset=True, name="input_layer_norm"
+    )(act)
+    w1, b1 = _linear_params("transition1", nc, num_intermediate, act.dtype, "relu", 0.0)
+    w2, b2 = _linear_params(
+        "transition2", num_intermediate, nc, act.dtype, utils.final_init(trans_module.global_config), 0.0
+    )
+    h = jax.nn.relu(jnp.matmul(act.reshape((b * n, nc)), w1) + b1)
+    return (jnp.matmul(h, w2) + b2).reshape((b, n, nc))
+
+
+def bilinear_opm_forward(opm_module, act, mask, max_nseq: int = 8):
+    """Exact two-GEMM bilinear factorization for shallow-MSA OuterProductMean (1 <= N_seq <= 8)."""
+    if (
+        act.ndim != 3
+        or int(act.shape[0]) < 1
+        or int(act.shape[0]) > max_nseq
+        or mask.ndim != 2
+        or mask.shape != act.shape[:2]
+    ):
+        return None
+
+    import haiku as hk
+    from bindcraft.af.alphafold.model import common_modules
+
+    gc = opm_module.global_config
+    c = opm_module.config
+    s, n, _ = act.shape
+    co = int(c.num_outer_channel)
+    out_c = int(opm_module.num_output_channel)
+
+    mask_f = mask.astype(jnp.float32) if mask.dtype == jnp.bool_ else mask
+    mask3 = mask_f[..., None].astype(act.dtype)
+    act = common_modules.LayerNorm([-1], True, True, name="layer_norm_input")(act)
+    left_act = mask3 * common_modules.Linear(co, initializer="linear", name="left_projection")(act)
+    right_act = mask3 * common_modules.Linear(co, initializer="linear", name="right_projection")(act)
+
+    init_w = (
+        hk.initializers.Constant(0.0)
+        if gc.zero_init
+        else hk.initializers.VarianceScaling(scale=2.0, mode="fan_in")
+    )
+    output_w = hk.get_parameter("output_w", shape=(co, co, out_c), dtype=act.dtype, init=init_w)
+    output_b = hk.get_parameter("output_b", shape=(out_c,), dtype=act.dtype, init=hk.initializers.Constant(0.0))
+
+    w_ecf = jnp.transpose(output_w, (1, 0, 2)).reshape((co, co * out_c))
+    tmp = jnp.matmul(right_act.reshape((s * n, co)), w_ecf).reshape((s, n, co, out_c))
+    tmp_2d = jnp.transpose(tmp, (0, 2, 1, 3)).reshape((s * co, n * out_c))
+    left_2d = jnp.transpose(left_act, (1, 0, 2)).reshape((n, s * co))
+    out = jnp.matmul(left_2d, tmp_2d).reshape((n, n, out_c)) + output_b
+
+    norm = jnp.einsum("abc,adc->bdc", mask_f[..., None], mask_f[..., None])
+    return (out / (1e-3 + norm)).astype(act.dtype)
+
+
+def cuda_runtime_summary(fast_kernels: bool = True, attention_backend: str | None = None) -> dict:
+    """Return structured CUDA kernel/fallback/device metadata for campaign_metadata.json."""
+    info = cuda_device_info()
+    if not info["is_cuda"]:
+        return {"backend": "non_cuda"}
+    fk = bool(fast_kernels) and not _env_disabled("BC2_FAST_KERNELS")
+    explicit_fallback = attention_backend in ("stock", "chunked")
+    cueq_ok = fk and (not explicit_fallback) and cueq_tri_attn_available()
+    dev_key = _active_cuda_device_key()
+    tri_mul_req = os.environ.get("BC2_CUDA_TRI_MUL_IMPL", "pg4").strip().lower()
+    if not fk or _env_disabled("BC2_CUDA_TRI_MUL"):
+        tri_mul_active = "stock"
+    elif tri_mul_req == "cueq":
+        from bindcraft.af import accel
+        tri_mul_active = "cueq" if accel.cueq_tri_mul_available() else "pg4"
+    else:
+        tri_mul_active = "pg4"
+    if cueq_ok:
+        flash_attn_label = "cueq_tri_attn"
+    elif explicit_fallback:
+        flash_attn_label = str(attention_backend)
+    else:
+        flash_attn_label = "fallback"
+    return {
+        **info,
+        "fast_kernels": fk,
+        "flash_triangle_attention": flash_attn_label,
+        "pad_kv8": bool(_CUEQ_ACTIVE_PAD_KV8.get(dev_key, False)) if cueq_ok else False,
+        "qkvg_fused": fk,
+        "tri_mul_impl": tri_mul_active,
+        "flat_transition": fk,
+        "bilinear_opm": fk,
+        "unchunked_max_len": recommended_cuda_unchunked_max_len() if cueq_ok else 384,
+        "effective_vram_gib": round(effective_cuda_vram_gib(), 2),
+    }

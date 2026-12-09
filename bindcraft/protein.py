@@ -1,3 +1,6 @@
+# Portions Copyright (c) 2026 Martin Pacesa, University of Zurich, and the BindCraft2 contributors (see LICENSES/BindCraft2-SAL.txt).
+# Modifications and additions Copyright (c) 2026 Ariax Bio, LLC (see LICENSE).
+# SPDX-License-Identifier: LicenseRef-BindCraft2-SAL AND LicenseRef-AriaxBio-SAL-1.0
 import functools
 import io
 import os
@@ -13,7 +16,7 @@ import optax
 from dataclasses import dataclass, replace
 from enum import IntFlag
 from itertools import accumulate
-from typing import Any, NamedTuple
+from typing import Any, Callable, NamedTuple
 from jax import Array
 
 AMINO_ACIDS = 'ARNDCQEGHILKMFPSTWYV'
@@ -73,10 +76,15 @@ def alignment_matrix_product(left: Array, right: Array) -> Array:
     return jnp.matmul(left, right, precision=jax.lax.Precision.HIGHEST)
 
 def kabsch(coordinates: Array, reference_coordinates: Array, alignment_weights: Array) -> tuple[Array, Array, Array]:
+    from bindcraft._apple import is_metal_backend, metal_requested
+
     alignment_weight_sum = alignment_weights.sum() + 1e-08
     coordinate_center = (coordinates * alignment_weights[:, None]).sum(0) / alignment_weight_sum
     reference_center = (reference_coordinates * alignment_weights[:, None]).sum(0) / alignment_weight_sum
     alignment_covariance = jnp.where(alignment_weights.sum() > 0, alignment_matrix_product(((coordinates - coordinate_center) * alignment_weights[:, None]).T, reference_coordinates - reference_center), jnp.eye(3, dtype=coordinates.dtype))
+    if metal_requested() and is_metal_backend():
+        from bindcraft._metal_alignment import rotation_from_covariance
+        return rotation_from_covariance(alignment_covariance), coordinate_center, reference_center
     left_vectors, _, right_vectors = jnp.linalg.svd(alignment_covariance)
     rotation_determinant = jnp.sign(jnp.linalg.det(alignment_matrix_product(right_vectors.T, left_vectors.T)))
     rotation = alignment_matrix_product(right_vectors.T * jnp.array([1.0, 1.0, rotation_determinant], dtype=coordinates.dtype), left_vectors.T)
@@ -136,21 +144,84 @@ def relax_energy(atoms: Array, geometry: dict) -> Array:
     distances = jnp.sqrt(jnp.maximum(jnp.sum(jnp.square(atoms[:, None, :] - atoms[None, :, :]), -1), 0.0) + 1e-06)
     overlap = jnp.maximum(0.0, geometry['closest_approach'] - distances)
     bond_lengths = jnp.sqrt(jnp.sum(jnp.square(atoms[geometry['bond_rows']] - atoms[geometry['bond_columns']]), -1) + 1e-06)
+    bond_residuals = jnp.square(bond_lengths - geometry['bond_lengths'])
+    if 'bond_weights' in geometry:
+        bond_residuals = geometry['bond_weights'] * bond_residuals
     return (0.5 * geometry['weight_clash'] * jnp.sum(geometry['clashing_pairs'] * overlap * overlap)
-            + geometry['weight_bond'] * jnp.sum(jnp.square(bond_lengths - geometry['bond_lengths']))
+            + geometry['weight_bond'] * jnp.sum(bond_residuals)
             + jnp.sum(geometry['position_weights'] * jnp.sum(jnp.square(atoms - geometry['input_atoms']), -1)))
+
+_RELAX_ATOM_BUCKET = 256
+_RELAX_BOND_BUCKET = 256
+_RELAX_COMPILED_CACHE_MAX = 4
+_RELAX_COMPILED_CACHE: dict[tuple[int, int, int, float], Callable] = {}
+
+def _bucket_size(count: int, bucket: int) -> int:
+    return max(bucket, -(-int(count) // bucket) * bucket)
+
+def _pad_relax_inputs(atoms: Array, energy_terms: dict) -> tuple[Array, dict, int]:
+    n_atoms = int(atoms.shape[0])
+    n_bonds = int(energy_terms['bond_rows'].shape[0])
+    pad_a = _bucket_size(n_atoms, _RELAX_ATOM_BUCKET) - n_atoms
+    pad_b = _bucket_size(n_bonds, _RELAX_BOND_BUCKET) - n_bonds
+    padded_atoms = jnp.pad(atoms, ((0, pad_a), (0, 0))) if pad_a else atoms
+    padded = dict(energy_terms)
+    if pad_a:
+        padded['input_atoms'] = jnp.pad(energy_terms['input_atoms'], ((0, pad_a), (0, 0)))
+        padded['position_weights'] = jnp.pad(energy_terms['position_weights'], (0, pad_a))
+        padded['clashing_pairs'] = jnp.pad(energy_terms['clashing_pairs'], ((0, pad_a), (0, pad_a)))
+        padded['closest_approach'] = jnp.pad(energy_terms['closest_approach'], ((0, pad_a), (0, pad_a)))
+    bond_weights = jnp.ones((n_bonds,), dtype=jnp.float32)
+    if pad_b:
+        padded['bond_rows'] = jnp.pad(energy_terms['bond_rows'], (0, pad_b))
+        padded['bond_columns'] = jnp.pad(energy_terms['bond_columns'], (0, pad_b))
+        padded['bond_lengths'] = jnp.pad(energy_terms['bond_lengths'], (0, pad_b))
+        bond_weights = jnp.pad(bond_weights, (0, pad_b))
+    padded['bond_weights'] = bond_weights
+    return padded_atoms, padded, n_atoms
+
+def _get_relax_adam_loop(n_atoms_bucket: int, n_bonds_bucket: int, steps: int, learning_rate: float) -> Callable:
+    key = (n_atoms_bucket, n_bonds_bucket, steps, learning_rate)
+    fn = _RELAX_COMPILED_CACHE.get(key)
+    if fn is None:
+        if len(_RELAX_COMPILED_CACHE) >= _RELAX_COMPILED_CACHE_MAX:
+            _RELAX_COMPILED_CACHE.pop(next(iter(_RELAX_COMPILED_CACHE)))
+        optimizer = optax.adam(learning_rate)
+        energy_gradient = jax.grad(relax_energy)
+        @jax.jit
+        def _loop(init_atoms: Array, energy_terms: dict) -> Array:
+            init_state = optimizer.init(init_atoms)
+            def _step(_, carry):
+                curr_atoms, optimizer_state = carry
+                updates, optimizer_state = optimizer.update(energy_gradient(curr_atoms, energy_terms), optimizer_state)
+                return optax.apply_updates(curr_atoms, updates), optimizer_state
+            final_atoms, _ = jax.lax.fori_loop(0, steps, _step, (init_atoms, init_state))
+            return final_atoms
+        _RELAX_COMPILED_CACHE[key] = fn = _loop
+    return fn
+
+def _relax_adam_loop(init_atoms: Array, energy_terms: dict, steps: int, learning_rate: float) -> Array:
+    padded_atoms, padded_terms, n_atoms = _pad_relax_inputs(init_atoms, energy_terms)
+    loop_fn = _get_relax_adam_loop(int(padded_atoms.shape[0]), int(padded_terms['bond_rows'].shape[0]), int(steps), float(learning_rate))
+    return loop_fn(padded_atoms, padded_terms)[:n_atoms]
 
 def relax_protein_complex(protein_complex: dict[str, 'Protein'], parameters: dict | None=None) -> dict[str, 'Protein']:
     parameters = {**default_relax_parameters(), **(parameters or {})}
     geometry = relax_geometry(protein_complex, parameters)
-    energy_gradient = jax.jit(jax.grad(relax_energy))
     energy_terms = {term: geometry[term] for term in RELAX_ENERGY_TERMS}
     atoms = geometry['input_atoms']
-    optimizer = optax.adam(parameters['learning_rate'])
-    optimizer_state = optimizer.init(atoms)
-    for _ in range(int(parameters['steps'])):
-        updates, optimizer_state = optimizer.update(energy_gradient(atoms, energy_terms), optimizer_state)
-        atoms = optax.apply_updates(atoms, updates)
+    steps = int(parameters['steps'])
+    if steps > 0:
+        from bindcraft.af import accel
+        if accel.fast_kernels_enabled():
+            atoms = _relax_adam_loop(atoms, energy_terms, steps, float(parameters['learning_rate']))
+        else:
+            energy_gradient = jax.jit(jax.grad(relax_energy))
+            optimizer = optax.adam(parameters['learning_rate'])
+            optimizer_state = optimizer.init(atoms)
+            for _ in range(steps):
+                updates, optimizer_state = optimizer.update(energy_gradient(atoms, energy_terms), optimizer_state)
+                atoms = optax.apply_updates(atoms, updates)
     relaxed_slots = _np.zeros((len(geometry['resolved']), 3), dtype=_np.float32)
     relaxed_slots[geometry['resolved']] = _np.asarray(atoms)
     relaxed_complex, slot = {}, 0

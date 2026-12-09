@@ -1,6 +1,8 @@
 [project]
-name = "bindcraft"
-version = "1.0.4"
+name = "turbocraft2"
+version = "1.0.0"
+description = "TurboCraft2: independent CUDA + Apple Silicon accelerated fork derived from BindCraft2"
+license-files = ["LICENSE", "NOTICE", "LICENSES/*"]
 requires-python = ">=3.12"
 dependencies = [
     "jax>=0.11,<0.12",
@@ -15,22 +17,42 @@ dependencies = [
 ]
 
 [project.scripts]
+turbocraft2 = "bindcraft.cli:main"
 bindcraft = "bindcraft.cli:main"
 
 [project.optional-dependencies]
 # The GPU environment every recorded baseline was measured in carries jax-cuda13-plugin and
 # jax-cuda13-pjrt, so cuda13 is the extra that reproduces that stack.
 # jax[cuda1x] carries the matching cuDNN for the architecture it is installed on. cuEquivariance
-# does not ride along with it: cuequivariance-jax is pure python and its fused kernels come from an
-# ops wheel built against one CUDA major version, so the extra names the one that matches, and both
-# publish x86-64 and aarch64 builds.
-cuda12 = ["jax[cuda12]>=0.11,<0.12", "cuequivariance-jax>=0.11,<0.12", "cuequivariance-ops-cu12>=0.11,<0.12"]
-cuda13 = ["jax[cuda13]>=0.11,<0.12", "cuequivariance-jax>=0.11,<0.12", "cuequivariance-ops-cu13>=0.11,<0.12"]
+# does not ride along with it: cuequivariance-jax is pure python and its fused kernels come from
+# ops + jax-ops wheels built against one CUDA major version, so each extra names the matching pair.
+cuda12 = [
+    "jax[cuda12]>=0.11,<0.12",
+    "cuequivariance-jax>=0.14,<1.0",
+    "cuequivariance-ops-cu12>=0.14,<1.0",
+    "cuequivariance-ops-jax-cu12>=0.14,<1.0",
+]
+cuda13 = [
+    "jax[cuda13]>=0.11,<0.12",
+    "cuequivariance-jax>=0.14,<1.0",
+    "cuequivariance-ops-cu13>=0.14,<1.0",
+    "cuequivariance-ops-jax-cu13>=0.14,<1.0",
+]
 rocm = ["jax[rocm7-local]>=0.11,<0.12"]
+# Native Apple Silicon Metal support: Darwin >= 25.6 (macOS 26.6.2+, vendored MLX minos 26.6.2;
+# M5 NAX) uses metaljax 0.11.9+fbc4; Darwin 23.0-25.5 (macOS 14-15 and 26.0-26.5) uses 0.11.9+fbc3.
+metal = [
+    "jax==0.11.2",
+    "jaxlib==0.11.2",
+    "metaljax @ https://github.com/cytokineking/metaljax/releases/download/v0.11.9-fbc4/metaljax-0.11.9+fbc4-py3-none-macosx_26_0_arm64.whl#sha256=e45aff4fdac2be642ee2cec71fec61c1fc3a5ee043bd944c432cbc851f565bc7 ; sys_platform == 'darwin' and platform_machine == 'arm64' and platform_release >= '25.6'",
+    "metaljax @ https://github.com/cytokineking/metaljax/releases/download/v0.11.9-fbc3/metaljax-0.11.9+fbc3-py3-none-macosx_14_0_arm64.whl#sha256=0fa13c5def15e89024c624b81f5537492d269c6cb209602a5ba1e00baf25faa2 ; sys_platform == 'darwin' and platform_machine == 'arm64' and platform_release >= '23' and platform_release < '25.6'",
+    "psutil>=7,<8",
+]
 docs = ["sphinx", "furo", "myst-parser", "sphinx-copybutton"]
+test = ["pytest>=8"]
 
 [build-system]
-requires = ["setuptools"]
+requires = ["setuptools>=77.0.3"]
 build-backend = "setuptools.build_meta"
 
 #The package sits at the repository root, so discovery is told which top-level name is the package

@@ -1,13 +1,103 @@
+# Portions Copyright (c) 2026 Martin Pacesa, University of Zurich, and the BindCraft2 contributors (see LICENSES/BindCraft2-SAL.txt).
+# Modifications and additions Copyright (c) 2026 Ariax Bio, LLC (see LICENSE).
+# SPDX-License-Identifier: LicenseRef-BindCraft2-SAL AND LicenseRef-AriaxBio-SAL-1.0
+import contextlib
+import contextvars
 import functools
+import os
+import warnings
 
 import jax
 import jax.numpy as jnp
+
+from bindcraft import _apple
 
 LOGIT_CLIP = 1e8
 
 MIN_FUSED_LENGTH = 16
 
 FUSED_DTYPES = (jnp.bfloat16, jnp.float16)
+
+_FALSE_VALUES = frozenset({'0', 'false', 'f', 'no', 'n', 'off'})
+_FAST_KERNELS_CTX: contextvars.ContextVar[bool | None] = contextvars.ContextVar('tc2_fast_kernels', default=None)
+
+
+def fast_kernels_enabled() -> bool:
+    override = _FAST_KERNELS_CTX.get()
+    if override is not None:
+        return override
+    return os.environ.get('BC2_FAST_KERNELS', '1').strip().lower() not in _FALSE_VALUES
+
+
+@contextlib.contextmanager
+def fast_kernels_context(enabled: bool):
+    env_allowed = os.environ.get('BC2_FAST_KERNELS', '1').strip().lower() not in _FALSE_VALUES
+    token = _FAST_KERNELS_CTX.set(bool(enabled) and env_allowed)
+    try:
+        yield
+    finally:
+        _FAST_KERNELS_CTX.reset(token)
+
+
+def fast_attention_forward(attn_module, q_data, m_data, bias, nonbatched_bias=None):
+    if not fast_kernels_enabled():
+        return None
+    if _apple.is_metal_backend():
+        from bindcraft import _accel_metal
+        return _accel_metal.metal_attention_forward(attn_module, q_data, m_data, bias, nonbatched_bias)
+    from bindcraft import _accel_cuda
+    if _accel_cuda.is_cuda_backend():
+        return _accel_cuda.cuda_attention_forward(attn_module, q_data, m_data, bias, nonbatched_bias)
+    return None
+
+
+def fast_tri_mul_forward(tm_module, left_act, left_mask):
+    if not fast_kernels_enabled():
+        return None
+    if _apple.is_metal_backend():
+        from bindcraft import _accel_metal
+        return _accel_metal.metal_tri_mul_forward(tm_module, left_act, left_mask)
+    from bindcraft import _accel_cuda
+    if _accel_cuda.is_cuda_backend():
+        return _accel_cuda.cuda_tri_mul_forward(tm_module, left_act, left_mask)
+    return None
+
+
+def fast_transition_forward(trans_module, act, mask):
+    if not fast_kernels_enabled():
+        return None
+    if not (_apple.is_metal_backend() or jax.default_backend().lower() in ('gpu', 'cuda')):
+        return None
+    from bindcraft import _accel_cuda
+    return _accel_cuda.flat_transition_forward(trans_module, act, mask)
+
+
+def fast_opm_forward(opm_module, act, mask):
+    if not fast_kernels_enabled():
+        return None
+    if not (_apple.is_metal_backend() or jax.default_backend().lower() in ('gpu', 'cuda')):
+        return None
+    from bindcraft import _accel_cuda
+    return _accel_cuda.bilinear_opm_forward(opm_module, act, mask)
+
+
+def fast_layernorm_forward(ln_module, x):
+    if not fast_kernels_enabled():
+        return None
+    if _apple.is_metal_backend():
+        from bindcraft import _accel_metal
+        return _accel_metal.metal_layernorm_forward(ln_module, x)
+    return None
+
+
+def runtime_kernel_summary(fast_kernels: bool = True, attention_backend: str | None = None) -> dict:
+    if _apple.is_metal_backend():
+        from bindcraft import _accel_metal
+        return _accel_metal.metal_runtime_summary(fast_kernels=fast_kernels)
+    from bindcraft import _accel_cuda
+    if _accel_cuda.is_cuda_backend():
+        return _accel_cuda.cuda_runtime_summary(fast_kernels=fast_kernels, attention_backend=attention_backend)
+    return {'backend': jax.default_backend().lower(), 'fast_kernels': bool(fast_kernels)}
 
 
 def _stock_logits(q, k, bias, nonbatched_bias):
@@ -28,10 +118,27 @@ def _slice_queries(tensor, start, end):
     return tensor[..., start:end, :]
 
 
+_CUDA_CHUNKED_WARNED = False
+
+
 def _attend_chunked(q, k, v, bias, nonbatched_bias, chunk_size):
+    global _CUDA_CHUNKED_WARNED
     query_count = q.shape[1]
     if not chunk_size or chunk_size >= query_count:
         return _attend_stock(q, k, v, bias, nonbatched_bias)
+    if (
+        not _CUDA_CHUNKED_WARNED
+        and not _apple.is_metal_backend()
+        and q.dtype == jnp.bfloat16
+        and jax.default_backend().lower() in ('gpu', 'cuda')
+    ):
+        _CUDA_CHUNKED_WARNED = True
+        warnings.warn(
+            f'CUDA BF16 chunked attention (query_count={query_count} > chunk_size={chunk_size}) '
+            'can exhibit severe gradient divergence on CUDA 13 / JAX 0.11; prefer default fast_kernels '
+            '(cuEquivariance Flash Triangle Attention) or attention_backend="cudnn"/"stock".',
+            RuntimeWarning,
+        )
 
     @functools.partial(jax.checkpoint, prevent_cse=False)
     def attend_chunk(query_chunk, bias_chunk, nonbatched_chunk):
@@ -86,24 +193,47 @@ def attend(q, k, v, bias, nonbatched_bias=None, backend='stock', chunk_size=256)
 def supported_attention_backend(requested: str='auto') -> str:
     if requested != 'auto':
         return requested
+    if _apple.is_metal_backend():
+        return 'chunked'
     probe_shape = (1, MIN_FUSED_LENGTH, 1, 8)
     probe_query = jnp.zeros(probe_shape, dtype=jnp.bfloat16)
     try:
         jax.block_until_ready(jax.nn.dot_product_attention(probe_query, probe_query, probe_query, scale=1.0, implementation='cudnn'))
     except Exception:
+        from bindcraft import _accel_cuda
+        if _accel_cuda.is_cuda_backend():
+            if os.environ.get('BC2_ALLOW_CUDA_CHUNKED_ATTENTION', '').strip().lower() in ('1', 'true', 'yes', 'on'):
+                return 'chunked'
+            return 'stock'
         return 'chunked'
     return 'cudnn'
 
 
 def cuequivariance_available() -> bool:
+    if _apple.is_metal_backend():
+        return False
     try:
+        from bindcraft import _accel_cuda
+        _accel_cuda._preload_nvidia_pip_libs()
         import cuequivariance_jax  # noqa: F401
     except Exception:
         return False
     return True
 
 
+def cueq_tri_mul_available() -> bool:
+    """Return True only when cuEquivariance triangle_multiplicative_update's Triton dep is present."""
+    if not cuequivariance_available():
+        return False
+    import importlib.util
+    return importlib.util.find_spec('triton') is not None
+
+
 def fused_triangle_multiplicative_update(activations, mask, parameters, outgoing: bool):
+    if _apple.is_metal_backend():
+        raise ValueError('cuEquivariance is unsupported on Metal; set use_cueq=False')
+    from bindcraft import _accel_cuda
+    _accel_cuda._preload_nvidia_pip_libs()
     import cuequivariance_jax as cuequivariance
 
     original_dtype = activations.dtype
@@ -113,16 +243,15 @@ def fused_triangle_multiplicative_update(activations, mask, parameters, outgoing
     projection_weight, projection_bias = projection['weights'].T, projection['bias']
     gate_weight, gate_bias = gate['weights'].T, gate['bias']
     if not outgoing:
-        channels = activations.shape[-1]
-        swap_halves = lambda tensor: jnp.concatenate([tensor[channels:], tensor[:channels]], axis=0)
+        swap_halves = lambda tensor: jnp.concatenate([tensor[tensor.shape[0] // 2:], tensor[:tensor.shape[0] // 2]], axis=0)
         projection_weight, projection_bias = swap_halves(projection_weight), swap_halves(projection_bias)
         gate_weight, gate_bias = swap_halves(gate_weight), swap_halves(gate_bias)
     updated = cuequivariance.triangle_multiplicative_update(
-        activations, direction='outgoing' if outgoing else 'incoming', mask=mask,
-        norm_in_weight=norm_in['scale'], norm_in_bias=norm_in['offset'],
+        activations, direction='outgoing' if outgoing else 'incoming', mask=mask.astype(original_dtype),
+        norm_in_weight=norm_in['scale'].astype(original_dtype), norm_in_bias=norm_in['offset'].astype(original_dtype),
         p_in_weight=projection_weight, p_in_bias=projection_bias,
         g_in_weight=gate_weight, g_in_bias=gate_bias,
-        norm_out_weight=center_norm['scale'], norm_out_bias=center_norm['offset'],
+        norm_out_weight=center_norm['scale'].astype(original_dtype), norm_out_bias=center_norm['offset'].astype(original_dtype),
         p_out_weight=out_projection['weights'].T, p_out_bias=out_projection['bias'],
         g_out_weight=gating['weights'].T, g_out_bias=gating['bias'])
     return jnp.asarray(updated).astype(original_dtype)

@@ -50,3 +50,12 @@ Thumbs.db
 
 # Anything created by Claude
 .claude/
+
+# Local installer tools, Sphinx builds, weights, and campaign outputs
+.bindcraft-tools/
+docs/build/
+results/
+Binders/
+weights/alphafold/
+*.out
+*.err

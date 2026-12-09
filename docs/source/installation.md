@@ -1,27 +1,29 @@
-# BindCraft2 installation and running
+# TurboCraft2 installation and running
 
-First design (see "Run your first design" in your BindCraft2 repo's top-level README.md) · [Reference Documentation](reference.md) · [Outputs and Measurements](outputs.md) · [Examples](examples.md)
+First design (see Quickstart in the top-level README.md) · [Reference Documentation](reference.md) · [Outputs and Measurements](outputs.md) · [Examples](examples.md)
 
 [Install](#install) · [Check it](#check-the-installation) · [Weights and caches](#model-weights-and-caches) · [Run a campaign](#run-a-campaign) · [GPU and memory](#gpu-and-memory-controls) · [Clusters](#slurm-and-other-schedulers) · [Containers](#containers) · [No internet](#machines-with-no-route-to-the-internet) · [Troubleshooting](#troubleshooting)
 
-BindCraft2 needs Linux, Python 3.12 or newer and a GPU. One command installs it on a workstation, a login node or inside a container, and chooses the accelerator wheels for the card it finds. **There is no CPU installation**: a single trajectory folds an AlphaFold ensemble hundreds of times, which is days of processor for an hour of card, so `bash install.sh cpu` is refused rather than quietly built.
+TurboCraft2 (an independent accelerated fork derived from BindCraft2) supports **Linux with NVIDIA CUDA (12 or 13) GPUs** and **macOS Apple Silicon (Metal)** on Python 3.12+. One command installs it on a workstation, Mac, login node, or container, and automatically chooses the right accelerator wheels (`cuda13`, `cuda12`, or `metal`). **There is no CPU installation**: `bash install.sh cpu` is refused rather than quietly built.
 
 ## Install
 
+From a TurboCraft2 checkout:
+
 ```bash
-git clone https://github.com/PacesaLab/BindCraft2.git
-cd BindCraft2
+cd TurboCraft2
 bash install.sh
 source .venv/bin/activate
 ```
 
-`install.sh` builds `.venv` beside the repository when no environment is active, installs BindCraft2 and its accelerator wheels, downloads the AlphaFold parameters and then verifies the result. **The install is editable, so the clone is the installation**: moving, renaming or deleting the BindCraft2 directory breaks the `bindcraft` command. Clone it somewhere permanent, not into a scratch directory that gets purged. Re-running `bash install.sh` is safe, reuses an existing `.venv`, does not download the parameters again, and is how you switch accelerator. Activate `.venv` once per terminal. Allow about 20 GB of free space: the 5.3 GB parameter archive and its unpacked contents sit side by side during the transfer before the archive is deleted, the accelerator wheels are several GB more, and results accumulate beside them.
+`install.sh` builds `.venv` beside the repository when no environment is active, installs TurboCraft2 (both `turbocraft2` and `bindcraft` CLI entrypoints) and its accelerator wheels, downloads the AlphaFold parameters and verifies the install. **The install is editable, so the clone is the installation**: moving, renaming or deleting the checkout breaks the CLI. Re-running `bash install.sh` is safe, reuses an existing `.venv`, does not download the parameters again, and is how you switch accelerator. Activate `.venv` once per terminal. Allow about 20 GB of free space.
 
 | Your machine | What to run |
 | --- | --- |
-| GPU workstation | `bash install.sh` |
+| NVIDIA GPU workstation (Linux) | `bash install.sh` |
+| Apple Silicon Mac (macOS 14–15 / 26.0–26.5 via `+fbc3`; macOS 26.6.2+ via `+fbc4` with M5 NAX) | `bash install.sh` (or `bash install.sh metal`) |
 | Cluster login node with no visible GPU | `bash install.sh`, which assumes CUDA 13 for the card your job will get |
-| Compute nodes with V100 or older cards | `bash install.sh cuda12` from the login node |
+| Compute nodes with V100 or CUDA 12 drivers | `bash install.sh cuda12` |
 | AMD | `bash install.sh rocm` |
 | A Conda or virtual environment you want to keep using | activate it first, then `bash install.sh` |
 | No route to the internet from the compute nodes | `bash install.sh`, then see [machines with no route to the internet](#machines-with-no-route-to-the-internet) |
@@ -31,11 +33,13 @@ source .venv/bin/activate
 
 | Argument | Effect |
 | --- | --- |
-| none | Read the accelerator off the driver. |
+| none | Read the accelerator off the driver (or select `metal` on native Apple Silicon). |
+| `metal` | Apple Silicon Metal backend (`metaljax 0.11.9+fbc4` on macOS 26.6.2+, `0.11.9+fbc3` on macOS 14–15 and 26.0–26.5). |
 | `cuda13` | CUDA 13 wheels; needs compute capability 7.5 or newer. |
 | `cuda12` | CUDA 12 wheels; the choice for Volta, Pascal and Maxwell cards. |
 | `rocm` | AMD accelerators, against a local ROCm 7 installation. |
-| `--no-weights` | Skip the one-time AlphaFold download; run `bindcraft fetch-weights` later. |
+| `--no-weights` | Skip the one-time AlphaFold download; run `turbocraft2 fetch-weights` later (closing check verifies shipped checkpoints only). |
+| `--no-backend-check` | Skip the live Metal compute probe during `install.sh`. |
 
 Automatic selection reads the CUDA version `nvidia-smi` reports, then the oldest visible card's compute capability. A driver serving CUDA 13 or 14 selects `cuda13`, a driver serving 12 selects `cuda12`, and a card below compute capability 7.5 moves the choice back to `cuda12` however new the driver is. **A machine with no driver selects `cuda13` and says so**, which is the ordinary case on a login node where the card belongs to the job rather than to the machine doing the installing. It never falls back to CPU wheels. A driver older than CUDA 12 reads the same way and prints the same line, because only 12, 13 and 14 are matched, so name `cuda12` yourself on such a machine.
 
@@ -77,8 +81,9 @@ python -c "import jax; print(jax.devices()); assert jax.default_backend() == 'gp
 One `CudaDevice` per card is the answer. `[CpuDevice(id=0)]` means a campaign here would run on the CPU. The installer flags this case itself when the machine has a GPU that JAX did not take.
 
 ```bash
-python -m bindcraft.selfcheck cuda13              # after changing an environment by hand
-python -m bindcraft.selfcheck cuda13 --shipped-only   # ask only about the checkpoints the package carries
+python -m bindcraft.selfcheck cuda13 --check-backend         # verify modules, weights, and live CUDA GPU
+python -m bindcraft.selfcheck cuda13 --shipped-only          # check shipped package checkpoints only
+python -m bindcraft.selfcheck metal --check-backend          # Apple Silicon Metal runtime & compute probe
 ```
 
 ## Model weights and caches
@@ -92,7 +97,7 @@ A campaign designs against five multimer models and holds two monomer models bac
 
 ### Compiled-graph caches
 
-A prediction shape costs about 60 s to compile and 1.5 s to read back, so a campaign keeps its compiled graphs between runs under `~/.cache/bindcraft/compile_cache/<card>`, filed by GPU type because an executable is not portable across cards. It prints `compiled graphs cached in <path>` when it does.
+A prediction shape costs about 60 s to compile and 1.5 s to read back, so a CUDA campaign keeps its compiled graphs between runs under `~/.cache/bindcraft/compile_cache/<card>_jaxlib_<ver>_cueq_<tag>_<ver>`, namespaced by GPU type and runtime library versions because compiled executables are not portable across cards or upgrades (Apple Silicon Metal skips persistent disk XLA caching). It prints `compiled graphs cached in <path>` when it does.
 
 That per-card cache needs `nvidia-smi` to name the card. **Where `nvidia-smi` cannot be reached, including inside the shipped container image, which does not carry it, graphs go to `${TMPDIR:-/tmp}/bindcraft_xla_cache` instead** and no caching line is printed, so every campaign pays its compiles again. Set `JAX_COMPILATION_CACHE_DIR` to keep them somewhere durable, which is also worth doing on a cluster whose nodes all carry the same card. Where the home cache exists but cannot be written, the graphs go under the campaign's own output folder.
 
@@ -147,11 +152,11 @@ Exit status 0 is a finished campaign, 2 a refusal printed as `campaign refused:`
 
 ## GPU and memory controls
 
-A campaign uses **every GPU it can see, without being asked**, and packs several design workers onto each card. Nothing needs configuring for this; the settings to override this behaviour are indicated below.
+A campaign uses **every GPU it can see, without being asked** (1 worker per GPU by default when `fast_kernels=true`, or packing multiple workers onto each card when `fast_kernels=false` or explicitly configured). Nothing needs configuring for this; the settings to override this behaviour are indicated below.
 
 ### How a campaign fills a card
 
-Visible cards are read from `CUDA_VISIBLE_DEVICES`, and from `nvidia-smi` when that is unset. A whole-cycle campaign runs up to **seven workers per card**, as many as its free memory holds. On a GH200 a forty-trajectory campaign took 3620 s at one worker and 2021 s at seven.
+Visible cards are read from `CUDA_VISIBLE_DEVICES`, and from `nvidia-smi` when that is unset. With TurboCraft2's fused kernels (`fast_kernels=true`, default), `workers_per_gpu="auto"` defaults to **1 worker per GPU** because a single worker already saturates GPU compute while halving VRAM usage; pass `--set workers_per_gpu=2` to pack manually, or `--set fast_kernels=false` to restore upstream's legacy 7-worker automatic packing ceiling.
 
 If `trajectory_only` is set in a campaign, or a card whose memory cannot be read, BindCraft2 runs **one worker per card**.
 
@@ -161,11 +166,12 @@ Where a campaign has several binder lengths, each worker takes a share of them s
 
 ### Override GPU workers default
 
-The first five carry an environment variable that takes precedence over the setting, for changing one run without editing its file. The rest are settings only.
+The first six carry an environment variable that takes precedence over the setting, for changing one run without editing its file. The rest are settings only.
 
 | Setting | Environment variable | Default | Why change it |
 | --- | --- | --- | --- |
-| `workers_per_gpu` | `BINDCRAFT_WORKERS_PER_GPU` | `auto` | Fix the workers per card instead of packing to memory. |
+| `fast_kernels` | `BC2_FAST_KERNELS` | `true` | Disable TurboCraft2's fused CUDA/Metal kernels and pipeline accelerations for A/B baseline reproduction (Metal compatibility helpers remain active on macOS). |
+| `workers_per_gpu` | `BINDCRAFT_WORKERS_PER_GPU` | `auto` | Fix the workers per card instead of packing to memory (`auto` uses `1` when `fast_kernels=true`, or up to `7` when `fast_kernels=false`). |
 | `max_workers_per_gpu` | `BINDCRAFT_MAX_WORKERS_PER_GPU` | 8 | Cap automatic packing. |
 | `design_workers` | `BINDCRAFT_DESIGN_WORKERS` | Unset | Cap total workers across the allocation. |
 | `gpu_ids` | `BINDCRAFT_GPU_IDS` | All visible | Use a subset of the visible cards. |
@@ -180,6 +186,8 @@ The first five carry an environment variable that takes precedence over the sett
 `BINDCRAFT_WORKER_ID`, `BINDCRAFT_WORKER_COUNT` and `BINDCRAFT_BINDER_LENGTHS` are set **for** each worker by the campaign. **Do not set them; a process that carries `BINDCRAFT_WORKER_ID` believes it is a worker and will not fan out.**
 
 ### How large a design your card will hold
+
+> **TurboCraft2 VRAM note:** The multi-worker packing counts and conservative ceilings below reflect upstream BindCraft2's `fast_kernels=false` planner estimates. With TurboCraft2's default `fast_kernels=true`, `workers_per_gpu="auto"` runs 1 worker per GPU and cuts peak GPU memory by 23%–40% (for example, fitting a 768-residue unchunked complex on an L40S 48 GB at `16.4 GiB`; see [Benchmarks](benchmarks.md)).
 
 Memory is sized from the **padded complex**: the longest target chain plus the longest binder,
 rounded up to `length_bucket_size` (32 by default). A 350-residue target with binders of 60-120
@@ -334,7 +342,7 @@ The AlphaFold parameters are the only thing BindCraft2 downloads. Choose one of 
 | Use a copy your site already holds | Set `BINDCRAFT_AF2_PARAMS` to the directory holding `params_<model>.npz`. |
 | Bake them into the image | `bash containers/build.sh bindcraft:1.0 --build-arg ALPHAFOLD_PARAMETERS=bake` |
 
-Install with `bash install.sh --no-weights` when the installing machine should not download them either. **On a machine holding no parameters yet, that installation ends by reporting `bindcraft: the installation is incomplete` and exiting 1.** The package installed correctly; the closing check asks for all seven AlphaFold checkpoints whether or not the download was skipped. Confirm the package half on its own:
+Install with `bash install.sh --no-weights` when the installing machine should not download them either. The closing check automatically passes `--shipped-only` so the install exits `0` once the package and bundled ProteinMPNN weights are verified. You can re-run that package check anytime:
 
 ```bash
 python -m bindcraft.selfcheck cuda13 --shipped-only    # silence means the package is sound

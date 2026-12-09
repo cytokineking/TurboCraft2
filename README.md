@@ -1,6 +1,85 @@
-![BC2 — protein binder design](docs/.assets/bc2_header.png)
+# TurboCraft2
 
-# BindCraft2
+**Up to 1.85× faster CUDA design steps, 1.45×–1.80× end-to-end throughput, and 23%–40% lower GPU memory — plus 2.3×–11.6× Apple Silicon (Metal) acceleration.**
+
+TurboCraft2 is an independent accelerated fork maintained by **Ariax Bio, LLC** and derived from **[BindCraft2](https://github.com/PacesaLab/BindCraft2)** (`b972681`). The BindCraft2 contributors developed the binder design workflow; TurboCraft2 adds optimized NVIDIA CUDA (12 & 13) kernels and an Apple Silicon (Metal) backend (ported from [FreeBindCraft](https://github.com/cytokineking/FreeBindCraft); see [NOTICE](NOTICE)).
+
+[Quickstart](#quickstart) · [Benchmarks](#benchmarks) · [License](#license) · [Upstream BindCraft2 Guide](#upstream-bindcraft2-guide) · [Design guide](docs/source/design-guide.md) · [Docs](docs/source/installation.md) · [Citation](#citation-temporary)
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/.assets/turbocraft2_hero_dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="docs/.assets/turbocraft2_hero_light.svg">
+  <img alt="TurboCraft2 end-to-end throughput and peak GPU memory savings across H100, RTX PRO 6000, A100, and L40S, including a 768-residue unchunked complex running at 16.38 GiB where upstream BindCraft2 fails with OOM" src="docs/.assets/turbocraft2_hero_light.svg">
+</picture>
+
+- **1.45×–1.80× higher end-to-end throughput on NVIDIA GPUs** (`H100 80GB`, `RTX PRO 6000 Blackwell`, `A100 80GB`, `L40S 48GB`) on paired warm trajectories (`1.24×–1.44×` including startup compilation).
+- **More room for unchunked complexes:** Cuts peak GPU memory by **23%–40%** across tested NVIDIA GPUs, leaving substantially more headroom for larger unchunked runs on every card (see the 768-residue comparison above).
+- **Native Apple Silicon (Metal) acceleration:** Runs out of the box on macOS arm64 with **2.5×–9.5×** faster design steps and **2.3×–11.6×** faster 3-recycle validation on M5 Max.
+
+---
+
+## Quickstart
+
+From the root of a `TurboCraft2` checkout on Linux (NVIDIA CUDA 12/13) or macOS (Apple Silicon arm64), start in a terminal without an active Python or Conda environment:
+
+```bash
+bash install.sh
+source .venv/bin/activate
+```
+
+`install.sh` auto-detects `cuda13`, `cuda12`, or `metal` and verifies the installed backend with `python -m bindcraft.selfcheck`. Both `turbocraft2` and `bindcraft` CLI entrypoints are installed and resolve to the same CLI. See the [installation and running guide](docs/source/installation.md) for clusters, containers, existing environments, and GPU/memory controls.
+
+### Run your first design
+
+```bash
+turbocraft2 design examples/pdl1.json
+```
+
+The [PD-L1 campaign](examples/pdl1.json) selects the shipped [hPDL1 target](settings/target/hPDL1.json), writes outputs to `results/pdl1/`, and runs until it reaches 10 accepted binders (with no limit on design attempts).
+
+To design humanized VHH binders against the same target:
+
+```bash
+turbocraft2 design examples/pdl1.json --modality VHH --humanize --set 'project_folder=results/pdl1_vhh'
+```
+
+---
+
+## Benchmarks
+
+TurboCraft2 replaces AlphaFold 2's stock triangle attention, triangle multiplication, QKVG projections, and transition/OPM bottlenecks with fused CUDA (`cuEquivariance` + PG4) and Apple Silicon Metal (`NAX` + PG4 + native FFI) kernels, paired with compiled design/relaxation loops and persistent XLA caching.
+
+| Platform | Small (`179 aa`) Grad / Val / Mem | Medium (`457 aa`) Grad / Val / Mem | Large (`617 aa`) Grad / Val / Mem | Medium E2E (`IL-2R`, warm cycle & throughput) |
+| --- | --- | --- | --- | --- |
+| **NVIDIA H100 80GB** (`SM 9.0`) | `345 → 238 ms` (**`1.45×`**) · `1.33×` val · **`-23%` VRAM** | `2.32 → 1.57 s` (**`1.48×`**) · `1.43×` val · **`-34%` VRAM** | `4.32 → 3.06 s` (**`1.41×`**) · `1.64×` val · **`-40%` VRAM** | `119 → 82 s` (**`1.45×`**) · **`30.3 → 43.8 traj/hr`** |
+| **RTX PRO 6000 Blackwell** (`96 GB`, `SM 12.0`) | `346 → 223 ms` (**`1.55×`**) · `1.60×` val · **`-23%` VRAM** | `3.31 → 1.79 s` (**`1.85×`**) · `1.74×` val · **`-34%` VRAM** | `6.57 → 3.62 s` (**`1.82×`**) · `1.97×` val · **`-40%` VRAM** | `166 → 92 s` (**`1.80×`**) · **`21.6 → 38.9 traj/hr`** |
+| **NVIDIA A100 80GB** (`SM 8.0`) | `618 → 404 ms` (**`1.53×`**) · `1.43×` val · **`-24%` VRAM** | `5.15 → 2.96 s` (**`1.74×`**) · `1.56×` val · **`-33%` VRAM** | `9.06 → 5.72 s` (**`1.58×`**) · `1.78×` val · **`-39%` VRAM** | `257 → 152 s` (**`1.69×`**) · **`14.0 → 23.7 traj/hr`** |
+| **NVIDIA L40S 48GB** (`SM 8.9`) | `558 → 319 ms` (**`1.75×`**) · `1.65×` val · **`-23%` VRAM** | `6.18 → 3.56 s` (**`1.73×`**) · `1.65×` val · **`-32%` VRAM** | `12.06 → 7.04 s` (**`1.71×`**) · `1.67×` val · **`-39%` VRAM** | `308 → 182 s` (**`1.69×`**) · **`11.7 → 19.8 traj/hr`** |
+| **Apple M5 Max** (`128 GiB`, Metal) | `2.04 → 0.82 s` (**`2.49×`**) · `2.30×` val · `+23%` mem | `31.25 → 7.31 s` (**`4.28×`**) · `2.99×` val · `-1.5%` mem | `138.6 → 14.6 s` (**`9.51×`**) · **`11.60×`** val · **`-37%` mem** | — *(Metal `fk=off → fk=on`)* |
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/.assets/turbocraft2_apple_silicon_dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="docs/.assets/turbocraft2_apple_silicon_light.svg">
+  <img alt="TurboCraft2 Apple Silicon M5 Max Metal step latencies and speedups across Small, Medium, and Large workloads" src="docs/.assets/turbocraft2_apple_silicon_light.svg">
+</picture>
+
+See **[Full benchmark results, numerical parity & methodology](docs/source/benchmarks.md)** for per-step CUDA scaling charts, the 768-residue unchunked capacity proof, 48-layer FP32 gradient parity (`N=275`), multi-worker saturation sweeps, kernel ablations, and A/B baseline reproduction flags.
+
+---
+
+## License
+
+TurboCraft2 is **source-available and free for academic research and internal commercial R&D and production** (including biotech and pharmaceutical drug discovery on your own hardware or private cloud), subject to each license's full terms. Under the **[Ariax Bio Source-Available License 1.0](LICENSE)** (`LicenseRef-AriaxBio-SAL-1.0`), Ariax Bio also permits internally operated contracted design/CRO work (where the operator controls execution, exercises material scientific or professional judgment, prevents client access to the running environment, and delivers Outputs) and claims no ownership, royalties, or restrictions in Outputs (and upstream BindCraft2 permits delivering design outputs).
+
+TurboCraft2 is an independent fork maintained by **Ariax Bio, LLC**, derived from [BindCraft2](https://github.com/PacesaLab/BindCraft2) (`b972681`), and is not affiliated with or endorsed by the University of Zurich or the upstream BindCraft2 authors (`"BindCraft2"` is a trademark of the University of Zurich). Ariax Bio, LLC's additions and modifications are governed by **[LICENSE](LICENSE)** (`Ariax Bio Source-Available License 1.0`), while the upstream BindCraft2 codebase remains governed by the verbatim **BindCraft2 Source-Available License ([LICENSES/BindCraft2-SAL.txt](LICENSES/BindCraft2-SAL.txt))**. Each component's terms apply to the material it covers, and any use restricted by either license (such as providing third parties with hosted, API, agentic, or on-demand execution, or commercial-platform, BYOC/BYOL, or fee-licensed offerings) requires separate written commercial authorization from each licensor whose restriction that use triggers (for Ariax Bio, LLC: `licensing@ariax.bio`). This summary does not replace the full license texts; full provenance and third-party license texts are in [NOTICE](NOTICE) and [LICENSES/](LICENSES/).
+
+---
+
+## Upstream BindCraft2 Guide
+
+> **Upstream attribution & compatibility note:** Everything below is preserved from the original **[BindCraft2](https://github.com/PacesaLab/BindCraft2/blob/b972681f4910fd4e343f06b70d6b86cde0b22896/README.md)** user documentation (`b972681`, Pacesa Lab, University of Zurich). In these sections, `BindCraft2` (`BC2`) refers to the upstream project whose binder design methodology, settings hierarchy, modalities, and evaluation pipeline TurboCraft2 is derived from and compatible with. TurboCraft2 modifies the execution kernels and default GPU worker policy (`workers_per_gpu=1` when `fast_kernels=true`; see [Benchmarks](docs/source/benchmarks.md) and [Installation](docs/source/installation.md#gpu-and-memory-controls)).
+>
+> **Running the examples below:** Both `bindcraft` and `turbocraft2` invoke the same CLI when your TurboCraft2 environment is active, so every `bindcraft ...` command and JSON file below runs unchanged from your `TurboCraft2` checkout (relative output paths such as `results/my_target/` write under the directory where you launch the command).
 
 **Design protein binders around the biology of your experiment.**
 
@@ -8,40 +87,7 @@ BindCraft2 (BC2) brings de novo miniproteins, scaffolded binders, cyclic peptide
 
 BC2 combines sequence optimisation through [AlphaFold 2](https://www.nature.com/articles/s41586-021-03819-2) with [ProteinMPNN](https://www.science.org/doi/10.1126/science.add2187) redesign, then evaluates candidates with separate AlphaFold models and structural filters. It returns sequences, predicted complexes and ranked results, with measurements of the interface, fold and molecular properties to help choose candidates for testing. These are computational designs: binding, selectivity and the requested biological behaviour require experimental validation.
 
-[Installation](#installation) · [First design](#run-your-first-design) · [Your target](#design-against-your-own-target) · [Input tiers](#how-the-input-tiers-work) · [Modalities](#design-modalities) · [Properties](#additional-design-properties) · [Results](#read-your-results) · [Design guide](docs/source/design-guide.md) · [Settings](docs/source/reference.md) · [Outputs](docs/source/outputs.md) · [Installing and running](docs/source/installation.md)
-
-## Installation
-
-On Linux, start in a terminal without an active Python or Conda environment:
-
-```bash
-git clone https://github.com/PacesaLab/BindCraft2.git
-cd BindCraft2
-bash install.sh
-source .venv/bin/activate
-```
-
-In a new terminal, return to `BindCraft2` and run `source .venv/bin/activate` again. See the [installation and running guide](docs/source/installation.md) for existing environments, older GPUs, clusters, containers and troubleshooting.
-
-## Run your first design
-
-From the repository root, with the environment active:
-
-```bash
-bindcraft design examples/pdl1.json
-```
-
-The [PD-L1 input file](examples/pdl1.json) selects the shipped [hPDL1 target](settings/target/hPDL1.json) and requests 10 accepted binders and sets `"project_folder": "results/pdl1"` for the output. BC2 continues until it reaches that number, with no limit on design attempts.
-
-To design VHHs against the same target, with the humanization property enabled:
-
-```bash
-bindcraft design examples/pdl1.json --modality VHH --humanize --set 'project_folder=results/pdl1_vhh'
-```
-
-This changes the binder format and saves the new experiment in `results/pdl1_vhh/`.
-
-## Design against your own target
+### Design against your own target
 
 Put your target structure beside a file called `design.json`. This complete input requests a de novo binder to chain A of `target.pdb`:
 
@@ -69,7 +115,7 @@ For a shipped target, replace the `targets` entry with `"target": "hPDL1"`. List
 
 BC2 accepts PDB, mmCIF and FASTA inputs. See [target and scaffold settings](docs/source/reference.md#define-the-target-and-binder) for chain selections, custom scaffolds and sequence targets.
 
-## How the input tiers work
+### How the input tiers work
 
 **You write one campaign file.** BC2 layers the shipped baseline, an optional core profile, your chosen modality and properties, and any named target under the entries in that file. Each layer below overrides the one above it, so a target's own settings beat the generic modality and property defaults, and your campaign beats them all.
 
@@ -102,11 +148,11 @@ Edit the JSON file for a persistent choice, or use the command line for a one-of
 
 Use the exact names shown here, including capitals and underscores. `bindcraft design --help` lists the available targets, modalities and property flags. Start from [pdl1.json](examples/pdl1.json) when choosing presets; the other [example campaigns](examples/README.md) contain more specific settings that still take precedence when you add a preset. See [input tiers and overrides](docs/source/reference.md#input-tiers-and-overrides) for details.
 
-## Design modalities
+### Design modalities
 
 Choose a binder format, then add compatible targeting or conformational options. Each name links to the preset used by the code.
 
-### Binder format
+#### Binder format
 
 | Design goal | `--modality` name | When to use it |
 | --- | --- | --- |
@@ -123,7 +169,7 @@ Choose a binder format, then add compatible targeting or conformational options.
 
 The antibody and ARP presets use supplied [scaffolds](scaffolds/). See [scaffold editing](docs/source/reference.md#define-the-target-and-binder) to use your own.
 
-### Target recognition
+#### Target recognition
 
 Most targeting choices are made in the `targets` entries of your JSON file:
 
@@ -137,7 +183,7 @@ Most targeting choices are made in the `targets` entries of your JSON file:
 
 For a **focused epitope**, add [--forced-targeting](settings/property/forced_targeting.json) and name `hotspots` on a structured target. See [targeting options](docs/source/reference.md#targeting-options) for the method and acceptance criteria.
 
-### Conformational design
+#### Conformational design
 
 | Design goal | `--modality` name | When to use it |
 | --- | --- | --- |
@@ -146,7 +192,7 @@ For a **focused epitope**, add [--forced-targeting](settings/property/forced_tar
 
 These presets each use **one target**. Combine one with a compatible binder format, for example `--modality binder,induced_fit`. [Conformational design details](docs/source/reference.md#conformational-design) cover the structural criteria and designs with explicit groups of conformations.
 
-### Additional design properties
+#### Additional design properties
 
 Add a compatible property as a command-line flag or a top-level JSON entry:
 
@@ -170,13 +216,13 @@ bindcraft design examples/pdl1.json --mixed-topology --set 'project_folder=resul
 
 These properties are judged using computational proxies. See [property objectives and acceptance filters](docs/source/reference.md#property-objectives-and-acceptance-filters) for what each one measures and requires, and [starting conformations](docs/source/reference.md#starting-conformations) for the optional `--hard-target` and `--large-complex` flags.
 
-### Combining modalities
+#### Combining modalities
 
 ![Compatibility of binder design modalities: supported combinations in green, unsupported combinations in red](docs/.assets/modality_compatibility.png)
 
 The chart shows compatible pairs of biological design objectives. The named `fold_switch` preset still requires one target; see [conformational design](docs/source/reference.md#conformational-design). BC2 checks declared incompatibilities before starting a campaign.
 
-## Continue a campaign
+### Continue a campaign
 
 A campaign resumes by default: run it again against the same folder and it carries on, claiming the trajectories it has not run yet, which is what a timed-out session or a second process added for a GPU relies on.
 
@@ -186,7 +232,7 @@ bindcraft design examples/pdl1.json
 
 Repeat any additional flags used to start that run. Add `--set 'resume=false'` to refuse a non-empty folder instead. See [campaign records](docs/source/reference.md#resolved-settings-and-reproducibility) for reproducibility and optional author or project metadata.
 
-## Read your results
+### Read your results
 
 Start with `results/pdl1/3_Ranked/!_Ranked.csv`, then inspect the structures beside it. The three result folders follow the design process:
 
@@ -220,7 +266,7 @@ The filter command reports which criteria rejected candidates. See [ranking and 
 
 Confidence scores are not binding affinities. For cropped targets, inspect the binder against the full structure; for cell-surface targets, consider glycans, membrane orientation and access by other proteins. The [output and measurement reference](docs/source/outputs.md) explains every file and every measurement.
 
-## Running on a cluster
+### Running on a cluster
 
 Submit from the repository root:
 
@@ -230,13 +276,13 @@ sbatch bindcraft.slurm examples/pdl1.json
 
 Add your site's account and partition options if required. See [Slurm and other schedulers](docs/source/installation.md#slurm-and-other-schedulers) for resource requests, containers and offline nodes.
 
-## Reference
+### Reference
 
 [Settings, losses and filters](docs/source/reference.md) · [Outputs and measurements](docs/source/outputs.md) · [Installing and running](docs/source/installation.md) · [Example catalogue](examples/README.md) · [Container recipes](containers/README.md)
 
 Presets live in [settings/](settings/) and scaffolds in [scaffolds/](scaffolds/). For code navigation, [settings.py](bindcraft/settings.py) resolves the input tiers, [cli.py](bindcraft/cli.py) reads the flags, [loss.py](bindcraft/loss.py) defines design objectives, and [filters.py](bindcraft/filters.py) defines acceptance measurements.
 
-## Acknowledgements
+### Acknowledgements
 
 BC2 builds on a great deal of prior work, and we are grateful to the people and projects behind it:
 
@@ -246,7 +292,7 @@ BC2 builds on a great deal of prior work, and we are grateful to the people and 
 - **[HyperMPNN](https://github.com/meilerlab/HyperMPNN)** — the "positive" design weights are taken from the MeilerLab GitHub repository.
 - Special thanks to **Lennart Nickel** (Correia group).
 
-## Citation (temporary)
+### Citation (temporary)
 ```
 Tredese, L., Mäeots, M.-E., Chernova, E., Dernič, J., Schärrer, T., & Pacesa, M. (2026). BindCraft2 [Computer software]. Zenodo. https://doi.org/10.5281/zenodo.24438235
 ```

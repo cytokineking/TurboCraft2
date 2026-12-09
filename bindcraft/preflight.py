@@ -1,3 +1,6 @@
+# Portions Copyright (c) 2026 Martin Pacesa, University of Zurich, and the BindCraft2 contributors (see LICENSES/BindCraft2-SAL.txt).
+# Modifications and additions Copyright (c) 2026 Ariax Bio, LLC (see LICENSE).
+# SPDX-License-Identifier: LicenseRef-BindCraft2-SAL AND LicenseRef-AriaxBio-SAL-1.0
 import os
 import jax
 from bindcraft.af2 import MONOMER_POOL, MULTIMER_POOL
@@ -118,7 +121,21 @@ def feature_conflict_problems(design_settings: BinderDesignSettings) -> list[str
 def modality_conflict_problems(design_settings: BinderDesignSettings) -> list[str]:
     return [f'modality {first} and modality {second} cannot both hold: {reason}. Name one' for first, second, reason in incompatible_modality_names(design_settings.settings)]
 
-FEATURE_VALIDATORS = (paratope_declaration_problems, target_rotation_problems, induced_fit_problems, feature_conflict_problems, modality_conflict_problems)
+def metal_backend_problems(design_settings: BinderDesignSettings) -> list[str]:
+    from bindcraft import _apple
+    if not _apple.is_metal_backend():
+        return []
+    problems = []
+    if design_settings.settings.get('use_cueq'):
+        problems.append('use_cueq is not supported on Apple Silicon Metal; set use_cueq=false')
+    active_losses = build_losses(design_settings.settings)
+    if any(name.split('.')[0] == 'collective_softness' for name in active_losses):
+        from bindcraft import _accel_metal
+        if not _accel_metal.metal_collective_softness_supported():
+            problems.append('collective_softness requires QR/LU linear algebra solves unsupported by the active Metal JAX plugin; upgrade to metaljax>=0.11.9+fbc4 or drop collective_softness')
+    return problems
+
+FEATURE_VALIDATORS = (paratope_declaration_problems, target_rotation_problems, induced_fit_problems, feature_conflict_problems, modality_conflict_problems, metal_backend_problems)
 
 def feature_problems(design_settings: BinderDesignSettings) -> list[str]:
     return [problem for validate in FEATURE_VALIDATORS for problem in validate(design_settings)]

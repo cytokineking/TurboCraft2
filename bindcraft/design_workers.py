@@ -1,3 +1,6 @@
+# Portions Copyright (c) 2026 Martin Pacesa, University of Zurich, and the BindCraft2 contributors (see LICENSES/BindCraft2-SAL.txt).
+# Modifications and additions Copyright (c) 2026 Ariax Bio, LLC (see LICENSE).
+# SPDX-License-Identifier: LicenseRef-BindCraft2-SAL AND LicenseRef-AriaxBio-SAL-1.0
 import ctypes
 import json
 import os
@@ -7,17 +10,17 @@ import sys
 import threading
 import time
 import tempfile
-from bindcraft.af2 import campaign_length_bucket, padded_prediction_length
-from bindcraft.campaign_output import json_compatible
-from bindcraft.protein_preparation import design_residue_count
-from bindcraft.settings import build_design_settings
 
 DESIGN_ACTIVATION_BYTES_PER_RESIDUE_PAIR = 38000
 DESIGN_MODEL_RESIDENT_GB = 3.4
 DESIGN_MEMORY_SAFETY_FACTOR = 2.0
 GPU_MEMORY_HEADROOM_GB = 4.0
 MAXIMUM_WORKERS_PER_GPU = 8
-AUTOMATIC_WORKERS_PER_GPU = 7
+# Barrier-synchronized CUDA 13 sweeps (RTX PRO 6000 Blackwell) show a single worker with
+# fused TurboCraft2 kernels saturates GPU compute even at Small N=179 (k=1,2,4 all 4.65 steps/s)
+# while k=2 doubles VRAM and regresses Medium (-8%). Explicit --set workers_per_gpu=N overrides.
+AUTOMATIC_WORKERS_PER_GPU = 1
+LEGACY_AUTOMATIC_WORKERS_PER_GPU = 7
 TRAJECTORY_ONLY_WORKERS_PER_GPU = 1
 CUDA_UUID_BYTES = 16
 
@@ -81,14 +84,22 @@ def design_worker_memory_fractions(free_gb: float, total_gb: float, worker_memor
     return [round(packed_share * memory_gb / total_gb, 3) for memory_gb in worker_memory_gb]
 
 def design_workers_per_gpu(settings: dict, free_gb: float, residue_count: int | None) -> int:
+    from bindcraft.settings import resolve_fast_kernels
     requested = str(os.environ.get('BINDCRAFT_WORKERS_PER_GPU', settings.get('workers_per_gpu', 'auto'))).lower()
     worker_ceiling = max(1, int(os.environ.get('BINDCRAFT_MAX_WORKERS_PER_GPU', settings.get('max_workers_per_gpu', MAXIMUM_WORKERS_PER_GPU))))
+    fast_kernels = resolve_fast_kernels(settings)
     if requested == 'auto':
-        workers_per_gpu = TRAJECTORY_ONLY_WORKERS_PER_GPU if settings.get('trajectory_only') or not (residue_count and free_gb) else AUTOMATIC_WORKERS_PER_GPU
+        if settings.get('trajectory_only') or not (residue_count and free_gb):
+            workers_per_gpu = TRAJECTORY_ONLY_WORKERS_PER_GPU
+        elif not fast_kernels:
+            workers_per_gpu = LEGACY_AUTOMATIC_WORKERS_PER_GPU
+        else:
+            workers_per_gpu = AUTOMATIC_WORKERS_PER_GPU
     else:
         workers_per_gpu = int(requested)
     if residue_count and free_gb:
-        workers_per_gpu = min(workers_per_gpu, int(max(0.0, free_gb - GPU_MEMORY_HEADROOM_GB) // estimate_design_memory_gb(residue_count)))
+        usable_gb = max(0.0, free_gb - GPU_MEMORY_HEADROOM_GB)
+        workers_per_gpu = min(workers_per_gpu, int(usable_gb // estimate_design_memory_gb(residue_count)))
     return max(1, min(worker_ceiling, workers_per_gpu))
 
 HOST_MEMORY_PER_WORKER_GB = 4.0
@@ -149,6 +160,8 @@ def design_worker_launch_stagger(settings: dict) -> float:
     return float(os.environ.get('BINDCRAFT_WORKER_LAUNCH_STAGGER', settings.get('worker_launch_stagger', PACKED_LAUNCH_STAGGER_SECONDS)))
 
 def campaign_length_buckets(settings: dict) -> tuple[tuple[int, ...], ...]:
+    from bindcraft.af2 import campaign_length_bucket, padded_prediction_length
+    from bindcraft.settings import build_design_settings
     design_settings = build_design_settings(settings)
     binder_lengths = None if design_settings.binder.scaffold else design_settings.binder.lengths  #fold conditioning case
     bucket_size = campaign_length_bucket(settings)
@@ -167,6 +180,7 @@ def assign_worker_length_buckets(plan: list[dict], length_buckets: tuple[tuple[i
     return plan
 
 def worker_residue_count(settings: dict, worker: dict, residue_count: int | None) -> int:
+    from bindcraft.protein_preparation import design_residue_count
     return design_residue_count({**settings, 'binder_lengths': list(worker['lengths'])}) if worker.get('lengths') else residue_count or 0
 
 def plan_design_workers(settings: dict, residue_count: int | None=None, trajectory_budget: int | None=None) -> list[dict]:
@@ -320,9 +334,13 @@ def dispatch_design_workers(settings: dict, log_directory: str, residue_count: i
     plan = plan_design_workers(settings, residue_count, trajectory_budget)
     if trajectory_budget and len(plan) >= trajectory_budget:
         print(f'campaign fan-out held to {len(plan)} design worker(s) by a budget of {trajectory_budget} trajectories: a worker beyond the budget claims none', flush=True)
-    if len(plan) < 2:
+    if not plan:
+        return None
+    visible = visible_design_gpus()
+    if len(plan) == 1 and (not visible or plan[0]['gpu'] == visible[0]):
         return None
     if worker_command is None:
+        from bindcraft.campaign_output import json_compatible
         os.makedirs(log_directory, exist_ok=True)
         worker_settings_path = os.path.join(log_directory, 'campaign_settings.json')
         handle, partial_path = tempfile.mkstemp(dir=log_directory, prefix='campaign_settings.', suffix='.partial')
