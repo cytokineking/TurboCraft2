@@ -1,6 +1,8 @@
+from collections import OrderedDict
 import functools
 import inspect
 import random
+import threading
 import jax
 import jax.numpy as jnp
 from jax.scipy.linalg import block_diag
@@ -113,6 +115,109 @@ def build_losses(settings: dict, seed: int=0) -> dict[str, DesignLoss]:
 def weighted_design_loss(losses: dict[str, DesignLoss], protein_states: ProteinStates, predictions: StructurePredictions) -> Array:
     frozen_interfaces = frozen_interface_arguments(losses)
     return sum((entry.weight * entry.function(protein_states, predictions, **frozen_interfaces.get(name, {})) for name, entry in losses.items() if entry.required_states <= set(protein_states)), jnp.asarray(0.0))
+
+_COMPILED_DESIGN_LOSS_FNS: OrderedDict[tuple, Callable] = OrderedDict()
+_COMPILED_DESIGN_LOSS_LOCK = threading.Lock()
+_MAX_COMPILED_LOSS_CACHE = 64
+
+
+def compiled_weighted_design_loss(losses: dict[str, DesignLoss], protein_states: ProteinStates, predictions: StructurePredictions) -> Array:
+    """JIT-compiled weighted_design_loss for eager mutation/gating stages (collapses ~200 eager ops into 1 XLA kernel)."""
+    from bindcraft.af import accel
+    if not accel.fast_kernels_enabled():
+        return weighted_design_loss(losses, protein_states, predictions)
+    active_names = tuple(name for name, entry in losses.items() if entry.required_states <= set(protein_states))
+    if not active_names:
+        return jnp.asarray(0.0)
+
+    # Preserve caller dict insertion order through JAX pytree flattening (resolve_prediction_state
+    # selects the first non-binder_alone state when 'complex' is absent, and dict pytrees sort keys).
+    state_names = tuple(protein_states)
+    pred_names = tuple(predictions)
+    state_chain_orders = tuple(tuple(protein_states[sn]) for sn in state_names)
+    pred_chain_orders = tuple(tuple(predictions[sn].protein_complex) for sn in pred_names)
+    pred_metric_orders = tuple(tuple(predictions[sn].metrics.keys()) for sn in pred_names)
+
+    state_arrays = tuple(
+        tuple(
+            (p.sequence, p.atoms, p.atom_mask, p.flags, p.residue_index)
+            for p in (protein_states[sn][cn] for cn in cns)
+        )
+        for sn, cns in zip(state_names, state_chain_orders)
+    )
+    pred_arrays = tuple(
+        (
+            tuple(
+                (p.sequence, p.atoms, p.atom_mask, p.flags, p.residue_index)
+                for p in (predictions[sn].protein_complex[cn] for cn in cns)
+            ),
+            tuple(predictions[sn].metrics[mk] for mk in mks),
+        )
+        for sn, cns, mks in zip(pred_names, pred_chain_orders, pred_metric_orders)
+    )
+    weights = tuple(jnp.asarray(losses[name].weight, dtype=jnp.float32) for name in active_names)
+    iface_mask_names = tuple(name for name in active_names if losses[name].interface_mask is not None)
+    iface_masks = tuple(losses[name].interface_mask for name in iface_mask_names)
+
+    # Bail to eager if already inside a JAX trace (e.g. sequence_gradients).
+    leaves = jax.tree_util.tree_leaves((state_arrays, pred_arrays, weights, iface_masks))
+    if any(isinstance(v, jax.core.Tracer) for v in leaves):
+        return weighted_design_loss(losses, protein_states, predictions)
+
+    state_schema = tuple(
+        (sn, tuple((cn, len(protein_states[sn][cn])) for cn in cns))
+        for sn, cns in zip(state_names, state_chain_orders)
+    )
+    pred_schema = tuple(
+        (sn, tuple((cn, len(predictions[sn].protein_complex[cn])) for cn in cns), mks)
+        for sn, cns, mks in zip(pred_names, pred_chain_orders, pred_metric_orders)
+    )
+    loss_sig = tuple(
+        (name, losses[name].function, losses[name].required_states, losses[name].interface_mask is not None)
+        for name in active_names
+    )
+    leaf_dtypes = tuple(str(getattr(v, 'dtype', type(v))) for v in leaves)
+    cache_key = (loss_sig, state_schema, pred_schema, leaf_dtypes)
+
+    with _COMPILED_DESIGN_LOSS_LOCK:
+        fn = _COMPILED_DESIGN_LOSS_FNS.get(cache_key)
+        if fn is not None:
+            _COMPILED_DESIGN_LOSS_FNS.move_to_end(cache_key)
+    if fn is None:
+        static_entries = tuple((name, losses[name].function, losses[name].required_states) for name in active_names)
+
+        @jax.jit
+        def _eval_loss(s_arr, p_arr, w_arr, m_arr):
+            traced_states = {
+                sn: {cn: Protein(*fields) for cn, fields in zip(cns, comp_fields)}
+                for sn, cns, comp_fields in zip(state_names, state_chain_orders, s_arr)
+            }
+            traced_preds = {
+                sn: StructurePrediction(
+                    protein_complex={cn: Protein(*fields) for cn, fields in zip(cns, comp_fields)},
+                    metrics={mk: mv for mk, mv in zip(mks, metric_vals)},
+                )
+                for sn, cns, mks, (comp_fields, metric_vals) in zip(pred_names, pred_chain_orders, pred_metric_orders, p_arr)
+            }
+            m_map = dict(zip(iface_mask_names, m_arr))
+            traced_losses = {
+                name: DesignLoss(func, w_val, req_states, m_map.get(name))
+                for (name, func, req_states), w_val in zip(static_entries, w_arr)
+            }
+            return weighted_design_loss(traced_losses, traced_states, traced_preds)
+
+        with _COMPILED_DESIGN_LOSS_LOCK:
+            existing = _COMPILED_DESIGN_LOSS_FNS.get(cache_key)
+            if existing is not None:
+                _COMPILED_DESIGN_LOSS_FNS.move_to_end(cache_key)
+                fn = existing
+            else:
+                _COMPILED_DESIGN_LOSS_FNS[cache_key] = _eval_loss
+                while len(_COMPILED_DESIGN_LOSS_FNS) > _MAX_COMPILED_LOSS_CACHE:
+                    _COMPILED_DESIGN_LOSS_FNS.popitem(last=False)
+                fn = _eval_loss
+
+    return fn(state_arrays, pred_arrays, weights, iface_masks)
 
 def globular_radius(residues: int) -> float:
     return 2.38 * residues ** 0.365

@@ -1,0 +1,3322 @@
+{
+  "schema_version": "tc2_bench_v1",
+  "epoch_id": "cuda13-jax0.11.2-cueq0.14.0-e1",
+  "version": "v1.0.1",
+  "git_sha": "bf24cc16939ee8e5f16e1d2e82d3b3916b09bec8",
+  "git_dirty": false,
+  "hardware_sku": "h100_pcie_80gb_300w",
+  "timestamp_utc": "2026-12-10T06:29:09.195933+00:00",
+  "telemetry": {
+    "hostname": "h100-pcie-host-2",
+    "os": "Linux-6.14.0-37-generic-x86_64-with-glibc2.39",
+    "python": "3.12.3",
+    "cpu_model": "AMD EPYC 9554 64-Core Processor",
+    "cpu_count_logical": 28,
+    "system_ram_gib": 177.07,
+    "cuda_visible_devices_requested": null,
+    "cpu_affinity_count": 28,
+    "packages": {
+      "biotite": "2.0.0",
+      "cuequivariance": "0.14.0",
+      "cuequivariance-jax": "0.14.0",
+      "cuequivariance-ops-cu13": "0.14.0",
+      "cuequivariance-ops-jax-cu13": "0.14.0",
+      "dm-haiku": "0.0.17",
+      "jax": "0.11.2",
+      "jax-cuda13-pjrt": "0.11.2",
+      "jax-cuda13-plugin": "0.11.2",
+      "jaxlib": "0.11.2",
+      "numpy": "2.5.5",
+      "nvidia-cudnn-cu13": "9.29.0.40",
+      "optax": "0.2.9",
+      "scipy": "1.18.1"
+    },
+    "host_gpu_count": 1,
+    "backend": "cuda",
+    "gpu_index": 0,
+    "gpu_name": "NVIDIA H100 PCIe",
+    "gpu_uuid": "GPU-h100-pcie-2",
+    "pci_bus_id": "00000000:00:07.0",
+    "pci_device_id": "0x233110DE",
+    "gpu_memory_total_mib": 81559.0,
+    "gpu_memory_total_gib": 79.65,
+    "idle_memory_used_mib": 0.0,
+    "driver_version": "580.196.11",
+    "compute_capability": "9.0",
+    "power_limit_w": 350.0,
+    "power_default_limit_w": 310.0,
+    "power_max_limit_w": 350.0,
+    "idle_temp_c": 34.0,
+    "max_sm_clock_mhz": 1755.0,
+    "idle_sm_clock_mhz": 345.0,
+    "mig_mode": "Disabled",
+    "pinned_cuda_visible_devices": "GPU-h100-pcie-2",
+    "hardware_sku": "h100_pcie_80gb_300w"
+  },
+  "preflight": {
+    "ok": true,
+    "issues": [],
+    "warnings": []
+  },
+  "canary_gate": {
+    "status": "amber",
+    "missing_current": [],
+    "missing_reference": [],
+    "components": {
+      "small_179_grad_gpu_ms": {
+        "kind": "gpu",
+        "current": 301.104,
+        "reference": 297.989,
+        "ratio": 1.0105,
+        "abs_log_ratio": 0.0104,
+        "green_limit": 0.03,
+        "amber_limit": 0.08,
+        "status": "green"
+      },
+      "small_179_grad_compile_s": {
+        "kind": "compile",
+        "current": 49.3987,
+        "reference": 54.5206,
+        "ratio": 0.9061,
+        "abs_log_ratio": 0.0987,
+        "green_limit": 0.05,
+        "amber_limit": 0.15,
+        "status": "amber"
+      },
+      "small_179_val_gpu_ms": {
+        "kind": "gpu",
+        "current": 274.799,
+        "reference": 273.834,
+        "ratio": 1.0035,
+        "abs_log_ratio": 0.0035,
+        "green_limit": 0.03,
+        "amber_limit": 0.08,
+        "status": "green"
+      },
+      "small_179_val_compile_s": {
+        "kind": "compile",
+        "current": 42.7164,
+        "reference": 42.7112,
+        "ratio": 1.0001,
+        "abs_log_ratio": 0.0001,
+        "green_limit": 0.05,
+        "amber_limit": 0.15,
+        "status": "green"
+      },
+      "medium_457_grad_gpu_ms": {
+        "kind": "gpu",
+        "current": 2258.791,
+        "reference": 2182.312,
+        "ratio": 1.035,
+        "abs_log_ratio": 0.0344,
+        "green_limit": 0.03,
+        "amber_limit": 0.08,
+        "status": "amber"
+      },
+      "medium_457_grad_compile_s": {
+        "kind": "compile",
+        "current": 52.5124,
+        "reference": 53.3092,
+        "ratio": 0.9851,
+        "abs_log_ratio": 0.0151,
+        "green_limit": 0.05,
+        "amber_limit": 0.15,
+        "status": "green"
+      }
+    },
+    "reference_path": "benchmarks/ledger/epochs/cuda13-jax0.11.2-cueq0.14.0-e1/v1.0.0/h100_pcie_80gb_300w.json",
+    "reference_git_sha": "2ddb1e2b7b580b64832689f63615ae136e71cff1",
+    "measured": {
+      "small_179_grad_gpu_ms": 301.104,
+      "small_179_grad_compile_s": 49.3987,
+      "small_179_val_gpu_ms": 274.799,
+      "small_179_val_compile_s": 42.7164,
+      "medium_457_grad_gpu_ms": 2258.791,
+      "medium_457_grad_compile_s": 52.5124
+    }
+  },
+  "cuda_qualification": {
+    "ok": true,
+    "selfcheck_rc": 0,
+    "selfcheck_tail": "",
+    "probe": {
+      "backend": "gpu",
+      "is_cuda": true,
+      "kdtree_cuda_boundary_parity": true,
+      "threefry_thread_local_and_bg": true,
+      "direct_api_threefry_context": true,
+      "cli_live_cache_idempotent_and_switch": true,
+      "cueq_tri_attn_available": true,
+      "tri_mul_mode_default": "pg4",
+      "ok": true
+    }
+  },
+  "tiers": {
+    "micro": {
+      "small_179": {
+        "size_label": "Small (179 aa)",
+        "expected_real_len": 179,
+        "expected_grad_pad": 179,
+        "expected_val_pad": 192,
+        "grad": {
+          "ok": true,
+          "mode": "grad",
+          "model_name": "model_1_multimer_v3",
+          "real_len": 179,
+          "padded_len": 179,
+          "cold_total_s": 39.3904,
+          "warm_median_ms": 312.572,
+          "warm_iqr_ms": 0.702,
+          "net_compile_s": 39.0778,
+          "samples_ms": [
+            313.094,
+            312.923,
+            312.543,
+            312.29,
+            312.572,
+            313.215,
+            312.392
+          ],
+          "jax_peak_vram_gib": 1.2499,
+          "executed_attention_backend": "cudnn",
+          "executed_subbatch_size": null,
+          "tri_mul_mode": "pg4",
+          "fast_kernels": true,
+          "backend": "gpu",
+          "effective_jax_cache_dir": "<BENCH_WORK_DIR>/micro_small_179_grad_hvv_ls27/jax_cache",
+          "effective_min_compile_secs": 0.0,
+          "effective_min_entry_bytes": -1,
+          "process_wall_s": 50.2612,
+          "nvml_peak_vram_gib": 2.668,
+          "nvml_peak_source": "pid",
+          "gpu_telemetry": {
+            "instrument": "pynvml_50ms",
+            "sample_count": 879,
+            "pid_samples_seen": 858,
+            "peak_source": "pid",
+            "baseline_board_gib": 0.469,
+            "peak_board_gib": 3.145,
+            "peak_pid_gib": 2.668,
+            "effective_peak_gib": 2.668,
+            "peak_host_rss_gib": null,
+            "sm_clock_mhz_p50": 1755.0,
+            "sm_clock_mhz_p95": 1755.0,
+            "power_draw_w_p50": 84.3,
+            "power_draw_w_p95": 199.2,
+            "temp_c_max": 67.0
+          }
+        },
+        "val": {
+          "ok": true,
+          "mode": "val",
+          "model_name": "model_4_multimer_v3",
+          "real_len": 179,
+          "padded_len": 192,
+          "cold_total_s": 16.162,
+          "warm_median_ms": 277.917,
+          "warm_iqr_ms": 1.377,
+          "net_compile_s": 15.8841,
+          "samples_ms": [
+            278.816,
+            277.439,
+            276.345,
+            278.621,
+            279.08,
+            277.627,
+            277.917
+          ],
+          "jax_peak_vram_gib": 0.729,
+          "executed_attention_backend": "cudnn",
+          "executed_subbatch_size": null,
+          "tri_mul_mode": "pg4",
+          "fast_kernels": true,
+          "backend": "gpu",
+          "effective_jax_cache_dir": "<BENCH_WORK_DIR>/micro_small_179_val_436tefko/jax_cache",
+          "effective_min_compile_secs": 0.0,
+          "effective_min_entry_bytes": -1,
+          "process_wall_s": 26.2526,
+          "nvml_peak_vram_gib": 1.648,
+          "nvml_peak_source": "pid",
+          "gpu_telemetry": {
+            "instrument": "pynvml_50ms",
+            "sample_count": 459,
+            "pid_samples_seen": 438,
+            "peak_source": "pid",
+            "baseline_board_gib": 0.469,
+            "peak_board_gib": 2.126,
+            "peak_pid_gib": 1.648,
+            "effective_peak_gib": 1.648,
+            "peak_host_rss_gib": null,
+            "sm_clock_mhz_p50": 1755.0,
+            "sm_clock_mhz_p95": 1755.0,
+            "power_draw_w_p50": 83.4,
+            "power_draw_w_p95": 250.3,
+            "temp_c_max": 56.0
+          }
+        },
+        "combined_jax_peak_vram_gib": 1.2499,
+        "combined_nvml_peak_vram_gib": 2.668
+      },
+      "medium_457": {
+        "size_label": "Medium (457 aa)",
+        "expected_real_len": 457,
+        "expected_grad_pad": 483,
+        "expected_val_pad": 480,
+        "grad": {
+          "ok": true,
+          "mode": "grad",
+          "model_name": "model_1_multimer_v3",
+          "real_len": 457,
+          "padded_len": 483,
+          "cold_total_s": 41.9591,
+          "warm_median_ms": 2270.448,
+          "warm_iqr_ms": 25.307,
+          "net_compile_s": 39.6887,
+          "samples_ms": [
+            2249.554,
+            2258.718,
+            2270.448,
+            2277.443,
+            2281.442
+          ],
+          "jax_peak_vram_gib": 6.429,
+          "executed_attention_backend": "cudnn",
+          "executed_subbatch_size": null,
+          "tri_mul_mode": "pg4",
+          "fast_kernels": true,
+          "backend": "gpu",
+          "effective_jax_cache_dir": "<BENCH_WORK_DIR>/micro_medium_457_grad_jw1d8wli/jax_cache",
+          "effective_min_compile_secs": 0.0,
+          "effective_min_entry_bytes": -1,
+          "process_wall_s": 66.1737,
+          "nvml_peak_vram_gib": 10.67,
+          "nvml_peak_source": "pid",
+          "gpu_telemetry": {
+            "instrument": "pynvml_50ms",
+            "sample_count": 1170,
+            "pid_samples_seen": 1150,
+            "peak_source": "pid",
+            "baseline_board_gib": 0.469,
+            "peak_board_gib": 11.147,
+            "peak_pid_gib": 10.67,
+            "effective_peak_gib": 10.67,
+            "peak_host_rss_gib": null,
+            "sm_clock_mhz_p50": 1755.0,
+            "sm_clock_mhz_p95": 1755.0,
+            "power_draw_w_p50": 82.6,
+            "power_draw_w_p95": 346.4,
+            "temp_c_max": 79.0
+          }
+        },
+        "val": {
+          "ok": true,
+          "mode": "val",
+          "model_name": "model_4_multimer_v3",
+          "real_len": 457,
+          "padded_len": 480,
+          "cold_total_s": 17.5635,
+          "warm_median_ms": 1607.431,
+          "warm_iqr_ms": 14.251,
+          "net_compile_s": 15.9561,
+          "samples_ms": [
+            1592.583,
+            1605.544,
+            1607.431,
+            1613.065,
+            1613.563
+          ],
+          "jax_peak_vram_gib": 1.1427,
+          "executed_attention_backend": "cudnn",
+          "executed_subbatch_size": null,
+          "tri_mul_mode": "pg4",
+          "fast_kernels": true,
+          "backend": "gpu",
+          "effective_jax_cache_dir": "<BENCH_WORK_DIR>/micro_medium_457_val_fm6mxgdt/jax_cache",
+          "effective_min_compile_secs": 0.0,
+          "effective_min_entry_bytes": -1,
+          "process_wall_s": 36.8684,
+          "nvml_peak_vram_gib": 2.648,
+          "nvml_peak_source": "pid",
+          "gpu_telemetry": {
+            "instrument": "pynvml_50ms",
+            "sample_count": 652,
+            "pid_samples_seen": 631,
+            "peak_source": "pid",
+            "baseline_board_gib": 0.469,
+            "peak_board_gib": 3.126,
+            "peak_pid_gib": 2.648,
+            "effective_peak_gib": 2.648,
+            "peak_host_rss_gib": null,
+            "sm_clock_mhz_p50": 1755.0,
+            "sm_clock_mhz_p95": 1755.0,
+            "power_draw_w_p50": 96.2,
+            "power_draw_w_p95": 346.8,
+            "temp_c_max": 79.0
+          }
+        },
+        "combined_jax_peak_vram_gib": 6.429,
+        "combined_nvml_peak_vram_gib": 10.67
+      },
+      "large_617": {
+        "size_label": "Large (617 aa)",
+        "expected_real_len": 617,
+        "expected_grad_pad": 643,
+        "expected_val_pad": 640,
+        "grad": {
+          "ok": true,
+          "mode": "grad",
+          "model_name": "model_1_multimer_v3",
+          "real_len": 617,
+          "padded_len": 643,
+          "cold_total_s": 44.3314,
+          "warm_median_ms": 4532.473,
+          "warm_iqr_ms": 111.848,
+          "net_compile_s": 39.799,
+          "samples_ms": [
+            4483.771,
+            4505.31,
+            4532.473,
+            4586.151,
+            4626.626
+          ],
+          "jax_peak_vram_gib": 11.0844,
+          "executed_attention_backend": "cudnn",
+          "executed_subbatch_size": null,
+          "tri_mul_mode": "pg4",
+          "fast_kernels": true,
+          "backend": "gpu",
+          "effective_jax_cache_dir": "<BENCH_WORK_DIR>/micro_large_617_grad_iut9u9pp/jax_cache",
+          "effective_min_compile_secs": 0.0,
+          "effective_min_entry_bytes": -1,
+          "process_wall_s": 84.5623,
+          "nvml_peak_vram_gib": 20.672,
+          "nvml_peak_source": "pid",
+          "gpu_telemetry": {
+            "instrument": "pynvml_50ms",
+            "sample_count": 1490,
+            "pid_samples_seen": 1468,
+            "peak_source": "pid",
+            "baseline_board_gib": 0.469,
+            "peak_board_gib": 21.149,
+            "peak_pid_gib": 20.672,
+            "effective_peak_gib": 20.672,
+            "peak_host_rss_gib": null,
+            "sm_clock_mhz_p50": 1755.0,
+            "sm_clock_mhz_p95": 1755.0,
+            "power_draw_w_p50": 101.2,
+            "power_draw_w_p95": 346.3,
+            "temp_c_max": 85.0
+          }
+        },
+        "val": {
+          "ok": true,
+          "mode": "val",
+          "model_name": "model_4_multimer_v3",
+          "real_len": 617,
+          "padded_len": 640,
+          "cold_total_s": 20.3887,
+          "warm_median_ms": 3240.294,
+          "warm_iqr_ms": 42.263,
+          "net_compile_s": 17.1484,
+          "samples_ms": [
+            3218.03,
+            3228.595,
+            3240.294,
+            3248.527,
+            3282.623
+          ],
+          "jax_peak_vram_gib": 1.8454,
+          "executed_attention_backend": "cudnn",
+          "executed_subbatch_size": null,
+          "tri_mul_mode": "pg4",
+          "fast_kernels": true,
+          "backend": "gpu",
+          "effective_jax_cache_dir": "<BENCH_WORK_DIR>/micro_large_617_val_82jzedjs/jax_cache",
+          "effective_min_compile_secs": 0.0,
+          "effective_min_entry_bytes": -1,
+          "process_wall_s": 51.3042,
+          "nvml_peak_vram_gib": 2.648,
+          "nvml_peak_source": "pid",
+          "gpu_telemetry": {
+            "instrument": "pynvml_50ms",
+            "sample_count": 906,
+            "pid_samples_seen": 885,
+            "peak_source": "pid",
+            "baseline_board_gib": 0.469,
+            "peak_board_gib": 3.126,
+            "peak_pid_gib": 2.648,
+            "effective_peak_gib": 2.648,
+            "peak_host_rss_gib": null,
+            "sm_clock_mhz_p50": 1740.0,
+            "sm_clock_mhz_p95": 1755.0,
+            "power_draw_w_p50": 225.7,
+            "power_draw_w_p95": 347.4,
+            "temp_c_max": 86.0
+          }
+        },
+        "combined_jax_peak_vram_gib": 11.0844,
+        "combined_nvml_peak_vram_gib": 20.672
+      }
+    },
+    "campaign": {
+      "pdl1_fixed": {
+        "ok": true,
+        "integrity_errors": [],
+        "returncode": 0,
+        "timed_out": false,
+        "is_concurrent": false,
+        "effective_workers": 1,
+        "process_wall_s": 221.0,
+        "launch_to_t1_start_s": 12.585,
+        "campaign_done_s": 218.884,
+        "teardown_s": 2.116,
+        "ttfd_s": 121.517,
+        "t_warm_s": 48.683,
+        "warm_throughput_traj_hr": 73.947,
+        "warm_spread_pct": 0.23,
+        "net_cold_overhead_s": 72.834,
+        "concurrent_throughput_traj_hr": null,
+        "mpnn_start_ts_s": [
+          109.757,
+          163.547,
+          212.242
+        ],
+        "completed_trajs": 3,
+        "refolded_count": 30,
+        "design_hashes": [
+          "ee1761a8d2b02b76",
+          "c1cf18c158a4c726",
+          "6dd213556fd06977"
+        ],
+        "realized_lengths": [
+          64,
+          64,
+          64
+        ],
+        "losses_rows_per_traj": [
+          140,
+          140,
+          140
+        ],
+        "stage_counts_per_traj": [
+          {
+            "screen": 50,
+            "refine": 25,
+            "anneal": 45,
+            "harden": 5,
+            "mutate": 15
+          },
+          {
+            "screen": 50,
+            "refine": 25,
+            "anneal": 45,
+            "harden": 5,
+            "mutate": 15
+          },
+          {
+            "screen": 50,
+            "refine": 25,
+            "anneal": 45,
+            "harden": 5,
+            "mutate": 15
+          }
+        ],
+        "per_trajectory": [
+          {
+            "trajectory": 1,
+            "design": "pdl1_denovo_l64_ee1761a8d2b02b76",
+            "hash": "ee1761a8d2b02b76",
+            "length": 64,
+            "terminated": "",
+            "design_s": 97.17,
+            "start_epoch_s": 1796881944.19,
+            "worker_id": "0.0",
+            "compiled_flag": 1,
+            "refolded_count": 10,
+            "losses_rows": 140,
+            "stage_counts": {
+              "screen": 50,
+              "refine": 25,
+              "anneal": 45,
+              "harden": 5,
+              "mutate": 15
+            },
+            "stage_rounds_valid": true,
+            "header_ts_s": 12.5849,
+            "full_cycle_s": 108.932,
+            "post_design_s": 11.762
+          },
+          {
+            "trajectory": 2,
+            "design": "pdl1_denovo_l64_c1cf18c158a4c726",
+            "hash": "c1cf18c158a4c726",
+            "length": 64,
+            "terminated": "",
+            "design_s": 42.03,
+            "start_epoch_s": 1796882053.12,
+            "worker_id": "0.0",
+            "compiled_flag": 0,
+            "refolded_count": 10,
+            "losses_rows": 140,
+            "stage_counts": {
+              "screen": 50,
+              "refine": 25,
+              "anneal": 45,
+              "harden": 5,
+              "mutate": 15
+            },
+            "stage_rounds_valid": true,
+            "header_ts_s": 121.5172,
+            "full_cycle_s": 48.739,
+            "post_design_s": 6.709
+          },
+          {
+            "trajectory": 3,
+            "design": "pdl1_denovo_l64_6dd213556fd06977",
+            "hash": "6dd213556fd06977",
+            "length": 64,
+            "terminated": "",
+            "design_s": 41.98,
+            "start_epoch_s": 1796882101.86,
+            "worker_id": "0.0",
+            "compiled_flag": 0,
+            "refolded_count": 10,
+            "losses_rows": 140,
+            "stage_counts": {
+              "screen": 50,
+              "refine": 25,
+              "anneal": 45,
+              "harden": 5,
+              "mutate": 15
+            },
+            "stage_rounds_valid": true,
+            "header_ts_s": 170.2558,
+            "full_cycle_s": 48.628,
+            "post_design_s": 6.648
+          }
+        ],
+        "trajectory_table": "1_Trajectories/!_Trajectories.csv",
+        "refold_table": "2_Refolded/!_Refolded.csv",
+        "campaign_metadata": {
+          "checkpoints": {
+            "<REPO_ROOT>/bindcraft/weights/proteinmpnn/weights_negative/v_48_020.npz": "b166276f80a45cb3de24bceb3b47b2f47a60ff654660f09837cd775846411ad1",
+            "<AF2_PARAMS_DIR>/params_model_1_multimer_v3.npz": "611da8fc7478928f68de12e8b226260ef1f4ce62bcc29b008572e52f4f212959",
+            "<AF2_PARAMS_DIR>/params_model_1_ptm.npz": "5e564f79af5bcd54ccef6e2a6bb0ff01015d01650ebc41d4575e35f0de9ecc84",
+            "<AF2_PARAMS_DIR>/params_model_2_multimer_v3.npz": "51362b0844382ae0f5720c59b81dd13a43eea40fbf9995dd2573bdab88865378",
+            "<AF2_PARAMS_DIR>/params_model_2_ptm.npz": "23645d9a82c4af2ed54cd48a7b3c1c2575dc6aa9fe931adb4d7203ca5f0dc398",
+            "<AF2_PARAMS_DIR>/params_model_3_multimer_v3.npz": "46d9bcad288edc7ad5a6362ee8e5f84307a69712e00e6c36b1ef9daf96ebc9ce",
+            "<AF2_PARAMS_DIR>/params_model_4_multimer_v3.npz": "59bdabd2d69c07fe26b37882d544acbd1b9f89f196828f4220da49e0610b572c",
+            "<AF2_PARAMS_DIR>/params_model_5_multimer_v3.npz": "917742be5a105d6b80f13f1f13f20459f27ec3fdcd34ea088b359f4502d6177f"
+          },
+          "metadata": {
+            "settings_core": "benchmark",
+            "settings_modality": "binder",
+            "settings_overrides": "core=[\"benchmark\"] project_folder=<BENCH_WORK_DIR>/camp_v1.0.1_pdl1_fixed_cold_86x7ww8h/proj_cold workers_per_gpu=1 resume=false max_trajectories=3 number_of_final_designs=40 sequence_candidates=10 enough_passing_sequences=10 binder_lengths=[64, 64] fast_kernels=true save_failed_refolds=true min_plddt_screen=0 min_plddt_refine=0 min_plddt_anneal=0 min_plddt_harden=0 min_plddt_mutate=0 min_plddt_final=0 min_iptm_anneal=0 min_iptm_harden=0 min_iptm_mutate=0 min_iptm_final=0 confidence_floor=0 min_receptor_chains_contacted_final=0 betasheet_reopt_trigger=1.0 filters.Unbound_Binder_pLDDT.threshold=0 filters.Unbound_Binder_pLDDT.higher=true filters.pTM.threshold=0 filters.pTM.higher=true filters.i_pTM.threshold=0 filters.i_pTM.higher=true filters.i_pAE.threshold=100 filters.i_pAE.higher=false filters.Backbone_Clashes.threshold=9999 filters.Backbone_Clashes.higher=false filters.Interface_Residues.threshold=0 filters.Interface_Residues.higher=true filters.Binder_RMSD.threshold=999 filters.Binder_RMSD.higher=false",
+            "settings_target": "hPDL1"
+          },
+          "resolved": {
+            "binder_chains": [
+              "binder"
+            ],
+            "campaign_seed": 0,
+            "cyclic_offset_mode": "direction",
+            "design_models": [
+              "model_1_multimer_v3",
+              "model_2_multimer_v3",
+              "model_3_multimer_v3",
+              "model_4_multimer_v3",
+              "model_5_multimer_v3"
+            ],
+            "design_stage_steps": {
+              "anneal": 45,
+              "harden": 5,
+              "mutate": 15,
+              "refine": 25,
+              "screen": 50
+            },
+            "length_bucket_size": 32,
+            "oligomer_tie": "symmetric",
+            "validation_model": "monomer",
+            "validation_models": [
+              "model_1_ptm",
+              "model_2_ptm"
+            ]
+          },
+          "revision": "bf24cc16939ee8e5f16e1d2e82d3b3916b09bec8",
+          "runtime": {
+            "bilinear_opm": true,
+            "compute_capability": "9.0",
+            "cuda_major": 13,
+            "cueq_ops_core_version": "0.14.0",
+            "cueq_ops_jax_tag": "cu13",
+            "cueq_ops_jax_version": "0.14.0",
+            "cueq_version": "0.14.0",
+            "device_kind": "NVIDIA H100 PCIe",
+            "driver_version": "580.196.11",
+            "effective_vram_gib": 59.38,
+            "fast_kernels": true,
+            "flash_triangle_attention": "cueq_tri_attn",
+            "flat_transition": true,
+            "is_cuda": true,
+            "jax_version": "0.11.2",
+            "jaxlib_version": "0.11.2",
+            "pad_kv8": false,
+            "qkvg_fused": true,
+            "tri_mul_impl": "pg4",
+            "unchunked_max_len": 1024
+          },
+          "sampled_binder_lengths": "64",
+          "settings": {
+            "aa_bias": {
+              "C": 0
+            },
+            "archive_trajectories": false,
+            "attention_backend": "auto",
+            "autotune": false,
+            "betasheet_reopt_extra_anneal_steps": 0,
+            "betasheet_reopt_extra_refine_steps": 0,
+            "betasheet_reopt_trigger": 1.0,
+            "binder_lengths": [
+              64,
+              64
+            ],
+            "campaign_name": "pdl1",
+            "campaign_seed": 0,
+            "confidence_floor": 0,
+            "core": [
+              "benchmark"
+            ],
+            "design_dropout": true,
+            "design_recycles": 1,
+            "desperation": false,
+            "enough_passing_sequences": 10,
+            "fast_kernels": true,
+            "filters": {
+              "All_Atom_Clashes": {
+                "higher": false,
+                "mandatory": false,
+                "threshold": "Infinity"
+              },
+              "Backbone_Clashes": {
+                "higher": false,
+                "threshold": 9999
+              },
+              "Binder_BetaSheet_Fraction": {
+                "higher": false,
+                "mandatory": false,
+                "threshold": "Infinity"
+              },
+              "Binder_Cysteines": {
+                "higher": false,
+                "mandatory": false,
+                "threshold": "Infinity"
+              },
+              "Binder_Disulfides": {
+                "higher": false,
+                "mandatory": false,
+                "threshold": "Infinity"
+              },
+              "Binder_Extinction": {
+                "higher": false,
+                "mandatory": false,
+                "threshold": "Infinity"
+              },
+              "Binder_Free_Cysteines": {
+                "higher": false,
+                "mandatory": false,
+                "threshold": "Infinity"
+              },
+              "Binder_Helix_Fraction": {
+                "higher": false,
+                "mandatory": false,
+                "threshold": "Infinity"
+              },
+              "Binder_Loop_Fraction": {
+                "higher": false,
+                "mandatory": false,
+                "threshold": "Infinity"
+              },
+              "Binder_Mass_kDa": {
+                "higher": false,
+                "mandatory": false,
+                "threshold": "Infinity"
+              },
+              "Binder_Net_Charge": {
+                "higher": false,
+                "mandatory": false,
+                "threshold": "Infinity"
+              },
+              "Binder_RMSD": {
+                "higher": false,
+                "threshold": 999
+              },
+              "Binder_pI": {
+                "higher": false,
+                "mandatory": false,
+                "threshold": "Infinity"
+              },
+              "Epitope_Residues_Contacted": {
+                "higher": true,
+                "mandatory": false,
+                "threshold": 0.0
+              },
+              "Hotspot_Contact_Fraction": {
+                "higher": true,
+                "mandatory": false,
+                "threshold": 0.0
+              },
+              "Interface_BetaSheet_Fraction": {
+                "higher": false,
+                "mandatory": false,
+                "threshold": "Infinity"
+              },
+              "Interface_BuriedArea": {
+                "higher": true,
+                "mandatory": false,
+                "threshold": 0.0
+              },
+              "Interface_BuriedArea_Fraction": {
+                "higher": true,
+                "mandatory": false,
+                "threshold": 0.0
+              },
+              "Interface_Helix_Fraction": {
+                "higher": false,
+                "mandatory": false,
+                "threshold": "Infinity"
+              },
+              "Interface_Hydrophobicity": {
+                "higher": false,
+                "mandatory": false,
+                "threshold": "Infinity"
+              },
+              "Interface_Loop_Fraction": {
+                "higher": false,
+                "mandatory": false,
+                "threshold": "Infinity"
+              },
+              "Interface_Residues": {
+                "higher": true,
+                "threshold": 0
+              },
+              "Off_Epitope_Contact_Fraction": {
+                "higher": false,
+                "mandatory": false,
+                "threshold": 1.0
+              },
+              "Receptor_Chains_Contacted": {
+                "higher": true,
+                "mandatory": true,
+                "threshold": 0.0
+              },
+              "SS_pLDDT": {
+                "higher": true,
+                "mandatory": false,
+                "threshold": 0.0
+              },
+              "Surface_Hydrophobicity": {
+                "higher": false,
+                "mandatory": false,
+                "threshold": "Infinity"
+              },
+              "Target_RMSD": {
+                "higher": false,
+                "mandatory": false,
+                "threshold": "Infinity"
+              },
+              "Target_pLDDT": {
+                "higher": true,
+                "mandatory": false,
+                "threshold": 0.0
+              },
+              "Unbound_Binder_pLDDT": {
+                "higher": true,
+                "threshold": 0
+              },
+              "i_pAE": {
+                "higher": false,
+                "threshold": 100
+              },
+              "i_pTM": {
+                "higher": true,
+                "threshold": 0
+              },
+              "pTM": {
+                "higher": true,
+                "threshold": 0
+              }
+            },
+            "forced_targeting": false,
+            "hard_target": false,
+            "hash_design_names": true,
+            "kept_sequences": 1,
+            "large_complex_initialization": false,
+            "losses": {
+              "binder_contacts": {
+                "params": {
+                  "chain": "binder",
+                  "prediction_state": "complex"
+                }
+              },
+              "binder_helicity": {
+                "params": {
+                  "chain": "binder",
+                  "prediction_state": "complex"
+                }
+              },
+              "binder_pae": {
+                "params": {
+                  "chain": "binder",
+                  "prediction_state": "complex"
+                }
+              },
+              "compactness": {
+                "params": {
+                  "chain": "binder",
+                  "prediction_state": "complex"
+                }
+              },
+              "interface_contacts": {
+                "params": {
+                  "contacts_per_residue": 2,
+                  "cutoff": 20.0
+                }
+              },
+              "plddt_loss": {
+                "params": {
+                  "chain": "binder",
+                  "prediction_state": "complex"
+                }
+              }
+            },
+            "max_trajectories": 3,
+            "min_iptm_anneal": 0,
+            "min_iptm_final": 0,
+            "min_iptm_harden": 0,
+            "min_iptm_mutate": 0,
+            "min_monomer_plddt_final": 0.7,
+            "min_plddt_anneal": 0,
+            "min_plddt_final": 0,
+            "min_plddt_harden": 0,
+            "min_plddt_mutate": 0,
+            "min_plddt_refine": 0,
+            "min_plddt_screen": 0,
+            "min_receptor_chains_contacted_final": 0,
+            "modality": "binder",
+            "mpnn_model": "v_48_020",
+            "mpnn_variant": "negative",
+            "number_of_final_designs": 40,
+            "project_folder": "<BENCH_WORK_DIR>/camp_v1.0.1_pdl1_fixed_cold_86x7ww8h/proj_cold",
+            "redesign_interface": false,
+            "relax_accepted_designs": false,
+            "resume": false,
+            "save_binder_monomers": true,
+            "save_design_animations": false,
+            "save_design_frames": false,
+            "save_design_sequences": false,
+            "save_failed_refolds": true,
+            "save_failed_trajectories": true,
+            "save_loss_plots": false,
+            "sequence_candidates": 10,
+            "subbatch_size": "auto",
+            "target": "hPDL1",
+            "target_flexibility": 0.0,
+            "targets": [
+              {
+                "chains": "A",
+                "hotspots": "54,56,66,115",
+                "name": "hPDL1",
+                "target_path": "<REPO_ROOT>/settings/target/structures/hPDL1.pdb"
+              }
+            ],
+            "trajectory_only": false,
+            "use_cueq": false,
+            "use_remat": true,
+            "validation_crop_flank": 5,
+            "validation_recycles": 3,
+            "weights_binder_contacts": 1.0,
+            "weights_binder_helicity": -0.3,
+            "weights_binder_pae": 0.4,
+            "weights_compactness": 0.5,
+            "weights_interface_contacts": 1.0,
+            "weights_interface_pae": 0.1,
+            "weights_iptm_loss": 0.05,
+            "weights_plddt_loss": 0.1,
+            "workers_per_gpu": 1
+          },
+          "settings_digest": "55b73a492db5",
+          "settings_path": "<REPO_ROOT>/examples/pdl1.json",
+          "version": "TurboCraft2 v1.0.1 (derived from BindCraft2)"
+        },
+        "nvml_peak_vram_gib": 4.715,
+        "nvml_peak_source": "pid",
+        "gpu_telemetry": {
+          "instrument": "pynvml_50ms",
+          "sample_count": 3890,
+          "pid_samples_seen": 3869,
+          "peak_source": "pid",
+          "baseline_board_gib": 0.469,
+          "peak_board_gib": 5.192,
+          "peak_pid_gib": 4.715,
+          "effective_peak_gib": 4.715,
+          "peak_host_rss_gib": null,
+          "sm_clock_mhz_p50": 1755.0,
+          "sm_clock_mhz_p95": 1755.0,
+          "power_draw_w_p50": 270.5,
+          "power_draw_w_p95": 309.4,
+          "temp_c_max": 85.0
+        },
+        "jax_cache_stats": {
+          "files": 471,
+          "total_mib": 10.91,
+          "large_files_ge_1mib": 4,
+          "shape_markers": 3
+        },
+        "jax_cache_before_large_files": 0,
+        "jax_cache_delta_files": 471,
+        "jax_cache_delta_large_files": 4,
+        "jax_cache_hits": 8,
+        "jax_cache_misses": 471,
+        "jax_cache_events": {
+          "/jax/compilation_cache/cache_hits": 8,
+          "/jax/compilation_cache/cache_misses": 471,
+          "/jax/compilation_cache/compile_requests_use_cache": 479,
+          "/jax/compilation_cache/tasks_using_cache": 1
+        },
+        "persistent_cache_hit_verified": false,
+        "error_tail": "",
+        "prewarmed_after_design": {
+          "ok": true,
+          "integrity_errors": [],
+          "returncode": 0,
+          "timed_out": false,
+          "is_concurrent": false,
+          "effective_workers": 1,
+          "process_wall_s": 76.5226,
+          "launch_to_t1_start_s": 8.226,
+          "campaign_done_s": 75.167,
+          "teardown_s": 1.356,
+          "ttfd_s": 75.167,
+          "t_warm_s": null,
+          "warm_throughput_traj_hr": null,
+          "warm_spread_pct": null,
+          "net_cold_overhead_s": null,
+          "concurrent_throughput_traj_hr": null,
+          "mpnn_start_ts_s": [
+            67.805
+          ],
+          "completed_trajs": 1,
+          "refolded_count": 10,
+          "design_hashes": [
+            "ee1761a8d2b02b76"
+          ],
+          "realized_lengths": [
+            64
+          ],
+          "losses_rows_per_traj": [
+            140
+          ],
+          "stage_counts_per_traj": [
+            {
+              "screen": 50,
+              "refine": 25,
+              "anneal": 45,
+              "harden": 5,
+              "mutate": 15
+            }
+          ],
+          "per_trajectory": [
+            {
+              "trajectory": 1,
+              "design": "pdl1_denovo_l64_ee1761a8d2b02b76",
+              "hash": "ee1761a8d2b02b76",
+              "length": 64,
+              "terminated": "",
+              "design_s": 59.58,
+              "start_epoch_s": 1796882160.86,
+              "worker_id": "0.0",
+              "compiled_flag": 1,
+              "refolded_count": 10,
+              "losses_rows": 140,
+              "stage_counts": {
+                "screen": 50,
+                "refine": 25,
+                "anneal": 45,
+                "harden": 5,
+                "mutate": 15
+              },
+              "stage_rounds_valid": true,
+              "header_ts_s": 8.2255,
+              "full_cycle_s": 66.942,
+              "post_design_s": 7.362
+            }
+          ],
+          "trajectory_table": "1_Trajectories/!_Trajectories.csv",
+          "refold_table": "2_Refolded/!_Refolded.csv",
+          "campaign_metadata": {
+            "checkpoints": {
+              "<REPO_ROOT>/bindcraft/weights/proteinmpnn/weights_negative/v_48_020.npz": "b166276f80a45cb3de24bceb3b47b2f47a60ff654660f09837cd775846411ad1",
+              "<AF2_PARAMS_DIR>/params_model_1_multimer_v3.npz": "611da8fc7478928f68de12e8b226260ef1f4ce62bcc29b008572e52f4f212959",
+              "<AF2_PARAMS_DIR>/params_model_1_ptm.npz": "5e564f79af5bcd54ccef6e2a6bb0ff01015d01650ebc41d4575e35f0de9ecc84",
+              "<AF2_PARAMS_DIR>/params_model_2_multimer_v3.npz": "51362b0844382ae0f5720c59b81dd13a43eea40fbf9995dd2573bdab88865378",
+              "<AF2_PARAMS_DIR>/params_model_2_ptm.npz": "23645d9a82c4af2ed54cd48a7b3c1c2575dc6aa9fe931adb4d7203ca5f0dc398",
+              "<AF2_PARAMS_DIR>/params_model_3_multimer_v3.npz": "46d9bcad288edc7ad5a6362ee8e5f84307a69712e00e6c36b1ef9daf96ebc9ce",
+              "<AF2_PARAMS_DIR>/params_model_4_multimer_v3.npz": "59bdabd2d69c07fe26b37882d544acbd1b9f89f196828f4220da49e0610b572c",
+              "<AF2_PARAMS_DIR>/params_model_5_multimer_v3.npz": "917742be5a105d6b80f13f1f13f20459f27ec3fdcd34ea088b359f4502d6177f"
+            },
+            "metadata": {
+              "settings_core": "benchmark",
+              "settings_modality": "binder",
+              "settings_overrides": "core=[\"benchmark\"] project_folder=<BENCH_WORK_DIR>/camp_v1.0.1_pdl1_fixed_pw_b0x_fk9e/proj_prewarmed workers_per_gpu=1 resume=false max_trajectories=1 number_of_final_designs=20 sequence_candidates=10 enough_passing_sequences=10 binder_lengths=[64, 64] fast_kernels=true save_failed_refolds=true min_plddt_screen=0 min_plddt_refine=0 min_plddt_anneal=0 min_plddt_harden=0 min_plddt_mutate=0 min_plddt_final=0 min_iptm_anneal=0 min_iptm_harden=0 min_iptm_mutate=0 min_iptm_final=0 confidence_floor=0 min_receptor_chains_contacted_final=0 betasheet_reopt_trigger=1.0 filters.Unbound_Binder_pLDDT.threshold=0 filters.Unbound_Binder_pLDDT.higher=true filters.pTM.threshold=0 filters.pTM.higher=true filters.i_pTM.threshold=0 filters.i_pTM.higher=true filters.i_pAE.threshold=100 filters.i_pAE.higher=false filters.Backbone_Clashes.threshold=9999 filters.Backbone_Clashes.higher=false filters.Interface_Residues.threshold=0 filters.Interface_Residues.higher=true filters.Binder_RMSD.threshold=999 filters.Binder_RMSD.higher=false",
+              "settings_target": "hPDL1"
+            },
+            "resolved": {
+              "binder_chains": [
+                "binder"
+              ],
+              "campaign_seed": 0,
+              "cyclic_offset_mode": "direction",
+              "design_models": [
+                "model_1_multimer_v3",
+                "model_2_multimer_v3",
+                "model_3_multimer_v3",
+                "model_4_multimer_v3",
+                "model_5_multimer_v3"
+              ],
+              "design_stage_steps": {
+                "anneal": 45,
+                "harden": 5,
+                "mutate": 15,
+                "refine": 25,
+                "screen": 50
+              },
+              "length_bucket_size": 32,
+              "oligomer_tie": "symmetric",
+              "validation_model": "monomer",
+              "validation_models": [
+                "model_1_ptm",
+                "model_2_ptm"
+              ]
+            },
+            "revision": "bf24cc16939ee8e5f16e1d2e82d3b3916b09bec8",
+            "runtime": {
+              "bilinear_opm": true,
+              "compute_capability": "9.0",
+              "cuda_major": 13,
+              "cueq_ops_core_version": "0.14.0",
+              "cueq_ops_jax_tag": "cu13",
+              "cueq_ops_jax_version": "0.14.0",
+              "cueq_version": "0.14.0",
+              "device_kind": "NVIDIA H100 PCIe",
+              "driver_version": "580.196.11",
+              "effective_vram_gib": 59.38,
+              "fast_kernels": true,
+              "flash_triangle_attention": "cueq_tri_attn",
+              "flat_transition": true,
+              "is_cuda": true,
+              "jax_version": "0.11.2",
+              "jaxlib_version": "0.11.2",
+              "pad_kv8": false,
+              "qkvg_fused": true,
+              "tri_mul_impl": "pg4",
+              "unchunked_max_len": 1024
+            },
+            "sampled_binder_lengths": "64",
+            "settings": {
+              "aa_bias": {
+                "C": 0
+              },
+              "archive_trajectories": false,
+              "attention_backend": "auto",
+              "autotune": false,
+              "betasheet_reopt_extra_anneal_steps": 0,
+              "betasheet_reopt_extra_refine_steps": 0,
+              "betasheet_reopt_trigger": 1.0,
+              "binder_lengths": [
+                64,
+                64
+              ],
+              "campaign_name": "pdl1",
+              "campaign_seed": 0,
+              "confidence_floor": 0,
+              "core": [
+                "benchmark"
+              ],
+              "design_dropout": true,
+              "design_recycles": 1,
+              "desperation": false,
+              "enough_passing_sequences": 10,
+              "fast_kernels": true,
+              "filters": {
+                "All_Atom_Clashes": {
+                  "higher": false,
+                  "mandatory": false,
+                  "threshold": "Infinity"
+                },
+                "Backbone_Clashes": {
+                  "higher": false,
+                  "threshold": 9999
+                },
+                "Binder_BetaSheet_Fraction": {
+                  "higher": false,
+                  "mandatory": false,
+                  "threshold": "Infinity"
+                },
+                "Binder_Cysteines": {
+                  "higher": false,
+                  "mandatory": false,
+                  "threshold": "Infinity"
+                },
+                "Binder_Disulfides": {
+                  "higher": false,
+                  "mandatory": false,
+                  "threshold": "Infinity"
+                },
+                "Binder_Extinction": {
+                  "higher": false,
+                  "mandatory": false,
+                  "threshold": "Infinity"
+                },
+                "Binder_Free_Cysteines": {
+                  "higher": false,
+                  "mandatory": false,
+                  "threshold": "Infinity"
+                },
+                "Binder_Helix_Fraction": {
+                  "higher": false,
+                  "mandatory": false,
+                  "threshold": "Infinity"
+                },
+                "Binder_Loop_Fraction": {
+                  "higher": false,
+                  "mandatory": false,
+                  "threshold": "Infinity"
+                },
+                "Binder_Mass_kDa": {
+                  "higher": false,
+                  "mandatory": false,
+                  "threshold": "Infinity"
+                },
+                "Binder_Net_Charge": {
+                  "higher": false,
+                  "mandatory": false,
+                  "threshold": "Infinity"
+                },
+                "Binder_RMSD": {
+                  "higher": false,
+                  "threshold": 999
+                },
+                "Binder_pI": {
+                  "higher": false,
+                  "mandatory": false,
+                  "threshold": "Infinity"
+                },
+                "Epitope_Residues_Contacted": {
+                  "higher": true,
+                  "mandatory": false,
+                  "threshold": 0.0
+                },
+                "Hotspot_Contact_Fraction": {
+                  "higher": true,
+                  "mandatory": false,
+                  "threshold": 0.0
+                },
+                "Interface_BetaSheet_Fraction": {
+                  "higher": false,
+                  "mandatory": false,
+                  "threshold": "Infinity"
+                },
+                "Interface_BuriedArea": {
+                  "higher": true,
+                  "mandatory": false,
+                  "threshold": 0.0
+                },
+                "Interface_BuriedArea_Fraction": {
+                  "higher": true,
+                  "mandatory": false,
+                  "threshold": 0.0
+                },
+                "Interface_Helix_Fraction": {
+                  "higher": false,
+                  "mandatory": false,
+                  "threshold": "Infinity"
+                },
+                "Interface_Hydrophobicity": {
+                  "higher": false,
+                  "mandatory": false,
+                  "threshold": "Infinity"
+                },
+                "Interface_Loop_Fraction": {
+                  "higher": false,
+                  "mandatory": false,
+                  "threshold": "Infinity"
+                },
+                "Interface_Residues": {
+                  "higher": true,
+                  "threshold": 0
+                },
+                "Off_Epitope_Contact_Fraction": {
+                  "higher": false,
+                  "mandatory": false,
+                  "threshold": 1.0
+                },
+                "Receptor_Chains_Contacted": {
+                  "higher": true,
+                  "mandatory": true,
+                  "threshold": 0.0
+                },
+                "SS_pLDDT": {
+                  "higher": true,
+                  "mandatory": false,
+                  "threshold": 0.0
+                },
+                "Surface_Hydrophobicity": {
+                  "higher": false,
+                  "mandatory": false,
+                  "threshold": "Infinity"
+                },
+                "Target_RMSD": {
+                  "higher": false,
+                  "mandatory": false,
+                  "threshold": "Infinity"
+                },
+                "Target_pLDDT": {
+                  "higher": true,
+                  "mandatory": false,
+                  "threshold": 0.0
+                },
+                "Unbound_Binder_pLDDT": {
+                  "higher": true,
+                  "threshold": 0
+                },
+                "i_pAE": {
+                  "higher": false,
+                  "threshold": 100
+                },
+                "i_pTM": {
+                  "higher": true,
+                  "threshold": 0
+                },
+                "pTM": {
+                  "higher": true,
+                  "threshold": 0
+                }
+              },
+              "forced_targeting": false,
+              "hard_target": false,
+              "hash_design_names": true,
+              "kept_sequences": 1,
+              "large_complex_initialization": false,
+              "losses": {
+                "binder_contacts": {
+                  "params": {
+                    "chain": "binder",
+                    "prediction_state": "complex"
+                  }
+                },
+                "binder_helicity": {
+                  "params": {
+                    "chain": "binder",
+                    "prediction_state": "complex"
+                  }
+                },
+                "binder_pae": {
+                  "params": {
+                    "chain": "binder",
+                    "prediction_state": "complex"
+                  }
+                },
+                "compactness": {
+                  "params": {
+                    "chain": "binder",
+                    "prediction_state": "complex"
+                  }
+                },
+                "interface_contacts": {
+                  "params": {
+                    "contacts_per_residue": 2,
+                    "cutoff": 20.0
+                  }
+                },
+                "plddt_loss": {
+                  "params": {
+                    "chain": "binder",
+                    "prediction_state": "complex"
+                  }
+                }
+              },
+              "max_trajectories": 1,
+              "min_iptm_anneal": 0,
+              "min_iptm_final": 0,
+              "min_iptm_harden": 0,
+              "min_iptm_mutate": 0,
+              "min_monomer_plddt_final": 0.7,
+              "min_plddt_anneal": 0,
+              "min_plddt_final": 0,
+              "min_plddt_harden": 0,
+              "min_plddt_mutate": 0,
+              "min_plddt_refine": 0,
+              "min_plddt_screen": 0,
+              "min_receptor_chains_contacted_final": 0,
+              "modality": "binder",
+              "mpnn_model": "v_48_020",
+              "mpnn_variant": "negative",
+              "number_of_final_designs": 20,
+              "project_folder": "<BENCH_WORK_DIR>/camp_v1.0.1_pdl1_fixed_pw_b0x_fk9e/proj_prewarmed",
+              "redesign_interface": false,
+              "relax_accepted_designs": false,
+              "resume": false,
+              "save_binder_monomers": true,
+              "save_design_animations": false,
+              "save_design_frames": false,
+              "save_design_sequences": false,
+              "save_failed_refolds": true,
+              "save_failed_trajectories": true,
+              "save_loss_plots": false,
+              "sequence_candidates": 10,
+              "subbatch_size": "auto",
+              "target": "hPDL1",
+              "target_flexibility": 0.0,
+              "targets": [
+                {
+                  "chains": "A",
+                  "hotspots": "54,56,66,115",
+                  "name": "hPDL1",
+                  "target_path": "<REPO_ROOT>/settings/target/structures/hPDL1.pdb"
+                }
+              ],
+              "trajectory_only": false,
+              "use_cueq": false,
+              "use_remat": true,
+              "validation_crop_flank": 5,
+              "validation_recycles": 3,
+              "weights_binder_contacts": 1.0,
+              "weights_binder_helicity": -0.3,
+              "weights_binder_pae": 0.4,
+              "weights_compactness": 0.5,
+              "weights_interface_contacts": 1.0,
+              "weights_interface_pae": 0.1,
+              "weights_iptm_loss": 0.05,
+              "weights_plddt_loss": 0.1,
+              "workers_per_gpu": 1
+            },
+            "settings_digest": "6f59f352536a",
+            "settings_path": "<REPO_ROOT>/examples/pdl1.json",
+            "version": "TurboCraft2 v1.0.1 (derived from BindCraft2)"
+          },
+          "nvml_peak_vram_gib": 4.682,
+          "nvml_peak_source": "pid",
+          "gpu_telemetry": {
+            "instrument": "pynvml_50ms",
+            "sample_count": 1362,
+            "pid_samples_seen": 1340,
+            "peak_source": "pid",
+            "baseline_board_gib": 0.469,
+            "peak_board_gib": 5.159,
+            "peak_pid_gib": 4.682,
+            "effective_peak_gib": 4.682,
+            "peak_host_rss_gib": null,
+            "sm_clock_mhz_p50": 1755.0,
+            "sm_clock_mhz_p95": 1755.0,
+            "power_draw_w_p50": 223.7,
+            "power_draw_w_p95": 302.2,
+            "temp_c_max": 81.0
+          },
+          "jax_cache_stats": {
+            "files": 471,
+            "total_mib": 10.91,
+            "large_files_ge_1mib": 4,
+            "shape_markers": 3
+          },
+          "jax_cache_before_large_files": 4,
+          "jax_cache_delta_files": 0,
+          "jax_cache_delta_large_files": 0,
+          "jax_cache_hits": 438,
+          "jax_cache_misses": 0,
+          "jax_cache_events": {
+            "/jax/compilation_cache/cache_hits": 438,
+            "/jax/compilation_cache/compile_requests_use_cache": 438,
+            "/jax/compilation_cache/tasks_using_cache": 1
+          },
+          "persistent_cache_hit_verified": true,
+          "error_tail": ""
+        },
+        "explicit_warmup": {
+          "ok": true,
+          "warmup_wall_s": 105.1819,
+          "nvml_peak_vram_gib": 4.652,
+          "jax_cache_stats_after_warmup": {
+            "files": 436,
+            "total_mib": 10.74,
+            "large_files_ge_1mib": 4,
+            "shape_markers": 3
+          },
+          "microkernel_skips": 0,
+          "after_warmup_1traj": {
+            "ok": true,
+            "integrity_errors": [],
+            "returncode": 0,
+            "timed_out": false,
+            "is_concurrent": false,
+            "effective_workers": 1,
+            "process_wall_s": 78.6048,
+            "launch_to_t1_start_s": 8.166,
+            "campaign_done_s": 77.229,
+            "teardown_s": 1.376,
+            "ttfd_s": 77.229,
+            "t_warm_s": null,
+            "warm_throughput_traj_hr": null,
+            "warm_spread_pct": null,
+            "net_cold_overhead_s": null,
+            "concurrent_throughput_traj_hr": null,
+            "mpnn_start_ts_s": [
+              69.064
+            ],
+            "completed_trajs": 1,
+            "refolded_count": 10,
+            "design_hashes": [
+              "ee1761a8d2b02b76"
+            ],
+            "realized_lengths": [
+              64
+            ],
+            "losses_rows_per_traj": [
+              140
+            ],
+            "stage_counts_per_traj": [
+              {
+                "screen": 50,
+                "refine": 25,
+                "anneal": 45,
+                "harden": 5,
+                "mutate": 15
+              }
+            ],
+            "per_trajectory": [
+              {
+                "trajectory": 1,
+                "design": "pdl1_denovo_l64_ee1761a8d2b02b76",
+                "hash": "ee1761a8d2b02b76",
+                "length": 64,
+                "terminated": "",
+                "design_s": 60.9,
+                "start_epoch_s": 1796882342.56,
+                "worker_id": "0.0",
+                "compiled_flag": 1,
+                "refolded_count": 10,
+                "losses_rows": 140,
+                "stage_counts": {
+                  "screen": 50,
+                  "refine": 25,
+                  "anneal": 45,
+                  "harden": 5,
+                  "mutate": 15
+                },
+                "stage_rounds_valid": true,
+                "header_ts_s": 8.166,
+                "full_cycle_s": 69.063,
+                "post_design_s": 8.163
+              }
+            ],
+            "trajectory_table": "1_Trajectories/!_Trajectories.csv",
+            "refold_table": "2_Refolded/!_Refolded.csv",
+            "campaign_metadata": {
+              "checkpoints": {
+                "<REPO_ROOT>/bindcraft/weights/proteinmpnn/weights_negative/v_48_020.npz": "b166276f80a45cb3de24bceb3b47b2f47a60ff654660f09837cd775846411ad1",
+                "<AF2_PARAMS_DIR>/params_model_1_multimer_v3.npz": "611da8fc7478928f68de12e8b226260ef1f4ce62bcc29b008572e52f4f212959",
+                "<AF2_PARAMS_DIR>/params_model_1_ptm.npz": "5e564f79af5bcd54ccef6e2a6bb0ff01015d01650ebc41d4575e35f0de9ecc84",
+                "<AF2_PARAMS_DIR>/params_model_2_multimer_v3.npz": "51362b0844382ae0f5720c59b81dd13a43eea40fbf9995dd2573bdab88865378",
+                "<AF2_PARAMS_DIR>/params_model_2_ptm.npz": "23645d9a82c4af2ed54cd48a7b3c1c2575dc6aa9fe931adb4d7203ca5f0dc398",
+                "<AF2_PARAMS_DIR>/params_model_3_multimer_v3.npz": "46d9bcad288edc7ad5a6362ee8e5f84307a69712e00e6c36b1ef9daf96ebc9ce",
+                "<AF2_PARAMS_DIR>/params_model_4_multimer_v3.npz": "59bdabd2d69c07fe26b37882d544acbd1b9f89f196828f4220da49e0610b572c",
+                "<AF2_PARAMS_DIR>/params_model_5_multimer_v3.npz": "917742be5a105d6b80f13f1f13f20459f27ec3fdcd34ea088b359f4502d6177f"
+              },
+              "metadata": {
+                "settings_core": "benchmark",
+                "settings_modality": "binder",
+                "settings_overrides": "core=[\"benchmark\"] project_folder=<BENCH_WORK_DIR>/camp_v1.0.1_pdl1_fixed_afterwu_2tzvaa6a/proj_after_warmup workers_per_gpu=1 resume=false max_trajectories=1 number_of_final_designs=20 sequence_candidates=10 enough_passing_sequences=10 binder_lengths=[64, 64] fast_kernels=true save_failed_refolds=true min_plddt_screen=0 min_plddt_refine=0 min_plddt_anneal=0 min_plddt_harden=0 min_plddt_mutate=0 min_plddt_final=0 min_iptm_anneal=0 min_iptm_harden=0 min_iptm_mutate=0 min_iptm_final=0 confidence_floor=0 min_receptor_chains_contacted_final=0 betasheet_reopt_trigger=1.0 filters.Unbound_Binder_pLDDT.threshold=0 filters.Unbound_Binder_pLDDT.higher=true filters.pTM.threshold=0 filters.pTM.higher=true filters.i_pTM.threshold=0 filters.i_pTM.higher=true filters.i_pAE.threshold=100 filters.i_pAE.higher=false filters.Backbone_Clashes.threshold=9999 filters.Backbone_Clashes.higher=false filters.Interface_Residues.threshold=0 filters.Interface_Residues.higher=true filters.Binder_RMSD.threshold=999 filters.Binder_RMSD.higher=false",
+                "settings_target": "hPDL1"
+              },
+              "resolved": {
+                "binder_chains": [
+                  "binder"
+                ],
+                "campaign_seed": 0,
+                "cyclic_offset_mode": "direction",
+                "design_models": [
+                  "model_1_multimer_v3",
+                  "model_2_multimer_v3",
+                  "model_3_multimer_v3",
+                  "model_4_multimer_v3",
+                  "model_5_multimer_v3"
+                ],
+                "design_stage_steps": {
+                  "anneal": 45,
+                  "harden": 5,
+                  "mutate": 15,
+                  "refine": 25,
+                  "screen": 50
+                },
+                "length_bucket_size": 32,
+                "oligomer_tie": "symmetric",
+                "validation_model": "monomer",
+                "validation_models": [
+                  "model_1_ptm",
+                  "model_2_ptm"
+                ]
+              },
+              "revision": "bf24cc16939ee8e5f16e1d2e82d3b3916b09bec8",
+              "runtime": {
+                "bilinear_opm": true,
+                "compute_capability": "9.0",
+                "cuda_major": 13,
+                "cueq_ops_core_version": "0.14.0",
+                "cueq_ops_jax_tag": "cu13",
+                "cueq_ops_jax_version": "0.14.0",
+                "cueq_version": "0.14.0",
+                "device_kind": "NVIDIA H100 PCIe",
+                "driver_version": "580.196.11",
+                "effective_vram_gib": 59.38,
+                "fast_kernels": true,
+                "flash_triangle_attention": "cueq_tri_attn",
+                "flat_transition": true,
+                "is_cuda": true,
+                "jax_version": "0.11.2",
+                "jaxlib_version": "0.11.2",
+                "pad_kv8": false,
+                "qkvg_fused": true,
+                "tri_mul_impl": "pg4",
+                "unchunked_max_len": 1024
+              },
+              "sampled_binder_lengths": "64",
+              "settings": {
+                "aa_bias": {
+                  "C": 0
+                },
+                "archive_trajectories": false,
+                "attention_backend": "auto",
+                "autotune": false,
+                "betasheet_reopt_extra_anneal_steps": 0,
+                "betasheet_reopt_extra_refine_steps": 0,
+                "betasheet_reopt_trigger": 1.0,
+                "binder_lengths": [
+                  64,
+                  64
+                ],
+                "campaign_name": "pdl1",
+                "campaign_seed": 0,
+                "confidence_floor": 0,
+                "core": [
+                  "benchmark"
+                ],
+                "design_dropout": true,
+                "design_recycles": 1,
+                "desperation": false,
+                "enough_passing_sequences": 10,
+                "fast_kernels": true,
+                "filters": {
+                  "All_Atom_Clashes": {
+                    "higher": false,
+                    "mandatory": false,
+                    "threshold": "Infinity"
+                  },
+                  "Backbone_Clashes": {
+                    "higher": false,
+                    "threshold": 9999
+                  },
+                  "Binder_BetaSheet_Fraction": {
+                    "higher": false,
+                    "mandatory": false,
+                    "threshold": "Infinity"
+                  },
+                  "Binder_Cysteines": {
+                    "higher": false,
+                    "mandatory": false,
+                    "threshold": "Infinity"
+                  },
+                  "Binder_Disulfides": {
+                    "higher": false,
+                    "mandatory": false,
+                    "threshold": "Infinity"
+                  },
+                  "Binder_Extinction": {
+                    "higher": false,
+                    "mandatory": false,
+                    "threshold": "Infinity"
+                  },
+                  "Binder_Free_Cysteines": {
+                    "higher": false,
+                    "mandatory": false,
+                    "threshold": "Infinity"
+                  },
+                  "Binder_Helix_Fraction": {
+                    "higher": false,
+                    "mandatory": false,
+                    "threshold": "Infinity"
+                  },
+                  "Binder_Loop_Fraction": {
+                    "higher": false,
+                    "mandatory": false,
+                    "threshold": "Infinity"
+                  },
+                  "Binder_Mass_kDa": {
+                    "higher": false,
+                    "mandatory": false,
+                    "threshold": "Infinity"
+                  },
+                  "Binder_Net_Charge": {
+                    "higher": false,
+                    "mandatory": false,
+                    "threshold": "Infinity"
+                  },
+                  "Binder_RMSD": {
+                    "higher": false,
+                    "threshold": 999
+                  },
+                  "Binder_pI": {
+                    "higher": false,
+                    "mandatory": false,
+                    "threshold": "Infinity"
+                  },
+                  "Epitope_Residues_Contacted": {
+                    "higher": true,
+                    "mandatory": false,
+                    "threshold": 0.0
+                  },
+                  "Hotspot_Contact_Fraction": {
+                    "higher": true,
+                    "mandatory": false,
+                    "threshold": 0.0
+                  },
+                  "Interface_BetaSheet_Fraction": {
+                    "higher": false,
+                    "mandatory": false,
+                    "threshold": "Infinity"
+                  },
+                  "Interface_BuriedArea": {
+                    "higher": true,
+                    "mandatory": false,
+                    "threshold": 0.0
+                  },
+                  "Interface_BuriedArea_Fraction": {
+                    "higher": true,
+                    "mandatory": false,
+                    "threshold": 0.0
+                  },
+                  "Interface_Helix_Fraction": {
+                    "higher": false,
+                    "mandatory": false,
+                    "threshold": "Infinity"
+                  },
+                  "Interface_Hydrophobicity": {
+                    "higher": false,
+                    "mandatory": false,
+                    "threshold": "Infinity"
+                  },
+                  "Interface_Loop_Fraction": {
+                    "higher": false,
+                    "mandatory": false,
+                    "threshold": "Infinity"
+                  },
+                  "Interface_Residues": {
+                    "higher": true,
+                    "threshold": 0
+                  },
+                  "Off_Epitope_Contact_Fraction": {
+                    "higher": false,
+                    "mandatory": false,
+                    "threshold": 1.0
+                  },
+                  "Receptor_Chains_Contacted": {
+                    "higher": true,
+                    "mandatory": true,
+                    "threshold": 0.0
+                  },
+                  "SS_pLDDT": {
+                    "higher": true,
+                    "mandatory": false,
+                    "threshold": 0.0
+                  },
+                  "Surface_Hydrophobicity": {
+                    "higher": false,
+                    "mandatory": false,
+                    "threshold": "Infinity"
+                  },
+                  "Target_RMSD": {
+                    "higher": false,
+                    "mandatory": false,
+                    "threshold": "Infinity"
+                  },
+                  "Target_pLDDT": {
+                    "higher": true,
+                    "mandatory": false,
+                    "threshold": 0.0
+                  },
+                  "Unbound_Binder_pLDDT": {
+                    "higher": true,
+                    "threshold": 0
+                  },
+                  "i_pAE": {
+                    "higher": false,
+                    "threshold": 100
+                  },
+                  "i_pTM": {
+                    "higher": true,
+                    "threshold": 0
+                  },
+                  "pTM": {
+                    "higher": true,
+                    "threshold": 0
+                  }
+                },
+                "forced_targeting": false,
+                "hard_target": false,
+                "hash_design_names": true,
+                "kept_sequences": 1,
+                "large_complex_initialization": false,
+                "losses": {
+                  "binder_contacts": {
+                    "params": {
+                      "chain": "binder",
+                      "prediction_state": "complex"
+                    }
+                  },
+                  "binder_helicity": {
+                    "params": {
+                      "chain": "binder",
+                      "prediction_state": "complex"
+                    }
+                  },
+                  "binder_pae": {
+                    "params": {
+                      "chain": "binder",
+                      "prediction_state": "complex"
+                    }
+                  },
+                  "compactness": {
+                    "params": {
+                      "chain": "binder",
+                      "prediction_state": "complex"
+                    }
+                  },
+                  "interface_contacts": {
+                    "params": {
+                      "contacts_per_residue": 2,
+                      "cutoff": 20.0
+                    }
+                  },
+                  "plddt_loss": {
+                    "params": {
+                      "chain": "binder",
+                      "prediction_state": "complex"
+                    }
+                  }
+                },
+                "max_trajectories": 1,
+                "min_iptm_anneal": 0,
+                "min_iptm_final": 0,
+                "min_iptm_harden": 0,
+                "min_iptm_mutate": 0,
+                "min_monomer_plddt_final": 0.7,
+                "min_plddt_anneal": 0,
+                "min_plddt_final": 0,
+                "min_plddt_harden": 0,
+                "min_plddt_mutate": 0,
+                "min_plddt_refine": 0,
+                "min_plddt_screen": 0,
+                "min_receptor_chains_contacted_final": 0,
+                "modality": "binder",
+                "mpnn_model": "v_48_020",
+                "mpnn_variant": "negative",
+                "number_of_final_designs": 20,
+                "project_folder": "<BENCH_WORK_DIR>/camp_v1.0.1_pdl1_fixed_afterwu_2tzvaa6a/proj_after_warmup",
+                "redesign_interface": false,
+                "relax_accepted_designs": false,
+                "resume": false,
+                "save_binder_monomers": true,
+                "save_design_animations": false,
+                "save_design_frames": false,
+                "save_design_sequences": false,
+                "save_failed_refolds": true,
+                "save_failed_trajectories": true,
+                "save_loss_plots": false,
+                "sequence_candidates": 10,
+                "subbatch_size": "auto",
+                "target": "hPDL1",
+                "target_flexibility": 0.0,
+                "targets": [
+                  {
+                    "chains": "A",
+                    "hotspots": "54,56,66,115",
+                    "name": "hPDL1",
+                    "target_path": "<REPO_ROOT>/settings/target/structures/hPDL1.pdb"
+                  }
+                ],
+                "trajectory_only": false,
+                "use_cueq": false,
+                "use_remat": true,
+                "validation_crop_flank": 5,
+                "validation_recycles": 3,
+                "weights_binder_contacts": 1.0,
+                "weights_binder_helicity": -0.3,
+                "weights_binder_pae": 0.4,
+                "weights_compactness": 0.5,
+                "weights_interface_contacts": 1.0,
+                "weights_interface_pae": 0.1,
+                "weights_iptm_loss": 0.05,
+                "weights_plddt_loss": 0.1,
+                "workers_per_gpu": 1
+              },
+              "settings_digest": "6a40e2e15ed5",
+              "settings_path": "<REPO_ROOT>/examples/pdl1.json",
+              "version": "TurboCraft2 v1.0.1 (derived from BindCraft2)"
+            },
+            "nvml_peak_vram_gib": 4.682,
+            "nvml_peak_source": "pid",
+            "gpu_telemetry": {
+              "instrument": "pynvml_50ms",
+              "sample_count": 1397,
+              "pid_samples_seen": 1376,
+              "peak_source": "pid",
+              "baseline_board_gib": 0.469,
+              "peak_board_gib": 5.159,
+              "peak_pid_gib": 4.682,
+              "effective_peak_gib": 4.682,
+              "peak_host_rss_gib": null,
+              "sm_clock_mhz_p50": 1755.0,
+              "sm_clock_mhz_p95": 1755.0,
+              "power_draw_w_p50": 197.2,
+              "power_draw_w_p95": 294.9,
+              "temp_c_max": 77.0
+            },
+            "jax_cache_stats": {
+              "files": 479,
+              "total_mib": 11.06,
+              "large_files_ge_1mib": 4,
+              "shape_markers": 3
+            },
+            "jax_cache_before_large_files": 4,
+            "jax_cache_delta_files": 43,
+            "jax_cache_delta_large_files": 0,
+            "jax_cache_hits": 395,
+            "jax_cache_misses": 43,
+            "jax_cache_events": {
+              "/jax/compilation_cache/cache_hits": 395,
+              "/jax/compilation_cache/cache_misses": 43,
+              "/jax/compilation_cache/compile_requests_use_cache": 438,
+              "/jax/compilation_cache/tasks_using_cache": 1
+            },
+            "persistent_cache_hit_verified": true,
+            "error_tail": ""
+          }
+        }
+      },
+      "pdl1_varlen": {
+        "ok": true,
+        "integrity_errors": [],
+        "returncode": 0,
+        "timed_out": false,
+        "is_concurrent": false,
+        "effective_workers": 1,
+        "process_wall_s": 361.7489,
+        "launch_to_t1_start_s": 13.598,
+        "campaign_done_s": 358.478,
+        "teardown_s": 3.271,
+        "ttfd_s": 141.455,
+        "t_warm_s": 72.341,
+        "warm_throughput_traj_hr": 49.764,
+        "warm_spread_pct": 7.65,
+        "net_cold_overhead_s": 69.114,
+        "concurrent_throughput_traj_hr": null,
+        "mpnn_start_ts_s": [
+          134.886,
+          209.694,
+          280.629,
+          355.101
+        ],
+        "completed_trajs": 4,
+        "refolded_count": 8,
+        "design_hashes": [
+          "1c41f4ee9c1b333d",
+          "280641eb4b07df0e",
+          "cdedc1de8e8cbb51",
+          "81141f8875921d04"
+        ],
+        "realized_lengths": [
+          74,
+          63,
+          70,
+          94
+        ],
+        "losses_rows_per_traj": [
+          140,
+          140,
+          140,
+          140
+        ],
+        "stage_counts_per_traj": [
+          {
+            "screen": 50,
+            "refine": 25,
+            "anneal": 45,
+            "harden": 5,
+            "mutate": 15
+          },
+          {
+            "screen": 50,
+            "refine": 25,
+            "anneal": 45,
+            "harden": 5,
+            "mutate": 15
+          },
+          {
+            "screen": 50,
+            "refine": 25,
+            "anneal": 45,
+            "harden": 5,
+            "mutate": 15
+          },
+          {
+            "screen": 50,
+            "refine": 25,
+            "anneal": 45,
+            "harden": 5,
+            "mutate": 15
+          }
+        ],
+        "per_trajectory": [
+          {
+            "trajectory": 1,
+            "design": "pdl1_denovo_l74_1c41f4ee9c1b333d",
+            "hash": "1c41f4ee9c1b333d",
+            "length": 74,
+            "terminated": "",
+            "design_s": 120.7,
+            "start_epoch_s": 1796882427.25,
+            "worker_id": "0.0",
+            "compiled_flag": 1,
+            "refolded_count": 2,
+            "losses_rows": 140,
+            "stage_counts": {
+              "screen": 50,
+              "refine": 25,
+              "anneal": 45,
+              "harden": 5,
+              "mutate": 15
+            },
+            "stage_rounds_valid": true,
+            "header_ts_s": 13.5979,
+            "full_cycle_s": 127.857,
+            "post_design_s": 7.157
+          },
+          {
+            "trajectory": 2,
+            "design": "pdl1_denovo_l63_280641eb4b07df0e",
+            "hash": "280641eb4b07df0e",
+            "length": 63,
+            "terminated": "",
+            "design_s": 67.59,
+            "start_epoch_s": 1796882555.17,
+            "worker_id": "0.0",
+            "compiled_flag": 1,
+            "refolded_count": 2,
+            "losses_rows": 140,
+            "stage_counts": {
+              "screen": 50,
+              "refine": 25,
+              "anneal": 45,
+              "harden": 5,
+              "mutate": 15
+            },
+            "stage_rounds_valid": true,
+            "header_ts_s": 141.4549,
+            "full_cycle_s": 74.197,
+            "post_design_s": 6.607
+          },
+          {
+            "trajectory": 3,
+            "design": "pdl1_denovo_l70_cdedc1de8e8cbb51",
+            "hash": "cdedc1de8e8cbb51",
+            "length": 70,
+            "terminated": "",
+            "design_s": 64.36,
+            "start_epoch_s": 1796882629.33,
+            "worker_id": "0.0",
+            "compiled_flag": 0,
+            "refolded_count": 2,
+            "losses_rows": 140,
+            "stage_counts": {
+              "screen": 50,
+              "refine": 25,
+              "anneal": 45,
+              "harden": 5,
+              "mutate": 15
+            },
+            "stage_rounds_valid": true,
+            "header_ts_s": 215.6516,
+            "full_cycle_s": 68.661,
+            "post_design_s": 4.301
+          },
+          {
+            "trajectory": 4,
+            "design": "pdl1_denovo_l94_81141f8875921d04",
+            "hash": "81141f8875921d04",
+            "length": 94,
+            "terminated": "",
+            "design_s": 70.79,
+            "start_epoch_s": 1796882697.38,
+            "worker_id": "0.0",
+            "compiled_flag": 0,
+            "refolded_count": 2,
+            "losses_rows": 140,
+            "stage_counts": {
+              "screen": 50,
+              "refine": 25,
+              "anneal": 45,
+              "harden": 5,
+              "mutate": 15
+            },
+            "stage_rounds_valid": true,
+            "header_ts_s": 284.3127,
+            "full_cycle_s": 74.165,
+            "post_design_s": 3.375
+          }
+        ],
+        "trajectory_table": "1_Trajectories/!_Trajectories.csv",
+        "refold_table": "2_Refolded/!_Refolded.csv",
+        "campaign_metadata": {
+          "checkpoints": {
+            "<REPO_ROOT>/bindcraft/weights/proteinmpnn/weights_negative/v_48_020.npz": "b166276f80a45cb3de24bceb3b47b2f47a60ff654660f09837cd775846411ad1",
+            "<AF2_PARAMS_DIR>/params_model_1_multimer_v3.npz": "611da8fc7478928f68de12e8b226260ef1f4ce62bcc29b008572e52f4f212959",
+            "<AF2_PARAMS_DIR>/params_model_1_ptm.npz": "5e564f79af5bcd54ccef6e2a6bb0ff01015d01650ebc41d4575e35f0de9ecc84",
+            "<AF2_PARAMS_DIR>/params_model_2_multimer_v3.npz": "51362b0844382ae0f5720c59b81dd13a43eea40fbf9995dd2573bdab88865378",
+            "<AF2_PARAMS_DIR>/params_model_2_ptm.npz": "23645d9a82c4af2ed54cd48a7b3c1c2575dc6aa9fe931adb4d7203ca5f0dc398",
+            "<AF2_PARAMS_DIR>/params_model_3_multimer_v3.npz": "46d9bcad288edc7ad5a6362ee8e5f84307a69712e00e6c36b1ef9daf96ebc9ce",
+            "<AF2_PARAMS_DIR>/params_model_4_multimer_v3.npz": "59bdabd2d69c07fe26b37882d544acbd1b9f89f196828f4220da49e0610b572c",
+            "<AF2_PARAMS_DIR>/params_model_5_multimer_v3.npz": "917742be5a105d6b80f13f1f13f20459f27ec3fdcd34ea088b359f4502d6177f"
+          },
+          "metadata": {
+            "settings_core": "benchmark",
+            "settings_modality": "binder",
+            "settings_overrides": "core=[\"benchmark\"] project_folder=<BENCH_WORK_DIR>/camp_v1.0.1_pdl1_varlen_cold_2iv7aozh/proj_cold workers_per_gpu=1 resume=false max_trajectories=4 number_of_final_designs=18 sequence_candidates=2 enough_passing_sequences=2 binder_lengths=[60, 100] fast_kernels=true save_failed_refolds=true min_plddt_screen=0 min_plddt_refine=0 min_plddt_anneal=0 min_plddt_harden=0 min_plddt_mutate=0 min_plddt_final=0 min_iptm_anneal=0 min_iptm_harden=0 min_iptm_mutate=0 min_iptm_final=0 confidence_floor=0 min_receptor_chains_contacted_final=0 betasheet_reopt_trigger=1.0 filters.Unbound_Binder_pLDDT.threshold=0 filters.Unbound_Binder_pLDDT.higher=true filters.pTM.threshold=0 filters.pTM.higher=true filters.i_pTM.threshold=0 filters.i_pTM.higher=true filters.i_pAE.threshold=100 filters.i_pAE.higher=false filters.Backbone_Clashes.threshold=9999 filters.Backbone_Clashes.higher=false filters.Interface_Residues.threshold=0 filters.Interface_Residues.higher=true filters.Binder_RMSD.threshold=999 filters.Binder_RMSD.higher=false",
+            "settings_target": "hPDL1"
+          },
+          "resolved": {
+            "binder_chains": [
+              "binder"
+            ],
+            "campaign_seed": 0,
+            "cyclic_offset_mode": "direction",
+            "design_models": [
+              "model_1_multimer_v3",
+              "model_2_multimer_v3",
+              "model_3_multimer_v3",
+              "model_4_multimer_v3",
+              "model_5_multimer_v3"
+            ],
+            "design_stage_steps": {
+              "anneal": 45,
+              "harden": 5,
+              "mutate": 15,
+              "refine": 25,
+              "screen": 50
+            },
+            "length_bucket_size": 32,
+            "oligomer_tie": "symmetric",
+            "validation_model": "monomer",
+            "validation_models": [
+              "model_1_ptm",
+              "model_2_ptm"
+            ]
+          },
+          "revision": "bf24cc16939ee8e5f16e1d2e82d3b3916b09bec8",
+          "runtime": {
+            "bilinear_opm": true,
+            "compute_capability": "9.0",
+            "cuda_major": 13,
+            "cueq_ops_core_version": "0.14.0",
+            "cueq_ops_jax_tag": "cu13",
+            "cueq_ops_jax_version": "0.14.0",
+            "cueq_version": "0.14.0",
+            "device_kind": "NVIDIA H100 PCIe",
+            "driver_version": "580.196.11",
+            "effective_vram_gib": 59.38,
+            "fast_kernels": true,
+            "flash_triangle_attention": "cueq_tri_attn",
+            "flat_transition": true,
+            "is_cuda": true,
+            "jax_version": "0.11.2",
+            "jaxlib_version": "0.11.2",
+            "pad_kv8": false,
+            "qkvg_fused": true,
+            "tri_mul_impl": "pg4",
+            "unchunked_max_len": 1024
+          },
+          "sampled_binder_lengths": "60 to 100",
+          "settings": {
+            "aa_bias": {
+              "C": 0
+            },
+            "archive_trajectories": false,
+            "attention_backend": "auto",
+            "autotune": false,
+            "betasheet_reopt_extra_anneal_steps": 0,
+            "betasheet_reopt_extra_refine_steps": 0,
+            "betasheet_reopt_trigger": 1.0,
+            "binder_lengths": [
+              60,
+              100
+            ],
+            "campaign_name": "pdl1",
+            "campaign_seed": 0,
+            "confidence_floor": 0,
+            "core": [
+              "benchmark"
+            ],
+            "design_dropout": true,
+            "design_recycles": 1,
+            "desperation": false,
+            "enough_passing_sequences": 2,
+            "fast_kernels": true,
+            "filters": {
+              "All_Atom_Clashes": {
+                "higher": false,
+                "mandatory": false,
+                "threshold": "Infinity"
+              },
+              "Backbone_Clashes": {
+                "higher": false,
+                "threshold": 9999
+              },
+              "Binder_BetaSheet_Fraction": {
+                "higher": false,
+                "mandatory": false,
+                "threshold": "Infinity"
+              },
+              "Binder_Cysteines": {
+                "higher": false,
+                "mandatory": false,
+                "threshold": "Infinity"
+              },
+              "Binder_Disulfides": {
+                "higher": false,
+                "mandatory": false,
+                "threshold": "Infinity"
+              },
+              "Binder_Extinction": {
+                "higher": false,
+                "mandatory": false,
+                "threshold": "Infinity"
+              },
+              "Binder_Free_Cysteines": {
+                "higher": false,
+                "mandatory": false,
+                "threshold": "Infinity"
+              },
+              "Binder_Helix_Fraction": {
+                "higher": false,
+                "mandatory": false,
+                "threshold": "Infinity"
+              },
+              "Binder_Loop_Fraction": {
+                "higher": false,
+                "mandatory": false,
+                "threshold": "Infinity"
+              },
+              "Binder_Mass_kDa": {
+                "higher": false,
+                "mandatory": false,
+                "threshold": "Infinity"
+              },
+              "Binder_Net_Charge": {
+                "higher": false,
+                "mandatory": false,
+                "threshold": "Infinity"
+              },
+              "Binder_RMSD": {
+                "higher": false,
+                "threshold": 999
+              },
+              "Binder_pI": {
+                "higher": false,
+                "mandatory": false,
+                "threshold": "Infinity"
+              },
+              "Epitope_Residues_Contacted": {
+                "higher": true,
+                "mandatory": false,
+                "threshold": 0.0
+              },
+              "Hotspot_Contact_Fraction": {
+                "higher": true,
+                "mandatory": false,
+                "threshold": 0.0
+              },
+              "Interface_BetaSheet_Fraction": {
+                "higher": false,
+                "mandatory": false,
+                "threshold": "Infinity"
+              },
+              "Interface_BuriedArea": {
+                "higher": true,
+                "mandatory": false,
+                "threshold": 0.0
+              },
+              "Interface_BuriedArea_Fraction": {
+                "higher": true,
+                "mandatory": false,
+                "threshold": 0.0
+              },
+              "Interface_Helix_Fraction": {
+                "higher": false,
+                "mandatory": false,
+                "threshold": "Infinity"
+              },
+              "Interface_Hydrophobicity": {
+                "higher": false,
+                "mandatory": false,
+                "threshold": "Infinity"
+              },
+              "Interface_Loop_Fraction": {
+                "higher": false,
+                "mandatory": false,
+                "threshold": "Infinity"
+              },
+              "Interface_Residues": {
+                "higher": true,
+                "threshold": 0
+              },
+              "Off_Epitope_Contact_Fraction": {
+                "higher": false,
+                "mandatory": false,
+                "threshold": 1.0
+              },
+              "Receptor_Chains_Contacted": {
+                "higher": true,
+                "mandatory": true,
+                "threshold": 0.0
+              },
+              "SS_pLDDT": {
+                "higher": true,
+                "mandatory": false,
+                "threshold": 0.0
+              },
+              "Surface_Hydrophobicity": {
+                "higher": false,
+                "mandatory": false,
+                "threshold": "Infinity"
+              },
+              "Target_RMSD": {
+                "higher": false,
+                "mandatory": false,
+                "threshold": "Infinity"
+              },
+              "Target_pLDDT": {
+                "higher": true,
+                "mandatory": false,
+                "threshold": 0.0
+              },
+              "Unbound_Binder_pLDDT": {
+                "higher": true,
+                "threshold": 0
+              },
+              "i_pAE": {
+                "higher": false,
+                "threshold": 100
+              },
+              "i_pTM": {
+                "higher": true,
+                "threshold": 0
+              },
+              "pTM": {
+                "higher": true,
+                "threshold": 0
+              }
+            },
+            "forced_targeting": false,
+            "hard_target": false,
+            "hash_design_names": true,
+            "kept_sequences": 1,
+            "large_complex_initialization": false,
+            "losses": {
+              "binder_contacts": {
+                "params": {
+                  "chain": "binder",
+                  "prediction_state": "complex"
+                }
+              },
+              "binder_helicity": {
+                "params": {
+                  "chain": "binder",
+                  "prediction_state": "complex"
+                }
+              },
+              "binder_pae": {
+                "params": {
+                  "chain": "binder",
+                  "prediction_state": "complex"
+                }
+              },
+              "compactness": {
+                "params": {
+                  "chain": "binder",
+                  "prediction_state": "complex"
+                }
+              },
+              "interface_contacts": {
+                "params": {
+                  "contacts_per_residue": 2,
+                  "cutoff": 20.0
+                }
+              },
+              "plddt_loss": {
+                "params": {
+                  "chain": "binder",
+                  "prediction_state": "complex"
+                }
+              }
+            },
+            "max_trajectories": 4,
+            "min_iptm_anneal": 0,
+            "min_iptm_final": 0,
+            "min_iptm_harden": 0,
+            "min_iptm_mutate": 0,
+            "min_monomer_plddt_final": 0.7,
+            "min_plddt_anneal": 0,
+            "min_plddt_final": 0,
+            "min_plddt_harden": 0,
+            "min_plddt_mutate": 0,
+            "min_plddt_refine": 0,
+            "min_plddt_screen": 0,
+            "min_receptor_chains_contacted_final": 0,
+            "modality": "binder",
+            "mpnn_model": "v_48_020",
+            "mpnn_variant": "negative",
+            "number_of_final_designs": 18,
+            "project_folder": "<BENCH_WORK_DIR>/camp_v1.0.1_pdl1_varlen_cold_2iv7aozh/proj_cold",
+            "redesign_interface": false,
+            "relax_accepted_designs": false,
+            "resume": false,
+            "save_binder_monomers": true,
+            "save_design_animations": false,
+            "save_design_frames": false,
+            "save_design_sequences": false,
+            "save_failed_refolds": true,
+            "save_failed_trajectories": true,
+            "save_loss_plots": false,
+            "sequence_candidates": 2,
+            "subbatch_size": "auto",
+            "target": "hPDL1",
+            "target_flexibility": 0.0,
+            "targets": [
+              {
+                "chains": "A",
+                "hotspots": "54,56,66,115",
+                "name": "hPDL1",
+                "target_path": "<REPO_ROOT>/settings/target/structures/hPDL1.pdb"
+              }
+            ],
+            "trajectory_only": false,
+            "use_cueq": false,
+            "use_remat": true,
+            "validation_crop_flank": 5,
+            "validation_recycles": 3,
+            "weights_binder_contacts": 1.0,
+            "weights_binder_helicity": -0.3,
+            "weights_binder_pae": 0.4,
+            "weights_compactness": 0.5,
+            "weights_interface_contacts": 1.0,
+            "weights_interface_pae": 0.1,
+            "weights_iptm_loss": 0.05,
+            "weights_plddt_loss": 0.1,
+            "workers_per_gpu": 1
+          },
+          "settings_digest": "2680c25d1dcc",
+          "settings_path": "<REPO_ROOT>/examples/pdl1.json",
+          "version": "TurboCraft2 v1.0.1 (derived from BindCraft2)"
+        },
+        "nvml_peak_vram_gib": 4.744,
+        "nvml_peak_source": "pid",
+        "gpu_telemetry": {
+          "instrument": "pynvml_50ms",
+          "sample_count": 6365,
+          "pid_samples_seen": 6344,
+          "peak_source": "pid",
+          "baseline_board_gib": 0.469,
+          "peak_board_gib": 5.222,
+          "peak_pid_gib": 4.744,
+          "effective_peak_gib": 4.744,
+          "peak_host_rss_gib": null,
+          "sm_clock_mhz_p50": 1755.0,
+          "sm_clock_mhz_p95": 1755.0,
+          "power_draw_w_p50": 275.8,
+          "power_draw_w_p95": 321.7,
+          "temp_c_max": 86.0
+        },
+        "jax_cache_stats": {
+          "files": 1166,
+          "total_mib": 23.42,
+          "large_files_ge_1mib": 8,
+          "shape_markers": 6
+        },
+        "jax_cache_before_large_files": 0,
+        "jax_cache_delta_files": 1166,
+        "jax_cache_delta_large_files": 8,
+        "jax_cache_hits": 11,
+        "jax_cache_misses": 1166,
+        "jax_cache_events": {
+          "/jax/compilation_cache/cache_hits": 11,
+          "/jax/compilation_cache/cache_misses": 1166,
+          "/jax/compilation_cache/compile_requests_use_cache": 1177,
+          "/jax/compilation_cache/tasks_using_cache": 1
+        },
+        "persistent_cache_hit_verified": false,
+        "error_tail": ""
+      },
+      "il2r_medium": {
+        "ok": true,
+        "integrity_errors": [],
+        "returncode": 0,
+        "timed_out": false,
+        "is_concurrent": false,
+        "effective_workers": 1,
+        "process_wall_s": 722.6788,
+        "launch_to_t1_start_s": 13.159,
+        "campaign_done_s": 720.823,
+        "teardown_s": 1.856,
+        "ttfd_s": 395.265,
+        "t_warm_s": 325.558,
+        "warm_throughput_traj_hr": 11.058,
+        "warm_spread_pct": 0.0,
+        "net_cold_overhead_s": 69.707,
+        "concurrent_throughput_traj_hr": null,
+        "mpnn_start_ts_s": [
+          380.199,
+          711.225
+        ],
+        "completed_trajs": 2,
+        "refolded_count": 4,
+        "design_hashes": [
+          "d760cdc95704abae",
+          "b066de5a2a8fd8e6"
+        ],
+        "realized_lengths": [
+          70,
+          70
+        ],
+        "losses_rows_per_traj": [
+          140,
+          140
+        ],
+        "stage_counts_per_traj": [
+          {
+            "screen": 50,
+            "refine": 25,
+            "anneal": 45,
+            "harden": 5,
+            "mutate": 15
+          },
+          {
+            "screen": 50,
+            "refine": 25,
+            "anneal": 45,
+            "harden": 5,
+            "mutate": 15
+          }
+        ],
+        "per_trajectory": [
+          {
+            "trajectory": 1,
+            "design": "design_l70_d760cdc95704abae",
+            "hash": "d760cdc95704abae",
+            "length": 70,
+            "terminated": "",
+            "design_s": 367.04,
+            "start_epoch_s": 1796882788.06,
+            "worker_id": "0.0",
+            "compiled_flag": 1,
+            "refolded_count": 2,
+            "losses_rows": 140,
+            "stage_counts": {
+              "screen": 50,
+              "refine": 25,
+              "anneal": 45,
+              "harden": 5,
+              "mutate": 15
+            },
+            "stage_rounds_valid": true,
+            "header_ts_s": 13.1592,
+            "full_cycle_s": 382.105,
+            "post_design_s": 15.065
+          },
+          {
+            "trajectory": 2,
+            "design": "design_l70_b066de5a2a8fd8e6",
+            "hash": "b066de5a2a8fd8e6",
+            "length": 70,
+            "terminated": "",
+            "design_s": 315.96,
+            "start_epoch_s": 1796883170.16,
+            "worker_id": "0.0",
+            "compiled_flag": 0,
+            "refolded_count": 2,
+            "losses_rows": 140,
+            "stage_counts": {
+              "screen": 50,
+              "refine": 25,
+              "anneal": 45,
+              "harden": 5,
+              "mutate": 15
+            },
+            "stage_rounds_valid": true,
+            "header_ts_s": 395.2646,
+            "full_cycle_s": 325.558,
+            "post_design_s": 9.598
+          }
+        ],
+        "trajectory_table": "1_Trajectories/!_Trajectories.csv",
+        "refold_table": "2_Refolded/!_Refolded.csv",
+        "campaign_metadata": {
+          "checkpoints": {
+            "<REPO_ROOT>/bindcraft/weights/proteinmpnn/weights_negative/v_48_020.npz": "b166276f80a45cb3de24bceb3b47b2f47a60ff654660f09837cd775846411ad1",
+            "<AF2_PARAMS_DIR>/params_model_1_multimer_v3.npz": "611da8fc7478928f68de12e8b226260ef1f4ce62bcc29b008572e52f4f212959",
+            "<AF2_PARAMS_DIR>/params_model_1_ptm.npz": "5e564f79af5bcd54ccef6e2a6bb0ff01015d01650ebc41d4575e35f0de9ecc84",
+            "<AF2_PARAMS_DIR>/params_model_2_multimer_v3.npz": "51362b0844382ae0f5720c59b81dd13a43eea40fbf9995dd2573bdab88865378",
+            "<AF2_PARAMS_DIR>/params_model_2_ptm.npz": "23645d9a82c4af2ed54cd48a7b3c1c2575dc6aa9fe931adb4d7203ca5f0dc398",
+            "<AF2_PARAMS_DIR>/params_model_3_multimer_v3.npz": "46d9bcad288edc7ad5a6362ee8e5f84307a69712e00e6c36b1ef9daf96ebc9ce",
+            "<AF2_PARAMS_DIR>/params_model_4_multimer_v3.npz": "59bdabd2d69c07fe26b37882d544acbd1b9f89f196828f4220da49e0610b572c",
+            "<AF2_PARAMS_DIR>/params_model_5_multimer_v3.npz": "917742be5a105d6b80f13f1f13f20459f27ec3fdcd34ea088b359f4502d6177f"
+          },
+          "metadata": {
+            "settings_core": "benchmark",
+            "settings_modality": "binder",
+            "settings_overrides": "core=[\"benchmark\"] project_folder=<BENCH_WORK_DIR>/camp_v1.0.1_il2r_medium_cold_wijqjbfo/proj_cold workers_per_gpu=1 resume=false max_trajectories=2 number_of_final_designs=14 sequence_candidates=2 enough_passing_sequences=2 binder_lengths=[70, 70] fast_kernels=true save_failed_refolds=true min_plddt_screen=0 min_plddt_refine=0 min_plddt_anneal=0 min_plddt_harden=0 min_plddt_mutate=0 min_plddt_final=0 min_iptm_anneal=0 min_iptm_harden=0 min_iptm_mutate=0 min_iptm_final=0 confidence_floor=0 min_receptor_chains_contacted_final=0 betasheet_reopt_trigger=1.0 filters.Unbound_Binder_pLDDT.threshold=0 filters.Unbound_Binder_pLDDT.higher=true filters.pTM.threshold=0 filters.pTM.higher=true filters.i_pTM.threshold=0 filters.i_pTM.higher=true filters.i_pAE.threshold=100 filters.i_pAE.higher=false filters.Backbone_Clashes.threshold=9999 filters.Backbone_Clashes.higher=false filters.Interface_Residues.threshold=0 filters.Interface_Residues.higher=true filters.Binder_RMSD.threshold=999 filters.Binder_RMSD.higher=false",
+            "settings_target": "hIL2R"
+          },
+          "resolved": {
+            "binder_chains": [
+              "binder"
+            ],
+            "campaign_seed": 0,
+            "cyclic_offset_mode": "direction",
+            "design_models": [
+              "model_1_multimer_v3",
+              "model_2_multimer_v3",
+              "model_3_multimer_v3",
+              "model_4_multimer_v3",
+              "model_5_multimer_v3"
+            ],
+            "design_stage_steps": {
+              "anneal": 45,
+              "harden": 5,
+              "mutate": 15,
+              "refine": 25,
+              "screen": 50
+            },
+            "length_bucket_size": 32,
+            "oligomer_tie": "symmetric",
+            "validation_model": "monomer",
+            "validation_models": [
+              "model_1_ptm",
+              "model_2_ptm"
+            ]
+          },
+          "revision": "bf24cc16939ee8e5f16e1d2e82d3b3916b09bec8",
+          "runtime": {
+            "bilinear_opm": true,
+            "compute_capability": "9.0",
+            "cuda_major": 13,
+            "cueq_ops_core_version": "0.14.0",
+            "cueq_ops_jax_tag": "cu13",
+            "cueq_ops_jax_version": "0.14.0",
+            "cueq_version": "0.14.0",
+            "device_kind": "NVIDIA H100 PCIe",
+            "driver_version": "580.196.11",
+            "effective_vram_gib": 59.38,
+            "fast_kernels": true,
+            "flash_triangle_attention": "cueq_tri_attn",
+            "flat_transition": true,
+            "is_cuda": true,
+            "jax_version": "0.11.2",
+            "jaxlib_version": "0.11.2",
+            "pad_kv8": false,
+            "qkvg_fused": true,
+            "tri_mul_impl": "pg4",
+            "unchunked_max_len": 1024
+          },
+          "sampled_binder_lengths": "70",
+          "settings": {
+            "aa_bias": {
+              "C": 0
+            },
+            "archive_trajectories": false,
+            "attention_backend": "auto",
+            "autotune": false,
+            "betasheet_reopt_extra_anneal_steps": 0,
+            "betasheet_reopt_extra_refine_steps": 0,
+            "betasheet_reopt_trigger": 1.0,
+            "binder_lengths": [
+              70,
+              70
+            ],
+            "campaign_seed": 0,
+            "confidence_floor": 0,
+            "core": [
+              "benchmark"
+            ],
+            "design_dropout": true,
+            "design_recycles": 1,
+            "desperation": false,
+            "enough_passing_sequences": 2,
+            "fast_kernels": true,
+            "filters": {
+              "All_Atom_Clashes": {
+                "higher": false,
+                "mandatory": false,
+                "threshold": "Infinity"
+              },
+              "Backbone_Clashes": {
+                "higher": false,
+                "threshold": 9999
+              },
+              "Binder_BetaSheet_Fraction": {
+                "higher": false,
+                "mandatory": false,
+                "threshold": "Infinity"
+              },
+              "Binder_Cysteines": {
+                "higher": false,
+                "mandatory": false,
+                "threshold": "Infinity"
+              },
+              "Binder_Disulfides": {
+                "higher": false,
+                "mandatory": false,
+                "threshold": "Infinity"
+              },
+              "Binder_Extinction": {
+                "higher": false,
+                "mandatory": false,
+                "threshold": "Infinity"
+              },
+              "Binder_Free_Cysteines": {
+                "higher": false,
+                "mandatory": false,
+                "threshold": "Infinity"
+              },
+              "Binder_Helix_Fraction": {
+                "higher": false,
+                "mandatory": false,
+                "threshold": "Infinity"
+              },
+              "Binder_Loop_Fraction": {
+                "higher": false,
+                "mandatory": false,
+                "threshold": "Infinity"
+              },
+              "Binder_Mass_kDa": {
+                "higher": false,
+                "mandatory": false,
+                "threshold": "Infinity"
+              },
+              "Binder_Net_Charge": {
+                "higher": false,
+                "mandatory": false,
+                "threshold": "Infinity"
+              },
+              "Binder_RMSD": {
+                "higher": false,
+                "threshold": 999
+              },
+              "Binder_pI": {
+                "higher": false,
+                "mandatory": false,
+                "threshold": "Infinity"
+              },
+              "Epitope_Residues_Contacted": {
+                "higher": true,
+                "mandatory": false,
+                "threshold": 0.0
+              },
+              "Hotspot_Contact_Fraction": {
+                "higher": true,
+                "mandatory": false,
+                "threshold": 0.0
+              },
+              "Interface_BetaSheet_Fraction": {
+                "higher": false,
+                "mandatory": false,
+                "threshold": "Infinity"
+              },
+              "Interface_BuriedArea": {
+                "higher": true,
+                "mandatory": false,
+                "threshold": 0.0
+              },
+              "Interface_BuriedArea_Fraction": {
+                "higher": true,
+                "mandatory": false,
+                "threshold": 0.0
+              },
+              "Interface_Helix_Fraction": {
+                "higher": false,
+                "mandatory": false,
+                "threshold": "Infinity"
+              },
+              "Interface_Hydrophobicity": {
+                "higher": false,
+                "mandatory": false,
+                "threshold": "Infinity"
+              },
+              "Interface_Loop_Fraction": {
+                "higher": false,
+                "mandatory": false,
+                "threshold": "Infinity"
+              },
+              "Interface_Residues": {
+                "higher": true,
+                "threshold": 0
+              },
+              "Off_Epitope_Contact_Fraction": {
+                "higher": false,
+                "mandatory": false,
+                "threshold": 1.0
+              },
+              "Receptor_Chains_Contacted": {
+                "higher": true,
+                "mandatory": true,
+                "threshold": 0.0
+              },
+              "SS_pLDDT": {
+                "higher": true,
+                "mandatory": false,
+                "threshold": 0.0
+              },
+              "Surface_Hydrophobicity": {
+                "higher": false,
+                "mandatory": false,
+                "threshold": "Infinity"
+              },
+              "Target_RMSD": {
+                "higher": false,
+                "mandatory": false,
+                "threshold": "Infinity"
+              },
+              "Target_pLDDT": {
+                "higher": true,
+                "mandatory": false,
+                "threshold": 0.0
+              },
+              "Unbound_Binder_pLDDT": {
+                "higher": true,
+                "threshold": 0
+              },
+              "i_pAE": {
+                "higher": false,
+                "threshold": 100
+              },
+              "i_pTM": {
+                "higher": true,
+                "threshold": 0
+              },
+              "pTM": {
+                "higher": true,
+                "threshold": 0
+              }
+            },
+            "forced_targeting": false,
+            "hard_target": false,
+            "hash_design_names": true,
+            "kept_sequences": 1,
+            "large_complex_initialization": false,
+            "losses": {
+              "binder_contacts": {
+                "params": {
+                  "chain": "binder",
+                  "prediction_state": "complex"
+                }
+              },
+              "binder_helicity": {
+                "params": {
+                  "chain": "binder",
+                  "prediction_state": "complex"
+                }
+              },
+              "binder_pae": {
+                "params": {
+                  "chain": "binder",
+                  "prediction_state": "complex"
+                }
+              },
+              "compactness": {
+                "params": {
+                  "chain": "binder",
+                  "prediction_state": "complex"
+                }
+              },
+              "interface_contacts": {
+                "params": {
+                  "contacts_per_residue": 2,
+                  "cutoff": 20.0
+                }
+              },
+              "plddt_loss": {
+                "params": {
+                  "chain": "binder",
+                  "prediction_state": "complex"
+                }
+              }
+            },
+            "max_trajectories": 2,
+            "min_iptm_anneal": 0,
+            "min_iptm_final": 0,
+            "min_iptm_harden": 0,
+            "min_iptm_mutate": 0,
+            "min_monomer_plddt_final": 0.7,
+            "min_plddt_anneal": 0,
+            "min_plddt_final": 0,
+            "min_plddt_harden": 0,
+            "min_plddt_mutate": 0,
+            "min_plddt_refine": 0,
+            "min_plddt_screen": 0,
+            "min_receptor_chains_contacted_final": 0,
+            "mpnn_model": "v_48_020",
+            "mpnn_variant": "negative",
+            "number_of_final_designs": 14,
+            "project_folder": "<BENCH_WORK_DIR>/camp_v1.0.1_il2r_medium_cold_wijqjbfo/proj_cold",
+            "redesign_interface": false,
+            "relax_accepted_designs": false,
+            "resume": false,
+            "save_binder_monomers": true,
+            "save_design_animations": false,
+            "save_design_frames": false,
+            "save_design_sequences": false,
+            "save_failed_refolds": true,
+            "save_failed_trajectories": true,
+            "save_loss_plots": false,
+            "sequence_candidates": 2,
+            "subbatch_size": "auto",
+            "target": "hIL2R",
+            "target_flexibility": 0.0,
+            "targets": [
+              {
+                "chains": "A,B",
+                "hotspots": "A67,A68,A96,A99,A101,A159,A160,B125,B181,B229-231",
+                "name": "hIL2R",
+                "target_path": "<REPO_ROOT>/settings/target/structures/hIL2R_beta_gamma.pdb"
+              }
+            ],
+            "trajectory_only": false,
+            "use_cueq": false,
+            "use_remat": true,
+            "validation_crop_flank": 5,
+            "validation_recycles": 3,
+            "weights_binder_contacts": 1.0,
+            "weights_binder_helicity": -0.3,
+            "weights_binder_pae": 0.4,
+            "weights_compactness": 0.5,
+            "weights_interface_contacts": 1.0,
+            "weights_interface_pae": 0.1,
+            "weights_iptm_loss": 0.05,
+            "weights_plddt_loss": 0.1,
+            "weights_target_rigidity": 1.0,
+            "workers_per_gpu": 1
+          },
+          "settings_digest": "b262118ccdd7",
+          "settings_path": "<REPO_ROOT>/examples/il2_receptor.json",
+          "version": "TurboCraft2 v1.0.1 (derived from BindCraft2)"
+        },
+        "nvml_peak_vram_gib": 12.717,
+        "nvml_peak_source": "pid",
+        "gpu_telemetry": {
+          "instrument": "pynvml_50ms",
+          "sample_count": 12819,
+          "pid_samples_seen": 12798,
+          "peak_source": "pid",
+          "baseline_board_gib": 0.469,
+          "peak_board_gib": 13.194,
+          "peak_pid_gib": 12.717,
+          "effective_peak_gib": 12.717,
+          "peak_host_rss_gib": null,
+          "sm_clock_mhz_p50": 1455.0,
+          "sm_clock_mhz_p95": 1755.0,
+          "power_draw_w_p50": 308.8,
+          "power_draw_w_p95": 344.9,
+          "temp_c_max": 87.0
+        },
+        "jax_cache_stats": {
+          "files": 538,
+          "total_mib": 11.23,
+          "large_files_ge_1mib": 4,
+          "shape_markers": 3
+        },
+        "jax_cache_before_large_files": 0,
+        "jax_cache_delta_files": 538,
+        "jax_cache_delta_large_files": 4,
+        "jax_cache_hits": 8,
+        "jax_cache_misses": 538,
+        "jax_cache_events": {
+          "/jax/compilation_cache/cache_hits": 8,
+          "/jax/compilation_cache/cache_misses": 538,
+          "/jax/compilation_cache/compile_requests_use_cache": 546,
+          "/jax/compilation_cache/tasks_using_cache": 1
+        },
+        "persistent_cache_hit_verified": false,
+        "error_tail": ""
+      }
+    },
+    "capacity": {
+      "max_unchunked_tested_ok": 1280,
+      "first_non_unchunked_len": null,
+      "first_confirmed_oom_len": null,
+      "rungs": [
+        {
+          "status": "ok",
+          "ok": true,
+          "total_len": 179,
+          "real_len": 179,
+          "grad_padded_len": 179,
+          "cold_total_s": 38.4896,
+          "warm_grad_ms": 314.263,
+          "jax_peak_vram_gib": 1.247,
+          "executed_attention_backend": "cudnn",
+          "executed_subbatch_size": null,
+          "auto_unchunked_eligible": true,
+          "fast_kernels": true,
+          "backend": "gpu",
+          "nvml_peak_vram_gib": 2.668,
+          "nvml_peak_source": "pid",
+          "gpu_telemetry": {
+            "instrument": "pynvml_50ms",
+            "sample_count": 823,
+            "pid_samples_seen": 802,
+            "peak_source": "pid",
+            "baseline_board_gib": 0.469,
+            "peak_board_gib": 3.145,
+            "peak_pid_gib": 2.668,
+            "effective_peak_gib": 2.668,
+            "peak_host_rss_gib": null,
+            "sm_clock_mhz_p50": 1755.0,
+            "sm_clock_mhz_p95": 1755.0,
+            "power_draw_w_p50": 90.2,
+            "power_draw_w_p95": 113.2,
+            "temp_c_max": 72.0
+          }
+        },
+        {
+          "status": "ok",
+          "ok": true,
+          "total_len": 457,
+          "real_len": 457,
+          "grad_padded_len": 483,
+          "cold_total_s": 41.8107,
+          "warm_grad_ms": 2232.681,
+          "jax_peak_vram_gib": 6.4261,
+          "executed_attention_backend": "cudnn",
+          "executed_subbatch_size": null,
+          "auto_unchunked_eligible": true,
+          "fast_kernels": true,
+          "backend": "gpu",
+          "nvml_peak_vram_gib": 10.67,
+          "nvml_peak_source": "pid",
+          "gpu_telemetry": {
+            "instrument": "pynvml_50ms",
+            "sample_count": 959,
+            "pid_samples_seen": 938,
+            "peak_source": "pid",
+            "baseline_board_gib": 0.469,
+            "peak_board_gib": 11.147,
+            "peak_pid_gib": 10.67,
+            "effective_peak_gib": 10.67,
+            "peak_host_rss_gib": null,
+            "sm_clock_mhz_p50": 1755.0,
+            "sm_clock_mhz_p95": 1755.0,
+            "power_draw_w_p50": 83.4,
+            "power_draw_w_p95": 344.2,
+            "temp_c_max": 71.0
+          }
+        },
+        {
+          "status": "ok",
+          "ok": true,
+          "total_len": 617,
+          "real_len": 617,
+          "grad_padded_len": 643,
+          "cold_total_s": 44.5932,
+          "warm_grad_ms": 4416.787,
+          "jax_peak_vram_gib": 11.0815,
+          "executed_attention_backend": "cudnn",
+          "executed_subbatch_size": null,
+          "auto_unchunked_eligible": true,
+          "fast_kernels": true,
+          "backend": "gpu",
+          "nvml_peak_vram_gib": 20.672,
+          "nvml_peak_source": "pid",
+          "gpu_telemetry": {
+            "instrument": "pynvml_50ms",
+            "sample_count": 1090,
+            "pid_samples_seen": 1069,
+            "peak_source": "pid",
+            "baseline_board_gib": 0.469,
+            "peak_board_gib": 21.149,
+            "peak_pid_gib": 20.672,
+            "effective_peak_gib": 20.672,
+            "peak_host_rss_gib": null,
+            "sm_clock_mhz_p50": 1755.0,
+            "sm_clock_mhz_p95": 1755.0,
+            "power_draw_w_p50": 83.2,
+            "power_draw_w_p95": 345.1,
+            "temp_c_max": 77.0
+          }
+        },
+        {
+          "status": "ok",
+          "ok": true,
+          "total_len": 768,
+          "real_len": 768,
+          "grad_padded_len": 771,
+          "cold_total_s": 46.8679,
+          "warm_grad_ms": 6918.827,
+          "jax_peak_vram_gib": 15.756,
+          "executed_attention_backend": "cudnn",
+          "executed_subbatch_size": null,
+          "auto_unchunked_eligible": true,
+          "fast_kernels": true,
+          "backend": "gpu",
+          "nvml_peak_vram_gib": 21.172,
+          "nvml_peak_source": "pid",
+          "gpu_telemetry": {
+            "instrument": "pynvml_50ms",
+            "sample_count": 1231,
+            "pid_samples_seen": 1209,
+            "peak_source": "pid",
+            "baseline_board_gib": 0.469,
+            "peak_board_gib": 21.649,
+            "peak_pid_gib": 21.172,
+            "effective_peak_gib": 21.172,
+            "peak_host_rss_gib": null,
+            "sm_clock_mhz_p50": 1755.0,
+            "sm_clock_mhz_p95": 1755.0,
+            "power_draw_w_p50": 87.0,
+            "power_draw_w_p95": 346.7,
+            "temp_c_max": 83.0
+          }
+        },
+        {
+          "status": "ok",
+          "ok": true,
+          "total_len": 896,
+          "real_len": 896,
+          "grad_padded_len": 899,
+          "cold_total_s": 51.1878,
+          "warm_grad_ms": 10331.381,
+          "jax_peak_vram_gib": 21.2745,
+          "executed_attention_backend": "cudnn",
+          "executed_subbatch_size": null,
+          "auto_unchunked_eligible": true,
+          "fast_kernels": true,
+          "backend": "gpu",
+          "nvml_peak_vram_gib": 40.672,
+          "nvml_peak_source": "pid",
+          "gpu_telemetry": {
+            "instrument": "pynvml_50ms",
+            "sample_count": 1406,
+            "pid_samples_seen": 1385,
+            "peak_source": "pid",
+            "baseline_board_gib": 0.469,
+            "peak_board_gib": 41.149,
+            "peak_pid_gib": 40.672,
+            "effective_peak_gib": 40.672,
+            "peak_host_rss_gib": null,
+            "sm_clock_mhz_p50": 1755.0,
+            "sm_clock_mhz_p95": 1755.0,
+            "power_draw_w_p50": 94.0,
+            "power_draw_w_p95": 347.0,
+            "temp_c_max": 85.0
+          }
+        },
+        {
+          "status": "ok",
+          "ok": true,
+          "total_len": 1024,
+          "real_len": 1024,
+          "grad_padded_len": 1027,
+          "cold_total_s": 55.484,
+          "warm_grad_ms": 14465.14,
+          "jax_peak_vram_gib": 27.6395,
+          "executed_attention_backend": "cudnn",
+          "executed_subbatch_size": null,
+          "auto_unchunked_eligible": false,
+          "fast_kernels": true,
+          "backend": "gpu",
+          "nvml_peak_vram_gib": 41.172,
+          "nvml_peak_source": "pid",
+          "gpu_telemetry": {
+            "instrument": "pynvml_50ms",
+            "sample_count": 1643,
+            "pid_samples_seen": 1621,
+            "peak_source": "pid",
+            "baseline_board_gib": 0.469,
+            "peak_board_gib": 41.649,
+            "peak_pid_gib": 41.172,
+            "effective_peak_gib": 41.172,
+            "peak_host_rss_gib": null,
+            "sm_clock_mhz_p50": 1755.0,
+            "sm_clock_mhz_p95": 1755.0,
+            "power_draw_w_p50": 123.6,
+            "power_draw_w_p95": 346.8,
+            "temp_c_max": 86.0
+          }
+        },
+        {
+          "status": "ok",
+          "ok": true,
+          "total_len": 1152,
+          "real_len": 1152,
+          "grad_padded_len": 1155,
+          "cold_total_s": 61.6888,
+          "warm_grad_ms": 20655.528,
+          "jax_peak_vram_gib": 34.8449,
+          "executed_attention_backend": "cudnn",
+          "executed_subbatch_size": null,
+          "auto_unchunked_eligible": false,
+          "fast_kernels": true,
+          "backend": "gpu",
+          "nvml_peak_vram_gib": 60.055,
+          "nvml_peak_source": "pid",
+          "gpu_telemetry": {
+            "instrument": "pynvml_50ms",
+            "sample_count": 1953,
+            "pid_samples_seen": 1932,
+            "peak_source": "pid",
+            "baseline_board_gib": 0.469,
+            "peak_board_gib": 60.532,
+            "peak_pid_gib": 60.055,
+            "effective_peak_gib": 60.055,
+            "peak_host_rss_gib": null,
+            "sm_clock_mhz_p50": 1695.0,
+            "sm_clock_mhz_p95": 1755.0,
+            "power_draw_w_p50": 304.5,
+            "power_draw_w_p95": 346.6,
+            "temp_c_max": 87.0
+          }
+        },
+        {
+          "status": "ok",
+          "ok": true,
+          "total_len": 1280,
+          "real_len": 1280,
+          "grad_padded_len": 1283,
+          "cold_total_s": 68.6668,
+          "warm_grad_ms": 27721.547,
+          "jax_peak_vram_gib": 42.8967,
+          "executed_attention_backend": "cudnn",
+          "executed_subbatch_size": null,
+          "auto_unchunked_eligible": false,
+          "fast_kernels": true,
+          "backend": "gpu",
+          "nvml_peak_vram_gib": 60.055,
+          "nvml_peak_source": "pid",
+          "gpu_telemetry": {
+            "instrument": "pynvml_50ms",
+            "sample_count": 2317,
+            "pid_samples_seen": 2294,
+            "peak_source": "pid",
+            "baseline_board_gib": 0.469,
+            "peak_board_gib": 60.532,
+            "peak_pid_gib": 60.055,
+            "effective_peak_gib": 60.055,
+            "peak_host_rss_gib": null,
+            "sm_clock_mhz_p50": 1545.0,
+            "sm_clock_mhz_p95": 1755.0,
+            "power_draw_w_p50": 311.2,
+            "power_draw_w_p95": 346.6,
+            "temp_c_max": 87.0
+          }
+        }
+      ]
+    }
+  },
+  "pairing_verification": {},
+  "replicate_files": [
+    "h100_pcie_80gb_300w_20261210T080101Z_276_5d443f54.json"
+  ],
+  "case_provenance": {
+    "micro": {
+      "small_179": {
+        "timestamp_utc": "2026-12-10T06:29:09.195933+00:00",
+        "git_sha": "bf24cc16939ee8e5f16e1d2e82d3b3916b09bec8",
+        "hardware_sku": "h100_pcie_80gb_300w",
+        "replicate_file": "h100_pcie_80gb_300w_20261210T080101Z_276_72be8c31.json",
+        "canary_status": "amber"
+      },
+      "medium_457": {
+        "timestamp_utc": "2026-12-10T06:29:09.195933+00:00",
+        "git_sha": "bf24cc16939ee8e5f16e1d2e82d3b3916b09bec8",
+        "hardware_sku": "h100_pcie_80gb_300w",
+        "replicate_file": "h100_pcie_80gb_300w_20261210T080101Z_276_72be8c31.json",
+        "canary_status": "amber"
+      },
+      "large_617": {
+        "timestamp_utc": "2026-12-10T06:29:09.195933+00:00",
+        "git_sha": "bf24cc16939ee8e5f16e1d2e82d3b3916b09bec8",
+        "hardware_sku": "h100_pcie_80gb_300w",
+        "replicate_file": "h100_pcie_80gb_300w_20261210T080101Z_276_72be8c31.json",
+        "canary_status": "amber"
+      }
+    },
+    "campaign": {
+      "pdl1_fixed": {
+        "timestamp_utc": "2026-12-10T06:29:09.195933+00:00",
+        "git_sha": "bf24cc16939ee8e5f16e1d2e82d3b3916b09bec8",
+        "hardware_sku": "h100_pcie_80gb_300w",
+        "replicate_file": "h100_pcie_80gb_300w_20261210T080101Z_276_72be8c31.json",
+        "canary_status": "amber"
+      },
+      "pdl1_varlen": {
+        "timestamp_utc": "2026-12-10T06:29:09.195933+00:00",
+        "git_sha": "bf24cc16939ee8e5f16e1d2e82d3b3916b09bec8",
+        "hardware_sku": "h100_pcie_80gb_300w",
+        "replicate_file": "h100_pcie_80gb_300w_20261210T080101Z_276_72be8c31.json",
+        "canary_status": "amber"
+      },
+      "il2r_medium": {
+        "timestamp_utc": "2026-12-10T06:29:09.195933+00:00",
+        "git_sha": "bf24cc16939ee8e5f16e1d2e82d3b3916b09bec8",
+        "hardware_sku": "h100_pcie_80gb_300w",
+        "replicate_file": "h100_pcie_80gb_300w_20261210T080101Z_276_72be8c31.json",
+        "canary_status": "amber"
+      }
+    },
+    "capacity": {
+      "max_unchunked_tested_ok": {
+        "timestamp_utc": "2026-12-10T06:29:09.195933+00:00",
+        "git_sha": "bf24cc16939ee8e5f16e1d2e82d3b3916b09bec8",
+        "hardware_sku": "h100_pcie_80gb_300w",
+        "replicate_file": "h100_pcie_80gb_300w_20261210T080101Z_276_72be8c31.json",
+        "canary_status": "amber"
+      },
+      "first_non_unchunked_len": {
+        "timestamp_utc": "2026-12-10T06:29:09.195933+00:00",
+        "git_sha": "bf24cc16939ee8e5f16e1d2e82d3b3916b09bec8",
+        "hardware_sku": "h100_pcie_80gb_300w",
+        "replicate_file": "h100_pcie_80gb_300w_20261210T080101Z_276_72be8c31.json",
+        "canary_status": "amber"
+      },
+      "first_confirmed_oom_len": {
+        "timestamp_utc": "2026-12-10T06:29:09.195933+00:00",
+        "git_sha": "bf24cc16939ee8e5f16e1d2e82d3b3916b09bec8",
+        "hardware_sku": "h100_pcie_80gb_300w",
+        "replicate_file": "h100_pcie_80gb_300w_20261210T080101Z_276_72be8c31.json",
+        "canary_status": "amber"
+      },
+      "rungs": {
+        "timestamp_utc": "2026-12-10T06:29:09.195933+00:00",
+        "git_sha": "bf24cc16939ee8e5f16e1d2e82d3b3916b09bec8",
+        "hardware_sku": "h100_pcie_80gb_300w",
+        "replicate_file": "h100_pcie_80gb_300w_20261210T080101Z_276_72be8c31.json",
+        "canary_status": "amber"
+      }
+    }
+  }
+}

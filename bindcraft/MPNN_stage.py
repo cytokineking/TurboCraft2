@@ -4,7 +4,7 @@ import jax.numpy as jnp
 from jax import Array
 from typing import NamedTuple
 from bindcraft.prediction import ProteinPredictor
-from bindcraft.filters import binder_assembly_sequence, binder_chain_sequences, binder_target_contact_masks, paired_cysteine_mask, confidence_stage_filters, design_sequence_report, design_stage_filters, evaluate_design_filters, protomer_identity_fraction, validates_unbound_binder, INTERFACE_PDAE_METRICS
+from bindcraft.filters import _filter_pass_cache, binder_assembly_sequence, binder_chain_sequences, binder_target_contact_masks, paired_cysteine_mask, confidence_stage_filters, design_sequence_report, design_stage_filters, evaluate_design_filters, protomer_identity_fraction, validates_unbound_binder, INTERFACE_PDAE_METRICS
 from bindcraft.loss import align_binder_coordinates, binder_copy_chains, chain_atom_coordinates, chain_residue_slices, multidomain_linker_residues
 from bindcraft.protein import StructurePrediction, StructurePredictions, Protein, ResidueFlags, ProteinStates, has_residue_flag, has_resolved_atom, superposed_on_binder, write_structure, BINDER_ALONE
 from bindcraft.campaign_log import candidate_outcome, redesigns_kept, exhausted_redesign_window
@@ -160,7 +160,11 @@ def decode_sequence_candidates(mpnn_model: ProteinPredictor, redesign_rotation: 
     if tied_redesign_states:
         decoded = mpnn_model.predict_tied_candidates(tied_redesign_states, candidate_count)
         return [(state, decoded[index][state].protein_complex) for index, state in enumerate(states_for_candidates)]
-    decoded = {state: iter(mpnn_model.predict_candidates({state: redesign_rotation[state]}, candidate_count=states_for_candidates.count(state))) for state in rotation_states}
+    decoded = {
+        state: iter(mpnn_model.predict_candidates({state: redesign_rotation[state]}, candidate_count=count))
+        for state in rotation_states
+        if (count := states_for_candidates.count(state)) > 0
+    }
     return [(state, next(decoded[state])[state].protein_complex) for state in states_for_candidates]
 
 class RedesignContext(NamedTuple):
@@ -183,11 +187,14 @@ def prepare_binder_redesign(protein_complex: dict[str, Protein], design_settings
     return RedesignContext(decode_states, joint_decode_states, target_states or {prediction_state: redesign_complex}, multi_chain_binder, '+'.join(joint_decode_states))
 
 def distinct_sequence_candidates(mpnn_model: ProteinPredictor, redesign: RedesignContext, protein_complex: dict[str, Protein], binder: str, candidate_count: int, project_folder: str | None=None, redraws: int=3):
+    from bindcraft.af import accel
     drawn: set[str] = set()
     empty_redraws = 0
+    fixed_batch = accel.fast_kernels_enabled()
     while len(drawn) < candidate_count and empty_redraws <= redraws:
         fresh = 0
-        for rotation_state, decoded_complex in decode_sequence_candidates(mpnn_model, redesign.decode_states, redesign.joint_decode_states, candidate_count - len(drawn)):
+        request_count = candidate_count if fixed_batch else (candidate_count - len(drawn))
+        for rotation_state, decoded_complex in decode_sequence_candidates(mpnn_model, redesign.decode_states, redesign.joint_decode_states, request_count):
             designed_binder = {name: decoded_complex[name].replace(flags=protein_complex[name].flags) for name in binder_copy_chains(protein_complex, binder)}
             sequence = binder_assembly_sequence(designed_binder, binder)
             if sequence in drawn or (project_folder and redesigned_sequence(project_folder, sequence)):
@@ -195,6 +202,8 @@ def distinct_sequence_candidates(mpnn_model: ProteinPredictor, redesign: Redesig
             drawn.add(sequence)
             fresh += 1
             yield rotation_state, decoded_complex, designed_binder
+            if len(drawn) >= candidate_count:
+                break
         empty_redraws = 0 if fresh else empty_redraws + 1
 
 
@@ -266,25 +275,26 @@ def redesign_and_validate_binders(protein_complex: dict[str, Protein],
         protein_states = candidate_validation_states(redesign, designed_binder, binder, unbound_binder)
         stage_filters = design_stage_filters(design_settings, protein_states, 'final', campaign_filters=design_settings.filters)
         reprediction_started = time.time()
-        ensemble = predict_validation_ensemble(structure_predictor, protein_states, validation_models, stage_filters)
-        predictions = ensemble.predictions
-        filter_result, metrics = evaluate_design_filters(stage_filters, protein_states, predictions)
-        campaign_failures = [] if filter_result is True else list(filter_result)
-        failed_filters = ensemble.failed_confidence + [name for name in campaign_failures if name not in ensemble.failed_confidence]
-        metrics.update(decoded_sequence_metrics(decoded_complex, binder))
-        interface_pdae_scores = {name: interface_pdae(protein_states, predictions, prediction_state=prediction_state, binder=binder, target=target) for name, interface_pdae in INTERFACE_PDAE_METRICS.items()}
-        print(candidate_outcome(candidate_number, candidate_count, redesign.decode_source or rotation_state, failed_filters, metrics, bool(settings.get('binder_scaffold')), tuple(redesign.validation_states)), flush=True)
-        if candidates_csv:
-            append_campaign_metrics(candidates_csv, target_ordered_row({'design': f'{design}_candidate{candidate_number}', 'length': len(binder_chain_sequences(designed_binder, binder).split('/')[0]), 'hash': design_hash, 'outcome': 'rejected' if failed_filters else 'passed', 'failed_filters': ','.join(failed_filters), **design_sequence_report(predictions, prediction_state=prediction_state, binder=binder, target=target, receptor_chains=receptor_chain_layouts(design_settings)), **metrics, **interface_pdae_scores, 'Timing': timing_stamp(worker=os.environ.get('BINDCRAFT_WORKER_ID', '0'), start=reprediction_started, reprediction=time.time() - reprediction_started)}, weighted_target_order(design_settings.prepared_states)))
-        if refold_folder:
-            write_refolded_candidate(refold_folder, f'{design}_candidate{candidate_number}', predictions, prediction_state, failed_filters, settings, receptor_chain_layouts(design_settings), design_settings, protein_states)
-        if campaign_progress is not None:
-            campaign_progress.record_candidate_outcome(failed_filters)
-        if not failed_filters:
-            model_metrics = per_model_design_scores(stage_filters, protein_states, ensemble.model_predictions, prediction_state, binder, target)
-            accepted_binders.append(ValidatedBinder(predictions, {**metrics, **interface_pdae_scores}, candidate_number, model_metrics))
-            if len(accepted_binders) >= accepted_sequence_limit:
-                break
+        with _filter_pass_cache():
+            ensemble = predict_validation_ensemble(structure_predictor, protein_states, validation_models, stage_filters)
+            predictions = ensemble.predictions
+            filter_result, metrics = evaluate_design_filters(stage_filters, protein_states, predictions)
+            campaign_failures = [] if filter_result is True else list(filter_result)
+            failed_filters = ensemble.failed_confidence + [name for name in campaign_failures if name not in ensemble.failed_confidence]
+            metrics.update(decoded_sequence_metrics(decoded_complex, binder))
+            interface_pdae_scores = {name: interface_pdae(protein_states, predictions, prediction_state=prediction_state, binder=binder, target=target) for name, interface_pdae in INTERFACE_PDAE_METRICS.items()}
+            print(candidate_outcome(candidate_number, candidate_count, redesign.decode_source or rotation_state, failed_filters, metrics, bool(settings.get('binder_scaffold')), tuple(redesign.validation_states)), flush=True)
+            if candidates_csv:
+                append_campaign_metrics(candidates_csv, target_ordered_row({'design': f'{design}_candidate{candidate_number}', 'length': len(binder_chain_sequences(designed_binder, binder).split('/')[0]), 'hash': design_hash, 'outcome': 'rejected' if failed_filters else 'passed', 'failed_filters': ','.join(failed_filters), **design_sequence_report(predictions, prediction_state=prediction_state, binder=binder, target=target, receptor_chains=receptor_chain_layouts(design_settings)), **metrics, **interface_pdae_scores, 'Timing': timing_stamp(worker=os.environ.get('BINDCRAFT_WORKER_ID', '0'), start=reprediction_started, reprediction=time.time() - reprediction_started)}, weighted_target_order(design_settings.prepared_states)))
+            if refold_folder:
+                write_refolded_candidate(refold_folder, f'{design}_candidate{candidate_number}', predictions, prediction_state, failed_filters, settings, receptor_chain_layouts(design_settings), design_settings, protein_states)
+            if campaign_progress is not None:
+                campaign_progress.record_candidate_outcome(failed_filters)
+            if not failed_filters:
+                model_metrics = per_model_design_scores(stage_filters, protein_states, ensemble.model_predictions, prediction_state, binder, target)
+                accepted_binders.append(ValidatedBinder(predictions, {**metrics, **interface_pdae_scores}, candidate_number, model_metrics))
+                if len(accepted_binders) >= accepted_sequence_limit:
+                    break
     kept = sorted(accepted_binders, key=lambda candidate: -ranking_value(candidate.metrics, RANKING_METRIC))[:kept_sequence_count]
     if candidate_number < candidate_count and len(accepted_binders) < accepted_sequence_limit:
         print(exhausted_redesign_window(candidate_number, candidate_count), flush=True)

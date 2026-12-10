@@ -10,6 +10,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 from jax import Array
+from scipy.spatial import cKDTree
 from typing import Callable, NamedTuple, TYPE_CHECKING
 from bindcraft.epitope_targeting import EPITOPE_CUTOFF, epitope_residues
 from bindcraft.developability import mhc_panels
@@ -136,20 +137,104 @@ def ipae_metric(protein_states: ProteinStates, predictions: StructurePredictions
     prediction_state = resolve_prediction_state(predictions, prediction_state)
     return float(chain_pair_pae_loss(protein_states, predictions, prediction_state, (binder,), (resolve_target_chain(predictions[prediction_state].protein_complex, target, prediction_state),)))
 
+_KDTREE_BOUNDARY_CHUNK = 64
+
+
+@jax.jit
+def _jax_pair_within_cutoff(a: Array, b: Array, cutoff: Array, eps: Array) -> Array:
+    return jnp.diag(pairwise_atom_distances(a, b, eps=eps)) <= cutoff
+
+
+def _kdtree_exact_pairs(coords_a: np.ndarray, coords_b: np.ndarray, cutoff: float, eps: float=0.0001) -> tuple[np.ndarray, np.ndarray]:
+    """Return exact (row, col) pairs matching dense JAX pairwise_atom_distances(...) <= cutoff."""
+    if len(coords_a) == 0 or len(coords_b) == 0 or cutoff < 0.0:
+        empty = np.empty((0,), dtype=np.intp)
+        return empty, empty
+    # sqrt(d^2 + eps) <= cutoff implies d <= cutoff when eps >= 0; pad search radius multiplicatively & additively for float32/64 rounding.
+    search_radius = float(cutoff) * (1.0 + 1e-5) + 1e-3
+    pairs = cKDTree(coords_a).sparse_distance_matrix(cKDTree(coords_b), max_distance=search_radius, output_type='ndarray')
+    if len(pairs) == 0:
+        empty = np.empty((0,), dtype=np.intp)
+        return empty, empty
+    rows = np.asarray(pairs['i'], dtype=np.intp)
+    cols = np.asarray(pairs['j'], dtype=np.intp)
+    a_f32 = coords_a[rows].astype(np.float32, copy=False)
+    b_f32 = coords_b[cols].astype(np.float32, copy=False)
+    diff = a_f32 - b_f32
+    dist = np.sqrt(np.sum(diff * diff, axis=-1) + np.float32(eps))
+    cutoff_f32 = np.float32(cutoff)
+    hits = dist <= cutoff_f32
+    # Evaluate threshold-adjacent pairs with the exact active-backend JAX FP32 predicate
+    # (fixed padded chunk avoids dynamic-shape recompilation while guaranteeing identical FMA/rounding).
+    band = np.float32(max(1e-3, float(cutoff) * 1e-4))
+    boundary = np.flatnonzero(np.abs(dist - cutoff_f32) < band)
+    if len(boundary):
+        c_arr = jnp.asarray(cutoff, dtype=jnp.float32)
+        e_arr = jnp.asarray(eps, dtype=jnp.float32)
+        for start in range(0, len(boundary), _KDTREE_BOUNDARY_CHUNK):
+            sl = boundary[start:start + _KDTREE_BOUNDARY_CHUNK]
+            n = len(sl)
+            a_buf = np.zeros((_KDTREE_BOUNDARY_CHUNK, 3), dtype=np.float32)
+            b_buf = np.zeros((_KDTREE_BOUNDARY_CHUNK, 3), dtype=np.float32)
+            a_buf[:n] = a_f32[sl]
+            b_buf[:n] = b_f32[sl]
+            res = np.asarray(_jax_pair_within_cutoff(jnp.asarray(a_buf), jnp.asarray(b_buf), c_arr, e_arr), dtype=bool)
+            hits[sl] = res[:n]
+    return rows[hits], cols[hits]
+
+
+def _is_strong_fp64_scalar(value) -> bool:
+    if not bool(getattr(jax.config, 'jax_enable_x64', False)):
+        return False
+    return getattr(value, 'dtype', None) == np.float64 and not getattr(value, 'weak_type', False)
+
+
+def _use_fast_kdtree(*values) -> bool:
+    from bindcraft.af import accel
+    if not accel.fast_kernels_enabled():
+        return False
+    return not any(isinstance(v, jax.core.Tracer) for v in values)
+
+
 def binder_target_contact_masks(binder: Protein, target: Protein, cutoff: float=4.0) -> tuple[jnp.ndarray, jnp.ndarray]:
-    binder_atom_positions, binder_atom_mask = binder.atoms.reshape(-1, 3), binder.atom_mask.reshape(-1)
-    target_atom_positions, target_atom_mask = target.atoms.reshape(-1, 3), target.atom_mask.reshape(-1)
-    contact = (pairwise_atom_distances(binder_atom_positions, target_atom_positions) <= cutoff) & binder_atom_mask[:, None] & target_atom_mask[None, :]
-    return contact.any(-1).reshape(len(binder), -1).any(-1), contact.any(0).reshape(len(target), -1).any(-1)
+    if not _use_fast_kdtree(binder.atoms, binder.atom_mask, target.atoms, target.atom_mask, cutoff) or _is_strong_fp64_scalar(cutoff) or not np.isfinite(float(cutoff)):
+        binder_atom_positions, binder_atom_mask = binder.atoms.reshape(-1, 3), binder.atom_mask.reshape(-1)
+        target_atom_positions, target_atom_mask = target.atoms.reshape(-1, 3), target.atom_mask.reshape(-1)
+        contact = (pairwise_atom_distances(binder_atom_positions, target_atom_positions) <= cutoff) & binder_atom_mask[:, None] & target_atom_mask[None, :]
+        return contact.any(-1).reshape(len(binder), -1).any(-1), contact.any(0).reshape(len(target), -1).any(-1)
+    b_atoms = np.asarray(binder.atoms, dtype=np.float32)
+    b_mask = np.asarray(binder.atom_mask, dtype=bool)
+    t_atoms = np.asarray(target.atoms, dtype=np.float32)
+    t_mask = np.asarray(target.atom_mask, dtype=bool)
+    n_b, b_per_res = b_atoms.shape[0], b_atoms.shape[1]
+    n_t, t_per_res = t_atoms.shape[0], t_atoms.shape[1]
+    b_flat = b_atoms.reshape(-1, 3)
+    t_flat = t_atoms.reshape(-1, 3)
+    b_valid = b_mask.reshape(-1) & np.all(np.isfinite(b_flat), axis=-1)
+    t_valid = t_mask.reshape(-1) & np.all(np.isfinite(t_flat), axis=-1)
+    b_contact = np.zeros(n_b, dtype=bool)
+    t_contact = np.zeros(n_t, dtype=bool)
+    if b_valid.any() and t_valid.any():
+        b_res = np.repeat(np.arange(n_b, dtype=np.intp), b_per_res)[b_valid]
+        t_res = np.repeat(np.arange(n_t, dtype=np.intp), t_per_res)[t_valid]
+        rows, cols = _kdtree_exact_pairs(b_flat[b_valid], t_flat[t_valid], float(cutoff))
+        if len(rows):
+            b_contact[b_res[rows]] = True
+            t_contact[t_res[cols]] = True
+    return jnp.asarray(b_contact), jnp.asarray(t_contact)
 
 def binder_assembly_contact_masks(protein_complex: dict[str, Protein], binder: str, target: str, cutoff: float=4.0) -> tuple[jnp.ndarray, jnp.ndarray]:
     cache = _FILTER_PASS_CACHE.get()
-    cache_key = ('contacts', _complex_cache_identity(protein_complex), binder, target, float(cutoff)) if cache is not None else None
-    if cache is not None and cache_key in cache:
-        return cache[cache_key][0]
+    if cache is not None and not isinstance(cutoff, jax.core.Tracer):
+        cutoff_key = (str(getattr(cutoff, 'dtype', None)), _is_strong_fp64_scalar(cutoff), float(cutoff))
+        cache_key = ('contacts', _complex_cache_identity(protein_complex), binder, target, cutoff_key)
+        if cache_key in cache:
+            return cache[cache_key][0]
+    else:
+        cache_key = None
     contact_masks = [binder_target_contact_masks(protein_complex[name], protein_complex[target], cutoff) for name in binder_copy_chains(protein_complex, binder)]
     result = (jnp.concatenate([binder_mask for binder_mask, _ in contact_masks]), jnp.stack([target_mask for _, target_mask in contact_masks]).any(0))
-    if cache is not None:
+    if cache is not None and cache_key is not None:
         _cache_store(cache, cache_key, protein_complex, result)
     return result
 
@@ -221,14 +306,38 @@ def confidence_stage_filters(stage_filters: dict[str, DesignFilter]) -> dict[str
 def chain_atom_clash_count(predictions: StructurePredictions, prediction_state: str, cutoff: float, atom_indices: jnp.ndarray) -> float:
     protein_complex = predictions[prediction_state].protein_complex
     chain_names = tuple(sorted(protein_complex))
-    atom_coordinates = jnp.concatenate([protein_complex[name].atoms[:, atom_indices].reshape(-1, 3) for name in chain_names])
-    resolved_atom_mask = jnp.concatenate([protein_complex[name].atom_mask[:, atom_indices].reshape(-1) for name in chain_names]).astype(bool)
-    chain_indices = jnp.concatenate([jnp.full((len(protein_complex[name]) * len(atom_indices),), chain_index, dtype=jnp.int32) for chain_index, name in enumerate(chain_names)])
-    atom_distances = pairwise_atom_distances(atom_coordinates, atom_coordinates)
-    different_chains = chain_indices[:, None] != chain_indices[None, :]
-    resolved_atom_pairs = resolved_atom_mask[:, None] & resolved_atom_mask[None, :]
-    unique_atom_pairs = jnp.triu(jnp.ones(atom_distances.shape, dtype=bool), k=1)
-    return float(((atom_distances <= cutoff) & resolved_atom_pairs & different_chains & unique_atom_pairs).sum())
+    if len(chain_names) < 2:
+        return 0.0
+    tracer_inputs = [cutoff, atom_indices]
+    for name in chain_names:
+        tracer_inputs.append(protein_complex[name].atoms)
+        tracer_inputs.append(protein_complex[name].atom_mask)
+    if not _use_fast_kdtree(*tracer_inputs) or _is_strong_fp64_scalar(cutoff) or not np.isfinite(float(cutoff)):
+        atom_coordinates = jnp.concatenate([protein_complex[name].atoms[:, atom_indices].reshape(-1, 3) for name in chain_names])
+        resolved_atom_mask = jnp.concatenate([protein_complex[name].atom_mask[:, atom_indices].reshape(-1) for name in chain_names]).astype(bool)
+        chain_indices = jnp.concatenate([jnp.full((len(protein_complex[name]) * len(atom_indices),), chain_index, dtype=jnp.int32) for chain_index, name in enumerate(chain_names)])
+        atom_distances = pairwise_atom_distances(atom_coordinates, atom_coordinates)
+        different_chains = chain_indices[:, None] != chain_indices[None, :]
+        resolved_atom_pairs = resolved_atom_mask[:, None] & resolved_atom_mask[None, :]
+        unique_atom_pairs = jnp.triu(jnp.ones(atom_distances.shape, dtype=bool), k=1)
+        return float(((atom_distances <= cutoff) & resolved_atom_pairs & different_chains & unique_atom_pairs).sum())
+    idx = np.asarray(atom_indices, dtype=np.intp)
+    chain_coords: list[np.ndarray] = []
+    for name in chain_names:
+        coords = np.asarray(protein_complex[name].atoms, dtype=np.float32)[:, idx].reshape(-1, 3)
+        mask = np.asarray(protein_complex[name].atom_mask, dtype=bool)[:, idx].reshape(-1)
+        valid = mask & np.all(np.isfinite(coords), axis=-1)
+        chain_coords.append(coords[valid])
+    clashes = 0
+    for i in range(len(chain_coords)):
+        if len(chain_coords[i]) == 0:
+            continue
+        for j in range(i + 1, len(chain_coords)):
+            if len(chain_coords[j]) == 0:
+                continue
+            rows, _ = _kdtree_exact_pairs(chain_coords[i], chain_coords[j], float(cutoff))
+            clashes += len(rows)
+    return float(clashes)
 
 @filter_metric('Backbone_Clashes')
 def backbone_clashes_metric(protein_states: ProteinStates, predictions: StructurePredictions, prediction_state: str='complex', cutoff: float=2.5) -> float:

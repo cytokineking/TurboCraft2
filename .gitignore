@@ -57,5 +57,7 @@ docs/build/
 results/
 Binders/
 weights/alphafold/
+benchmarks/ledger/**/.*.lock
+benchmarks/ledger/**/replicates/
 *.out
 *.err

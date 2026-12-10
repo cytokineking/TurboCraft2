@@ -20,6 +20,7 @@ FUSED_DTYPES = (jnp.bfloat16, jnp.float16)
 
 _FALSE_VALUES = frozenset({'0', 'false', 'f', 'no', 'n', 'off'})
 _FAST_KERNELS_CTX: contextvars.ContextVar[bool | None] = contextvars.ContextVar('tc2_fast_kernels', default=None)
+_OPERATOR_THREEFRY_ENV_SET = bool(os.environ.get('JAX_THREEFRY_GPU_KERNEL_LOWERING', '').strip())
 
 
 def fast_kernels_enabled() -> bool:
@@ -29,12 +30,33 @@ def fast_kernels_enabled() -> bool:
     return os.environ.get('BC2_FAST_KERNELS', '1').strip().lower() not in _FALSE_VALUES
 
 
+def _threefry_context_manager():
+    if (
+        _apple.is_metal_backend()
+        or _OPERATOR_THREEFRY_ENV_SET
+        or os.environ.get('JAX_THREEFRY_GPU_KERNEL_LOWERING', '').strip()
+    ):
+        return None
+    from bindcraft import _accel_cuda
+    if not _accel_cuda.is_cuda_backend():
+        return None
+    try:
+        from jax._src import config as _jax_config
+        return getattr(_jax_config, 'threefry_gpu_kernel_lowering', None)
+    except Exception:
+        return None
+
+
 @contextlib.contextmanager
 def fast_kernels_context(enabled: bool):
     env_allowed = os.environ.get('BC2_FAST_KERNELS', '1').strip().lower() not in _FALSE_VALUES
-    token = _FAST_KERNELS_CTX.set(bool(enabled) and env_allowed)
+    effective = bool(enabled) and env_allowed
+    token = _FAST_KERNELS_CTX.set(effective)
+    threefry_state = _threefry_context_manager()
+    threefry_cm = threefry_state(effective) if callable(threefry_state) else contextlib.nullcontext()
     try:
-        yield
+        with threefry_cm:
+            yield
     finally:
         _FAST_KERNELS_CTX.reset(token)
 
@@ -222,11 +244,14 @@ def cuequivariance_available() -> bool:
 
 
 def cueq_tri_mul_available() -> bool:
-    """Return True only when cuEquivariance triangle_multiplicative_update's Triton dep is present."""
+    """Return True only when cuEquivariance triangle_multiplicative_update + Triton pass runtime self-test."""
     if not cuequivariance_available():
         return False
     import importlib.util
-    return importlib.util.find_spec('triton') is not None
+    if importlib.util.find_spec('triton') is None:
+        return False
+    from bindcraft import _accel_cuda
+    return _accel_cuda.cueq_tri_mul_selftest_ok()
 
 
 def fused_triangle_multiplicative_update(activations, mask, parameters, outgoing: bool):

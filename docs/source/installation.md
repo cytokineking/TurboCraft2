@@ -99,7 +99,7 @@ A campaign designs against five multimer models and holds two monomer models bac
 
 A prediction shape costs about 60 s to compile and 1.5 s to read back, so a CUDA campaign keeps its compiled graphs between runs under `~/.cache/bindcraft/compile_cache/<card>_jaxlib_<ver>_cueq_<tag>_<ver>`, namespaced by GPU type and runtime library versions because compiled executables are not portable across cards or upgrades (Apple Silicon Metal skips persistent disk XLA caching). It prints `compiled graphs cached in <path>` when it does.
 
-That per-card cache needs `nvidia-smi` to name the card. **Where `nvidia-smi` cannot be reached, including inside the shipped container image, which does not carry it, graphs go to `${TMPDIR:-/tmp}/bindcraft_xla_cache` instead** and no caching line is printed, so every campaign pays its compiles again. Set `JAX_COMPILATION_CACHE_DIR` to keep them somewhere durable, which is also worth doing on a cluster whose nodes all carry the same card. Where the home cache exists but cannot be written, the graphs go under the campaign's own output folder.
+That per-card cache needs `nvidia-smi` to name the card. **Where `nvidia-smi` cannot be reached, including inside the shipped container image, which does not carry it, graphs go to a per-user `${TMPDIR:-/tmp}/bindcraft_xla_cache_<uid>` directory (`0700`) instead** and no caching line is printed; ephemeral container filesystems lose that directory on exit, so every container run pays its compiles again unless you mount a durable `JAX_COMPILATION_CACHE_DIR`. Set `JAX_COMPILATION_CACHE_DIR` to keep compiled graphs somewhere durable — and run `turbocraft2 warmup <settings.json>` (with the same `JAX_COMPILATION_CACHE_DIR`, settings, GPU model, and runtime stack) to pre-populate that cache ahead of repeated or multi-worker launches (on Apple Silicon Metal, `warmup` prints a skip message and exits `0`). Where the home cache exists but cannot be written, the graphs go under the campaign's own output folder.
 
 These are working files. Deleting them costs compile time and no results.
 
@@ -126,6 +126,7 @@ bindcraft design examples/pdl1.json
 | Command | What it does |
 | --- | --- |
 | `bindcraft design <settings.json>` | Run a campaign. A bare settings filename also works: `bindcraft examples/pdl1.json`. |
+| `bindcraft warmup <settings.json>` | Pre-compile a campaign's design, ProteinMPNN, and validation XLA graphs into the persistent cache without running trajectories (CUDA only; no-op on Metal). |
 | `bindcraft rank <folder>` | Re-rank results on another measurement. |
 | `bindcraft filter <folder>` | Re-apply acceptance thresholds to existing candidates. |
 | `bindcraft score <structure>` | Measure a complex from any source. |
@@ -160,7 +161,7 @@ Visible cards are read from `CUDA_VISIBLE_DEVICES`, and from `nvidia-smi` when t
 
 If `trajectory_only` is set in a campaign, or a card whose memory cannot be read, BindCraft2 runs **one worker per card**.
 
-Each worker is budgeted at `2.0 × (3.4 GB + 38 kB × N²)` for a padded complex of N residues, with 4 GB of the card left as headroom, and each is given its own share of card memory. The node's own memory caps the plan too, at 4 GB per worker, since every worker holds its own copy of the parameters. Workers cannot share a trajectory, so **`max_trajectories` must be greater than the number of workers**.
+Each worker is budgeted at `1.20 × (3.3 GB + 47 kB × N²)` when `fast_kernels=true` (or upstream's `2.0 × (3.4 GB + 38 kB × N²)` when `fast_kernels=false`) for a padded complex of N residues, with 4 GB of the card left as headroom, and each is given its own share of card memory. The node's own memory caps the plan too, at 4 GB per worker, since every worker holds its own copy of the parameters. Workers cannot share a trajectory, so **`max_trajectories` must be greater than the number of workers**.
 
 Where a campaign has several binder lengths, each worker takes a share of them so it compiles fewer shapes. A length group is then drawn as often as its worker finishes a trajectory rather than as often as its share of the range, so **faster length groups can appear more often in results**.
 
@@ -179,9 +180,9 @@ The first six carry an environment variable that takes precedence over the setti
 | `auto_multi_gpu` | — | true | False keeps one process on one card. |
 | `subbatch_size` | — | `auto` | An integer splits large calculations to save memory; `null` disables chunking. |
 | `length_bucket_size` | — | 32 | Pad lengths to reuse compiled shapes; 1 disables padding. |
-| `compile_next_length` | — | true | Prepare the next length while the current trajectory runs. |
-| `attention_backend` | — | `auto` | Choose the attention implementation; options: 'auto', 'cudnn', 'chunked', 'stock'. 'auto' takes cuDNN where it works and 'chunked' otherwise |
-| `use_cueq` | — | false | Enable cuEquivariance kernels, which the CUDA extras install. |
+| `compile_next_length` | `BC2_BG_COMPILE` (`0` disables bg thread) | true | Prepare the next length and validation graph in the background while the current trajectory runs. |
+| `attention_backend` | — | `auto` | Choose the attention implementation; options: 'auto', 'cudnn', 'chunked', 'stock'. With `fast_kernels=true` on CUDA, `auto` selects `cuEquivariance` Flash attention and refuses silent fallback to CUDA BF16 query-chunked attention unless opted in via `BC2_ALLOW_CUDA_CHUNKED_ATTENTION=1`. |
+| `use_cueq` | `BC2_CUDA_TRI_MUL_IMPL` (`pg4` / `val_cueq` / `cueq`) | false | Enable optional cuEquivariance triangle multiplication kernels (`pg4` is default when `fast_kernels=true`; `val_cueq` enables cuEq TriMul on validation only). |
 
 `BINDCRAFT_WORKER_ID`, `BINDCRAFT_WORKER_COUNT` and `BINDCRAFT_BINDER_LENGTHS` are set **for** each worker by the campaign. **Do not set them; a process that carries `BINDCRAFT_WORKER_ID` believes it is a worker and will not fan out.**
 

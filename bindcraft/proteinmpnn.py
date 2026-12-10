@@ -117,10 +117,14 @@ class ProteinMPNNSequenceModel(ProteinPredictor):
     def predict_candidates(self, protein_states: ProteinStates, model: str | None=None, candidate_count: int=1) -> list[StructurePredictions]:
         if model not in (None, self.model_name):
             raise ValueError(f'ProteinMPNN loaded {self.model_name!r} and cannot redesign with {model!r}')
+        if candidate_count <= 0:
+            return []
         decoded = {name: self._predict_complex(protein_complex, candidate_count=candidate_count) for name, protein_complex in protein_states.items()}
         return [{name: candidates[candidate_index] for name, candidates in decoded.items()} for candidate_index in range(candidate_count)]
 
     def predict_tied_candidates(self, protein_states: ProteinStates, candidate_count: int=1) -> list[StructurePredictions]:
+        if candidate_count <= 0:
+            return []
         state_names = tuple(sorted(protein_states))
         shared_chain_names = tuple(sorted(set.intersection(*(set(protein_complex) for protein_complex in protein_states.values()))))
         separated_complex = {f'{chain_name}.{state_name}': protein.replace(atoms=protein.atoms.astype(jnp.float32) + jnp.asarray([state_index * TIED_STATE_SEPARATION_ANGSTROMS, 0.0, 0.0], dtype=jnp.float32)) for state_index, state_name in enumerate(state_names) for chain_name, protein in protein_states[state_name].items()}

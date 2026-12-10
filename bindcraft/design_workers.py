@@ -14,6 +14,10 @@ import tempfile
 DESIGN_ACTIVATION_BYTES_PER_RESIDUE_PAIR = 38000
 DESIGN_MODEL_RESIDENT_GB = 3.4
 DESIGN_MEMORY_SAFETY_FACTOR = 2.0
+# Post-cKDTree fast_kernels footprint calibrated on RTX PRO 6000 (N=179 -> 4.80 GiB, N=457 -> 13.10 GiB) + 20% headroom.
+FAST_DESIGN_ACTIVATION_BYTES_PER_RESIDUE_PAIR = 47000
+FAST_DESIGN_MODEL_RESIDENT_GB = 3.3
+FAST_DESIGN_MEMORY_SAFETY_FACTOR = 1.20
 GPU_MEMORY_HEADROOM_GB = 4.0
 MAXIMUM_WORKERS_PER_GPU = 8
 # Barrier-synchronized CUDA 13 sweeps (RTX PRO 6000 Blackwell) show a single worker with
@@ -74,7 +78,9 @@ def design_gpu_memory_gb() -> dict[str, tuple[float, float]]:
             continue
     return memory
 
-def estimate_design_memory_gb(residue_count: int) -> float:
+def estimate_design_memory_gb(residue_count: int, *, fast_kernels: bool=True) -> float:
+    if fast_kernels:
+        return FAST_DESIGN_MEMORY_SAFETY_FACTOR * (FAST_DESIGN_MODEL_RESIDENT_GB + FAST_DESIGN_ACTIVATION_BYTES_PER_RESIDUE_PAIR * int(residue_count) ** 2 / 1e9)
     return DESIGN_MEMORY_SAFETY_FACTOR * (DESIGN_MODEL_RESIDENT_GB + DESIGN_ACTIVATION_BYTES_PER_RESIDUE_PAIR * int(residue_count) ** 2 / 1e9)
 
 def design_worker_memory_fractions(free_gb: float, total_gb: float, worker_memory_gb: list[float]) -> list[float]:
@@ -99,7 +105,7 @@ def design_workers_per_gpu(settings: dict, free_gb: float, residue_count: int | 
         workers_per_gpu = int(requested)
     if residue_count and free_gb:
         usable_gb = max(0.0, free_gb - GPU_MEMORY_HEADROOM_GB)
-        workers_per_gpu = min(workers_per_gpu, int(usable_gb // estimate_design_memory_gb(residue_count)))
+        workers_per_gpu = min(workers_per_gpu, int(usable_gb // estimate_design_memory_gb(residue_count, fast_kernels=fast_kernels)))
     return max(1, min(worker_ceiling, workers_per_gpu))
 
 HOST_MEMORY_PER_WORKER_GB = 4.0
@@ -196,9 +202,11 @@ def plan_design_workers(settings: dict, residue_count: int | None=None, trajecto
     plan = assign_worker_length_buckets(plan[:min(worker_limits)] if worker_limits else plan, campaign_length_buckets(settings))
     for worker in plan:
         worker['residue_count'] = worker_residue_count(settings, worker, residue_count)
+    from bindcraft.settings import resolve_fast_kernels
+    fast_kernels = resolve_fast_kernels(settings)
     for gpu in dict.fromkeys(worker['gpu'] for worker in plan):
         packed = [worker for worker in plan if worker['gpu'] == gpu]
-        needed_gb = [estimate_design_memory_gb(worker['residue_count']) for worker in packed]
+        needed_gb = [estimate_design_memory_gb(worker['residue_count'], fast_kernels=fast_kernels) for worker in packed]
         for worker, memory_fraction in zip(packed, design_worker_memory_fractions(*gpu_memory.get(gpu, (0.0, 0.0)), needed_gb)):
             worker['memory_fraction'] = memory_fraction
         for worker, cpus in zip(plan, worker_cpu_slices(len(plan))):
@@ -348,9 +356,11 @@ def dispatch_design_workers(settings: dict, log_directory: str, residue_count: i
             settings_file.write(json.dumps(json_compatible(settings), sort_keys=True))
         os.replace(partial_path, worker_settings_path)
         worker_command = [sys.executable, '-u', '-m', 'bindcraft.cli', 'design', worker_settings_path, *worker_arguments]
-    memory_note = f' at {estimate_design_memory_gb(residue_count):.1f} GB each' if residue_count and (not any(worker.get('lengths') for worker in plan)) else ''
+    from bindcraft.settings import resolve_fast_kernels
+    fast_kernels = resolve_fast_kernels(settings)
+    memory_note = f' at {estimate_design_memory_gb(residue_count, fast_kernels=fast_kernels):.1f} GB each' if residue_count and (not any(worker.get('lengths') for worker in plan)) else ''
     print(f"campaign fan-out: {len(plan)} design workers on GPUs {','.join(str(worker['card']) for worker in plan)}{memory_note}", flush=True)
     for worker_index, worker in enumerate(plan):
         if worker.get('lengths'):
-            print(f"worker={worker_index} gpu={worker['card']} draws {len(worker['lengths'])} binder lengths from {min(worker['lengths'])} to {max(worker['lengths'])}, folded at {worker['residue_count']} padded residues at {estimate_design_memory_gb(worker['residue_count']):.1f} GB", flush=True)
+            print(f"worker={worker_index} gpu={worker['card']} draws {len(worker['lengths'])} binder lengths from {min(worker['lengths'])} to {max(worker['lengths'])}, folded at {worker['residue_count']} padded residues at {estimate_design_memory_gb(worker['residue_count'], fast_kernels=fast_kernels):.1f} GB", flush=True)
     return launch_design_workers(plan, log_directory, worker_command, design_worker_launch_stagger(settings), project_folders or tuple(folder for folder in (settings.get('project_folder'),) if folder), int(settings.get('number_of_final_designs', 1)), trajectory_budget)

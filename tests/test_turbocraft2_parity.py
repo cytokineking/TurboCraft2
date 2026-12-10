@@ -800,6 +800,7 @@ def test_single_worker_gpu_ids_pins_child_when_nondefault(monkeypatch, tmp_path)
 
 def test_metal_governor_clamps_budget_to_explicit_sys_ceiling(monkeypatch):
     """Verify explicit METALJAX_MEM_SYS_MB clamps automatic worker budget_mb."""
+    pytest.importorskip("psutil")
     monkeypatch.delenv("METALJAX_MEM_BUDGET_MB", raising=False)
     monkeypatch.setenv("METALJAX_MEM_SYS_MB", "4096")
     env, budget_bytes, ceiling_bytes, _ = _apple._configure_governor()

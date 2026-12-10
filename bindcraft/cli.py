@@ -9,14 +9,15 @@ import re
 import subprocess
 import sys
 from pathlib import Path
-from bindcraft import OPERATOR_COMPILATION_CACHE, command_modules, package_modules
+from bindcraft import OPERATOR_COMPILATION_CACHE, OPERATOR_TRITON_CACHE, command_modules, package_modules
 from bindcraft.model_weights import missing_model_weights, model_weights
 
-COMMANDS = ('design', 'archive', 'unarchive', 'fetch-weights')
+COMMANDS = ('design', 'warmup', 'archive', 'unarchive', 'fetch-weights')
 COMMAND_MODULES = {'filter': 'campaign_filter'}
 CAMPAIGN_PRESETS = Path(__file__).parent.parent / 'settings'
 USAGE = '\n'.join(('usage: bindcraft design <settings.json> [--core NAME] [--modality NAME[,NAME]] [--humanize ...] [--metadata <metadata.json>] [--set KEY=VALUE]...',
                    '       bindcraft design --list-targets | --list-modalities | --list-properties | --list-core | --list-settings',
+                   '       bindcraft warmup <settings.json> [--core NAME] [--modality NAME[,NAME]] [--set KEY=VALUE]...',
                    '       bindcraft score <design.cif> [--binder CHAINS] [--target CHAINS] [--hotspots SPANS]',
                    '       bindcraft rank <campaign folder> [--on METRIC] [--list]',
                    '       bindcraft filter <campaign folder> [--where METRIC>=VALUE]... [--filters FILE] [--list]',
@@ -30,7 +31,8 @@ def module_command(command: str):
         return None
     return getattr(importlib.import_module(f'bindcraft.{module}'), 'main', None)
 
-COMMAND_PURPOSE = {'archive': 'Pack every trajectory folder of a finished campaign into one archive each, which is what makes it quick to copy.',
+COMMAND_PURPOSE = {'warmup': 'Pre-compile a campaign\'s design and validation XLA graphs into the persistent cache without running trajectories.',
+                   'archive': 'Pack every trajectory folder of a finished campaign into one archive each, which is what makes it quick to copy.',
                    'unarchive': 'Unpack the trajectory archives of a campaign, so the rounds inside them can be read again.',
                    'fetch-weights': 'Put both checkpoint sets on this machine now, for a compute node whose network reaches nothing.'}
 
@@ -203,13 +205,52 @@ def compile_cache_namespace(card: str) -> str:
     raw = f'{card}_jaxlib_{jaxlib_ver}_cueq_{cueq_tag}_{cueq_ver}'
     return re.sub(r'[^A-Za-z0-9._-]+', '_', raw).strip('_')
 
+def _norm_cache_path(path_obj) -> str | None:
+    if path_obj is None:
+        return None
+    try:
+        s = os.fspath(path_obj)
+    except TypeError:
+        s = str(path_obj)
+    s = s.strip()
+    return os.path.realpath(s) if s else None
+
+
+def _apply_jax_compile_cache(compile_cache: str, *, set_thresholds: bool=False) -> None:
+    if 'jax' not in sys.modules:
+        return
+    try:
+        jax_mod = sys.modules['jax']
+        prev_dir = getattr(jax_mod.config, 'jax_compilation_cache_dir', None)
+        norm_target = _norm_cache_path(compile_cache)
+        norm_prev = _norm_cache_path(prev_dir)
+        from jax.experimental.compilation_cache import compilation_cache as _cc
+        active_cache = None
+        active_path = None
+        try:
+            from jax._src import compilation_cache as _scc
+            active_cache = getattr(_scc, '_cache', None)
+            active_path = _norm_cache_path(getattr(active_cache, '_path', None))
+        except Exception:
+            pass
+        needs_reset = (norm_prev != norm_target) or (active_cache is not None and active_path != norm_target)
+        if needs_reset:
+            _cc.reset_cache()
+        if norm_prev != norm_target or needs_reset:
+            _cc.set_cache_dir(compile_cache)
+        if set_thresholds:
+            if os.environ.get('JAX_PERSISTENT_CACHE_MIN_COMPILE_TIME_SECS', '0') == '0':
+                jax_mod.config.update('jax_persistent_cache_min_compile_time_secs', 0)
+            if os.environ.get('JAX_PERSISTENT_CACHE_MIN_ENTRY_SIZE_BYTES', '-1') == '-1':
+                jax_mod.config.update('jax_persistent_cache_min_entry_size_bytes', -1)
+    except Exception:
+        pass
+
 def use_campaign_compile_cache(settings_path: str, assignments: list[str]=()) -> str | None:
     if OPERATOR_COMPILATION_CACHE:
-        if 'jax' in sys.modules:
-            try:
-                sys.modules['jax'].config.update('jax_compilation_cache_dir', OPERATOR_COMPILATION_CACHE)
-            except Exception:
-                pass
+        if not OPERATOR_TRITON_CACHE:
+            os.environ['TRITON_CACHE_DIR'] = os.path.join(OPERATOR_COMPILATION_CACHE, 'triton')
+        _apply_jax_compile_cache(OPERATOR_COMPILATION_CACHE, set_thresholds=False)
         return OPERATOR_COMPILATION_CACHE
     from bindcraft import _apple
     if _apple.metal_requested():
@@ -218,7 +259,10 @@ def use_campaign_compile_cache(settings_path: str, assignments: list[str]=()) ->
     if card is None:
         return None
     cache_key = compile_cache_namespace(card)
-    for root in (campaign_compile_cache_root(settings_path, assignments), operator_compile_cache_root()):
+    # Prefer the user-wide persistent cache (~/.cache/bindcraft/compile_cache/<namespace>)
+    # so separate campaigns on the same GPU reuse compiled graphs as documented, falling back
+    # to the campaign folder when the user cache directory is read-only.
+    for root in (operator_compile_cache_root(), campaign_compile_cache_root(settings_path, assignments)):
         if root is None:
             continue
         compile_cache = os.path.join(root, cache_key)
@@ -229,11 +273,11 @@ def use_campaign_compile_cache(settings_path: str, assignments: list[str]=()) ->
         if not os.access(compile_cache, os.W_OK):
             continue
         os.environ['JAX_COMPILATION_CACHE_DIR'] = compile_cache
-        if 'jax' in sys.modules:
-            try:
-                sys.modules['jax'].config.update('jax_compilation_cache_dir', compile_cache)
-            except Exception:
-                pass
+        if not OPERATOR_TRITON_CACHE:
+            os.environ['TRITON_CACHE_DIR'] = os.path.join(compile_cache, 'triton')
+        os.environ.setdefault('JAX_PERSISTENT_CACHE_MIN_COMPILE_TIME_SECS', '0')
+        os.environ.setdefault('JAX_PERSISTENT_CACHE_MIN_ENTRY_SIZE_BYTES', '-1')
+        _apply_jax_compile_cache(compile_cache, set_thresholds=True)
         return compile_cache
     return None
 
@@ -248,6 +292,24 @@ def design(settings_path: str, assignments: list[str]=(), metadata_path: str | N
         status = launch_campaign(settings_path, assignments, metadata_path=metadata_path)
     except (CampaignPreflightError, ValueError, OSError) as refusal:
         print(f'campaign refused:\n{refusal}', file=sys.stderr)
+        raise SystemExit(2)
+    if status:
+        raise SystemExit(status)
+
+def warmup(settings_path: str, assignments: list[str]=()) -> None:
+    from bindcraft import _apple
+    if _apple.metal_requested():
+        print('warmup skipped on Apple Silicon Metal: Metal backend does not use a persistent XLA disk cache', flush=True)
+        return
+    compile_cache = use_campaign_compile_cache(settings_path, assignments)
+    if compile_cache:
+        print(f'warming compiled graphs into {compile_cache}', flush=True)
+    from bindcraft.campaign import warmup_campaign
+    from bindcraft.preflight import CampaignPreflightError
+    try:
+        status = warmup_campaign(settings_path, assignments)
+    except (CampaignPreflightError, ValueError, OSError) as refusal:
+        print(f'warmup refused:\n{refusal}', file=sys.stderr)
         raise SystemExit(2)
     if status:
         raise SystemExit(status)
@@ -293,6 +355,11 @@ def main(arguments: list[str] | None=None) -> None:
         settings_paths, metadata_path = split_metadata_file(settings_paths)
         if len(settings_paths) == 1 and metadata_path != '':
             return design(settings_paths[0], preset_assignments + assignments, metadata_path)
+    if command == 'warmup':
+        settings_paths, assignments = split_setting_overrides(rest)
+        settings_paths, preset_assignments = split_campaign_presets(settings_paths)
+        if len(settings_paths) == 1:
+            return warmup(settings_paths[0], preset_assignments + assignments)
     if command in ('archive', 'unarchive') and len(rest) == 1:
         return archive_trajectories(command, rest[0])
     if command == 'fetch-weights' and (not rest):

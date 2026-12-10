@@ -21,9 +21,34 @@ if os.environ.get('BINDCRAFT_WORKER_CPUS') and hasattr(os, 'sched_setaffinity'):
     os.sched_setaffinity(0, {int(cpu) for cpu in os.environ['BINDCRAFT_WORKER_CPUS'].split(',') if cpu.strip()})
 if not _metal_requested() and os.path.exists('/usr/lib/wsl/lib/libcuda.so.1'):
     os.environ.setdefault('XLA_PYTHON_CLIENT_ALLOCATOR', 'cuda_async')
+def _private_tmp_cache_dir(prefix: str) -> str:
+    import stat
+    import tempfile
+    tmp_root = os.environ.get('TMPDIR') or tempfile.gettempdir()
+    uid = os.getuid() if hasattr(os, 'getuid') else None
+    cand = os.path.join(tmp_root, f'{prefix}_{uid}' if uid is not None else prefix)
+    try:
+        os.makedirs(cand, mode=0o700, exist_ok=True)
+        st = os.lstat(cand)
+        if stat.S_ISDIR(st.st_mode) and (uid is None or st.st_uid == uid):
+            if uid is not None and (st.st_mode & 0o077):
+                os.chmod(cand, 0o700)
+            if os.access(cand, os.W_OK):
+                return cand
+    except OSError:
+        pass
+    return tempfile.mkdtemp(prefix=f'{prefix}_', dir=tmp_root)
+
 OPERATOR_COMPILATION_CACHE = os.environ.get('JAX_COMPILATION_CACHE_DIR')
-os.environ.setdefault('JAX_COMPILATION_CACHE_DIR', os.path.join(os.environ.get('TMPDIR') or '/tmp', 'bindcraft_xla_cache'))
+OPERATOR_TRITON_CACHE = os.environ.get('TRITON_CACHE_DIR')
+_DEFAULT_TMP_XLA_CACHE = None
+if not OPERATOR_COMPILATION_CACHE:
+    _DEFAULT_TMP_XLA_CACHE = _private_tmp_cache_dir('bindcraft_xla_cache')
+    os.environ['JAX_COMPILATION_CACHE_DIR'] = _DEFAULT_TMP_XLA_CACHE
 os.environ.setdefault('JAX_PERSISTENT_CACHE_ENABLE_XLA_CACHES', 'none')
+if not _metal_requested():
+    os.environ.setdefault('JAX_PERSISTENT_CACHE_MIN_COMPILE_TIME_SECS', '0')
+    os.environ.setdefault('JAX_PERSISTENT_CACHE_MIN_ENTRY_SIZE_BYTES', '-1')
 if not _metal_requested() and 'triton_gemm' not in os.environ.get('XLA_FLAGS', ''):
     append_xla_flags('--xla_gpu_enable_triton_gemm=false')
 if os.environ.get('BC2_XLA_EXTRA', '').strip():

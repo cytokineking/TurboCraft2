@@ -1,20 +1,21 @@
 # TurboCraft2
 
-**Up to 1.85× faster CUDA design steps, 1.45×–1.80× end-to-end throughput, and 23%–40% lower GPU memory — plus 2.3×–11.6× Apple Silicon (Metal) acceleration.**
+**Up to 2.2× faster end-to-end binder design campaigns, 2.4× faster cold startup, and 60% lower GPU memory — on NVIDIA CUDA GPUs and Apple Silicon Macs.**
 
-TurboCraft2 is an independent accelerated fork maintained by **Ariax Bio, LLC** and derived from **[BindCraft2](https://github.com/PacesaLab/BindCraft2)** (`b972681`). The BindCraft2 contributors developed the binder design workflow; TurboCraft2 adds optimized NVIDIA CUDA (12 & 13) kernels and an Apple Silicon (Metal) backend (ported from [FreeBindCraft](https://github.com/cytokineking/FreeBindCraft); see [NOTICE](NOTICE)).
+TurboCraft2 is an independent accelerated fork maintained by **Ariax Bio, LLC** and derived from **[BindCraft2](https://github.com/PacesaLab/BindCraft2)** (`b972681`). The BindCraft2 contributors developed the binder design workflow; TurboCraft2 adds fused NVIDIA CUDA (12 & 13) kernels, faster compilation & asynchronous execution (`v1.0.1`), and an Apple Silicon (Metal) backend (ported from [FreeBindCraft](https://github.com/cytokineking/FreeBindCraft); see [NOTICE](NOTICE)).
 
 [Quickstart](#quickstart) · [Benchmarks](#benchmarks) · [License](#license) · [Upstream BindCraft2 Guide](#upstream-bindcraft2-guide) · [Design guide](docs/source/design-guide.md) · [Docs](docs/source/installation.md) · [Citation](#citation-temporary)
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/.assets/turbocraft2_hero_dark.svg">
   <source media="(prefers-color-scheme: light)" srcset="docs/.assets/turbocraft2_hero_light.svg">
-  <img alt="TurboCraft2 end-to-end throughput and peak GPU memory savings across H100, RTX PRO 6000, A100, and L40S, including a 768-residue unchunked complex running at 16.38 GiB where upstream BindCraft2 fails with OOM" src="docs/.assets/turbocraft2_hero_light.svg">
+  <img alt="TurboCraft2 v1.0.1 vs. upstream BindCraft2 (b972681): 140-round variable-length PD-L1 campaign speedup, cold-to-cold release progression across b972681 -> v1.0.0 -> v1.0.1, and real campaign peak GPU memory reduction" src="docs/.assets/turbocraft2_hero_light.svg">
 </picture>
 
-- **1.45×–1.80× higher end-to-end throughput on NVIDIA GPUs** (`H100 80GB`, `RTX PRO 6000 Blackwell`, `A100 80GB`, `L40S 48GB`) on paired warm trajectories (`1.24×–1.44×` including startup compilation).
-- **More room for unchunked complexes:** Cuts peak GPU memory by **23%–40%** across tested NVIDIA GPUs, leaving substantially more headroom for larger unchunked runs on every card (see the 768-residue comparison above).
-- **Native Apple Silicon (Metal) acceleration:** Runs out of the box on macOS arm64 with **2.5×–9.5×** faster design steps and **2.3×–11.6×** faster 3-recycle validation on M5 Max.
+- **1.9×–2.2× faster end-to-end campaigns:** On an RTX PRO 6000, four variable-length `PD-L1` trajectories finish in **5.0 minutes** instead of 11.1 minutes (`2.22×`), and paired `VHH` / `scFv` antibody campaigns run **`1.82×–2.09×` faster** warm (`1.89×–2.06×` end-to-end).
+- **2.2×–2.4× faster cold start + `turbocraft2 warmup`:** Faster validation compilation (`2.8×–3.2×`) and background precompilation cut empty-cache first-design latency to `106–145 s` across RTX PRO 6000, H100, A100, and L40. With a persistent XLA cache (or pre-warmed via `turbocraft2 warmup`), repeat launches reach **`52–92 s`** (`1.59×–1.78×` faster than warm-cache upstream).
+- **60% lower `IL-2R` GPU memory & larger complexes:** Cuts peak `IL-2R` (`457 aa`) GPU memory from **`32.8 → 13.1 GiB`** (`-60%` to `-62%` across all four NVIDIA GPUs) and raises forced-unchunked single-step capacity up to **`1,280 aa`** on RTX PRO 6000 / H100 (`1,152 aa` on A100, `768 aa` on L40).
+- **Native Apple Silicon (Metal) acceleration:** Runs out of the box on macOS arm64 — an Apple M5 Max (`128 GB`) sustains **`26.8 traj/hr`** on fixed `PD-L1` (`23.4 traj/hr` variable-length) and runs unchunked single steps up to **`1,024 aa`** at **`33.7 GiB`** peak unified memory.
 
 ---
 
@@ -37,6 +38,12 @@ turbocraft2 design examples/pdl1.json
 
 The [PD-L1 campaign](examples/pdl1.json) selects the shipped [hPDL1 target](settings/target/hPDL1.json), writes outputs to `results/pdl1/`, and runs until it reaches 10 accepted binders (with no limit on design attempts).
 
+To pre-compile a campaign's XLA executables once into a persistent cache before repeated or multi-worker launches:
+
+```bash
+turbocraft2 warmup examples/pdl1.json
+```
+
 To design humanized VHH binders against the same target:
 
 ```bash
@@ -47,23 +54,23 @@ turbocraft2 design examples/pdl1.json --modality VHH --humanize --set 'project_f
 
 ## Benchmarks
 
-TurboCraft2 replaces AlphaFold 2's stock triangle attention, triangle multiplication, QKVG projections, and transition/OPM bottlenecks with fused CUDA (`cuEquivariance` + PG4) and Apple Silicon Metal (`NAX` + PG4 + native FFI) kernels, paired with compiled design/relaxation loops and persistent XLA caching.
+Paired 140-round benchmark campaigns (`--core benchmark`, `workers_per_gpu=1`, identical seeds/lengths) comparing `v1.0.1` against upstream BindCraft2 (`b972681`) on CUDA 13 (`jax 0.11.2`, `cuequivariance 0.14.0`) and Apple Silicon Metal (`metaljax 0.11.9+fbc4`). Raw JSON provenance lives in [`benchmarks/ledger/`](benchmarks/ledger/):
 
-| Platform | Small (`179 aa`) Grad / Val / Mem | Medium (`457 aa`) Grad / Val / Mem | Large (`617 aa`) Grad / Val / Mem | Medium E2E (`IL-2R`, warm cycle & throughput) |
-| --- | --- | --- | --- | --- |
-| **NVIDIA H100 80GB** (`SM 9.0`) | `345 → 238 ms` (**`1.45×`**) · `1.33×` val · **`-23%` VRAM** | `2.32 → 1.57 s` (**`1.48×`**) · `1.43×` val · **`-34%` VRAM** | `4.32 → 3.06 s` (**`1.41×`**) · `1.64×` val · **`-40%` VRAM** | `119 → 82 s` (**`1.45×`**) · **`30.3 → 43.8 traj/hr`** |
-| **RTX PRO 6000 Blackwell** (`96 GB`, `SM 12.0`) | `346 → 223 ms` (**`1.55×`**) · `1.60×` val · **`-23%` VRAM** | `3.31 → 1.79 s` (**`1.85×`**) · `1.74×` val · **`-34%` VRAM** | `6.57 → 3.62 s` (**`1.82×`**) · `1.97×` val · **`-40%` VRAM** | `166 → 92 s` (**`1.80×`**) · **`21.6 → 38.9 traj/hr`** |
-| **NVIDIA A100 80GB** (`SM 8.0`) | `618 → 404 ms` (**`1.53×`**) · `1.43×` val · **`-24%` VRAM** | `5.15 → 2.96 s` (**`1.74×`**) · `1.56×` val · **`-33%` VRAM** | `9.06 → 5.72 s` (**`1.58×`**) · `1.78×` val · **`-39%` VRAM** | `257 → 152 s` (**`1.69×`**) · **`14.0 → 23.7 traj/hr`** |
-| **NVIDIA L40S 48GB** (`SM 8.9`) | `558 → 319 ms` (**`1.75×`**) · `1.65×` val · **`-23%` VRAM** | `6.18 → 3.56 s` (**`1.73×`**) · `1.65×` val · **`-32%` VRAM** | `12.06 → 7.04 s` (**`1.71×`**) · `1.67×` val · **`-39%` VRAM** | `308 → 182 s` (**`1.69×`**) · **`11.7 → 19.8 traj/hr`** |
-| **Apple M5 Max** (`128 GiB`, Metal) | `2.04 → 0.82 s` (**`2.49×`**) · `2.30×` val · `+23%` mem | `31.25 → 7.31 s` (**`4.28×`**) · `2.99×` val · `-1.5%` mem | `138.6 → 14.6 s` (**`9.51×`**) · **`11.60×`** val · **`-37%` mem** | — *(Metal `fk=off → fk=on`)* |
+| Hardware | First Design (Cold Start) | PD-L1 Campaign (4 Variable-Length Trajs) | IL-2R Throughput (`457 aa`) | IL-2R Peak GPU Memory | Max Unchunked Step |
+| --- | --- | --- | --- | --- | --- |
+| **RTX PRO 6000** (`96 GB`) | `257.9 → 105.9 s` (**`2.43×`**) | `11.1 → 5.0 min` (**`2.22×`**) | `8.1 → 14.8 /hr` (**`1.84×`**) | `32.8 → 13.1 GiB` (**`-60%`**) | `896 → 1,280 aa` |
+| **NVIDIA H100 PCIe** (`80 GB`) | `268.4 → 121.5 s` (**`2.21×`**) | `11.2 → 6.0 min` (**`1.86×`**) | `8.3 → 11.1 /hr` (**`1.33×`**) | `32.7 → 12.7 GiB` (**`-61%`**) | `896 → 1,280 aa` |
+| **NVIDIA A100 PCIe** (`80 GB`) | `285.7 → 129.6 s` (**`2.21×`**) | `13.1 → 7.0 min` (**`1.86×`**) | `5.1 → 8.5 /hr` (**`1.67×`**) | `32.5 → 12.5 GiB` (**`-62%`**) | `896 → 1,152 aa` |
+| **NVIDIA L40** (`48 GB`) | `353.2 → 145.1 s` (**`2.43×`**) | `15.2 → 7.5 min` (**`2.02×`**) | `3.6 → 6.2 /hr` (**`1.72×`**) | `33.2 → 13.2 GiB` (**`-60%`**) | `617 → 768 aa` |
+| **Apple M5 Max** (`128 GB`, Metal) | `153.2 s` (`26.8 /hr` warm) | `10.8 min` (`23.4 /hr` warm) | `3.4 /hr` | `12.3 GiB` *(457 aa micro JAX peak)* | `≤ 1,024 aa` (`33.7 GiB`) |
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/.assets/turbocraft2_apple_silicon_dark.svg">
   <source media="(prefers-color-scheme: light)" srcset="docs/.assets/turbocraft2_apple_silicon_light.svg">
-  <img alt="TurboCraft2 Apple Silicon M5 Max Metal step latencies and speedups across Small, Medium, and Large workloads" src="docs/.assets/turbocraft2_apple_silicon_light.svg">
+  <img alt="TurboCraft2 v1.0.1 Apple Silicon M5 Max Metal step latencies, speedups vs matched portable Metal baseline, 140-round campaign throughput, and 1,024 aa unchunked capacity" src="docs/.assets/turbocraft2_apple_silicon_light.svg">
 </picture>
 
-See **[Full benchmark results, numerical parity & methodology](docs/source/benchmarks.md)** for per-step CUDA scaling charts, the 768-residue unchunked capacity proof, 48-layer FP32 gradient parity (`N=275`), multi-worker saturation sweeps, kernel ablations, and A/B baseline reproduction flags.
+See **[Full benchmark results, numerical parity & methodology](docs/source/benchmarks.md)** for `b972681 → v1.0.0 → v1.0.1` Cold-vs-Warm trajectories, persistent-cache / `warmup` comparisons, paired `VHH` & `scFv` antibody benchmarks, per-step & compile scaling, forced-unchunked capacity curves, 48-layer FP32 gradient parity, and reproduction instructions.
 
 ---
 

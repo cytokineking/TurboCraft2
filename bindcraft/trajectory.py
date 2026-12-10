@@ -12,10 +12,10 @@ from bindcraft.epitope_targeting import force_epitope_targeting, restore_wild_ty
 from bindcraft.prediction import ProteinPredictor, DifferentiableProteinPredictor, collect_shared_chains, update_shared_sequences
 from bindcraft.filters import binder_beta_sheet_fraction_metric, design_stage_filters, evaluate_design_filters, induced_fit_interface_rmsd_metric, induced_fit_tm_metric, passes_design_filters
 from bindcraft.protein_preparation import receptor_chain_layouts, initialize_design_trajectory
-from bindcraft.loss import DesignLoss, binder_alone_design_losses, freeze_induced_fit_interface, induced_fit_hinge_names, induced_fit_reference_losses, interface_mask_residues, weighted_design_loss
+from bindcraft.loss import DesignLoss, binder_alone_design_losses, compiled_weighted_design_loss, freeze_induced_fit_interface, induced_fit_hinge_names, induced_fit_reference_losses, interface_mask_residues, weighted_design_loss
 from bindcraft.sequence_optimization import SequenceAnnealingOptimizer, OneHotSequenceOptimizer, SequenceOptimizer, SequenceMutationSampler, SemigreedySequenceSampler, LogitSequenceOptimizer
 from bindcraft.protein import recorded_number, BINDER_ALONE, Protein, StructurePrediction, StructurePredictions, ProteinStates, is_target_chain, target_chain_name, write_structure
-from bindcraft.target_schedule import DesignSchedule, FixedTargetSchedule, build_design_schedule, build_target_schedule, losses_for_active_states, rotating_round_predictions, stage_filter_predictions
+from bindcraft.target_schedule import DesignSchedule, FixedTargetSchedule, MultitargetSchedule, build_design_schedule, build_target_schedule, losses_for_active_states, rotating_round_predictions, stage_filter_predictions
 from bindcraft.settings import BinderDesignSettings, DEFAULT_SETTINGS, design_stage_rounds, merged_gradient_sequence_updates
 
 STAGE_NAMES = ('screen', 'refine', 'anneal', 'harden')
@@ -120,15 +120,92 @@ def rotating_stage_filter_round(design_settings: BinderDesignSettings, target_sc
     return round_passes_stage_filter if stage_filters else None
 
 def run_gradient_design_stage(protein_states: ProteinStates, design_model: DifferentiableProteinPredictor, losses: dict[str, DesignLoss], sequence_optimizer: SequenceOptimizer, design_schedule: DesignSchedule, record_sequence_update: Callable[[int, StructurePredictions], None] | None=None, select_best_round: bool=True, select_filtered_round: Callable[[ProteinStates, StructurePredictions], bool] | None=None, reference_predictions: StructurePredictions | None=None, first_sequence_update: int=0, refresh_reference_predictions: Callable[[ProteinStates, int, SequenceOptimizer], StructurePredictions | None] | None=None) -> tuple[ProteinStates, StructurePredictions | None]:
+    from bindcraft.af import accel
     accumulated_gradients: dict[str, list[Array]] = {}
     predictions = None
     sequence_updates = first_sequence_update
     best_design_loss, best_protein_states, best_predictions, measured_predictions = (None, protein_states, None, None)
+    async_pipeline = (
+        accel.fast_kernels_enabled()
+        and select_filtered_round is None
+        and refresh_reference_predictions is None
+        and (record_sequence_update is None or getattr(record_sequence_update, 'is_async_scalar_only', False))
+        and (
+            isinstance(design_schedule, FixedTargetSchedule)
+            or (isinstance(design_schedule, MultitargetSchedule) and design_schedule._is_single_target_noop())
+        )
+        and not getattr(design_schedule, 'merged_target_gradients', False)
+    )
+    pending = None
+
+    def _restore_rollback(rollback) -> None:
+        nonlocal sequence_updates
+        rb_has_key, rb_key, rb_has_opt_count, rb_opt_count, rb_has_opt_state, rb_opt_state, rb_has_sched, rb_sched_updates, rb_seq_updates = rollback
+        if rb_has_key:
+            design_model.key = rb_key
+        if rb_has_opt_count:
+            sequence_optimizer.sequence_update_count = rb_opt_count
+        if rb_has_opt_state:
+            sequence_optimizer.optimizer_state = rb_opt_state
+        if rb_has_sched:
+            design_schedule.completed_sequence_updates = rb_sched_updates
+        sequence_updates = rb_seq_updates
+
+    def _consume_pending(item) -> bool:
+        nonlocal best_design_loss, best_protein_states, best_predictions, measured_predictions
+        p_states_before, p_active_states, p_active_losses, p_preds, p_graph_loss, p_update_num, _rb = item
+        loss_val = float(p_graph_loss)
+        if not math.isfinite(loss_val):
+            try:
+                loss_val = float(weighted_design_loss(p_active_losses, p_active_states, {**p_preds, **(reference_predictions or {})}))
+            except KeyError as missing_metric:
+                if missing_metric.args != ('distogram',):
+                    raise
+        if not math.isfinite(loss_val):
+            return False
+        measured_predictions = p_preds
+        if select_best_round and (best_design_loss is None or loss_val < best_design_loss):
+            best_design_loss, best_protein_states, best_predictions = (loss_val, p_states_before, p_preds)
+        if p_update_num is not None and record_sequence_update is not None:
+            record_sequence_update(p_update_num, p_preds)
+        return True
+
     while not design_schedule.is_complete(predictions):
         active_protein_states = design_schedule.select_protein_states(protein_states, predictions)
         softmax_weight, one_hot_weight, temperature, logit_scale = sequence_optimizer.sequence_parameters()
         active_losses = losses_for_active_states(losses, active_protein_states)
+        step_protein_states = protein_states
         predictions, chain_gradients, graph_design_loss = design_model.sequence_gradients(active_protein_states, active_losses, softmax_weight=softmax_weight, one_hot_weight=one_hot_weight, temperature=temperature, logit_scale=logit_scale, reference_predictions=reference_predictions)
+        if async_pipeline:
+            # Snapshot exact post-grad / pre-update state so unrecoverable NaN restores bit-for-bit parity with sync mode.
+            rb_has_key = hasattr(design_model, 'key')
+            rb_key = design_model.key if rb_has_key else None
+            rb_has_opt_count = hasattr(sequence_optimizer, 'sequence_update_count')
+            rb_opt_count = sequence_optimizer.sequence_update_count if rb_has_opt_count else None
+            rb_has_opt_state = hasattr(sequence_optimizer, 'optimizer_state')
+            rb_opt_state = sequence_optimizer.optimizer_state if rb_has_opt_state else None
+            rb_has_sched = hasattr(design_schedule, 'completed_sequence_updates')
+            rb_sched_updates = design_schedule.completed_sequence_updates if rb_has_sched else None
+            step_rollback = (rb_has_key, rb_key, rb_has_opt_count, rb_opt_count, rb_has_opt_state, rb_opt_state, rb_has_sched, rb_sched_updates, sequence_updates)
+            for name, chain_gradient in chain_gradients.items():
+                accumulated_gradients.setdefault(name, []).append(chain_gradient)
+            step_update_num = None
+            if design_schedule.should_update_sequence(active_protein_states, predictions, accumulated_gradients):
+                protein_states = transfer_binder_sequences(protein_states, sequence_optimizer.update_sequence(active_protein_states, accumulated_gradients))
+                accumulated_gradients = {}
+                design_schedule.record_sequence_update()
+                sequence_updates += 1
+                step_update_num = sequence_updates
+            if pending is not None:
+                prev_ok = _consume_pending(pending)
+                if not prev_ok:
+                    # Step k-1 was non-finite: roll back speculative step k & step k-1's update identically to sync break.
+                    protein_states = pending[0]
+                    _restore_rollback(pending[6])
+                    pending = None
+                    break
+            pending = (step_protein_states, active_protein_states, active_losses, predictions, graph_design_loss, step_update_num, step_rollback)
+            continue
         design_loss = float(graph_design_loss)
         if not math.isfinite(design_loss):
             try:
@@ -154,6 +231,10 @@ def run_gradient_design_stage(protein_states: ProteinStates, design_model: Diffe
                 record_sequence_update(sequence_updates, predictions)
             if refresh_reference_predictions is not None:
                 reference_predictions = refresh_reference_predictions(protein_states, sequence_updates, sequence_optimizer) or reference_predictions
+    if pending is not None:
+        if not _consume_pending(pending):
+            protein_states = pending[0]
+            _restore_rollback(pending[6])
     winning_states, winning_predictions = (best_protein_states, best_predictions) if best_predictions is not None else (protein_states, measured_predictions)
     if winning_predictions is not None:
         winning_predictions = {name: pred.materialize() if hasattr(pred, 'materialize') else pred for name, pred in winning_predictions.items()}
@@ -167,7 +248,7 @@ def run_sequence_mutation_stage(protein_states: ProteinStates, design_model: Pro
         candidate_states = mutation_sampler.propose_sequence_mutation(active_protein_states) if initial_sequence_scored else active_protein_states
         initial_sequence_scored = True
         predictions = design_model.predict(candidate_states)
-        design_loss = weighted_design_loss(losses, candidate_states, {**predictions, **(reference_predictions or {})})
+        design_loss = compiled_weighted_design_loss(losses, candidate_states, {**predictions, **(reference_predictions or {})})
         protein_states = transfer_binder_sequences(protein_states, mutation_sampler.select_best_sequence(design_loss, predictions))
         design_schedule.record_sequence_update()
         sequence_updates += 1
@@ -192,11 +273,23 @@ def pooled_prediction_operation(design_settings: BinderDesignSettings, design_mo
 def beta_sheet_budget_operation(design_settings: BinderDesignSettings, design_model: DifferentiableProteinPredictor, sequence_optimizers: dict[str, SequenceOptimizer]) -> StageOperation:
     settings = design_settings.settings
     def widen_budget_for_beta_sheet(trajectory: TrajectoryState) -> TrajectoryState:
+        raw_trigger = settings.get('betasheet_reopt_trigger')
+        trigger = float(DEFAULT_SETTINGS['betasheet_reopt_trigger'] if raw_trigger is None else raw_trigger)
+        if trigger >= 1.0:
+            return trajectory
+        raw_refine = settings.get('betasheet_reopt_extra_refine_steps')
+        extra_refine = int(DEFAULT_SETTINGS['betasheet_reopt_extra_refine_steps'] if raw_refine is None else raw_refine)
+        raw_anneal = settings.get('betasheet_reopt_extra_anneal_steps')
+        extra_anneal = int(DEFAULT_SETTINGS['betasheet_reopt_extra_anneal_steps'] if raw_anneal is None else raw_anneal)
+        raw_recycles = settings.get('betasheet_reopt_recycles')
+        target_recycles = design_model.num_recycle if raw_recycles is None else int(raw_recycles)
+        if extra_refine == 0 and extra_anneal == 0 and target_recycles == design_model.num_recycle:
+            return trajectory
         beta_sheet_fraction = binder_beta_sheet_fraction_metric(trajectory.protein_states, trajectory.predictions, binder=design_settings.designed_binder_chain)
-        if beta_sheet_fraction is not None and beta_sheet_fraction > float(settings.get('betasheet_reopt_trigger', DEFAULT_SETTINGS['betasheet_reopt_trigger'])):
-            sequence_optimizers['refine'].iterations += int(settings.get('betasheet_reopt_extra_refine_steps', DEFAULT_SETTINGS['betasheet_reopt_extra_refine_steps']))
-            sequence_optimizers['anneal'].iterations += int(settings.get('betasheet_reopt_extra_anneal_steps', DEFAULT_SETTINGS['betasheet_reopt_extra_anneal_steps']))
-            design_model.num_recycle = int(settings.get('betasheet_reopt_recycles', design_model.num_recycle))
+        if beta_sheet_fraction is not None and beta_sheet_fraction > trigger:
+            sequence_optimizers['refine'].iterations += extra_refine
+            sequence_optimizers['anneal'].iterations += extra_anneal
+            design_model.num_recycle = target_recycles
         return trajectory
     return StageOperation('widen the budget for a beta-sheet binder', widen_budget_for_beta_sheet)
 
@@ -269,7 +362,7 @@ def gate_predictions(design_settings: BinderDesignSettings, design_model: Protei
     best_loss, best_predictions = None, None
     for _ in range(draws):
         predictions = design_model.predict(protein_states)
-        design_loss = float(weighted_design_loss(losses, protein_states, predictions))
+        design_loss = float(compiled_weighted_design_loss(losses, protein_states, predictions))
         if best_loss is None or design_loss < best_loss:
             best_loss, best_predictions = design_loss, predictions
     return best_predictions

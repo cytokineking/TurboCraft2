@@ -18,7 +18,12 @@ def build_target_schedule(design_settings: BinderDesignSettings, target_states: 
         return FixedTargetSchedule(iterations)
     target_objectives = {state.name: state.objective for state in design_settings.prepared_states}
     epitope_rotation_interval = design_model_count(settings) if int(settings.get('idr_crop_count', 1)) > 1 else None
-    return MultitargetSchedule(targets, target_objectives, iterations, iptm_threshold=settings.get('multitarget_swap_threshold', 0.5), swap_patience=settings.get('multitarget_swap_patience', 20), warmup_swap_patience=settings.get('multitarget_warmup_patience'), target_chain=target_chain, epitope_rotation_interval=epitope_rotation_interval, merged_target_gradients=merged_gradient_targets(design_settings, design_stage) > 1, max_detarget_iptm=settings.get('max_detarget_iptm', 0.4), detarget_check_interval=settings.get('detarget_check_interval', DEFAULT_DETARGET_CHECK_INTERVAL), max_detarget_rounds=settings.get('max_detarget_rounds', 10), max_detarget_interface_residues=settings.get('max_detarget_interface_residues_final', DEFAULT_DETARGET_INTERFACE_RESIDUES))
+    track_stage_peaks = (
+        len(targets) > 1
+        or bool(settings.get('multitarget_cumulative_filter', False))
+        or bool(settings.get('multitarget_best_round', False))
+    )
+    return MultitargetSchedule(targets, target_objectives, iterations, iptm_threshold=settings.get('multitarget_swap_threshold', 0.5), swap_patience=settings.get('multitarget_swap_patience', 20), warmup_swap_patience=settings.get('multitarget_warmup_patience'), target_chain=target_chain, epitope_rotation_interval=epitope_rotation_interval, merged_target_gradients=merged_gradient_targets(design_settings, design_stage) > 1, max_detarget_iptm=settings.get('max_detarget_iptm', 0.4), detarget_check_interval=settings.get('detarget_check_interval', DEFAULT_DETARGET_CHECK_INTERVAL), max_detarget_rounds=settings.get('max_detarget_rounds', 10), max_detarget_interface_residues=settings.get('max_detarget_interface_residues_final', DEFAULT_DETARGET_INTERFACE_RESIDUES), track_stage_peaks=track_stage_peaks)
 
 def build_design_schedule(design_settings: BinderDesignSettings, target_states: ProteinStates, losses: dict[str, DesignLoss], iterations: int, conformation_random_key: Array, target_schedule: 'IterationLimitedDesignSchedule | None'=None, design_stage: str=MERGED_GRADIENT_STAGE) -> 'DesignSchedule':
     settings = design_settings.settings
@@ -127,8 +132,9 @@ FIXED_CADENCE = TargetTransition('fixed cadence', fixed_cadence_reached)
 OBJECTIVE_GATED = TargetTransition('objective gated', objective_gated_reached)
 
 class MultitargetSchedule(IterationLimitedDesignSchedule):
-    def __init__(self, targets: dict[str, Protein], target_objectives: dict[str, str], iterations: int, iptm_threshold: float=0.5, swap_patience: int=20, warmup_swap_patience: int | None=None, target_chain: str='target', epitope_rotation_interval: int | None=None, merged_target_gradients: bool=False, max_detarget_iptm: float=0.4, detarget_check_interval: int=1, max_detarget_rounds: int=10, max_detarget_interface_residues: float | None=3):
+    def __init__(self, targets: dict[str, Protein], target_objectives: dict[str, str], iterations: int, iptm_threshold: float=0.5, swap_patience: int=20, warmup_swap_patience: int | None=None, target_chain: str='target', epitope_rotation_interval: int | None=None, merged_target_gradients: bool=False, max_detarget_iptm: float=0.4, detarget_check_interval: int=1, max_detarget_rounds: int=10, max_detarget_interface_residues: float | None=3, track_stage_peaks: bool=True):
         super().__init__(iterations)
+        self.track_stage_peaks = bool(track_stage_peaks)
         self.epitope_rotation_interval = None if epitope_rotation_interval is None else max(1, int(epitope_rotation_interval))
         self.target_entries = [(target_name, target, target_objectives[target_name]) for target_name, target in targets.items()]
         self.target_chain = target_chain
@@ -183,8 +189,18 @@ class MultitargetSchedule(IterationLimitedDesignSchedule):
         if peak is None or (interface_confidence < peak.metrics['iptm'] if objective == 'detarget' else interface_confidence > peak.metrics['iptm']):
             self.stage_peak_predictions[target_name] = prediction
 
+    def _is_single_target_noop(self) -> bool:
+        from bindcraft.af import accel
+        return (
+            accel.fast_kernels_enabled()
+            and not self.track_stage_peaks
+            and len(self.target_entries) == 1
+            and self.target_entries[0][2] != 'detarget'
+        )
+
     def should_update_sequence(self, protein_states: ProteinStates, predictions: StructurePredictions, accumulated_gradients: dict[str, list[Array]]) -> bool:
-        self.record_stage_peak(predictions)
+        if not self._is_single_target_noop():
+            self.record_stage_peak(predictions)
         if not self.merged_target_gradients:
             return True
         self.targets_in_accumulated_gradient.add(self.target_entries[self.active_target_index][0])
@@ -218,6 +234,9 @@ class MultitargetSchedule(IterationLimitedDesignSchedule):
             self.rounds_since_detarget_check += 1
 
     def select_protein_states(self, protein_states: ProteinStates, predictions: StructurePredictions | None) -> ProteinStates:
+        if self._is_single_target_noop():
+            target_name, target, _ = self.target_entries[0]
+            return {target_name: replace_target_chains(protein_states[target_name], {self._target_chain_name(target_name): target})}
         target_name, _, objective = self.target_entries[self.active_target_index]
         if predictions is not None and target_name in predictions:
             self.record_stage_peak(predictions)

@@ -35,8 +35,10 @@ whose restriction that use triggers:
       https://github.com/cytokineking/FreeBindCraft, Ariax Bio, LLC,
       LicenseRef-AriaxBio-SAL-1.0; earlier commits under Elastic License 2.0)
     - bindcraft/_apple.py
+    - benchmarks/ (Epoch-Ledger benchmark harness, plotter & canonical ledger JSONs)
     - docs/source/benchmarks.md and docs/.assets/turbocraft2_*.svg
     - .dockerignore
+    - tests/test_benchmark_suite.py
     - tests/test_monomer_model_input_indices.py (and the associated monomer
       chain-break padding fix in bindcraft/af2.py: ported from Aaron Ring's
       BindCraft2-SAL tree at commit cf01474fba614b11747ecd4a26c2a87895d3d108;
@@ -44,6 +46,7 @@ whose restriction that use triggers:
       BindCraft2-SAL terms at that revision remain unaffected)
     - tests/test_padded_gradient_parity.py
     - tests/test_turbocraft2_parity.py
+    - tests/test_v101_compile_and_val_opts.py
 - Covered modified upstream files (`LicenseRef-BindCraft2-SAL AND LicenseRef-AriaxBio-SAL-1.0`
   for source/scripts; upstream BindCraft2 content remains governed by
   `LICENSES/BindCraft2-SAL.txt` while Ariax Bio, LLC's additions and
@@ -51,13 +54,15 @@ whose restriction that use triggers:
     - README.md, README_licensing_section.md, bindcraft.ipynb, .gitignore,
       install.sh, pyproject.toml, settings/core/default.json,
       settings/core/reference.json, docs/source/conf.py, docs/source/examples.md,
-      docs/source/index.rst, docs/source/installation.md
-    - bindcraft/__init__.py, bindcraft/af/accel.py, bindcraft/af2.py,
-      bindcraft/campaign.py, bindcraft/campaign_log.py, bindcraft/campaign_output.py,
-      bindcraft/cli.py, bindcraft/design_identity.py, bindcraft/design_workers.py,
-      bindcraft/filters.py, bindcraft/prediction.py, bindcraft/preflight.py,
-      bindcraft/protein.py, bindcraft/selfcheck.py, bindcraft/sequence_optimization.py,
-      bindcraft/settings.py, bindcraft/target_schedule.py, bindcraft/trajectory.py,
+      docs/source/index.rst, docs/source/installation.md, docs/source/reference.md
+    - bindcraft/__init__.py, bindcraft/MPNN_stage.py, bindcraft/af/accel.py,
+      bindcraft/af2.py, bindcraft/campaign.py, bindcraft/campaign_log.py,
+      bindcraft/campaign_output.py, bindcraft/cli.py, bindcraft/design_identity.py,
+      bindcraft/design_workers.py, bindcraft/filters.py, bindcraft/loss.py,
+      bindcraft/prediction.py, bindcraft/preflight.py, bindcraft/protein.py,
+      bindcraft/proteinmpnn.py, bindcraft/selfcheck.py,
+      bindcraft/sequence_optimization.py, bindcraft/settings.py,
+      bindcraft/target_schedule.py, bindcraft/trajectory.py,
       bindcraft/trajectory_output.py
     - Modified AlphaFold 2 files listed in Section 3 below
       (`Apache-2.0 AND LicenseRef-AriaxBio-SAL-1.0`: Ariax Bio, LLC modifications

@@ -489,12 +489,49 @@ class TrajectoryRecorder:
         self.receptor_chains = receptor_chains
         self.design_stage = 'phase'
         self.sequence_parameters: Callable[[], tuple] | None = None
-        self.metric_rows: list[dict] = []
+        self._metric_rows: list[dict] = []
+        self._pending_metric_rows: list[tuple[str, int, dict]] = []
         self.chain_sequence_history: dict[str, list] = {}
         self.backbone_history: dict[str, list] = {}
         self.bound_complex: dict[str, Protein] | None = None
 
+    @property
+    def is_async_scalar_only(self) -> bool:
+        return not self.keep_frames and not self.keep_sequences
+
+    def _flush_metric_rows(self) -> None:
+        if not self._pending_metric_rows:
+            return
+        pending = self._pending_metric_rows
+        fetched = jax.device_get([scalars for _, _, scalars in pending])
+        rows = [
+            {'phase': stage_name, 'round': step_num, **{name: float(value) for name, value in recorded.items()}}
+            for (stage_name, step_num, _), recorded in zip(pending, fetched)
+        ]
+        self._metric_rows.extend(rows)
+        self._pending_metric_rows = []
+
+    @property
+    def metric_rows(self) -> list[dict]:
+        self._flush_metric_rows()
+        return self._metric_rows
+
+    @metric_rows.setter
+    def metric_rows(self, value: list[dict]) -> None:
+        self._pending_metric_rows = []
+        self._metric_rows = value
+
     def __call__(self, sequence_updates: int, predictions: StructurePredictions) -> None:
+        if not self.keep_frames and not self.keep_sequences:
+            from bindcraft.af import accel
+            if accel.fast_kernels_enabled():
+                scalars = {
+                    f'{name}.{key}': value
+                    for name, prediction in predictions.items()
+                    for key, value in (prediction.scalar_metrics() if hasattr(prediction, 'scalar_metrics') else {k: v for k, v in prediction.metrics.items() if getattr(v, 'ndim', 0) == 0}).items()
+                }
+                self._pending_metric_rows.append((self.design_stage, sequence_updates, scalars))
+                return
         if self.keep_frames or self.keep_sequences:
             #induced fit case: rounds alternate bound/unbound
             self.bound_complex = next((prediction.protein_complex for name, prediction in predictions.items() if name != BINDER_ALONE), self.bound_complex)
@@ -522,7 +559,8 @@ class TrajectoryRecorder:
             for name, prediction in predictions.items()
             for key, value in (prediction.scalar_metrics() if hasattr(prediction, 'scalar_metrics') else {k: v for k, v in prediction.metrics.items() if getattr(v, 'ndim', 0) == 0}).items()
         })
-        self.metric_rows.append({'phase': self.design_stage, 'round': sequence_updates, **{name: float(value) for name, value in recorded.items()}})
+        self._flush_metric_rows()
+        self._metric_rows.append({'phase': self.design_stage, 'round': sequence_updates, **{name: float(value) for name, value in recorded.items()}})
 
     def write_csv(self, path: str) -> None:
         fieldnames = sorted({key for row in self.metric_rows for key in row} | {'phase', 'round'})

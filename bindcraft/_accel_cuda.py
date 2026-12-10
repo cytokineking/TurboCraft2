@@ -410,11 +410,16 @@ def _selftest_cache_dir() -> str | None:
     return os.path.join(base, "turbocraft2", f"cuda_selftest_{_SELFTEST_SCHEMA_VERSION}")
 
 
-def _selftest_fingerprint(backend_name: str, pad_kv8: bool) -> str:
+def _selftest_fingerprint(
+    backend_name: str,
+    pad_kv8: bool = False,
+    *,
+    extra: dict[str, object] | None = None,
+) -> str:
     info = cuda_device_info()
     major = info.get("cuda_major")
     cu_suffix = f"cu{major}" if major in (12, 13) else "cu12"
-    key = {
+    key: dict[str, object] = {
         "schema": _SELFTEST_SCHEMA_VERSION,
         "backend": backend_name,
         "cuda_major": major,
@@ -432,6 +437,8 @@ def _selftest_fingerprint(backend_name: str, pad_kv8: bool) -> str:
         "cueq_ops_core": info.get("cueq_ops_core_version"),
         "cueq_ops_jax": info.get("cueq_ops_jax_version"),
     }
+    if extra:
+        key.update(extra)
     return json.dumps(key, sort_keys=True)
 
 
@@ -757,11 +764,143 @@ def _linear_params(name: str, in_dim: int, out_dim: int, dtype, initializer: str
     return w, b
 
 
+_CUEQ_TRIMUL_SELFTEST_CACHE: dict[tuple[str, str], bool] = {}
+
+
+def _run_cueq_tri_mul_selftest(cuex) -> tuple[bool, str]:
+    """Tiny 16x16 forward self-test for cuEquivariance Triton TriMul (both directions)."""
+    rng = np.random.default_rng(7)
+    n, c = 16, 32
+    x = jnp.asarray(rng.standard_normal((n, n, c)) * 0.2, dtype=jnp.bfloat16)
+    mask = jnp.ones((n, n), dtype=jnp.bfloat16)
+    ones = jnp.ones((c,), dtype=jnp.bfloat16)
+    zeros = jnp.zeros((c,), dtype=jnp.bfloat16)
+    w_in = jnp.asarray(rng.standard_normal((2 * c, c)) * 0.1, dtype=jnp.bfloat16)
+    b_in = jnp.zeros((2 * c,), dtype=jnp.bfloat16)
+    w_g = jnp.asarray(rng.standard_normal((2 * c, c)) * 0.1, dtype=jnp.bfloat16)
+    b_g = jnp.ones((2 * c,), dtype=jnp.bfloat16)
+    w_out = jnp.asarray(rng.standard_normal((c, c)) * 0.1, dtype=jnp.bfloat16)
+    w_go = jnp.asarray(rng.standard_normal((c, c)) * 0.1, dtype=jnp.bfloat16)
+    b_go = jnp.ones((c,), dtype=jnp.bfloat16)
+    for direction in ("outgoing", "incoming"):
+        out = jax.jit(
+            lambda a: cuex.triangle_multiplicative_update(
+                a, direction=direction, mask=mask,
+                norm_in_weight=ones, norm_in_bias=zeros,
+                p_in_weight=w_in, p_in_bias=b_in,
+                g_in_weight=w_g, g_in_bias=b_g,
+                norm_out_weight=ones, norm_out_bias=zeros,
+                p_out_weight=w_out, p_out_bias=zeros,
+                g_out_weight=w_go, g_out_bias=b_go,
+            )
+        )(x)
+        out_np = np.asarray(out, dtype=np.float32)
+        if out_np.shape != (n, n, c) or not np.all(np.isfinite(out_np)):
+            return False, f"direction={direction} non-finite or bad shape {out_np.shape}"
+    return True, ""
+
+
+def _secure_writable_dir(path: str, *, require_private: bool = False) -> bool:
+    """Create and verify a non-symlink directory owned by the current UID (and 0700 when under shared /tmp)."""
+    import stat
+    try:
+        os.makedirs(path, mode=0o700 if require_private else 0o755, exist_ok=True)
+        st = os.lstat(path)
+        if not stat.S_ISDIR(st.st_mode):
+            return False
+        if hasattr(os, "getuid"):
+            if st.st_uid != os.getuid():
+                return False
+            if require_private and (st.st_mode & 0o077):
+                os.chmod(path, 0o700)
+        return os.access(path, os.W_OK)
+    except OSError:
+        return False
+
+
+def _ensure_writable_triton_cache_dir() -> None:
+    """Ensure TRITON_CACHE_DIR points to a trusted writable directory for non-CLI library callers under read-only $HOME."""
+    if os.environ.get("TRITON_CACHE_DIR", "").strip():
+        return
+    import bindcraft
+    default_tmp = getattr(bindcraft, "_DEFAULT_TMP_XLA_CACHE", None)
+    candidates: list[tuple[str, bool]] = []
+    jax_cache = os.environ.get("JAX_COMPILATION_CACHE_DIR", "").strip()
+    # Only prefer <JAX_COMPILATION_CACHE_DIR>/triton ahead of ~/.cache when the operator or CLI chose a non-default cache root.
+    if jax_cache and jax_cache != default_tmp:
+        candidates.append((os.path.join(jax_cache, "triton"), False))
+    st_dir = _selftest_cache_dir()
+    if st_dir:
+        candidates.append((os.path.join(st_dir, "triton"), False))
+    uid = os.getuid() if hasattr(os, "getuid") else None
+    tmp_root = os.environ.get("TMPDIR") or tempfile.gettempdir()
+    tmp_name = f"turbocraft2_triton_{uid}" if uid is not None else "turbocraft2_triton"
+    candidates.append((os.path.join(tmp_root, tmp_name), True))
+    for cand, require_private in candidates:
+        if _secure_writable_dir(cand, require_private=require_private):
+            os.environ["TRITON_CACHE_DIR"] = cand
+            return
+    try:
+        os.environ["TRITON_CACHE_DIR"] = tempfile.mkdtemp(prefix="turbocraft2_triton_", dir=tmp_root)
+    except OSError:
+        pass
+
+
+def cueq_tri_mul_selftest_ok() -> bool:
+    """Return True if cuEquivariance Triton TriMul passes cached runtime forward self-test."""
+    if _env_disabled("BC2_CUDA_TRI_MUL") or not is_cuda_backend():
+        return False
+    _ensure_writable_triton_cache_dir()
+    dev_key = _active_cuda_device_key()
+    triton_ver = _pkg_version("triton") or "unknown"
+    cache_key = (dev_key, triton_ver)
+    if cache_key in _CUEQ_TRIMUL_SELFTEST_CACHE:
+        return _CUEQ_TRIMUL_SELFTEST_CACHE[cache_key]
+    try:
+        _preload_nvidia_pip_libs()
+        import cuequivariance_jax as cuex
+        fp = _selftest_fingerprint("cueq_tri_mul", False, extra={"triton": triton_ver})
+        if _read_cached_selftest(fp) is True:
+            _CUEQ_TRIMUL_SELFTEST_CACHE[cache_key] = True
+            return True
+        with jax.ensure_compile_time_eval():
+            ok, diag = _run_cueq_tri_mul_selftest(cuex)
+        if ok:
+            _write_cached_selftest(fp, True)
+            _CUEQ_TRIMUL_SELFTEST_CACHE[cache_key] = True
+            return True
+        warnings.warn(
+            f"cuEquivariance CUDA TriMul self-test failed ({diag}); falling back to PG4.",
+            RuntimeWarning,
+        )
+    except Exception as exc:
+        warnings.warn(
+            f"cuEquivariance CUDA TriMul unavailable ({exc!r}); falling back to PG4.",
+            RuntimeWarning,
+        )
+    _CUEQ_TRIMUL_SELFTEST_CACHE[cache_key] = False
+    return False
+
+
+def active_tri_mul_mode(fast_kernels: bool = True) -> str:
+    """Resolve effective CUDA TriangleMultiplication backend ('stock', 'pg4', 'pg4+val_cueq', 'cueq')."""
+    if not fast_kernels or _env_disabled("BC2_FAST_KERNELS") or _env_disabled("BC2_CUDA_TRI_MUL") or not is_cuda_backend():
+        return "stock"
+    req = os.environ.get("BC2_CUDA_TRI_MUL_IMPL", "pg4").strip().lower()
+    if req in ("cueq", "val_cueq"):
+        from bindcraft.af import accel
+        if accel.cueq_tri_mul_available():
+            return "cueq" if req == "cueq" else "pg4+val_cueq"
+    return "pg4"
+
+
 def cuda_tri_mul_forward(tm_module, left_act, left_mask):
     """Pure-JAX/cuBLAS PG4 fused TriangleMultiplication (fused & unfused layouts).
 
-    Set BC2_CUDA_TRI_MUL_IMPL=cueq (or use_cueq=True) to select native cuEquivariance 0.14
-    TriMul for fused layouts; default 'pg4' runs zero-Triton PG4 + strided batched cuBLAS.
+    Default ``BC2_CUDA_TRI_MUL_IMPL=pg4`` runs zero-Triton PG4 + strided batched cuBLAS.
+    Set ``BC2_CUDA_TRI_MUL_IMPL=val_cueq`` to opt in to cuEquivariance Triton TriMul on
+    CUDA validation (``validation_mode=True``, ``N >= 128``) when qualified Triton is installed,
+    or ``BC2_CUDA_TRI_MUL_IMPL=cueq`` to force cuEq everywhere.
     """
     if not is_cuda_backend() or _env_disabled("BC2_CUDA_TRI_MUL"):
         return None
@@ -779,8 +918,15 @@ def cuda_tri_mul_forward(tm_module, left_act, left_mask):
         return None
 
     impl = os.environ.get("BC2_CUDA_TRI_MUL_IMPL", "pg4").strip().lower()
+    use_val_cueq = (
+        impl == "val_cueq"
+        and bool(gc.get("fast_kernels", True))
+        and bool(gc.get("validation_mode", False))
+        and int(left_act.shape[0]) >= 128
+    )
     if (
-        (impl == "cueq" or gc.get("use_cueq", False))
+        (impl == "cueq" or gc.get("use_cueq", False) or use_val_cueq)
+        and impl != "pg4"
         and c.fuse_projection_weights
         and int(c.num_intermediate_channel) == int(left_act.shape[-1])
     ):
@@ -915,14 +1061,7 @@ def cuda_runtime_summary(fast_kernels: bool = True, attention_backend: str | Non
     explicit_fallback = attention_backend in ("stock", "chunked")
     cueq_ok = fk and (not explicit_fallback) and cueq_tri_attn_available()
     dev_key = _active_cuda_device_key()
-    tri_mul_req = os.environ.get("BC2_CUDA_TRI_MUL_IMPL", "pg4").strip().lower()
-    if not fk or _env_disabled("BC2_CUDA_TRI_MUL"):
-        tri_mul_active = "stock"
-    elif tri_mul_req == "cueq":
-        from bindcraft.af import accel
-        tri_mul_active = "cueq" if accel.cueq_tri_mul_available() else "pg4"
-    else:
-        tri_mul_active = "pg4"
+    tri_mul_active = active_tri_mul_mode(fk)
     if cueq_ok:
         flash_attn_label = "cueq_tri_attn"
     elif explicit_fallback:
