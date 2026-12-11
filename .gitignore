@@ -48,7 +48,7 @@ Thumbs.db
 # Dev Containers
 .devcontainer/
 
-# Anything created by Claude
+# Local assistant scratch directories
 .claude/
 
 # Local installer tools, Sphinx builds, weights, and campaign outputs

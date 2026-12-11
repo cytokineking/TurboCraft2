@@ -109,6 +109,9 @@ def fast_layernorm_forward(ln_module, x):
     if _apple.is_metal_backend():
         from bindcraft import _accel_metal
         return _accel_metal.metal_layernorm_forward(ln_module, x)
+    from bindcraft import _accel_cuda
+    if _accel_cuda.is_cuda_backend():
+        return _accel_cuda.cuda_layernorm_forward(ln_module, x)
     return None
 
 
@@ -179,23 +182,34 @@ def _attend_fused(q, k, v, bias, nonbatched_bias, implementation):
     combined_bias = bias if nonbatched_bias is None else bias + nonbatched_bias[None]
     combined_bias = jnp.broadcast_to(combined_bias.astype(q.dtype), (batch, heads, query_count, key_count))
 
+    # Guard all-masked (dead) query rows with a finite col-0 softmax reference plus output
+    # zero-masking: cuDNN backward sees a finite LSE and exact zero cotangent on dead rows,
+    # preventing NaN or d(bias) leakage into live pair activations without padding even lengths.
+    bias_4d = bias.reshape((1,) * (4 - bias.ndim) + bias.shape) if bias.ndim < 4 else bias
+    has_valid = jnp.any(bias_4d > -1e4, axis=-1, keepdims=True)
+    mask_val = max(-LOGIT_CLIP, float(jnp.finfo(q.dtype).min) * 0.5)
+    fallback_row = jnp.where(
+        jnp.arange(key_count) == 0,
+        jnp.asarray(0.0, dtype=q.dtype),
+        jnp.asarray(mask_val, dtype=q.dtype),
+    ).reshape((1, 1, 1, key_count))
+    safe_bias = jnp.where(has_valid, combined_bias, fallback_row)
+
     query_pad = query_count % 2
-    #cuDNN's fused-attention backward re-materialises the softmax from the saved log-sum-exp, and a query
-    #row whose real keys are all masked at -1e9 (a padded, dead residue) has no finite reference: fp32
-    #cannot resolve it and the garbage d(bias) it returns leaks into every live pair activation. Always
-    #give cuDNN at least one pad key column at -LOGIT_CLIP so those rows have a well-defined backward; two
-    #columns where key_count is even keep the padded length even. xla is unaffected and keeps the minimal pad.
-    key_pad = (2 - key_count % 2) if implementation == 'cudnn' else key_count % 2
+    key_pad = key_count % 2
     if query_pad or key_pad:
         q = jnp.pad(q, ((0, 0), (0, query_pad), (0, 0), (0, 0)))
         k = jnp.pad(k, ((0, 0), (0, key_pad), (0, 0), (0, 0)))
         v = jnp.pad(v, ((0, 0), (0, key_pad), (0, 0), (0, 0)))
-        combined_bias = jnp.pad(combined_bias, ((0, 0), (0, 0), (0, query_pad), (0, key_pad)))
+        safe_bias = jnp.pad(safe_bias, ((0, 0), (0, 0), (0, query_pad), (0, key_pad)))
         if key_pad:
-            combined_bias = combined_bias.at[:, :, :, key_count:].set(jnp.asarray(-LOGIT_CLIP, combined_bias.dtype))
+            safe_bias = safe_bias.at[:, :, :, key_count:].set(jnp.asarray(mask_val, safe_bias.dtype))
 
-    attended = jax.nn.dot_product_attention(q, k, v, bias=combined_bias, scale=1.0, implementation=implementation)
-    return attended[:, :query_count]
+    attended = jax.nn.dot_product_attention(q, k, v, bias=safe_bias, scale=1.0, implementation=implementation)
+    if query_pad:
+        attended = attended[:, :query_count]
+    has_valid_out = jnp.swapaxes(has_valid, 1, 2)
+    return jnp.where(has_valid_out, attended, jnp.zeros((), dtype=attended.dtype))
 
 
 def attend(q, k, v, bias, nonbatched_bias=None, backend='stock', chunk_size=256):
@@ -243,7 +257,7 @@ def cuequivariance_available() -> bool:
     return True
 
 
-def cueq_tri_mul_available() -> bool:
+def cueq_tri_mul_available(require_bwd: bool = False) -> bool:
     """Return True only when cuEquivariance triangle_multiplicative_update + Triton pass runtime self-test."""
     if not cuequivariance_available():
         return False
@@ -251,7 +265,7 @@ def cueq_tri_mul_available() -> bool:
     if importlib.util.find_spec('triton') is None:
         return False
     from bindcraft import _accel_cuda
-    return _accel_cuda.cueq_tri_mul_selftest_ok()
+    return _accel_cuda.cueq_tri_mul_selftest_ok(require_bwd=require_bwd)
 
 
 def fused_triangle_multiplicative_update(activations, mask, parameters, outgoing: bool):

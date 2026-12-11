@@ -157,11 +157,11 @@ A campaign uses **every GPU it can see, without being asked** (1 worker per GPU 
 
 ### How a campaign fills a card
 
-Visible cards are read from `CUDA_VISIBLE_DEVICES`, and from `nvidia-smi` when that is unset. With TurboCraft2's fused kernels (`fast_kernels=true`, default), `workers_per_gpu="auto"` defaults to **1 worker per GPU** because a single worker already saturates GPU compute while halving VRAM usage; pass `--set workers_per_gpu=2` to pack manually, or `--set fast_kernels=false` to restore upstream's legacy 7-worker automatic packing ceiling.
+Visible cards are read from `CUDA_VISIBLE_DEVICES`, and from `nvidia-smi` when that is unset. With TurboCraft2's fused kernels (`fast_kernels=true`, default), `workers_per_gpu="auto"` defaults to **1 worker per GPU** because a single worker already saturates GPU compute while cutting peak GPU memory by 59%–62% on medium complexes (and 87% vs. upstream's 6-worker default on PD-L1); pass `--set workers_per_gpu=2` to pack manually, or `--set fast_kernels=false` to restore upstream's legacy 7-worker automatic packing ceiling.
 
 If `trajectory_only` is set in a campaign, or a card whose memory cannot be read, BindCraft2 runs **one worker per card**.
 
-Each worker is budgeted at `1.20 × (3.3 GB + 47 kB × N²)` when `fast_kernels=true` (or upstream's `2.0 × (3.4 GB + 38 kB × N²)` when `fast_kernels=false`) for a padded complex of N residues, with 4 GB of the card left as headroom, and each is given its own share of card memory. The node's own memory caps the plan too, at 4 GB per worker, since every worker holds its own copy of the parameters. Workers cannot share a trajectory, so **`max_trajectories` must be greater than the number of workers**.
+Each worker is budgeted at `1.20 × (3.3 GB + 47 kB × N²)` when `fast_kernels=true` (or upstream's `2.0 × (3.4 GB + 38 kB × N²)` when `fast_kernels=false`) for a padded complex of N residues, with 4 GB of the card left as headroom, and each is given its own share of card memory. The node's own memory caps the plan too, at 4 GB per worker, since every worker holds its own copy of the parameters. Workers cannot share a trajectory, so **`max_trajectories` must be at least the number of workers**.
 
 Where a campaign has several binder lengths, each worker takes a share of them so it compiles fewer shapes. A length group is then drawn as often as its worker finishes a trajectory rather than as often as its share of the range, so **faster length groups can appear more often in results**.
 
@@ -188,7 +188,7 @@ The first six carry an environment variable that takes precedence over the setti
 
 ### How large a design your card will hold
 
-> **TurboCraft2 VRAM note:** The multi-worker packing counts and conservative ceilings below reflect upstream BindCraft2's `fast_kernels=false` planner estimates. With TurboCraft2's default `fast_kernels=true`, `workers_per_gpu="auto"` runs 1 worker per GPU and cuts peak GPU memory by 23%–40% (for example, fitting a 768-residue unchunked complex on an L40S 48 GB at `16.4 GiB`; see [Benchmarks](benchmarks.md)).
+> **TurboCraft2 VRAM note:** The multi-worker packing counts and conservative ceilings below reflect upstream BindCraft2's `fast_kernels=false` planner estimates. With TurboCraft2's default `fast_kernels=true`, `workers_per_gpu="auto"` runs 1 worker per GPU, cuts peak GPU memory by **59%–62%** during `457 aa` `IL-2R` campaigns (`32.5–33.2 → 12.5–13.5 GiB`), and completes unchunked single design steps up to **`896 aa`** on an `L40 48 GB` (`21.1 GiB` JAX allocator / `33.8 GiB` sampled process peak; `768 aa` at `15.6 GiB` JAX / `20.5 GiB` process peak; see [Benchmarks](benchmarks.md)).
 
 Memory is sized from the **padded complex**: the longest target chain plus the longest binder,
 rounded up to `length_bucket_size` (32 by default). A 350-residue target with binders of 60-120

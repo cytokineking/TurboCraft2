@@ -29,12 +29,20 @@ POLLUTED_ENV_KEYS: tuple[str, ...] = (
     "PYTHONOPTIMIZE",
     "XLA_FLAGS",
     "BC2_XLA_EXTRA",
+    "BC2_TRITON_GEMM",
     "BC2_FAST_KERNELS",
     "BC2_BG_COMPILE",
     "BC2_NATIVE",
     "BC2_NATIVE_DISABLE",
     "BC2_CUDA_TRI_MUL_IMPL",
     "BC2_CUDA_TRI_MUL",
+    "BC2_CUDA_TRIMUL_POST_BIAS",
+    "BC2_CUDA_LN_IMPL",
+    "BC2_CUDA_FUSED_LN",
+    "BC2_CUDA_FLASH_ATTN",
+    "BC2_CUDA_MAX_UNCHUNKED_LEN",
+    "BC2_CUDA_SELFTEST_CACHE",
+    "BC2_SKIP_DEAD_DROPOUT",
     "BC2_ALLOW_CUDA_CHUNKED_ATTENTION",
     "XLA_PYTHON_CLIENT_PREALLOCATE",
     "XLA_PYTHON_CLIENT_MEM_FRACTION",
@@ -301,8 +309,9 @@ def make_hermetic_env(
         os.makedirs(d, mode=0o700, exist_ok=True)
 
     env = os.environ.copy()
-    for k in POLLUTED_ENV_KEYS:
-        env.pop(k, None)
+    for k in list(env.keys()):
+        if k in POLLUTED_ENV_KEYS or k.startswith(("BC2_", "JAX_")):
+            env.pop(k, None)
 
     env["PYTHONNOUSERSITE"] = "1"
     env["PYTHONHASHSEED"] = "0"

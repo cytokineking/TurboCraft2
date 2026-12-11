@@ -276,8 +276,14 @@ def recorded_target_values(value) -> list[float]:
     return [number for number in (numeric_value(part) for part in str(value).split(TARGET_VALUE_SEPARATOR)) if number is not None]
 
 def per_target_readings(row: dict, metric: str) -> dict[str, float]:
-    values = recorded_target_values(row.get(metric))
+    raw = row.get(metric)
+    if raw is None:
+        return {}
+    raw_parts = str(raw).split(TARGET_VALUE_SEPARATOR)
     names = [name for name in str(row.get(TARGET_NAME_COLUMN) or '').split(TARGET_VALUE_SEPARATOR) if name]
+    if len(names) == len(raw_parts):
+        return {name: number for name, part in zip(names, raw_parts) if (number := numeric_value(part)) is not None}
+    values = [number for part in raw_parts if (number := numeric_value(part)) is not None]
     if len(names) != len(values):
         names = [str(position) for position in range(len(values))] if len(values) > 1 else ['']
     return dict(zip(names, values))

@@ -9,7 +9,7 @@ import time
 from dataclasses import dataclass
 import jax
 from bindcraft import _apple
-from bindcraft.af2 import AlphaFoldDesignModel, MONOMER_POOL, MULTIMER_POOL, campaign_length_bucket, padded_prediction_complex, padded_prediction_length
+from bindcraft.af2 import AlphaFoldDesignModel, MONOMER_POOL, MULTIMER_POOL, campaign_length_bucket, pad_design_chains, padded_prediction_complex, padded_prediction_length
 from bindcraft.campaign_output import trajectory_output_path, CampaignProgress, DEFAULT_PROJECT_FOLDER, RANKING_METRIC, RANK_STAGE, REFOLD_STAGE, TRAJECTORY_STAGE, accepted_state_suffixes, append_accepted_design, append_campaign_metrics, archive_trajectory_folder, claimed_trajectory_directory, designed_span_stamp, discard_trajectory_structures, drawn_weight_stamp, model_score_stamp, rank_accepted_designs, reprediction_facts, structure_metadata, stage_folder, stage_table, target_ordered_row, timing_stamp, weighted_target_order, write_campaign_metadata, write_campaign_summary
 from bindcraft.campaign_log import binder_optimization, campaign_budget_exhausted, campaign_closed, campaign_header, campaign_label, design_worker_index, speaks_for_the_campaign, trajectory_already_designed, trajectory_design_label, trajectory_header
 from bindcraft.design_identity import design_hash, design_name
@@ -103,9 +103,47 @@ def relaxed_accepted_design(validated_binder, primary_target: str, design_name: 
     validated_binder.metrics['Relaxed'] = 1.0
     return relaxed_complex
 
-def trajectory_length_bucket(design_settings, key: jax.Array, trajectory_number: int) -> int:
-    drawn, _targets = sampled_trajectory_values(design_settings, jax.random.fold_in(key, trajectory_number))
-    return padded_prediction_length(drawn['binder_length'], campaign_length_bucket(design_settings.settings))
+def _padded_state_shape_key(protein_states: dict) -> tuple:
+    """Canonical gradient compile signature matching complex-aligned pad_design_chains shapes."""
+    return tuple(
+        (state_name, tuple((chain_name, len(protein)) for chain_name, protein in sorted(protein_complex.items())))
+        for state_name, protein_complex in sorted(protein_states.items())
+    )
+
+def _grad_length_bucket_key(
+    drawn_binder_length: int,
+    trajectory_targets: dict,
+    bucket_size: int,
+    target_pad_length: int = 0,
+    binder_copies: int = 1,
+) -> tuple:
+    """Complex-aligned gradient bucket key matching pad_design_chains for variable-length campaigns."""
+    target_lens = tuple(
+        (name, max(len(p), target_pad_length) if target_pad_length else len(p))
+        for name, p in sorted(trajectory_targets.items())
+    )
+    if bucket_size <= 1:
+        return (int(drawn_binder_length), int(binder_copies), target_lens)
+    if binder_copies <= 1 and len(target_lens) == 1:
+        t_name, t_len = target_lens[0]
+        aligned_total = padded_prediction_length(int(drawn_binder_length) + t_len, bucket_size)
+        return ((t_name, t_len, aligned_total),)
+    binder_bucket = padded_prediction_length(int(drawn_binder_length), bucket_size)
+    return (
+        binder_bucket,
+        int(binder_copies),
+        tuple((t_name, t_len, padded_prediction_length(binder_bucket + t_len, bucket_size)) for t_name, t_len in target_lens),
+    )
+
+def trajectory_length_bucket(design_settings, key: jax.Array, trajectory_number: int, target_pad_length: int = 0) -> tuple:
+    drawn, targets = sampled_trajectory_values(design_settings, jax.random.fold_in(key, trajectory_number))
+    return _grad_length_bucket_key(
+        int(drawn['binder_length']),
+        targets,
+        campaign_length_bucket(design_settings.settings),
+        target_pad_length=target_pad_length,
+        binder_copies=max(1, int(getattr(design_settings.binder, 'copies', 1))),
+    )
 
 def resolved_attention_route(design_settings, alphafold_model, key: jax.Array) -> str:
     # Keep design_hash's attention_backend canonical across fast_kernels=true|false so
@@ -305,12 +343,12 @@ def _make_bg_scheduler(
     trajectory_targets: dict,
     drawn_binder_length: int,
     trajectory_length: int,
-    next_length_bucket: int | None,
+    next_length_bucket: object | None,
     next_trajectory_number: int,
     design_reps: tuple[str, ...],
     design_cfg: tuple,
     val_cfg: tuple | None,
-    compiled_length_buckets: set[int],
+    compiled_length_buckets: set,
     compiled_buckets_lock: threading.Lock,
 ):
     """Build a snapshot-bound background compile scheduler with zero loop-variable capture."""
@@ -445,7 +483,7 @@ def run_campaign_arm(settings: dict, project_folder: str, alphafold_model, valid
     trajectories_csv = stage_table(project_folder, TRAJECTORY_STAGE)
     candidates_csv = stage_table(project_folder, REFOLD_STAGE)
     campaign_progress = CampaignProgress(project_folder, requested_designs, max_trajectories)
-    compiled_length_buckets: set[int] = set()
+    compiled_length_buckets: set = set()
     compiled_buckets_lock = threading.Lock()
     compiling_next_length: threading.Thread | None = None
     fast_kernels_on = bool(getattr(alphafold_model, 'fast_kernels', False))
@@ -482,10 +520,19 @@ def run_campaign_arm(settings: dict, project_folder: str, alphafold_model, valid
             if not claimed_trajectory_directory(trajectory_directory):
                 print(trajectory_already_designed(name), flush=True)
                 continue
-            trajectory_length = padded_prediction_length(drawn['binder_length'], campaign_length_bucket(settings))
+            bucket_size = campaign_length_bucket(settings)
+            target_pad_len = getattr(alphafold_model, 'target_pad_length', 0)
+            trajectory_length = padded_prediction_length(drawn['binder_length'], bucket_size)
+            grad_bucket_key = _grad_length_bucket_key(
+                int(drawn['binder_length']),
+                trajectory_targets,
+                bucket_size,
+                target_pad_length=target_pad_len,
+                binder_copies=max(1, int(getattr(design_settings.binder, 'copies', 1))),
+            )
             with compiled_buckets_lock:
-                compiled_fresh = trajectory_length not in compiled_length_buckets
-                compiled_length_buckets.add(trajectory_length)
+                compiled_fresh = grad_bucket_key not in compiled_length_buckets
+                compiled_length_buckets.add(grad_bucket_key)
             has_multiple_lengths = bool(design_settings.binder.scaffold) or len(set(design_settings.binder.lengths)) > 1
             more_trajectories_expected = max_trajectories is None or trajectory_number < max_trajectories
             allow_lookahead = (
@@ -495,7 +542,7 @@ def run_campaign_arm(settings: dict, project_folder: str, alphafold_model, valid
                 and has_multiple_lengths
                 and more_trajectories_expected
             )
-            next_length_bucket = trajectory_length_bucket(design_settings, key, trajectory_number + 1) if allow_lookahead else None
+            next_length_bucket = trajectory_length_bucket(design_settings, key, trajectory_number + 1, target_pad_length=target_pad_len) if allow_lookahead else None
             if bg_compiler is not None:
                 schedule_bg = _make_bg_scheduler(
                     bg_compiler=bg_compiler,
@@ -854,7 +901,7 @@ def warmup_campaign(settings_path: str, setting_overrides: list[str] | tuple[str
         for rep_len in rep_lengths:
             ds_override = build_design_settings({**settings, 'binder_lengths': [rep_len, rep_len]}) if rep_len is not None else design_settings
             p_states, _mcb, losses = initialize_design_trajectory(ds_override, jax.random.split(key)[0])
-            grad_bucket = padded_prediction_length(rep_len, bucket_size) if rep_len is not None else 'scaffold'
+            grad_bucket = _padded_state_shape_key(pad_design_chains(p_states, bucket_size, design_plan.target_pad_length)) if rep_len is not None else 'scaffold'
             t0 = time.perf_counter()
             if grad_bucket not in warmed_grad_buckets:
                 for active_states, active_losses in _single_state_gradient_slices(p_states, losses):

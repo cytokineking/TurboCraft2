@@ -65,18 +65,20 @@ def dropout_wrapper(module,
   gc = global_config
   residual = module(input_act, mask, **kwargs)
 
-  if module.config.shared_dropout:
-    if module.config.orientation == 'per_row':
-      broadcast_dim = 0
+  dropout_rate = getattr(module.config, 'dropout_rate', 0.0)
+  if not prng.should_skip_dropout(dropout_rate, gc, use_dropout):
+    if module.config.shared_dropout:
+      if module.config.orientation == 'per_row':
+        broadcast_dim = 0
+      else:
+        broadcast_dim = 1
     else:
-      broadcast_dim = 1
-  else:
-    broadcast_dim = None
+      broadcast_dim = None
 
-  residual = apply_dropout(tensor=residual,
-                           safe_key=safe_key,
-                           rate=jnp.where(use_dropout, module.config.dropout_rate, 0),
-                           broadcast_dim=broadcast_dim)
+    residual = apply_dropout(tensor=residual,
+                             safe_key=safe_key,
+                             rate=jnp.where(use_dropout, module.config.dropout_rate, 0),
+                             broadcast_dim=broadcast_dim)
 
   new_act = output_act + residual
 
@@ -1070,9 +1072,13 @@ class TriangleMultiplication(hk.Module):
     c = self.config
     gc = self.global_config
 
-    if (gc.get('use_cueq', False)
-        and int(c.num_intermediate_channel) == int(left_act.shape[-1])
-        and accel.cueq_tri_mul_available()):
+    from bindcraft import _accel_cuda
+    if (int(c.num_intermediate_channel) == int(left_act.shape[-1])
+        and _accel_cuda.should_use_cueq_tri_mul(
+            int(left_act.shape[0]),
+            gc,
+            fast_kernels_enabled=bool(gc.get('fast_kernels', True)),
+        )):
       return self._cueq_triangle_multiplication(left_act, left_mask)
 
     left_act = _layer_norm(axis=-1, name='left_norm_input')(left_act)
@@ -1359,15 +1365,18 @@ class EvoformerIteration(hk.Module):
       opm_denom = jnp.asarray(1e-3, dtype=msa_mask.dtype)
       opm_residual = jnp.broadcast_to(
           (output_b / opm_denom).astype(pair_act.dtype), pair_act.shape)
-      if c.outer_product_mean.shared_dropout:
-        opm_broadcast = 0 if c.outer_product_mean.orientation == 'per_row' else 1
-      else:
-        opm_broadcast = None
-      pair_act = pair_act + apply_dropout(
-          tensor=opm_residual,
-          safe_key=opm_key,
-          rate=jnp.where(use_dropout, c.outer_product_mean.dropout_rate, 0),
-          broadcast_dim=opm_broadcast)
+      opm_rate = getattr(c.outer_product_mean, 'dropout_rate', 0.0)
+      if not prng.should_skip_dropout(opm_rate, gc, use_dropout):
+        if c.outer_product_mean.shared_dropout:
+          opm_broadcast = 0 if c.outer_product_mean.orientation == 'per_row' else 1
+        else:
+          opm_broadcast = None
+        opm_residual = apply_dropout(
+            tensor=opm_residual,
+            safe_key=opm_key,
+            rate=jnp.where(use_dropout, c.outer_product_mean.dropout_rate, 0),
+            broadcast_dim=opm_broadcast)
+      pair_act = pair_act + opm_residual
     else:
       outer_module = OuterProductMean(
           config=c.outer_product_mean,

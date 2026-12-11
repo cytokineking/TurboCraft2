@@ -1,6 +1,6 @@
 [project]
 name = "turbocraft2"
-version = "1.0.1"
+version = "1.0.2"
 description = "TurboCraft2: independent CUDA + Apple Silicon accelerated fork derived from BindCraft2"
 license-files = ["LICENSE", "NOTICE", "LICENSES/*"]
 requires-python = ">=3.12"

@@ -14,8 +14,45 @@
 
 """A collection of utilities surrounding PRNG usage in protein folding."""
 
+import os
 import haiku as hk
 import jax
+import numpy as np
+
+_FALSE_VALUES = frozenset({'0', 'false', 'f', 'no', 'n', 'off'})
+
+
+def skip_dead_dropout_enabled() -> bool:
+  """Return False only when BC2_SKIP_DEAD_DROPOUT explicitly disables dead-dropout bypass."""
+  return os.environ.get('BC2_SKIP_DEAD_DROPOUT', '1').strip().lower() not in _FALSE_VALUES
+
+
+def should_skip_dropout(rate, global_config, use_dropout) -> bool:
+  """Return True when dropout is provably a no-op and dead-dropout bypass is enabled.
+
+  Never calls ``bool()`` or ``float()`` on a JAX array/tracer; only known static
+  scalar zeros and static Python/NumPy booleans trigger the compile-time bypass.
+  """
+  if not skip_dead_dropout_enabled():
+    return False
+  if (
+      isinstance(rate, (int, float, np.integer, np.floating))
+      and not isinstance(rate, bool)
+      and float(rate) == 0.0
+  ):
+    return True
+  if global_config is not None:
+    deterministic = (
+        global_config.get('deterministic', False)
+        if hasattr(global_config, 'get')
+        else getattr(global_config, 'deterministic', False)
+    )
+    if isinstance(deterministic, (bool, np.bool_)) and bool(deterministic):
+      return True
+  if isinstance(use_dropout, (bool, np.bool_)) and not bool(use_dropout):
+    return True
+  return False
+
 
 def safe_dropout(*, tensor, safe_key, rate):
   """Applies dropout to a tensor."""

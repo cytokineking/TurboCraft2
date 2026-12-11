@@ -1,128 +1,158 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1140 444" width="1140" height="444" role="img" aria-label="Cold vs warm speedup trajectory across versions and GPUs">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1140 456" width="1140" height="456" role="img" aria-label="First-launch vs later-trajectory speedup trajectory across versions and GPUs">
+<title>First-launch vs later-trajectory speedup trajectory across versions and GPUs</title>
 <defs><linearGradient id="tc2GradH" x1="0" y1="0" x2="1" y2="0"><stop offset="0%" stop-color="#14b8a6"/><stop offset="100%" stop-color="#2dd4bf"/></linearGradient><marker id="arrowHead" viewBox="0 0 8 8" refX="6.5" refY="4" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M 0 1 L 7 4 L 0 7 z" fill="context-stroke"/></marker></defs>
-<rect x="0" y="0" width="1140" height="444" rx="12" fill="#0d1117"/>
-<text x="24.0" y="34.0" text-anchor="start" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="18" font-weight="700" fill="#f0f6fc">Cold vs. Warm Speedup Trajectory Across Releases</text>
-<text x="24.0" y="52.0" text-anchor="start" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="11.5" font-weight="400" fill="#8b949e">Each dot is a version (b972681 = 1.00× origin -&gt; v1.0.0 -&gt; v1.0.1 -&gt; ...); arrows break on missing versions</text>
-<rect x="20" y="68" width="352" height="330" rx="10" fill="#161b22" stroke="#30363d"/>
-<text x="34.0" y="91.0" text-anchor="start" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="12.5" font-weight="700" fill="#f0f6fc">PD-L1 Varlen ([60,100], 4 trajs)</text>
-<text x="34.0" y="106.0" text-anchor="start" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="10.0" font-weight="400" fill="#8b949e">Default variable-length workflow · 140 rounds</text>
-<line x1="90.4" y1="120" x2="90.4" y2="354" stroke="#484f58" stroke-dasharray="4,3"/>
-<line x1="68" y1="335.5" x2="352" y2="335.5" stroke="#484f58" stroke-dasharray="4,3"/>
-<text x="90.4" y="369.0" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="9.5" font-weight="400" fill="#8b949e">1.0×</text>
-<text x="62.0" y="339.0" text-anchor="end" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="9.5" font-weight="400" fill="#8b949e">1.0×</text>
-<text x="165.2" y="369.0" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="9.5" font-weight="400" fill="#8b949e">1.5×</text>
-<text x="62.0" y="277.4" text-anchor="end" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="9.5" font-weight="400" fill="#8b949e">1.5×</text>
-<text x="239.9" y="369.0" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="9.5" font-weight="400" fill="#8b949e">2.0×</text>
-<text x="62.0" y="215.9" text-anchor="end" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="9.5" font-weight="400" fill="#8b949e">2.0×</text>
-<text x="314.6" y="369.0" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="9.5" font-weight="400" fill="#8b949e">2.5×</text>
-<text x="62.0" y="154.3" text-anchor="end" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="9.5" font-weight="400" fill="#8b949e">2.5×</text>
-<text x="210.0" y="386.0" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="9.8" font-weight="400" fill="#8b949e">Cold Speedup (4t Wall)</text>
-<text x="32.0" y="237.0" text-anchor="start" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="10" font-weight="600" fill="#8b949e">Warm</text>
-<line x1="90.4" y1="335.5" x2="111.4" y2="299.4" stroke="#0d9488" stroke-width="2" marker-end="url(#arrowHead)"/>
-<line x1="111.4" y1="299.4" x2="272.4" y2="196.9" stroke="#0d9488" stroke-width="2" marker-end="url(#arrowHead)"/>
-<circle cx="90.4" cy="335.5" r="3.4" fill="#0d9488" stroke="#161b22" stroke-width="1.2"/>
-<circle cx="111.4" cy="299.4" r="3.4" fill="#0d9488" stroke="#161b22" stroke-width="1.2"/>
-<circle cx="272.4" cy="196.9" r="4.6" fill="#0d9488" stroke="#161b22" stroke-width="1.2"/>
-<line x1="90.4" y1="335.5" x2="116.0" y2="310.0" stroke="#0284c7" stroke-width="2" marker-end="url(#arrowHead)"/>
-<line x1="116.0" y1="310.0" x2="219.1" y2="234.8" stroke="#0284c7" stroke-width="2" marker-end="url(#arrowHead)"/>
-<circle cx="90.4" cy="335.5" r="3.4" fill="#0284c7" stroke="#161b22" stroke-width="1.2"/>
-<circle cx="116.0" cy="310.0" r="3.4" fill="#0284c7" stroke="#161b22" stroke-width="1.2"/>
-<circle cx="219.1" cy="234.8" r="4.6" fill="#0284c7" stroke="#161b22" stroke-width="1.2"/>
-<line x1="90.4" y1="335.5" x2="125.9" y2="299.3" stroke="#7c3aed" stroke-width="2" marker-end="url(#arrowHead)"/>
-<line x1="125.9" y1="299.3" x2="218.3" y2="235.9" stroke="#7c3aed" stroke-width="2" marker-end="url(#arrowHead)"/>
-<circle cx="90.4" cy="335.5" r="3.4" fill="#7c3aed" stroke="#161b22" stroke-width="1.2"/>
-<circle cx="125.9" cy="299.3" r="3.4" fill="#7c3aed" stroke="#161b22" stroke-width="1.2"/>
-<circle cx="218.3" cy="235.9" r="4.6" fill="#7c3aed" stroke="#161b22" stroke-width="1.2"/>
-<line x1="90.4" y1="335.5" x2="124.1" y2="300.4" stroke="#d97706" stroke-width="2" marker-end="url(#arrowHead)"/>
-<line x1="124.1" y1="300.4" x2="242.8" y2="214.6" stroke="#d97706" stroke-width="2" marker-end="url(#arrowHead)"/>
-<circle cx="90.4" cy="335.5" r="3.4" fill="#d97706" stroke="#161b22" stroke-width="1.2"/>
-<circle cx="124.1" cy="300.4" r="3.4" fill="#d97706" stroke="#161b22" stroke-width="1.2"/>
-<circle cx="242.8" cy="214.6" r="4.6" fill="#d97706" stroke="#161b22" stroke-width="1.2"/>
-<text x="279.9" y="199.9" text-anchor="start" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="9.0" font-weight="700" fill="#0d9488">RTX 6000</text>
-<text x="250.3" y="217.6" text-anchor="start" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="9.0" font-weight="700" fill="#d97706">L40</text>
-<text x="226.6" y="237.8" text-anchor="start" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="9.0" font-weight="700" fill="#0284c7">H100</text>
-<text x="225.8" y="251.3" text-anchor="start" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="9.0" font-weight="700" fill="#7c3aed">A100</text>
-<rect x="394" y="68" width="352" height="330" rx="10" fill="#161b22" stroke="#30363d"/>
-<text x="408.0" y="91.0" text-anchor="start" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="12.5" font-weight="700" fill="#f0f6fc">PD-L1 Small Fixed (179 aa, sc=10)</text>
-<text x="408.0" y="106.0" text-anchor="start" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="10.0" font-weight="400" fill="#8b949e">Cold TTFD vs. warm steady-state</text>
-<line x1="464.4" y1="120" x2="464.4" y2="354" stroke="#484f58" stroke-dasharray="4,3"/>
-<line x1="442" y1="328.9" x2="726" y2="328.9" stroke="#484f58" stroke-dasharray="4,3"/>
-<text x="464.4" y="369.0" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="9.5" font-weight="400" fill="#8b949e">1.0×</text>
-<text x="436.0" y="332.4" text-anchor="end" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="9.5" font-weight="400" fill="#8b949e">1.0×</text>
-<text x="539.2" y="369.0" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="9.5" font-weight="400" fill="#8b949e">1.5×</text>
-<text x="436.0" y="248.9" text-anchor="end" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="9.5" font-weight="400" fill="#8b949e">1.5×</text>
-<text x="613.9" y="369.0" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="9.5" font-weight="400" fill="#8b949e">2.0×</text>
-<text x="436.0" y="165.3" text-anchor="end" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="9.5" font-weight="400" fill="#8b949e">2.0×</text>
-<text x="688.6" y="369.0" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="9.5" font-weight="400" fill="#8b949e">2.5×</text>
-<text x="584.0" y="386.0" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="9.8" font-weight="400" fill="#8b949e">Cold Speedup (TTFD)</text>
-<line x1="464.4" y1="328.9" x2="486.1" y2="246.1" stroke="#0d9488" stroke-width="2" marker-end="url(#arrowHead)"/>
-<line x1="486.1" y1="246.1" x2="678.9" y2="218.8" stroke="#0d9488" stroke-width="2" marker-end="url(#arrowHead)"/>
-<circle cx="464.4" cy="328.9" r="3.4" fill="#0d9488" stroke="#161b22" stroke-width="1.2"/>
-<circle cx="486.1" cy="246.1" r="3.4" fill="#0d9488" stroke="#161b22" stroke-width="1.2"/>
-<circle cx="678.9" cy="218.8" r="4.6" fill="#0d9488" stroke="#161b22" stroke-width="1.2"/>
-<line x1="464.4" y1="328.9" x2="484.4" y2="251.6" stroke="#0284c7" stroke-width="2" marker-end="url(#arrowHead)"/>
-<line x1="484.4" y1="251.6" x2="645.1" y2="251.5" stroke="#0284c7" stroke-width="2" marker-end="url(#arrowHead)"/>
-<circle cx="464.4" cy="328.9" r="3.4" fill="#0284c7" stroke="#161b22" stroke-width="1.2"/>
-<circle cx="484.4" cy="251.6" r="3.4" fill="#0284c7" stroke="#161b22" stroke-width="1.2"/>
-<circle cx="645.1" cy="251.5" r="4.6" fill="#0284c7" stroke="#161b22" stroke-width="1.2"/>
-<line x1="464.4" y1="328.9" x2="484.2" y2="250.9" stroke="#7c3aed" stroke-width="2" marker-end="url(#arrowHead)"/>
-<line x1="484.2" y1="250.9" x2="644.5" y2="251.8" stroke="#7c3aed" stroke-width="2" marker-end="url(#arrowHead)"/>
-<circle cx="464.4" cy="328.9" r="3.4" fill="#7c3aed" stroke="#161b22" stroke-width="1.2"/>
-<circle cx="484.2" cy="250.9" r="3.4" fill="#7c3aed" stroke="#161b22" stroke-width="1.2"/>
-<circle cx="644.5" cy="251.8" r="4.6" fill="#7c3aed" stroke="#161b22" stroke-width="1.2"/>
-<line x1="464.4" y1="328.9" x2="490.6" y2="222.4" stroke="#d97706" stroke-width="2" marker-end="url(#arrowHead)"/>
-<line x1="490.6" y1="222.4" x2="678.9" y2="215.0" stroke="#d97706" stroke-width="2" marker-end="url(#arrowHead)"/>
-<circle cx="464.4" cy="328.9" r="3.4" fill="#d97706" stroke="#161b22" stroke-width="1.2"/>
-<circle cx="490.6" cy="222.4" r="3.4" fill="#d97706" stroke="#161b22" stroke-width="1.2"/>
-<circle cx="678.9" cy="215.0" r="4.6" fill="#d97706" stroke="#161b22" stroke-width="1.2"/>
-<text x="686.4" y="218.0" text-anchor="start" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="9.0" font-weight="700" fill="#d97706">L40</text>
-<text x="686.4" y="231.5" text-anchor="start" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="9.0" font-weight="700" fill="#0d9488">RTX 6000</text>
-<text x="652.6" y="254.5" text-anchor="start" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="9.0" font-weight="700" fill="#0284c7">H100</text>
-<text x="652.0" y="268.0" text-anchor="start" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="9.0" font-weight="700" fill="#7c3aed">A100</text>
-<rect x="768" y="68" width="352" height="330" rx="10" fill="#161b22" stroke="#30363d"/>
-<text x="782.0" y="91.0" text-anchor="start" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="12.5" font-weight="700" fill="#f0f6fc">IL-2R Medium Fixed (457 aa)</text>
-<text x="782.0" y="106.0" text-anchor="start" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="10.0" font-weight="400" fill="#5eead4">-60% to -62% real VRAM (33 → 13 GiB)</text>
-<line x1="838.4" y1="120" x2="838.4" y2="354" stroke="#484f58" stroke-dasharray="4,3"/>
-<line x1="816" y1="328.9" x2="1100" y2="328.9" stroke="#484f58" stroke-dasharray="4,3"/>
-<text x="838.4" y="369.0" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="9.5" font-weight="400" fill="#8b949e">1.0×</text>
-<text x="810.0" y="332.4" text-anchor="end" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="9.5" font-weight="400" fill="#8b949e">1.0×</text>
-<text x="913.2" y="369.0" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="9.5" font-weight="400" fill="#8b949e">1.5×</text>
-<text x="810.0" y="248.9" text-anchor="end" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="9.5" font-weight="400" fill="#8b949e">1.5×</text>
-<text x="987.9" y="369.0" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="9.5" font-weight="400" fill="#8b949e">2.0×</text>
-<text x="810.0" y="165.3" text-anchor="end" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="9.5" font-weight="400" fill="#8b949e">2.0×</text>
-<text x="1062.6" y="369.0" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="9.5" font-weight="400" fill="#8b949e">2.5×</text>
-<text x="958.0" y="386.0" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="9.8" font-weight="400" fill="#8b949e">Cold Speedup (TTFD)</text>
-<line x1="838.4" y1="328.9" x2="916.1" y2="191.3" stroke="#0d9488" stroke-width="2" marker-end="url(#arrowHead)"/>
-<line x1="916.1" y1="191.3" x2="1004.4" y2="189.3" stroke="#0d9488" stroke-width="2" marker-end="url(#arrowHead)"/>
-<circle cx="838.4" cy="328.9" r="3.4" fill="#0d9488" stroke="#161b22" stroke-width="1.2"/>
-<circle cx="916.1" cy="191.3" r="3.4" fill="#0d9488" stroke="#161b22" stroke-width="1.2"/>
-<circle cx="1004.4" cy="189.3" r="4.6" fill="#0d9488" stroke="#161b22" stroke-width="1.2"/>
-<line x1="838.4" y1="328.9" x2="888.7" y2="254.0" stroke="#0284c7" stroke-width="2" marker-end="url(#arrowHead)"/>
-<line x1="888.7" y1="254.0" x2="938.3" y2="273.4" stroke="#0284c7" stroke-width="2" marker-end="url(#arrowHead)"/>
-<circle cx="838.4" cy="328.9" r="3.4" fill="#0284c7" stroke="#161b22" stroke-width="1.2"/>
-<circle cx="888.7" cy="254.0" r="3.4" fill="#0284c7" stroke="#161b22" stroke-width="1.2"/>
-<circle cx="938.3" cy="273.4" r="4.6" fill="#0284c7" stroke="#161b22" stroke-width="1.2"/>
-<line x1="838.4" y1="328.9" x2="909.5" y2="217.7" stroke="#7c3aed" stroke-width="2" marker-end="url(#arrowHead)"/>
-<line x1="909.5" y1="217.7" x2="967.1" y2="216.4" stroke="#7c3aed" stroke-width="2" marker-end="url(#arrowHead)"/>
-<circle cx="838.4" cy="328.9" r="3.4" fill="#7c3aed" stroke="#161b22" stroke-width="1.2"/>
-<circle cx="909.5" cy="217.7" r="3.4" fill="#7c3aed" stroke="#161b22" stroke-width="1.2"/>
-<circle cx="967.1" cy="216.4" r="4.6" fill="#7c3aed" stroke="#161b22" stroke-width="1.2"/>
-<line x1="838.4" y1="328.9" x2="917.8" y2="208.9" stroke="#d97706" stroke-width="2" marker-end="url(#arrowHead)"/>
-<line x1="917.8" y1="208.9" x2="975.6" y2="209.1" stroke="#d97706" stroke-width="2" marker-end="url(#arrowHead)"/>
-<circle cx="838.4" cy="328.9" r="3.4" fill="#d97706" stroke="#161b22" stroke-width="1.2"/>
-<circle cx="917.8" cy="208.9" r="3.4" fill="#d97706" stroke="#161b22" stroke-width="1.2"/>
-<circle cx="975.6" cy="209.1" r="4.6" fill="#d97706" stroke="#161b22" stroke-width="1.2"/>
-<text x="1011.9" y="192.3" text-anchor="start" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="9.0" font-weight="700" fill="#0d9488">RTX 6000</text>
-<text x="983.1" y="212.1" text-anchor="start" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="9.0" font-weight="700" fill="#d97706">L40</text>
-<text x="974.6" y="225.6" text-anchor="start" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="9.0" font-weight="700" fill="#7c3aed">A100</text>
-<text x="945.8" y="276.4" text-anchor="start" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="9.0" font-weight="700" fill="#0284c7">H100</text>
-<circle cx="29" cy="416" r="4.5" fill="#0d9488"/>
-<text x="38.0" y="420.0" text-anchor="start" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="10.5" font-weight="600" fill="#c9d1d9">RTX PRO 6000 (SM 12.0 · 96 GB)</text>
-<circle cx="294" cy="416" r="4.5" fill="#0284c7"/>
-<text x="303.0" y="420.0" text-anchor="start" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="10.5" font-weight="600" fill="#c9d1d9">H100 80GB (SM 9.0 · PCIe)</text>
-<circle cx="559" cy="416" r="4.5" fill="#7c3aed"/>
-<text x="568.0" y="420.0" text-anchor="start" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="10.5" font-weight="600" fill="#c9d1d9">A100 80GB (SM 8.0 · PCIe)</text>
-<circle cx="824" cy="416" r="4.5" fill="#d97706"/>
-<text x="833.0" y="420.0" text-anchor="start" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="10.5" font-weight="600" fill="#c9d1d9">L40 48GB (SM 8.9 · 48 GB)</text>
-<text x="24.0" y="436.0" text-anchor="start" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="9.5" font-weight="400" fill="#8b949e">Note: H100 v1.0.0→v1.0.1 spans fresh cloud hosts within the AMBER Split-Canary band (≤8% GPU / ≤15% compile).</text>
+<rect x="0" y="0" width="1140" height="456" rx="12" fill="#0d1117"/>
+<text x="24.0" y="34.0" text-anchor="start" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="18" font-weight="700" fill="#f0f6fc">First-Launch vs. Later-Trajectory Speedup Across Releases</text>
+<text x="24.0" y="52.0" text-anchor="start" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="11.2" font-weight="400" fill="#8b949e">Markers follow b972681 → v1.0.0 → v1.0.1 → v1.0.2 (● b972681, ◆ v1.0.0, □ v1.0.1, ● v1.0.2); arrows break on missing versions</text>
+<rect x="20" y="68" width="352" height="336" rx="10" fill="#161b22" stroke="#30363d"/>
+<text x="34.0" y="91.0" text-anchor="start" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="12.5" font-weight="700" fill="#f0f6fc">PD-L1 Varlen ([60–100 aa], 4 trajs)</text>
+<text x="34.0" y="106.0" text-anchor="start" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="9.9" font-weight="400" fill="#8b949e">4-traj end-to-end wall vs. warm throughput</text>
+<line x1="85.8" y1="120" x2="85.8" y2="360" stroke="#484f58" stroke-dasharray="4,3"/>
+<line x1="68" y1="345.0" x2="352" y2="345.0" stroke="#484f58" stroke-dasharray="4,3"/>
+<text x="85.8" y="375.0" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="9.5" font-weight="400" fill="#8b949e">1.0×</text>
+<text x="62.0" y="348.5" text-anchor="end" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="9.5" font-weight="400" fill="#8b949e">1.0×</text>
+<text x="144.9" y="375.0" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="9.5" font-weight="400" fill="#8b949e">1.5×</text>
+<text x="62.0" y="298.5" text-anchor="end" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="9.5" font-weight="400" fill="#8b949e">1.5×</text>
+<text x="204.1" y="375.0" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="9.5" font-weight="400" fill="#8b949e">2.0×</text>
+<text x="62.0" y="248.5" text-anchor="end" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="9.5" font-weight="400" fill="#8b949e">2.0×</text>
+<text x="263.2" y="375.0" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="9.5" font-weight="400" fill="#8b949e">2.5×</text>
+<text x="62.0" y="198.5" text-anchor="end" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="9.5" font-weight="400" fill="#8b949e">2.5×</text>
+<text x="322.4" y="375.0" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="9.5" font-weight="400" fill="#8b949e">3.0×</text>
+<text x="62.0" y="148.5" text-anchor="end" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="9.5" font-weight="400" fill="#8b949e">3.0×</text>
+<text x="210.0" y="392.0" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="9.6" font-weight="400" fill="#8b949e">4-Traj Wall Speedup (vs. b972681)</text>
+<text x="30.0" y="240.0" text-anchor="start" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="9.8" font-weight="600" fill="#8b949e">Warm</text>
+<line x1="85.8" y1="345.0" x2="102.3" y2="315.7" stroke="#0d9488" stroke-width="2" marker-end="url(#arrowHead)"/>
+<line x1="102.3" y1="315.7" x2="229.8" y2="232.4" stroke="#0d9488" stroke-width="2" marker-end="url(#arrowHead)"/>
+<line x1="229.8" y1="232.4" x2="293.1" y2="186.1" stroke="#0d9488" stroke-width="2" marker-end="url(#arrowHead)"/>
+<circle cx="85.8" cy="345.0" r="3.2" fill="#0d9488" stroke="#161b22" stroke-width="1.0"/>
+<polygon points="102.3,311.7 106.3,315.7 102.3,319.7 98.3,315.7" fill="#0d9488" stroke="#161b22" stroke-width="1.0"/>
+<rect x="226.4" y="229.0" width="6.8" height="6.8" fill="#161b22" stroke="#0d9488" stroke-width="1.8"/>
+<circle cx="293.1" cy="186.1" r="4.8" fill="#0d9488" stroke="#161b22" stroke-width="1.3"/>
+<line x1="85.8" y1="345.0" x2="106.0" y2="324.3" stroke="#0284c7" stroke-width="2" marker-end="url(#arrowHead)"/>
+<line x1="106.0" y1="324.3" x2="187.6" y2="263.2" stroke="#0284c7" stroke-width="2" marker-end="url(#arrowHead)"/>
+<line x1="187.6" y1="263.2" x2="235.7" y2="231.5" stroke="#0284c7" stroke-width="2" marker-end="url(#arrowHead)"/>
+<circle cx="85.8" cy="345.0" r="3.2" fill="#0284c7" stroke="#161b22" stroke-width="1.0"/>
+<polygon points="106.0,320.3 110.0,324.3 106.0,328.3 102.0,324.3" fill="#0284c7" stroke="#161b22" stroke-width="1.0"/>
+<rect x="184.2" y="259.8" width="6.8" height="6.8" fill="#161b22" stroke="#0284c7" stroke-width="1.8"/>
+<circle cx="235.7" cy="231.5" r="4.8" fill="#0284c7" stroke="#161b22" stroke-width="1.3"/>
+<line x1="85.8" y1="345.0" x2="113.8" y2="315.6" stroke="#7c3aed" stroke-width="2" marker-end="url(#arrowHead)"/>
+<line x1="113.8" y1="315.6" x2="187.0" y2="264.1" stroke="#7c3aed" stroke-width="2" marker-end="url(#arrowHead)"/>
+<line x1="187.0" y1="264.1" x2="235.0" y2="235.7" stroke="#7c3aed" stroke-width="2" marker-end="url(#arrowHead)"/>
+<circle cx="85.8" cy="345.0" r="3.2" fill="#7c3aed" stroke="#161b22" stroke-width="1.0"/>
+<polygon points="113.8,311.6 117.8,315.6 113.8,319.6 109.8,315.6" fill="#7c3aed" stroke="#161b22" stroke-width="1.0"/>
+<rect x="183.6" y="260.7" width="6.8" height="6.8" fill="#161b22" stroke="#7c3aed" stroke-width="1.8"/>
+<circle cx="235.0" cy="235.7" r="4.8" fill="#7c3aed" stroke="#161b22" stroke-width="1.3"/>
+<line x1="85.8" y1="345.0" x2="112.4" y2="316.4" stroke="#d97706" stroke-width="2" marker-end="url(#arrowHead)"/>
+<line x1="112.4" y1="316.4" x2="206.4" y2="246.8" stroke="#d97706" stroke-width="2" marker-end="url(#arrowHead)"/>
+<line x1="206.4" y1="246.8" x2="269.7" y2="202.2" stroke="#d97706" stroke-width="2" marker-end="url(#arrowHead)"/>
+<circle cx="85.8" cy="345.0" r="3.2" fill="#d97706" stroke="#161b22" stroke-width="1.0"/>
+<polygon points="112.4,312.4 116.4,316.4 112.4,320.4 108.4,316.4" fill="#d97706" stroke="#161b22" stroke-width="1.0"/>
+<rect x="203.0" y="243.4" width="6.8" height="6.8" fill="#161b22" stroke="#d97706" stroke-width="1.8"/>
+<circle cx="269.7" cy="202.2" r="4.8" fill="#d97706" stroke="#161b22" stroke-width="1.3"/>
+<text x="300.6" y="189.1" text-anchor="start" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="8.8" font-weight="700" fill="#0d9488">RTX 6000</text>
+<text x="277.2" y="205.2" text-anchor="start" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="8.8" font-weight="700" fill="#d97706">L40</text>
+<text x="243.2" y="234.5" text-anchor="start" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="8.8" font-weight="700" fill="#0284c7">H100</text>
+<text x="242.5" y="248.0" text-anchor="start" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="8.8" font-weight="700" fill="#7c3aed">A100</text>
+<rect x="394" y="68" width="352" height="336" rx="10" fill="#161b22" stroke="#30363d"/>
+<text x="408.0" y="91.0" text-anchor="start" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="12.5" font-weight="700" fill="#f0f6fc">PD-L1 Fixed (179 aa, sc=10)</text>
+<text x="408.0" y="106.0" text-anchor="start" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="9.9" font-weight="400" fill="#8b949e">First trajectory (empty cache) vs. later trajs</text>
+<line x1="459.8" y1="120" x2="459.8" y2="360" stroke="#484f58" stroke-dasharray="4,3"/>
+<line x1="442" y1="334.3" x2="726" y2="334.3" stroke="#484f58" stroke-dasharray="4,3"/>
+<text x="459.8" y="375.0" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="9.5" font-weight="400" fill="#8b949e">1.0×</text>
+<text x="436.0" y="337.8" text-anchor="end" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="9.5" font-weight="400" fill="#8b949e">1.0×</text>
+<text x="518.9" y="375.0" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="9.5" font-weight="400" fill="#8b949e">1.5×</text>
+<text x="436.0" y="252.1" text-anchor="end" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="9.5" font-weight="400" fill="#8b949e">1.5×</text>
+<text x="578.1" y="375.0" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="9.5" font-weight="400" fill="#8b949e">2.0×</text>
+<text x="436.0" y="166.4" text-anchor="end" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="9.5" font-weight="400" fill="#8b949e">2.0×</text>
+<text x="637.2" y="375.0" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="9.5" font-weight="400" fill="#8b949e">2.5×</text>
+<text x="696.4" y="375.0" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="9.5" font-weight="400" fill="#8b949e">3.0×</text>
+<text x="584.0" y="392.0" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="9.6" font-weight="400" fill="#8b949e">First-Traj Speedup (vs. b972681)</text>
+<line x1="459.8" y1="334.3" x2="476.9" y2="249.3" stroke="#0d9488" stroke-width="2" marker-end="url(#arrowHead)"/>
+<line x1="476.9" y1="249.3" x2="629.5" y2="221.4" stroke="#0d9488" stroke-width="2" marker-end="url(#arrowHead)"/>
+<line x1="629.5" y1="221.4" x2="660.8" y2="222.2" stroke="#0d9488" stroke-width="2" marker-end="url(#arrowHead)"/>
+<circle cx="459.8" cy="334.3" r="3.2" fill="#0d9488" stroke="#161b22" stroke-width="1.0"/>
+<polygon points="476.9,245.3 480.9,249.3 476.9,253.3 472.9,249.3" fill="#0d9488" stroke="#161b22" stroke-width="1.0"/>
+<rect x="626.1" y="218.0" width="6.8" height="6.8" fill="#161b22" stroke="#0d9488" stroke-width="1.8"/>
+<circle cx="660.8" cy="222.2" r="4.8" fill="#0d9488" stroke="#161b22" stroke-width="1.3"/>
+<line x1="459.8" y1="334.3" x2="475.6" y2="255.0" stroke="#0284c7" stroke-width="2" marker-end="url(#arrowHead)"/>
+<line x1="475.6" y1="255.0" x2="602.8" y2="254.9" stroke="#0284c7" stroke-width="2" marker-end="url(#arrowHead)"/>
+<line x1="602.8" y1="254.9" x2="622.0" y2="252.3" stroke="#0284c7" stroke-width="2" marker-end="url(#arrowHead)"/>
+<circle cx="459.8" cy="334.3" r="3.2" fill="#0284c7" stroke="#161b22" stroke-width="1.0"/>
+<polygon points="475.6,251.0 479.6,255.0 475.6,259.0 471.6,255.0" fill="#0284c7" stroke="#161b22" stroke-width="1.0"/>
+<rect x="599.4" y="251.5" width="6.8" height="6.8" fill="#161b22" stroke="#0284c7" stroke-width="1.8"/>
+<circle cx="622.0" cy="252.3" r="4.8" fill="#0284c7" stroke="#161b22" stroke-width="1.3"/>
+<line x1="459.8" y1="334.3" x2="475.4" y2="254.2" stroke="#7c3aed" stroke-width="2" marker-end="url(#arrowHead)"/>
+<line x1="475.4" y1="254.2" x2="602.3" y2="255.2" stroke="#7c3aed" stroke-width="2" marker-end="url(#arrowHead)"/>
+<line x1="602.3" y1="255.2" x2="613.1" y2="259.0" stroke="#7c3aed" stroke-width="2" marker-end="url(#arrowHead)"/>
+<circle cx="459.8" cy="334.3" r="3.2" fill="#7c3aed" stroke="#161b22" stroke-width="1.0"/>
+<polygon points="475.4,250.2 479.4,254.2 475.4,258.2 471.4,254.2" fill="#7c3aed" stroke="#161b22" stroke-width="1.0"/>
+<rect x="598.9" y="251.8" width="6.8" height="6.8" fill="#161b22" stroke="#7c3aed" stroke-width="1.8"/>
+<circle cx="613.1" cy="259.0" r="4.8" fill="#7c3aed" stroke="#161b22" stroke-width="1.3"/>
+<line x1="459.8" y1="334.3" x2="480.4" y2="225.0" stroke="#d97706" stroke-width="2" marker-end="url(#arrowHead)"/>
+<line x1="480.4" y1="225.0" x2="629.5" y2="217.4" stroke="#d97706" stroke-width="2" marker-end="url(#arrowHead)"/>
+<line x1="629.5" y1="217.4" x2="649.5" y2="220.0" stroke="#d97706" stroke-width="2" marker-end="url(#arrowHead)"/>
+<circle cx="459.8" cy="334.3" r="3.2" fill="#d97706" stroke="#161b22" stroke-width="1.0"/>
+<polygon points="480.4,221.0 484.4,225.0 480.4,229.0 476.4,225.0" fill="#d97706" stroke="#161b22" stroke-width="1.0"/>
+<rect x="626.1" y="214.0" width="6.8" height="6.8" fill="#161b22" stroke="#d97706" stroke-width="1.8"/>
+<circle cx="649.5" cy="220.0" r="4.8" fill="#d97706" stroke="#161b22" stroke-width="1.3"/>
+<text x="657.0" y="211.5" text-anchor="start" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="8.8" font-weight="700" fill="#d97706">L40</text>
+<text x="668.3" y="225.2" text-anchor="start" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="8.8" font-weight="700" fill="#0d9488">RTX 6000</text>
+<text x="629.5" y="255.3" text-anchor="start" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="8.8" font-weight="700" fill="#0284c7">H100</text>
+<text x="620.6" y="268.8" text-anchor="start" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="8.8" font-weight="700" fill="#7c3aed">A100</text>
+<rect x="768" y="68" width="352" height="336" rx="10" fill="#161b22" stroke="#30363d"/>
+<text x="782.0" y="91.0" text-anchor="start" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="12.5" font-weight="700" fill="#f0f6fc">IL-2R Receptor (457 aa, 2 trajs)</text>
+<text x="782.0" y="106.0" text-anchor="start" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="9.9" font-weight="400" fill="#5eead4">-59% to -62% peak GPU memory (33 → 13 GiB)</text>
+<line x1="833.8" y1="120" x2="833.8" y2="360" stroke="#484f58" stroke-dasharray="4,3"/>
+<line x1="816" y1="341.1" x2="1100" y2="341.1" stroke="#484f58" stroke-dasharray="4,3"/>
+<text x="833.8" y="375.0" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="9.5" font-weight="400" fill="#8b949e">1.0×</text>
+<text x="810.0" y="344.6" text-anchor="end" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="9.5" font-weight="400" fill="#8b949e">1.0×</text>
+<text x="892.9" y="375.0" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="9.5" font-weight="400" fill="#8b949e">1.5×</text>
+<text x="810.0" y="281.4" text-anchor="end" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="9.5" font-weight="400" fill="#8b949e">1.5×</text>
+<text x="952.1" y="375.0" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="9.5" font-weight="400" fill="#8b949e">2.0×</text>
+<text x="810.0" y="218.2" text-anchor="end" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="9.5" font-weight="400" fill="#8b949e">2.0×</text>
+<text x="1011.2" y="375.0" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="9.5" font-weight="400" fill="#8b949e">2.5×</text>
+<text x="810.0" y="155.1" text-anchor="end" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="9.5" font-weight="400" fill="#8b949e">2.5×</text>
+<text x="1070.4" y="375.0" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="9.5" font-weight="400" fill="#8b949e">3.0×</text>
+<text x="958.0" y="392.0" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="9.6" font-weight="400" fill="#8b949e">First-Traj Speedup (vs. b972681)</text>
+<line x1="833.8" y1="341.1" x2="895.2" y2="237.0" stroke="#0d9488" stroke-width="2" marker-end="url(#arrowHead)"/>
+<line x1="895.2" y1="237.0" x2="965.1" y2="235.5" stroke="#0d9488" stroke-width="2" marker-end="url(#arrowHead)"/>
+<line x1="965.1" y1="235.5" x2="1032.0" y2="170.7" stroke="#0d9488" stroke-width="2" marker-end="url(#arrowHead)"/>
+<circle cx="833.8" cy="341.1" r="3.2" fill="#0d9488" stroke="#161b22" stroke-width="1.0"/>
+<polygon points="895.2,233.0 899.2,237.0 895.2,241.0 891.2,237.0" fill="#0d9488" stroke="#161b22" stroke-width="1.0"/>
+<rect x="961.7" y="232.1" width="6.8" height="6.8" fill="#161b22" stroke="#0d9488" stroke-width="1.8"/>
+<circle cx="1032.0" cy="170.7" r="4.8" fill="#0d9488" stroke="#161b22" stroke-width="1.3"/>
+<line x1="833.8" y1="341.1" x2="873.5" y2="284.5" stroke="#0284c7" stroke-width="2" marker-end="url(#arrowHead)"/>
+<line x1="873.5" y1="284.5" x2="912.8" y2="299.1" stroke="#0284c7" stroke-width="2" marker-end="url(#arrowHead)"/>
+<line x1="912.8" y1="299.1" x2="949.5" y2="264.7" stroke="#0284c7" stroke-width="2" marker-end="url(#arrowHead)"/>
+<circle cx="833.8" cy="341.1" r="3.2" fill="#0284c7" stroke="#161b22" stroke-width="1.0"/>
+<polygon points="873.5,280.5 877.5,284.5 873.5,288.5 869.5,284.5" fill="#0284c7" stroke="#161b22" stroke-width="1.0"/>
+<rect x="909.4" y="295.7" width="6.8" height="6.8" fill="#161b22" stroke="#0284c7" stroke-width="1.8"/>
+<circle cx="949.5" cy="264.7" r="4.8" fill="#0284c7" stroke="#161b22" stroke-width="1.3"/>
+<line x1="833.8" y1="341.1" x2="890.1" y2="257.0" stroke="#7c3aed" stroke-width="2" marker-end="url(#arrowHead)"/>
+<line x1="890.1" y1="257.0" x2="935.6" y2="256.0" stroke="#7c3aed" stroke-width="2" marker-end="url(#arrowHead)"/>
+<line x1="935.6" y1="256.0" x2="970.9" y2="222.6" stroke="#7c3aed" stroke-width="2" marker-end="url(#arrowHead)"/>
+<circle cx="833.8" cy="341.1" r="3.2" fill="#7c3aed" stroke="#161b22" stroke-width="1.0"/>
+<polygon points="890.1,253.0 894.1,257.0 890.1,261.0 886.1,257.0" fill="#7c3aed" stroke="#161b22" stroke-width="1.0"/>
+<rect x="932.2" y="252.6" width="6.8" height="6.8" fill="#161b22" stroke="#7c3aed" stroke-width="1.8"/>
+<circle cx="970.9" cy="222.6" r="4.8" fill="#7c3aed" stroke="#161b22" stroke-width="1.3"/>
+<line x1="833.8" y1="341.1" x2="896.6" y2="250.3" stroke="#d97706" stroke-width="2" marker-end="url(#arrowHead)"/>
+<line x1="896.6" y1="250.3" x2="942.3" y2="250.5" stroke="#d97706" stroke-width="2" marker-end="url(#arrowHead)"/>
+<line x1="942.3" y1="250.5" x2="991.2" y2="201.3" stroke="#d97706" stroke-width="2" marker-end="url(#arrowHead)"/>
+<circle cx="833.8" cy="341.1" r="3.2" fill="#d97706" stroke="#161b22" stroke-width="1.0"/>
+<polygon points="896.6,246.3 900.6,250.3 896.6,254.3 892.6,250.3" fill="#d97706" stroke="#161b22" stroke-width="1.0"/>
+<rect x="938.9" y="247.1" width="6.8" height="6.8" fill="#161b22" stroke="#d97706" stroke-width="1.8"/>
+<circle cx="991.2" cy="201.3" r="4.8" fill="#d97706" stroke="#161b22" stroke-width="1.3"/>
+<text x="1039.5" y="173.7" text-anchor="start" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="8.8" font-weight="700" fill="#0d9488">RTX 6000</text>
+<text x="998.7" y="204.3" text-anchor="start" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="8.8" font-weight="700" fill="#d97706">L40</text>
+<text x="978.4" y="225.6" text-anchor="start" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="8.8" font-weight="700" fill="#7c3aed">A100</text>
+<text x="957.0" y="267.7" text-anchor="start" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="8.8" font-weight="700" fill="#0284c7">H100</text>
+<circle cx="29" cy="426" r="4.5" fill="#0d9488"/>
+<text x="38.0" y="430.0" text-anchor="start" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="10.4" font-weight="600" fill="#c9d1d9">RTX PRO 6000 (SM 12.0 · 96 GB)</text>
+<circle cx="297" cy="426" r="4.5" fill="#0284c7"/>
+<text x="306.0" y="430.0" text-anchor="start" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="10.4" font-weight="600" fill="#c9d1d9">H100 80GB (SM 9.0 · PCIe)</text>
+<circle cx="565" cy="426" r="4.5" fill="#7c3aed"/>
+<text x="574.0" y="430.0" text-anchor="start" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="10.4" font-weight="600" fill="#c9d1d9">A100 80GB (SM 8.0 · PCIe)</text>
+<circle cx="833" cy="426" r="4.5" fill="#d97706"/>
+<text x="842.0" y="430.0" text-anchor="start" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="10.4" font-weight="600" fill="#c9d1d9">L40 48GB (SM 8.9 · 48 GB)</text>
+<text x="24.0" y="447.0" text-anchor="start" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="9.3" font-weight="400" fill="#8b949e">Note: RTX PRO 6000, H100 PCIe, A100 PCIe, L40 v1.0.0→v1.0.2 spans fresh hosts within the AMBER Split-Canary band (|ln ratio| ≤ 0.08 GPU / ≤ 0.15 compile; 12/12 GPU probes GREEN (≤2.5% drift)).</text>
 </svg>

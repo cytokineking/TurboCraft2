@@ -275,7 +275,12 @@ iqr_ms = (
 
 bucket = getattr(model, "length_bucket_size", 32)
 target_len = real_len - int(cfg["binder_len"])
-grad_padded_len = target_len + padded_prediction_length(int(cfg["binder_len"]), bucket)
+try:
+    from bindcraft.af2 import pad_design_chains
+    _padded_st = pad_design_chains(p_states, bucket, getattr(model, "target_pad_length", 0))
+    grad_padded_len = sum(len(p) for p in next(iter(_padded_st.values())).values())
+except Exception:
+    grad_padded_len = target_len + padded_prediction_length(int(cfg["binder_len"]), bucket)
 val_padded_len = padded_prediction_length(real_len, bucket)
 
 exec_subbatch = None
@@ -387,7 +392,12 @@ model = AlphaFoldDesignModel(**model_kwargs)
 
 bucket = getattr(model, "length_bucket_size", 32)
 target_len = real_len - int(cfg["binder_len"])
-grad_padded_len = target_len + padded_prediction_length(int(cfg["binder_len"]), bucket)
+try:
+    from bindcraft.af2 import pad_design_chains
+    _padded_st = pad_design_chains(p_states, bucket, getattr(model, "target_pad_length", 0))
+    grad_padded_len = sum(len(p) for p in next(iter(_padded_st.values())).values())
+except Exception:
+    grad_padded_len = target_len + padded_prediction_length(int(cfg["binder_len"]), bucket)
 
 # Fence ALL inputs, weights, and RNG keys before timing
 sync_tree(p_states)
@@ -1924,8 +1934,15 @@ def main(argv: list[str] | None = None) -> int:
         # 4. Strict cross-arm 1:1 pairing verification BEFORE promoting canonical records
         pairing_summary: dict[str, dict[str, Any]] = {}
         pairing_ok = True
-        if UPSTREAM_PARENT_VERSION in arm_records and "campaign" in tiers:
-            p_camps = arm_records[UPSTREAM_PARENT_VERSION]["tiers"].get("campaign", {})
+        parent_rec_for_pairing = arm_records.get(UPSTREAM_PARENT_VERSION)
+        if parent_rec_for_pairing is None and "campaign" in tiers:
+            stored_parent_path = (
+                Path(args.ledger_dir) / "epochs" / epoch_id / UPSTREAM_PARENT_VERSION / f"{sku}.json"
+            )
+            if stored_parent_path.is_file():
+                parent_rec_for_pairing = json.loads(stored_parent_path.read_text(encoding="utf-8"))
+        if parent_rec_for_pairing is not None and "campaign" in tiers:
+            p_camps = (parent_rec_for_pairing.get("tiers") or {}).get("campaign", {})
             for label, rec in arm_records.items():
                 if label == UPSTREAM_PARENT_VERSION:
                     continue

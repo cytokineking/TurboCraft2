@@ -611,7 +611,7 @@ def test_compile_only_distinguishes_argument_dtypes_and_disk_markers(tmp_path, m
 
 
 def test_mpnn_warmup_signature_distinguishes_binder_buckets_within_same_af2_bucket():
-    """PD-L1 binder lengths 60 and 65 both pad to AF2 length 192, but MPNN pads chains to (64,115) vs (96,115)."""
+    """With complex-aligned design padding (W1-A), target=115 + binders 60 & 65 share (77,115)=192, while binder 78 crosses to (109,115)=224."""
     from bindcraft.campaign import _mpnn_warmup_signature
     from bindcraft.protein import ATOM_INDEX, Protein, ResidueFlags
 
@@ -628,9 +628,11 @@ def test_mpnn_warmup_signature_distinguishes_binder_buckets_within_same_af2_buck
     tgt = _prot(115, design=False)
     sig60 = _mpnn_warmup_signature({"complex": {"binder": _prot(60, design=True), "target_complex": tgt}}, 32, 0, False, 2)
     sig65 = _mpnn_warmup_signature({"complex": {"binder": _prot(65, design=True), "target_complex": tgt}}, 32, 0, False, 2)
-    assert sig60 != sig65
-    assert sig60[1][0][2] == (64, 115)
-    assert sig65[1][0][2] == (96, 115)
+    sig78 = _mpnn_warmup_signature({"complex": {"binder": _prot(78, design=True), "target_complex": tgt}}, 32, 0, False, 2)
+    assert sig60 == sig65
+    assert sig60 != sig78
+    assert sig60[1][0][2] == (77, 115)
+    assert sig78[1][0][2] == (109, 115)
 
 
 def test_mpnn_zero_candidate_guard_in_untied_multitarget():
@@ -1162,8 +1164,8 @@ def test_easy_wins_shared_filter_cache_inert_betasheet_and_ram_preload(monkeypat
     m.model_families = {"model_1_ptm": ("monomer", "ptm", False)}
     m.compiled_shapes = set()
     m.prediction_executables = CompiledModelCache(1)
-    shape_192 = (("monomer", "ptm", False), 192, None, (), 1, 0.0, False, True, False)
-    shape_224 = (("monomer", "ptm", False), 224, None, (), 1, 0.0, False, True, False)
+    shape_192 = (("monomer", "ptm", False), 192, None, (), 1, 0.0, False, True, False, False)
+    shape_224 = (("monomer", "ptm", False), 224, None, (), 1, 0.0, False, True, False, False)
     assert m.has_in_memory_prediction_shape("model_1_ptm", 192) is False
     m.compiled_shapes.add(shape_192)
     m.prediction_executables.set((shape_192, "sig1"), object())

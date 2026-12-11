@@ -310,6 +310,8 @@ class FoldIteration(hk.Module):
       safe_key = prng.SafeKey(hk.next_rng_key())
 
     def safe_dropout_fn(tensor, safe_key):
+      if prng.should_skip_dropout(getattr(c, 'dropout', 0.0), self.global_config, use_dropout):
+        return tensor
       return prng.safe_dropout(
           tensor=tensor,
           safe_key=safe_key,

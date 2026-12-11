@@ -49,8 +49,33 @@ os.environ.setdefault('JAX_PERSISTENT_CACHE_ENABLE_XLA_CACHES', 'none')
 if not _metal_requested():
     os.environ.setdefault('JAX_PERSISTENT_CACHE_MIN_COMPILE_TIME_SECS', '0')
     os.environ.setdefault('JAX_PERSISTENT_CACHE_MIN_ENTRY_SIZE_BYTES', '-1')
-if not _metal_requested() and 'triton_gemm' not in os.environ.get('XLA_FLAGS', ''):
-    append_xla_flags('--xla_gpu_enable_triton_gemm=false')
+_TRITON_GEMM_AUTO_DEFAULT = False
+
+def resolve_triton_gemm_enabled(env: dict[str, str] | None = None) -> bool:
+    """Resolve BC2_TRITON_GEMM={auto,1,0} before PJRT init, honoring BC2_FAST_KERNELS=0."""
+    mapping = os.environ if env is None else env
+    fast_raw = mapping.get('BC2_FAST_KERNELS', '').strip().lower()
+    if fast_raw in ('0', 'false', 'no', 'off'):
+        return False
+    raw = mapping.get('BC2_TRITON_GEMM', '').strip().lower()
+    if raw in ('1', 'true', 'yes', 'on'):
+        return True
+    if raw in ('0', 'false', 'no', 'off'):
+        return False
+    return _TRITON_GEMM_AUTO_DEFAULT
+
+def _configure_triton_gemm_before_jax() -> None:
+    if _metal_requested():
+        return
+    enabled = resolve_triton_gemm_enabled()
+    if 'triton_gemm' not in os.environ.get('XLA_FLAGS', ''):
+        append_xla_flags(f"--xla_gpu_enable_triton_gemm={'true' if enabled else 'false'}")
+    if enabled and not os.environ.get('TRITON_CACHE_DIR', '').strip():
+        home_dir = os.path.expanduser('~')
+        if not home_dir or not os.path.isdir(home_dir) or not os.access(home_dir, os.W_OK):
+            os.environ['TRITON_CACHE_DIR'] = _private_tmp_cache_dir('bindcraft_triton_cache')
+
+_configure_triton_gemm_before_jax()
 if os.environ.get('BC2_XLA_EXTRA', '').strip():
     append_xla_flags(os.environ['BC2_XLA_EXTRA'].strip())
 warnings.filterwarnings('ignore', message=r"Error reading persistent compilation cache entry for 'jit_(_where|dot_product_attention)", category=UserWarning)

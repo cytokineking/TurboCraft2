@@ -1,11 +1,14 @@
+import functools
+import inspect
 import os
 import time
+from collections.abc import Collection
 import jax.numpy as jnp
 from jax import Array
 from typing import NamedTuple
 from bindcraft.prediction import ProteinPredictor
 from bindcraft.filters import _filter_pass_cache, binder_assembly_sequence, binder_chain_sequences, binder_target_contact_masks, paired_cysteine_mask, confidence_stage_filters, design_sequence_report, design_stage_filters, evaluate_design_filters, protomer_identity_fraction, validates_unbound_binder, INTERFACE_PDAE_METRICS
-from bindcraft.loss import align_binder_coordinates, binder_copy_chains, chain_atom_coordinates, chain_residue_slices, multidomain_linker_residues
+from bindcraft.loss import align_binder_coordinates, binder_copy_chains, chain_atom_coordinates, chain_residue_slices, multidomain_linker_residues, resolve_prediction_state
 from bindcraft.protein import StructurePrediction, StructurePredictions, Protein, ResidueFlags, ProteinStates, has_residue_flag, has_resolved_atom, superposed_on_binder, write_structure, BINDER_ALONE
 from bindcraft.campaign_log import candidate_outcome, redesigns_kept, exhausted_redesign_window
 from bindcraft.campaign_output import CampaignProgress, RANKING_METRIC, REFOLD_STAGE, accepted_state_suffixes, append_campaign_metrics, ranking_value, redesigned_sequence, stage_folder, structure_metadata, target_ordered_row, timing_stamp, weighted_target_order
@@ -24,6 +27,7 @@ class ValidationEnsemble(NamedTuple):
     predictions: StructurePredictions
     model_predictions: dict[str, StructurePredictions]
     failed_confidence: list[str] = []
+    out_of_reach: tuple[str, ...] = ()
 
 INDUCED_FIT_DESIGNED_SHARE = 0.25
 
@@ -105,54 +109,233 @@ def prepare_multitarget_redesign(target_states: ProteinStates, binder: str, sett
 def ensemble_mean_predictions(protein_states: ProteinStates, model_predictions: dict[str, StructurePredictions]) -> StructurePredictions:
     predictions: StructurePredictions = {}
     for name in protein_states:
-        metric_names = {metric_name for model_outputs in model_predictions.values() for metric_name in model_outputs[name].metrics} - DESIGN_ONLY_METRICS
+        state_outputs = [model_outputs[name] for model_outputs in model_predictions.values() if name in model_outputs]
+        if not state_outputs:
+            continue
+        metric_names = {metric_name for output in state_outputs for metric_name in output.metrics} - DESIGN_ONLY_METRICS
         metrics = {}
         for metric_name in metric_names:
-            values = [model_outputs[name].metrics[metric_name] for model_outputs in model_predictions.values() if metric_name in model_outputs[name].metrics]
+            values = [output.metrics[metric_name] for output in state_outputs if metric_name in output.metrics]
             metrics[metric_name] = sum(values) / len(values)
-        predictions[name] = StructurePrediction(protein_complex=next(iter(model_predictions.values()))[name].protein_complex, metrics=metrics)
+        predictions[name] = StructurePrediction(protein_complex=state_outputs[0].protein_complex, metrics=metrics)
     return predictions
 
 DESIGN_ONLY_METRICS = frozenset({'distogram', 'iptm_per_residue', 'experimentally_resolved_ca'})
-REACHABLE_CONFIDENCE_BOUNDS = {'plddt': (0.0, 1.0), 'ptm': (0.0, 1.0), 'iptm': (0.0, 1.0), 'pae': (0.0, 0.0)}
+REACHABLE_CONFIDENCE_BOUNDS: dict[str, tuple[float | None, float | None]] = {
+    'plddt': (0.0, 1.0),
+    'ptm': (0.0, 1.0),
+    'iptm': (0.0, 1.0),
+    'pae': (0.0, None),
+}
+_PROVED_FILTER_BOUNDS: dict[str, tuple[float | None, float | None]] = {
+    'pLDDT': (0.0, 1.0),
+    'Unbound_Binder_pLDDT': (0.0, 1.0),
+    'Target_pLDDT': (0.0, 1.0),
+    'pTM': (0.0, 1.0),
+    'i_pTM': (0.0, 1.0),
+    'i_pTM_detarget': (0.0, 1.0),
+    'i_pAE': (0.0, None),
+    'i_pAE_detarget': (0.0, None),
+}
+
+def _extract_partial_keywords(function) -> dict:
+    keywords: dict = {}
+    chain = []
+    current = function
+    while isinstance(current, functools.partial):
+        chain.append(current)
+        current = current.func
+    for partial_fn in reversed(chain):
+        if partial_fn.keywords:
+            keywords.update(partial_fn.keywords)
+    return keywords
+
+def _flatten_state_names(value) -> set[str]:
+    if isinstance(value, str):
+        return {value} if value else set()
+    if isinstance(value, (tuple, list, set, frozenset)):
+        names: set[str] = set()
+        for item in value:
+            names.update(_flatten_state_names(item))
+        return names
+    return set()
+
+def _evaluable_filters(filters: dict, available_states: Collection[str], all_states: Collection[str] | None=None) -> dict:
+    """Select only filters whose required states are guaranteed to be present in available_states."""
+    if not filters:
+        return {}
+    available = set(available_states)
+    all_state_set = set(all_states) if all_states is not None else None
+    has_all_states = all_state_set is not None and all_state_set <= available
+    has_complex_state = any(state != BINDER_ALONE for state in available)
+    evaluable = {}
+    for name, design_filter in filters.items():
+        declared_required = set(getattr(design_filter, 'required_states', ()) or ())
+        required = set(declared_required)
+        has_state_spec = bool(declared_required)
+        needs_any_complex = False
+        fn = getattr(design_filter, 'function', None)
+        if fn is not None:
+            bound_keywords = _extract_partial_keywords(fn)
+            try:
+                parameters = inspect.signature(fn).parameters
+            except (TypeError, ValueError):
+                parameters = {}
+            pred_state = inspect.Parameter.empty
+            if 'prediction_state' in bound_keywords:
+                pred_state = bound_keywords['prediction_state']
+            elif 'prediction_state' in parameters:
+                pred_state = parameters['prediction_state'].default
+            if pred_state is not inspect.Parameter.empty and pred_state is not None:
+                has_state_spec = True
+                if pred_state == 'complex' and not declared_required:
+                    if all_states is not None and all_state_set is not None:
+                        target = 'complex' if 'complex' in all_state_set else next((s for s in all_states if s != BINDER_ALONE), None)
+                        if target is None:
+                            continue
+                        required.add(target)
+                    else:
+                        needs_any_complex = True
+                else:
+                    required.update(_flatten_state_names(pred_state))
+            for state_param in ('reference_state', 'binder_shapes'):
+                if state_param in bound_keywords:
+                    required.update(_flatten_state_names(bound_keywords[state_param]))
+                    has_state_spec = True
+                elif state_param in parameters:
+                    default_value = parameters[state_param].default
+                    if default_value is not inspect.Parameter.empty and default_value:
+                        required.update(_flatten_state_names(default_value))
+                        has_state_spec = True
+        if not has_state_spec:
+            if has_all_states:
+                evaluable[name] = design_filter
+            continue
+        if needs_any_complex and not has_complex_state:
+            continue
+        if required <= available:
+            evaluable[name] = design_filter
+    return evaluable
+
+def _select_primary_validation_state(protein_states: ProteinStates, stage_filters: dict, confidence_filters: dict, primary_state: str | None=None) -> str | None:
+    if primary_state is not None and primary_state in protein_states and primary_state != BINDER_ALONE:
+        return primary_state
+    non_monomer_states = [name for name in protein_states if name != BINDER_ALONE]
+    if not non_monomer_states:
+        return None
+    if len(non_monomer_states) == 1:
+        return non_monomer_states[0]
+    for state_name in non_monomer_states:
+        state_conf = _evaluable_filters(confidence_filters, {state_name}, protein_states)
+        if any(design_filter.higher and design_filter.threshold is not None for design_filter in state_conf.values()):
+            return state_name
+    for state_name in non_monomer_states:
+        state_stage = _evaluable_filters(stage_filters, {state_name}, protein_states)
+        if any(not name.partition('.')[0].endswith('_detarget') and (design_filter.threshold is not None or design_filter.mandatory) for name, design_filter in state_stage.items()):
+            return state_name
+    for state_name in non_monomer_states:
+        if _evaluable_filters(stage_filters, {state_name}, protein_states):
+            return state_name
+    return non_monomer_states[0]
 
 def best_reachable_ensemble(model_predictions: dict[str, StructurePredictions], model_count: int, higher: bool) -> StructurePredictions:
     folded = list(model_predictions.values())
+    if not folded:
+        return {}
     predictions: StructurePredictions = {}
     for name in folded[0]:
+        state_outputs = [model_outputs[name] for model_outputs in folded if name in model_outputs]
         metrics = {}
-        for metric_name in {metric_name for model_outputs in folded for metric_name in model_outputs[name].metrics} - DESIGN_ONLY_METRICS:
-            values = [model_outputs[name].metrics[metric_name] for model_outputs in folded if metric_name in model_outputs[name].metrics]
+        for metric_name in {metric_name for output in state_outputs for metric_name in output.metrics} - DESIGN_ONLY_METRICS:
+            values = [output.metrics[metric_name] for output in state_outputs if metric_name in output.metrics]
             bounds = REACHABLE_CONFIDENCE_BOUNDS.get(metric_name)
-            best = (bounds[1] if higher else bounds[0]) if bounds else sum(values) / len(values)
+            proved_bound = (bounds[1] if higher else bounds[0]) if bounds else None
+            best = proved_bound if proved_bound is not None else (sum(values) / len(values))
             metrics[metric_name] = (sum(values) + (model_count - len(values)) * best) / model_count
-        predictions[name] = StructurePrediction(protein_complex=folded[0][name].protein_complex, metrics=metrics)
+        predictions[name] = StructurePrediction(protein_complex=state_outputs[0].protein_complex, metrics=metrics)
     return predictions
+
+def _filter_has_proved_bound(filter_name: str, higher: bool) -> bool:
+    bounds = _PROVED_FILTER_BOUNDS.get(filter_name.partition('.')[0])
+    if bounds is None:
+        return False
+    return (bounds[1] if higher else bounds[0]) is not None
 
 def checks_out_of_reach(stage_filters: dict, protein_states: ProteinStates, model_predictions: dict[str, StructurePredictions], model_count: int) -> list[str]:
     out_of_reach: list[str] = []
     for higher in (True, False):
-        bounded = {name: design_filter for name, design_filter in stage_filters.items() if design_filter.threshold is not None and design_filter.higher == higher}
+        bounded = {
+            name: design_filter
+            for name, design_filter in stage_filters.items()
+            if design_filter.threshold is not None and design_filter.higher == higher and _filter_has_proved_bound(name, higher)
+        }
         failed = evaluate_design_filters(bounded, protein_states, best_reachable_ensemble(model_predictions, model_count, higher))[0] if bounded else True
         out_of_reach += [] if failed is True else list(failed)
     return out_of_reach
 
-def predict_validation_ensemble(structure_predictor: ProteinPredictor, protein_states: ProteinStates, models: tuple[str, ...], stage_filters: dict | None=None) -> ValidationEnsemble:
+def predict_validation_ensemble(structure_predictor: ProteinPredictor, protein_states: ProteinStates, models: tuple[str, ...], stage_filters: dict | None=None, *, primary_state: str | None=None) -> ValidationEnsemble:
+    from bindcraft.af import accel
     confidence_filters = confidence_stage_filters(stage_filters) if stage_filters else {}
+    cascade_state = None
+    primary_conf_filters: dict = {}
+    primary_stage_filters: dict = {}
+    remaining_conf_filters: dict = confidence_filters
+    remaining_stage_filters: dict | None = stage_filters
+    if stage_filters is not None and len(protein_states) > 1 and accel.fast_kernels_enabled():
+        candidate_primary = _select_primary_validation_state(protein_states, stage_filters, confidence_filters, primary_state=primary_state)
+        if candidate_primary is not None:
+            primary_conf_filters = _evaluable_filters(confidence_filters, {candidate_primary}, protein_states)
+            primary_stage_filters = _evaluable_filters(stage_filters, {candidate_primary}, protein_states)
+            if any(design_filter.threshold is not None or design_filter.mandatory for design_filter in (*primary_conf_filters.values(), *primary_stage_filters.values())):
+                cascade_state = candidate_primary
+                remaining_conf_filters = {name: design_filter for name, design_filter in confidence_filters.items() if name not in primary_conf_filters}
+                remaining_stage_filters = {name: design_filter for name, design_filter in stage_filters.items() if name not in primary_stage_filters}
+
     model_predictions: dict[str, StructurePredictions] = {}
     for model_number, model_name in enumerate(models, start=1):
-        model_predictions[model_name] = structure_predictor.predict(protein_states, model=model_name)
-        failed = evaluate_design_filters(confidence_filters, protein_states, model_predictions[model_name])[0] if confidence_filters else True
+        if cascade_state is not None:
+            primary_protein_states = {cascade_state: protein_states[cascade_state]}
+            state_preds = dict(structure_predictor.predict(primary_protein_states, model=model_name))
+            model_predictions[model_name] = state_preds
+            if primary_conf_filters:
+                failed = evaluate_design_filters(primary_conf_filters, primary_protein_states, state_preds)[0]
+                if failed is not True:
+                    return ValidationEnsemble(ensemble_mean_predictions(protein_states, model_predictions), model_predictions, list(failed))
+            if primary_stage_filters:
+                primary_model_preds = {m: {cascade_state: preds[cascade_state]} for m, preds in model_predictions.items() if cascade_state in preds}
+                out_of_reach = checks_out_of_reach(primary_stage_filters, primary_protein_states, primary_model_preds, len(models))
+                if out_of_reach:
+                    return ValidationEnsemble(ensemble_mean_predictions(protein_states, model_predictions), model_predictions, [], tuple(out_of_reach))
+            remaining_states = {name: state for name, state in protein_states.items() if name not in state_preds}
+            if remaining_states:
+                merged_preds = {**state_preds, **structure_predictor.predict(remaining_states, model=model_name)}
+                model_predictions[model_name] = {name: merged_preds[name] for name in protein_states if name in merged_preds}
+            failed = evaluate_design_filters(remaining_conf_filters, protein_states, model_predictions[model_name])[0] if remaining_conf_filters else True
+        else:
+            model_predictions[model_name] = structure_predictor.predict(protein_states, model=model_name)
+            failed = evaluate_design_filters(confidence_filters, protein_states, model_predictions[model_name])[0] if confidence_filters else True
         if failed is not True:
             return ValidationEnsemble(ensemble_mean_predictions(protein_states, model_predictions), model_predictions, list(failed))
-        if stage_filters is not None and model_number < len(models) and checks_out_of_reach(stage_filters, protein_states, model_predictions, len(models)):
-            break
+        if remaining_stage_filters and model_number < len(models):
+            out_of_reach = checks_out_of_reach(remaining_stage_filters, protein_states, model_predictions, len(models))
+            if out_of_reach:
+                return ValidationEnsemble(ensemble_mean_predictions(protein_states, model_predictions), model_predictions, [], tuple(out_of_reach))
     return ValidationEnsemble(ensemble_mean_predictions(protein_states, model_predictions), model_predictions, [])
 
 def per_model_design_scores(stage_filters: dict, protein_states: ProteinStates, model_predictions: dict[str, StructurePredictions], prediction_state: str, binder: str, target: str) -> dict[str, dict[str, float]]:
-    return {model_name: {**evaluate_design_filters(stage_filters, protein_states, predictions)[1],
-                         **{name: interface_pdae(protein_states, predictions, prediction_state=prediction_state, binder=binder, target=target) for name, interface_pdae in INTERFACE_PDAE_METRICS.items()}}
-            for model_name, predictions in model_predictions.items()}
+    scores: dict[str, dict[str, float]] = {}
+    for model_name, predictions in model_predictions.items():
+        if set(predictions) < set(protein_states):
+            eval_states = {name: state for name, state in protein_states.items() if name in predictions}
+            eval_filters = _evaluable_filters(stage_filters, set(predictions), protein_states)
+        else:
+            eval_states = protein_states
+            eval_filters = stage_filters
+        scores[model_name] = {
+            **evaluate_design_filters(eval_filters, eval_states, predictions)[1],
+            **{name: interface_pdae(eval_states, predictions, prediction_state=prediction_state, binder=binder, target=target) for name, interface_pdae in INTERFACE_PDAE_METRICS.items()},
+        }
+    return scores
 
 def decode_sequence_candidates(mpnn_model: ProteinPredictor, redesign_rotation: ProteinStates, tied_redesign_states: ProteinStates, candidate_count: int) -> list[tuple[str, dict[str, Protein]]]:
     rotation_states = tuple(redesign_rotation)
@@ -226,6 +409,7 @@ def write_refolded_candidate(refold_folder: str, candidate: str, predictions: St
     returns no suffix and the name is unchanged."""
     if failed_filters and not settings.get('save_failed_refolds', DEFAULT_SETTINGS['save_failed_refolds']):
         return None
+    prediction_state = resolve_prediction_state(predictions, prediction_state)
     prediction = predictions[prediction_state]
     metadata = structure_metadata('', {}, **{'design': candidate, 'outcome': 'rejected' if failed_filters else 'passed', **({'failed_filters': ','.join(failed_filters)} if failed_filters else {})})
     state_suffixes = accepted_state_suffixes(design_settings.prepared_states, predictions) if design_settings else {}
@@ -276,11 +460,33 @@ def redesign_and_validate_binders(protein_complex: dict[str, Protein],
         stage_filters = design_stage_filters(design_settings, protein_states, 'final', campaign_filters=design_settings.filters)
         reprediction_started = time.time()
         with _filter_pass_cache():
-            ensemble = predict_validation_ensemble(structure_predictor, protein_states, validation_models, stage_filters)
+            ensemble = predict_validation_ensemble(structure_predictor, protein_states, validation_models, stage_filters, primary_state=prediction_state if prediction_state in protein_states else None)
             predictions = ensemble.predictions
-            filter_result, metrics = evaluate_design_filters(stage_filters, protein_states, predictions)
+            expected_models = len(validation_models)
+            state_model_counts = {
+                name: sum(1 for model_preds in ensemble.model_predictions.values() if name in model_preds)
+                for name in protein_states
+            }
+            full_coverage_states = {name for name, count in state_model_counts.items() if count == expected_models}
+            all_states_complete = (expected_models > 0 and full_coverage_states == set(protein_states))
+            if not all_states_complete:
+                max_cov = max(state_model_counts.values(), default=0)
+                eval_state_names = full_coverage_states if full_coverage_states else {name for name, count in state_model_counts.items() if count == max_cov and count > 0}
+                eval_states = {name: state for name, state in protein_states.items() if name in eval_state_names}
+                eval_predictions = {name: predictions[name] for name in eval_state_names if name in predictions}
+                eval_filters = _evaluable_filters(stage_filters, set(eval_predictions), protein_states)
+            else:
+                eval_states = protein_states
+                eval_predictions = predictions
+                eval_filters = stage_filters
+            filter_result, metrics = evaluate_design_filters(eval_filters, eval_states, eval_predictions)
             campaign_failures = [] if filter_result is True else list(filter_result)
-            failed_filters = ensemble.failed_confidence + [name for name in campaign_failures if name not in ensemble.failed_confidence]
+            failed_filters = list(ensemble.failed_confidence)
+            for name in (*ensemble.out_of_reach, *campaign_failures):
+                if name not in failed_filters:
+                    failed_filters.append(name)
+            if not all_states_complete and not failed_filters:
+                failed_filters = ['incomplete_validation']
             metrics.update(decoded_sequence_metrics(decoded_complex, binder))
             interface_pdae_scores = {name: interface_pdae(protein_states, predictions, prediction_state=prediction_state, binder=binder, target=target) for name, interface_pdae in INTERFACE_PDAE_METRICS.items()}
             print(candidate_outcome(candidate_number, candidate_count, redesign.decode_source or rotation_state, failed_filters, metrics, bool(settings.get('binder_scaffold')), tuple(redesign.validation_states)), flush=True)
@@ -290,7 +496,7 @@ def redesign_and_validate_binders(protein_complex: dict[str, Protein],
                 write_refolded_candidate(refold_folder, f'{design}_candidate{candidate_number}', predictions, prediction_state, failed_filters, settings, receptor_chain_layouts(design_settings), design_settings, protein_states)
             if campaign_progress is not None:
                 campaign_progress.record_candidate_outcome(failed_filters)
-            if not failed_filters:
+            if not failed_filters and all_states_complete:
                 model_metrics = per_model_design_scores(stage_filters, protein_states, ensemble.model_predictions, prediction_state, binder, target)
                 accepted_binders.append(ValidatedBinder(predictions, {**metrics, **interface_pdae_scores}, candidate_number, model_metrics))
                 if len(accepted_binders) >= accepted_sequence_limit:
