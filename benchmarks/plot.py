@@ -11,6 +11,7 @@ Generates light & dark publication-grade SVGs directly from
   - turbocraft2_cuda_scaling_{light,dark}.svg   (Tier 1 warm step & first-use validation compile speedups across 179/457/617 aa)
   - turbocraft2_capacity_{light,dark}.svg       (Tier 3 forced-unchunked memory & OOM frontier across all tested NVIDIA GPUs)
   - turbocraft2_antibody_{light,dark}.svg       (Supplemental paired VHH & scFv antibody campaigns on RTX PRO 6000)
+  - turbocraft2_consumer_gpus_{light,dark}.svg  (Supplemental matched v1.0.2 vs v1.0.3 on physical 16 GB & 24 GB consumer GPUs)
   - turbocraft2_apple_silicon_{light,dark}.svg  (Apple Silicon Metal companion panel vs matching portable Metal fk=off)
 
 Usage:
@@ -958,7 +959,16 @@ def render_cold_warm_pareto_svg(data: dict[str, dict[str, Any]], theme: str = "l
     parts: list[str] = []
     ver_chain = " → ".join(versions) if versions else f"{UPSTREAM_PARENT_VERSION} → ..."
     parts.append(_text(24, 34, "First-Launch vs. Later-Trajectory Speedup Across Releases", size=18, weight="700", fill=th["title"]))
-    parts.append(_text(24, 52, f"Markers follow {ver_chain} (● {UPSTREAM_PARENT_VERSION}, ◆ v1.0.0, □ v1.0.1, ● {latest}); arrows break on missing versions", size=11.2, fill=th["muted"]))
+    marker_legend = [f"● {UPSTREAM_PARENT_VERSION}"]
+    if "v1.0.0" in versions:
+        marker_legend.append("◆ v1.0.0")
+    if "v1.0.1" in versions:
+        marker_legend.append("□ v1.0.1")
+    if "v1.0.2" in versions and latest != "v1.0.2":
+        marker_legend.append("△ v1.0.2")
+    if latest != UPSTREAM_PARENT_VERSION:
+        marker_legend.append(f"● {latest}")
+    parts.append(_text(24, 52, f"Markers follow {ver_chain} ({', '.join(marker_legend)}); arrows break on missing versions", size=11.2, fill=th["muted"]))
 
     pw, ph = 352, 336
     for s_idx, (scen_key, scen_title, scen_sub, cold_metric, x_axis_lbl) in enumerate(scenarios):
@@ -1035,6 +1045,9 @@ def render_cold_warm_pareto_svg(data: dict[str, dict[str, Any]], theme: str = "l
                 px_dot, py_dot = _sx(xv), _sy(yv)
                 if idx_p == len(pts) - 1 and ver == latest:
                     parts.append(f'<circle cx="{px_dot:.1f}" cy="{py_dot:.1f}" r="4.8" fill="{col}" stroke="{th["panel"]}" stroke-width="1.3"/>')
+                elif ver == "v1.0.2":
+                    pts_t = f"{px_dot:.1f},{py_dot - 4.2:.1f} {px_dot + 3.9:.1f},{py_dot + 3.2:.1f} {px_dot - 3.9:.1f},{py_dot + 3.2:.1f}"
+                    parts.append(f'<polygon points="{pts_t}" fill="{th["panel"]}" stroke="{col}" stroke-width="1.7"/>')
                 elif ver == "v1.0.1":
                     parts.append(f'<rect x="{px_dot - 3.4:.1f}" y="{py_dot - 3.4:.1f}" width="6.8" height="6.8" fill="{th["panel"]}" stroke="{col}" stroke-width="1.8"/>')
                 elif ver == "v1.0.0":
@@ -1542,7 +1555,7 @@ def render_capacity_svg(data: dict[str, dict[str, Any]], theme: str = "light") -
                 placed_band.append((ox - tw / 2.0, ox + tw / 2.0))
                 parts.append(_text(ox, py + 47.5, tag, size=7.9, weight="700", fill=tcol, anchor="middle"))
 
-        # Plot curves: b972681, v1.0.1, v1.0.2
+        # Plot curves: b972681, prev_ver, latest
         arm_specs_cap: list[tuple[str, dict[int, dict[str, Any]], str, str]] = [
             ("parent", p_rungs, th["parent"], ' stroke-dasharray="5,3"'),
         ]
@@ -1570,9 +1583,12 @@ def render_capacity_svg(data: dict[str, dict[str, Any]], theme: str = "light") -
                     parts.append(f'<circle cx="{x:.1f}" cy="{y:.1f}" r="3.3" fill="{col}" stroke="{th["panel"]}" stroke-width="1.0"/>')
             if arm_tag == "latest" and ok_pts:
                 ex, ey, ev = ok_pts[-1]
-                parts.append(_text(min(fx1 - 2.0, ex), ey - 7.5, f"{ev:.1f}G", size=8.6, weight="700", fill=th["teal_text"], anchor="end" if ex > fx1 - 24 else "middle"))
+                if ey - 10.0 <= _yc(ceiling_gib) + 8.0:
+                    parts.append(_text(ex - 9.0, ey + 4.0, f"{ev:.1f}G", size=8.6, weight="700", fill=th["teal_text"], anchor="end"))
+                else:
+                    parts.append(_text(min(fx1 - 2.0, ex), ey - 7.5, f"{ev:.1f}G", size=8.6, weight="700", fill=th["teal_text"], anchor="end" if ex > fx1 - 24 else "middle"))
 
-    parts.append(_text(24, H - 8, "JAX allocator peak shown above; sampled process peaks (NVML) are higher due to framework/CUDA workspaces (see Section 4 table).", size=9.2, fill=th["muted"]))
+    parts.append(_text(24, H - 8, "JAX allocator peak shown above; v1.0.3 cuda_async cuts real NVML peak VRAM by 20%–51% vs. v1.0.2 BFC (see Section 5 table).", size=9.2, fill=th["muted"]))
     return _svg_wrap(W, H, "Forced-unchunked memory scaling and tested size frontier across NVIDIA GPUs", "\n".join(parts), th)
 
 
@@ -1814,6 +1830,181 @@ def render_antibody_svg(ab_data: dict[str, Any], theme: str = "light") -> str:
     return _svg_wrap(W, H, "Antibody VHH and scFv paired campaign speedups and real peak GPU memory reductions", "\n".join(parts), th)
 
 
+def render_consumer_gpu_svg(cons_data: dict[str, Any], theme: str = "light") -> str:
+    """Supplemental 2-panel Physical Consumer 16 GB & 24 GB GPU comparison (v1.0.2 vs v1.0.3)."""
+    th = THEMES[theme]
+    W, H = 1140, 488
+    gpus = cons_data.get("gpus") or {}
+    g16 = gpus.get("16gb") or {}
+    g24 = gpus.get("24gb") or {}
+
+    parts: list[str] = []
+    parts.append(_text(24, 34, "Consumer 16 GB & 24 GB NVIDIA GPUs: Unchunked Speedups & Cold OOM→PASS Unlocks", size=17.5, weight="700", fill=th["title"]))
+    parts.append(_text(24, 52, "Matched same-GPU v1.0.2 (BFC) vs. v1.0.3 (cuda_async + recalibrated tiers + BG compile) on physical RTX 5080 16 GB & RTX 4090 24 GB", size=11.0, fill=th["muted"]))
+
+    # Top-right compact legend
+    parts.append(f'<rect x="874" y="21" width="11" height="11" rx="2.5" fill="{th["prev"]}"/>')
+    parts.append(_text(891, 30.5, "v1.0.2", size=11.0, weight="600", fill=th["prev_text"]))
+    parts.append(f'<rect x="944" y="21" width="11" height="11" rx="2.5" fill="{th["teal_1"]}"/>')
+    parts.append(_text(961, 30.5, "v1.0.3", size=11.0, weight="700", fill=th["teal_text"]))
+    parts.append(f'<rect x="1014" y="21" width="11" height="11" rx="2.5" fill="{th["oom_bg"]}" stroke="{th["oom_stroke"]}" stroke-width="1"/>')
+    parts.append(_text(1031, 30.5, "v1.0.2 OOM", size=10.6, weight="600", fill=th["oom_text"]))
+
+    # Panel A (Left): Unchunked Step Speed & OOM->PASS Capacity Rungs
+    ax, ay, aw, ah = 20, 68, 542, 386
+    parts.append(f'<rect x="{ax}" y="{ay}" width="{aw}" height="{ah}" rx="10" fill="{th["panel"]}" stroke="{th["border"]}"/>')
+    parts.append(_text(ax + 16, ay + 24, "A. Step Latency & OOM→PASS Capacity Ladder (auto subbatch)", size=13.0, weight="700", fill=th["title"]))
+    parts.append(_text(ax + 16, ay + 40, "Warm step time (s) & NVML peak VRAM · lower is faster", size=10.0, fill=th["muted"]))
+
+    ladder_specs = [
+        ("16gb", "457", "grad", "5080 16G · 457 aa grad"),
+        ("16gb", "480", "val", "5080 16G · 480 aa val"),
+        ("16gb", "512", "grad", "5080 16G · 512 aa grad"),
+        ("16gb", "512", "val", "5080 16G · 512 aa val"),
+        ("24gb", "544", "grad", "4090 24G · 544 aa grad"),
+        ("24gb", "608", "grad", "4090 24G · 608 aa grad"),
+        ("24gb", "640", "grad", "4090 24G · 640 aa grad"),
+        ("24gb", "608", "val", "4090 24G · 608 aa val"),
+    ]
+    l_rows: list[dict[str, Any]] = []
+    for slot, lkey, mode, label in ladder_specs:
+        g = g16 if slot == "16gb" else g24
+        entry = (g.get("ladder") or {}).get(lkey) or {}
+        r2 = (entry.get("v1.0.2") or {}).get(mode) or {}
+        r3 = (entry.get("v1.0.3") or {}).get(mode) or {}
+        if not r3.get("ok"):
+            continue
+        l_rows.append({
+            "slot": slot,
+            "label": label,
+            "v2_ok": bool(r2.get("ok")),
+            "v2_oom": bool(r2.get("oom") or r2.get("status") == "oom"),
+            "v2_s": (_finite_pos(r2.get("warm_median_ms")) or 0.0) / 1000.0,
+            "v3_s": (_finite_pos(r3.get("warm_median_ms")) or 0.0) / 1000.0,
+            "v2_vram": _finite_pos(r2.get("nvml_peak_vram_gib")) or 0.0,
+            "v3_vram": _finite_pos(r3.get("nvml_peak_vram_gib")) or 0.0,
+            "v3_plan": str(r3.get("subbatch_plan") or "full"),
+        })
+
+    if l_rows:
+        row_y0 = ay + 54
+        row_h = (ah - 64) / len(l_rows)
+        bar_x0 = ax + 160
+        bar_max_w = 196.0
+        max_s = max(max(r["v2_s"] if r["v2_ok"] else 0.0, r["v3_s"]) for r in l_rows) * 1.12
+        for idx, r in enumerate(l_rows):
+            ry = row_y0 + idx * row_h
+            if idx == 4:
+                parts.append(f'<line x1="{ax + 14}" y1="{ry - 2.5:.1f}" x2="{ax + aw - 14}" y2="{ry - 2.5:.1f}" stroke="{th["axis"]}" stroke-dasharray="4,3" stroke-width="0.9"/>')
+            elif idx > 0:
+                parts.append(f'<line x1="{ax + 14}" y1="{ry - 2.5:.1f}" x2="{ax + aw - 14}" y2="{ry - 2.5:.1f}" stroke="{th["border"]}" stroke-width="0.6"/>')
+            parts.append(_text(ax + 14, ry + 15.0, r["label"], size=10.3, weight="600", fill=th["title"]))
+            if r["v2_vram"] > 0 and r["v3_vram"] > 0:
+                dv = r["v3_vram"] - r["v2_vram"]
+                vtxt = f"{r['v2_vram']:.1f}→{r['v3_vram']:.1f}G ({dv:+.1f}G)"
+                parts.append(_text(ax + 14, ry + 28.5, vtxt, size=8.8, fill=th["teal_text"] if dv < 0 else th["muted"]))
+            # v1.0.2 top bar (or OOM badge)
+            by2 = ry + 4.5
+            by3 = ry + 18.5
+            bh = 10.5
+            if r["v2_ok"] and r["v2_s"] > 0:
+                w2 = max(4.0, (r["v2_s"] / max(0.1, max_s)) * bar_max_w)
+                parts.append(f'<rect x="{bar_x0:.1f}" y="{by2:.1f}" width="{w2:.1f}" height="{bh:.1f}" rx="2.5" fill="{th["prev"]}" fill-opacity="0.72"/>')
+                parts.append(_text(bar_x0 + w2 + 5.0, by2 + 8.6, f"{r['v2_s']:.2f}s", size=9.0, fill=th["prev_text"]))
+            else:
+                parts.append(f'<rect x="{bar_x0:.1f}" y="{by2:.1f}" width="84" height="{bh:.1f}" rx="2.5" fill="{th["oom_bg"]}" stroke="{th["oom_stroke"]}" stroke-width="0.9"/>')
+                parts.append(_text(bar_x0 + 42.0, by2 + 8.4, "v1.0.2 OOM", size=8.3, weight="700", fill=th["oom_text"], anchor="middle"))
+            # v1.0.3 bottom bar
+            w3 = max(4.0, (r["v3_s"] / max(0.1, max_s)) * bar_max_w)
+            parts.append(f'<rect x="{bar_x0:.1f}" y="{by3:.1f}" width="{w3:.1f}" height="{bh:.1f}" rx="2.5" fill="url(#tc2GradH)"/>')
+            parts.append(_text(bar_x0 + w3 + 5.0, by3 + 8.6, f"{r['v3_s']:.2f}s ({r['v3_plan']})", size=9.1, weight="700", fill=th["teal_text"]))
+            # Right-side badge pill
+            px_pill = ax + aw - 92
+            if r["v2_ok"] and r["v2_s"] > 0:
+                sp = r["v2_s"] / r["v3_s"]
+                parts.append(_pill(px_pill, ry + 7.5, 78, 22, f"{sp:.2f}×", th, size=10.5))
+            else:
+                parts.append(_pill(px_pill, ry + 7.5, 78, 22, "OOM→PASS", th, size=9.2))
+
+    # Panel B (Right): Real Multi-Trajectory Campaigns (Cold Wall Time & OOM->PASS)
+    bx, by, bw, bh_p = 578, 68, 542, 386
+    parts.append(f'<rect x="{bx}" y="{by}" width="{bw}" height="{bh_p}" rx="10" fill="{th["panel"]}" stroke="{th["border"]}"/>')
+    parts.append(_text(bx + 16, by + 24, "B. Real Multi-Trajectory Campaigns (Cold, Empty Cache)", size=13.0, weight="700", fill=th["title"]))
+    parts.append(_text(bx + 16, by + 40, "End-to-end 140-round campaign wall time (min) & peak NVML VRAM", size=10.0, fill=th["muted"]))
+
+    camp_specs = [
+        ("16gb", "pdl1_fixed", "5080 16G · PD-L1 Fixed", "3 trajs · 179 aa"),
+        ("16gb", "pdl1_varlen", "5080 16G · PD-L1 Varlen", "4 trajs · [60–100 aa]"),
+        ("16gb", "il2r_medium", "5080 16G · IL-2R Med", "2 trajs · 457 aa"),
+        ("24gb", "pdl1_fixed", "4090 24G · PD-L1 Fixed", "3 trajs · 179 aa"),
+        ("24gb", "pdl1_varlen", "4090 24G · PD-L1 Varlen", "4 trajs · [60–100 aa]"),
+        ("24gb", "il2r_medium", "4090 24G · IL-2R Med", "2 trajs · 457 aa"),
+        ("24gb", "hIL2R_large", "4090 24G · hIL2R Large", "2 trajs · 544 aa"),
+    ]
+    c_rows: list[dict[str, Any]] = []
+    for slot, ckey, label, sub in camp_specs:
+        g = g16 if slot == "16gb" else g24
+        centry = (g.get("campaigns") or {}).get(ckey) or {}
+        c2 = (centry.get("v1.0.2") or {}).get("cold") or {}
+        c3 = (centry.get("v1.0.3") or {}).get("cold") or {}
+        if not c3.get("ok"):
+            continue
+        c_rows.append({
+            "slot": slot,
+            "label": label,
+            "sub": sub,
+            "v2_ok": bool(c2.get("ok")),
+            "v2_wall": _finite_pos(c2.get("process_wall_s")) or 0.0,
+            "v3_wall": _finite_pos(c3.get("process_wall_s")) or 0.0,
+            "v2_vram": _finite_pos(c2.get("nvml_peak_vram_gib")) or 0.0,
+            "v3_vram": _finite_pos(c3.get("nvml_peak_vram_gib")) or 0.0,
+            "v3_thr": _finite_pos(c3.get("warm_throughput_traj_hr")) or 0.0,
+        })
+
+    if c_rows:
+        row_y0 = by + 54
+        row_h = (bh_p - 64) / len(c_rows)
+        bar_x0 = bx + 164
+        bar_max_w = 192.0
+        max_w = max(max(r["v2_wall"] if r["v2_ok"] else 0.0, r["v3_wall"]) for r in c_rows) * 1.15
+        for idx, r in enumerate(c_rows):
+            ry = row_y0 + idx * row_h
+            if idx == 3:
+                parts.append(f'<line x1="{bx + 14}" y1="{ry - 2.5:.1f}" x2="{bx + bw - 14}" y2="{ry - 2.5:.1f}" stroke="{th["axis"]}" stroke-dasharray="4,3" stroke-width="0.9"/>')
+            elif idx > 0:
+                parts.append(f'<line x1="{bx + 14}" y1="{ry - 2.5:.1f}" x2="{bx + bw - 14}" y2="{ry - 2.5:.1f}" stroke="{th["border"]}" stroke-width="0.6"/>')
+            parts.append(_text(bx + 14, ry + 16.5, r["label"], size=10.3, weight="600", fill=th["title"]))
+            vram_note = f"{r['v3_vram']:.1f}G NVML"
+            if r["v2_vram"] > 0 and r["v3_vram"] > 0 and (r["v3_vram"] - r["v2_vram"]) <= -0.3:
+                vram_note = f"{r['v2_vram']:.1f}→{r['v3_vram']:.1f}G NVML"
+            parts.append(_text(bx + 14, ry + 30.5, f"{r['sub']} · {vram_note}", size=8.6, fill=th["muted"]))
+
+            by2 = ry + 6.5
+            by3 = ry + 22.0
+            bh_b = 11.5
+            if r["v2_ok"] and r["v2_wall"] > 0:
+                w2 = max(4.0, (r["v2_wall"] / max(1.0, max_w)) * bar_max_w)
+                parts.append(f'<rect x="{bar_x0:.1f}" y="{by2:.1f}" width="{w2:.1f}" height="{bh_b:.1f}" rx="2.5" fill="{th["prev"]}" fill-opacity="0.72"/>')
+                parts.append(_text(bar_x0 + w2 + 5.0, by2 + 9.2, f"{r['v2_wall']/60.0:.1f} min", size=9.1, fill=th["prev_text"]))
+            else:
+                parts.append(f'<rect x="{bar_x0:.1f}" y="{by2:.1f}" width="92" height="{bh_b:.1f}" rx="2.5" fill="{th["oom_bg"]}" stroke="{th["oom_stroke"]}" stroke-width="0.9"/>')
+                parts.append(_text(bar_x0 + 46.0, by2 + 9.0, "v1.0.2 OOM", size=8.5, weight="700", fill=th["oom_text"], anchor="middle"))
+
+            w3 = max(4.0, (r["v3_wall"] / max(1.0, max_w)) * bar_max_w)
+            parts.append(f'<rect x="{bar_x0:.1f}" y="{by3:.1f}" width="{w3:.1f}" height="{bh_b:.1f}" rx="2.5" fill="url(#tc2GradH)"/>')
+            parts.append(_text(bar_x0 + w3 + 5.0, by3 + 9.2, f"{r['v3_wall']/60.0:.1f} min", size=9.2, weight="700", fill=th["teal_text"]))
+
+            px_pill = bx + bw - 92
+            if r["v2_ok"] and r["v2_wall"] > 0:
+                sp = r["v2_wall"] / r["v3_wall"]
+                parts.append(_pill(px_pill, ry + 10.5, 78, 22, f"{sp:.2f}×", th, size=10.5))
+            else:
+                parts.append(_pill(px_pill, ry + 10.5, 78, 22, "OOM→PASS", th, size=9.2))
+
+    parts.append(_text(24, H - 12, "Same-GPU matched runs on physical RTX 5080 (15.9 GiB) and RTX 4090 (24.0 GiB), CUDA 13; 10/10 passing pairs verified identical design hashes.", size=9.6, fill=th["muted"]))
+    return _svg_wrap(W, H, "Consumer 16 GB and 24 GB NVIDIA GPU step speedups, OOM to PASS unlocks, and campaign wall times", "\n".join(parts), th)
+
+
 def emit_markdown_summary(cuda_data: dict[str, dict[str, Any]], metal_data: dict[str, dict[str, Any]]) -> str:
     """Emit verifiable Markdown tables directly from Epoch-Ledger JSONs."""
     versions = _sorted_versions(cuda_data)
@@ -1871,6 +2062,8 @@ def generate_all_plots(
     metal_data = load_epoch_ledger(ledger_dir, metal_epoch)
     ab_path = Path(ledger_dir) / "supplemental" / "antibody_rtx_pro_6000.json"
     ab_data = json.loads(ab_path.read_text(encoding="utf-8")) if ab_path.is_file() else None
+    cons_path = Path(ledger_dir) / "supplemental" / "consumer_16gb_24gb_v103.json"
+    cons_data = json.loads(cons_path.read_text(encoding="utf-8")) if cons_path.is_file() else None
     out_path = Path(out_dir)
     out_path.mkdir(parents=True, exist_ok=True)
     written: dict[str, Path] = {}
@@ -1887,6 +2080,8 @@ def generate_all_plots(
             files[f"turbocraft2_apple_silicon_{theme}.svg"] = render_apple_silicon_svg(metal_data, theme)
         if ab_data:
             files[f"turbocraft2_antibody_{theme}.svg"] = render_antibody_svg(ab_data, theme)
+        if cons_data:
+            files[f"turbocraft2_consumer_gpus_{theme}.svg"] = render_consumer_gpu_svg(cons_data, theme)
         for fname, content in files.items():
             p = out_path / fname
             p.write_text(content, encoding="utf-8")

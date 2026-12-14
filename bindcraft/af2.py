@@ -660,21 +660,45 @@ class _LazyStructurePrediction(StructurePrediction):
 def worker_memory_budget_bytes() -> float:
     if _apple.is_metal_backend():
         return float(_apple.memory_budget_bytes() or 0.0)
+    self_held_bytes = 0.0
     try:
         stats = jax.devices()[0].memory_stats() or {}
         bytes_limit = stats.get('bytes_limit')
         if bytes_limit and int(bytes_limit) > 0:
             return float(bytes_limit)
+        from bindcraft import _accel_cuda
+        self_held_bytes = float(max(
+            int(stats.get('bytes_in_use') or 0),
+            int(stats.get('pool_bytes') or 0),
+            _accel_cuda.cuda_default_mempool_reserved_bytes(),
+        ))
     except Exception:
         pass
     from bindcraft.design_workers import design_gpu_memory_gb, visible_design_gpus
     explicit = (os.environ.get('XLA_PYTHON_CLIENT_MEM_FRACTION') or os.environ.get('XLA_CLIENT_MEM_FRACTION') or '').strip()
-    fraction = float(explicit) if explicit else 0.75
+    fraction = 0.75
+    if explicit:
+        try:
+            parsed = float(explicit)
+            if 0.0 < parsed <= 1.0:
+                fraction = parsed
+        except ValueError:
+            pass
     memory = design_gpu_memory_gb()
     visible = [memory[gpu] for gpu in visible_design_gpus() if gpu in memory]
     if not visible:
         return 0.0
-    capped = min(min(free_gb, fraction * total_gb) if free_gb > 0 else fraction * total_gb for free_gb, total_gb in visible)
+    self_held_gb = self_held_bytes / BYTES_PER_GIB
+    capped = min(
+        min(
+            min(total_gb, free_gb + (self_held_gb if idx == 0 else 0.0)),
+            fraction * total_gb,
+        ) if free_gb >= 0 else fraction * total_gb
+        for idx, (free_gb, total_gb) in enumerate(visible)
+    )
+    if capped <= 0.0 and any(total_gb > 0 for _, total_gb in visible):
+        # Distinguish a genuinely exhausted GPU (0 GiB free) from an unknown/unavailable budget (0.0).
+        return 1.0
     return capped * BYTES_PER_GIB
 
 def executable_claimed_bytes(executable) -> float | None:
@@ -744,7 +768,7 @@ SUBBATCH_RESIDUE_THRESHOLD = 384
 LARGE_COMPLEX_SUBBATCH_SIZE = 256
 SUBBATCH_LADDER = (None, 256, 128, 64, 32)
 
-def resolve_subbatch_size(residue_count: int, subbatch_size: int | None | str='auto', *, fast_kernels: bool=True, attention_backend: str | None=None) -> int | None:
+def resolve_subbatch_size(residue_count: int, subbatch_size: int | None | str='auto', *, fast_kernels: bool=True, attention_backend: str | None=None, is_inference: bool=False) -> int | None:
     if subbatch_size != 'auto':
         return subbatch_size
     if _apple.is_metal_backend():
@@ -756,7 +780,7 @@ def resolve_subbatch_size(residue_count: int, subbatch_size: int | None | str='a
     if fast_kernels and attention_backend not in (ATTENTION_FALLBACK_BACKEND, 'stock'):
         from bindcraft import _accel_cuda
         if _accel_cuda.is_cuda_backend() and _accel_cuda.cueq_tri_attn_available():
-            max_unchunked = _accel_cuda.recommended_cuda_unchunked_max_len()
+            max_unchunked = _accel_cuda.recommended_cuda_unchunked_max_len(is_inference=is_inference)
             return LARGE_COMPLEX_SUBBATCH_SIZE if residue_count > max_unchunked else None
     return LARGE_COMPLEX_SUBBATCH_SIZE if residue_count > SUBBATCH_RESIDUE_THRESHOLD else None
 
@@ -785,8 +809,10 @@ class AlphaFoldDesignModel(DifferentiableProteinPredictor):
             _accel_metal.enable_metal_threefry(self.fast_kernels)
         else:
             from bindcraft import _accel_cuda
-            if self.fast_kernels and _accel_cuda.is_cuda_backend():
-                _accel_cuda._preload_nvidia_pip_libs()
+            if _accel_cuda.is_cuda_backend():
+                if self.fast_kernels:
+                    _accel_cuda._preload_nvidia_pip_libs()
+                _accel_cuda.configure_cuda_async_mempool_release_threshold()
         self.cyclic_offset_mode = cyclic_offset_mode
         self.target_pad_length = target_pad_length
         self.multi_chain_binders = multi_chain_binders
@@ -843,7 +869,9 @@ class AlphaFoldDesignModel(DifferentiableProteinPredictor):
         self._compiled_grad_exec_keys = CompiledModelCache(max_cache_size * 4)
         self.shape_attention_backend: dict = {}
         self.shape_subbatch_size: dict = {}
+        self.prediction_shape_subbatch: dict = {}
         self.executed_lengths: set = set()
+        self.executed_prediction_shapes: set = set()
         self.last_attention_backend = self.attention_backend
         self.last_subbatch_size: int | None | str = self.subbatch_size
         self.compiled_shapes: set = set()
@@ -858,7 +886,7 @@ class AlphaFoldDesignModel(DifferentiableProteinPredictor):
             and af_prng.skip_dead_dropout_enabled()
         )
 
-    def _prediction_shape_key(
+    def _prediction_base_shape_key(
         self,
         model: str,
         padded_residue_count: int,
@@ -868,7 +896,28 @@ class AlphaFoldDesignModel(DifferentiableProteinPredictor):
         large_complex_initialization: bool,
         static_no_dropout: bool,
     ) -> tuple:
-        subbatch = resolve_subbatch_size(padded_residue_count, self.subbatch_size, fast_kernels=self.fast_kernels, attention_backend=self.attention_backend)
+        return (self.model_families[model], padded_residue_count, self.multi_chain_binders, num_recycle, target_flexibility, large_complex_initialization, self.fast_kernels, self.is_validation, bool(static_no_dropout))
+
+    def _prediction_shape_key(
+        self,
+        model: str,
+        padded_residue_count: int,
+        *,
+        num_recycle: int,
+        target_flexibility: float,
+        large_complex_initialization: bool,
+        static_no_dropout: bool,
+        subbatch_size: int | None | str = 'auto',
+    ) -> tuple:
+        if subbatch_size == 'auto':
+            base_key = self._prediction_base_shape_key(model, padded_residue_count, num_recycle=num_recycle, target_flexibility=target_flexibility, large_complex_initialization=large_complex_initialization, static_no_dropout=static_no_dropout)
+            learned = getattr(self, 'prediction_shape_subbatch', {})
+            if base_key in learned:
+                subbatch = learned[base_key]
+            else:
+                subbatch = resolve_subbatch_size(padded_residue_count, self.subbatch_size, fast_kernels=self.fast_kernels, attention_backend=self.attention_backend, is_inference=True)
+        else:
+            subbatch = subbatch_size
         return (self.model_families[model], padded_residue_count, subbatch, self.multi_chain_binders, num_recycle, target_flexibility, large_complex_initialization, self.fast_kernels, self.is_validation, bool(static_no_dropout))
 
     def has_in_memory_prediction_shape(
@@ -1043,19 +1092,22 @@ class AlphaFoldDesignModel(DifferentiableProteinPredictor):
             raise KeyError(f'model {model!r} not in the AlphaFold model pool {self.presets}')
         return model
 
-    def _compiled_complex_prediction(self, model: str, padded_length: int, *, num_recycle: int | None=None, target_flexibility: float | None=None, large_complex_initialization: bool | None=None, static_no_dropout: bool | None=None) -> Callable:
+    def _compiled_complex_prediction(self, model: str, padded_length: int, *, num_recycle: int | None=None, target_flexibility: float | None=None, large_complex_initialization: bool | None=None, static_no_dropout: bool | None=None, subbatch_size: int | None | str='auto') -> Callable:
         model_family = self.model_families[model]
         num_recycle = self.num_recycle if num_recycle is None else num_recycle
         target_flexibility = self.target_flexibility if target_flexibility is None else target_flexibility
         large_complex_initialization = self.large_complex_initialization if large_complex_initialization is None else large_complex_initialization
         use_static_no_dropout = self._static_no_dropout() if static_no_dropout is None else bool(static_no_dropout and self.fast_kernels and self.is_validation and af_prng.skip_dead_dropout_enabled())
-        subbatch_size = resolve_subbatch_size(padded_length, self.subbatch_size, fast_kernels=self.fast_kernels, attention_backend=self.attention_backend)
-        cache_key = self._prediction_shape_key(model, padded_length, num_recycle=num_recycle, target_flexibility=target_flexibility, large_complex_initialization=large_complex_initialization, static_no_dropout=use_static_no_dropout)
+        if subbatch_size == 'auto':
+            effective_subbatch = resolve_subbatch_size(padded_length, self.subbatch_size, fast_kernels=self.fast_kernels, attention_backend=self.attention_backend, is_inference=True)
+        else:
+            effective_subbatch = subbatch_size
+        cache_key = self._prediction_shape_key(model, padded_length, num_recycle=num_recycle, target_flexibility=target_flexibility, large_complex_initialization=large_complex_initialization, static_no_dropout=use_static_no_dropout, subbatch_size=effective_subbatch)
         with self._state_lock:
             compiled_prediction = self.prediction_compile_cache.get(cache_key)
         if compiled_prediction is None:
-            alphafold_runner = self._alphafold_runner(model_family, subbatch_size, static_no_dropout=use_static_no_dropout)
-            recycle_runner = self._alphafold_runner(model_family, subbatch_size, intermediate_recycle=True, static_no_dropout=use_static_no_dropout) if (self.fast_kernels and num_recycle > 0) else None
+            alphafold_runner = self._alphafold_runner(model_family, effective_subbatch, static_no_dropout=use_static_no_dropout)
+            recycle_runner = self._alphafold_runner(model_family, effective_subbatch, intermediate_recycle=True, static_no_dropout=use_static_no_dropout) if (self.fast_kernels and num_recycle > 0) else None
             # Scoped to CUDA validation (measured 34-40% cold compile speedup; Metal kept on unrolled path until validated).
             scan_recycles = bool(self.fast_kernels and self.is_validation and num_recycle >= 2 and not _apple.is_metal_backend())
             in_jit_align = bool(self.fast_kernels)
@@ -1126,45 +1178,169 @@ class AlphaFoldDesignModel(DifferentiableProteinPredictor):
             entity_id = jnp.pad(entity_id, [0, padding_length], constant_values=len(chain_names))
             interface_asym_id = jnp.pad(interface_asym_id, [0, padding_length], constant_values=len(chain_names))
             seq_mask = jnp.pad(seq_mask, [0, padding_length])
-        compiled_prediction = self._compiled_complex_prediction(model, padded_residue_count, num_recycle=num_recycle, target_flexibility=target_flexibility, large_complex_initialization=large_complex_initialization, static_no_dropout=static_no_dropout)
         prediction_arguments = (self.model_parameters[model], call_key, sequence, atoms, atom_mask, residue_index, asym_id, entity_id, interface_asym_id, seq_mask, flags, jnp.asarray(effective_dropout), jnp.asarray(softmax_weight), jnp.asarray(one_hot_weight), jnp.asarray(temperature), jnp.asarray(logit_scale))
-        prediction_shape = self._prediction_shape_key(model, padded_residue_count, num_recycle=num_recycle, target_flexibility=target_flexibility, large_complex_initialization=large_complex_initialization, static_no_dropout=static_no_dropout)
-        exec_key = (prediction_shape, _args_signature(self._param_tree_sigs.get(model), prediction_arguments[1:]))
+        pred_base_key = self._prediction_base_shape_key(model, padded_residue_count, num_recycle=num_recycle, target_flexibility=target_flexibility, large_complex_initialization=large_complex_initialization, static_no_dropout=static_no_dropout)
         with self._state_lock:
-            executable = self.prediction_executables.get(exec_key)
-            already_compiled = executable is not None or self._compiled_predict_exec_keys.get(exec_key) is not None
-        compile_ready = already_compiled
-        if not already_compiled:
-            with self._shape_lock(('predict', prediction_shape)):
-                with self._state_lock:
-                    executable = self.prediction_executables.get(exec_key)
-                    already_compiled = executable is not None or self._compiled_predict_exec_keys.get(exec_key) is not None
-                if not already_compiled:
-                    with one_worker_compiles(prediction_shape, compile_blocking) as compiling:
-                        if compiling:
-                            compiled_exec = compiled_prediction.lower(*prediction_arguments).compile()
-                            with self._state_lock:
-                                self.compiled_shapes.add(prediction_shape)
-                                self._compiled_predict_exec_keys.set(exec_key, True)
-                                if callable(compiled_exec):
-                                    self.prediction_executables.set(exec_key, compiled_exec)
-                                    executable = compiled_exec
-                            _record_disk_cache_shape(('predict', prediction_shape))
-                            compile_ready = True
+            prediction_shape_subbatch = self.__dict__.setdefault('prediction_shape_subbatch', {})
+            executed_prediction_shapes = self.__dict__.setdefault('executed_prediction_shapes', set())
+            predict_exec_gen = self.__dict__.setdefault('_predict_exec_gen', {})
+            learned_subbatch = prediction_shape_subbatch.get(pred_base_key, 'auto')
+        default_subbatch = resolve_subbatch_size(padded_residue_count, self.subbatch_size, fast_kernels=self.fast_kernels, attention_backend=self.attention_backend, is_inference=True)
+        if learned_subbatch != 'auto':
+            initial_subbatch = learned_subbatch
+        else:
+            initial_subbatch = default_subbatch
+        if self.subbatch_size == 'auto':
+            full_subbatch_ladder = (default_subbatch,) + _narrower_subbatches(SUBBATCH_LADDER, default_subbatch)
+            candidate_subbatches = (initial_subbatch,) + _narrower_subbatches(SUBBATCH_LADDER, initial_subbatch)
+        else:
+            full_subbatch_ladder = (initial_subbatch,)
+            candidate_subbatches = (initial_subbatch,)
+        def _subbatch_is_wider(a: int | None, b: int | None) -> bool:
+            if a == b:
+                return False
+            if a is None:
+                return True
+            if b is None:
+                return False
+            return a > b
+        def _reconcile_learned_subbatch_locked(succeeded_subbatch: int | None, *, allow_upgrade: bool) -> None:
+            if self.subbatch_size != 'auto':
+                return
+            current_learned = prediction_shape_subbatch.get(pred_base_key, 'auto')
+            if allow_upgrade and current_learned != 'auto' and _subbatch_is_wider(succeeded_subbatch, current_learned):
+                if succeeded_subbatch == default_subbatch or not _subbatch_is_wider(default_subbatch, succeeded_subbatch):
+                    prediction_shape_subbatch.pop(pred_base_key, None)
                 else:
-                    compile_ready = True
-        self._tls.predict_compile_ready = compile_ready
-        if compile_only:
-            return StructurePrediction(protein_complex=protein_complex, metrics={})
-        try:
-            if executable is not None:
-                positions, mask, metrics = executable(*prediction_arguments)
-            else:
-                positions, mask, metrics = compiled_prediction(*prediction_arguments)
-        except Exception as predict_failure:
-            if is_cuda_graph_launch_error(predict_failure):
-                raise RuntimeError(_format_cuda_graph_launch_diagnostic(predict_failure)) from predict_failure
-            raise
+                    prediction_shape_subbatch[pred_base_key] = succeeded_subbatch
+            elif (
+                succeeded_subbatch != initial_subbatch
+                and not _wider_cached_locked()
+                and (current_learned == 'auto' or _subbatch_is_wider(current_learned, succeeded_subbatch))
+            ):
+                prediction_shape_subbatch[pred_base_key] = succeeded_subbatch
+        arg_sig = _args_signature(self._param_tree_sigs.get(model), prediction_arguments[1:])
+        positions = mask = metrics = None
+        last_oom: Exception | None = None
+        idx = 0
+        retried_stale: set[int] = set()
+        while idx < len(candidate_subbatches):
+            candidate_subbatch = candidate_subbatches[idx]
+            compiled_prediction = self._compiled_complex_prediction(model, padded_residue_count, num_recycle=num_recycle, target_flexibility=target_flexibility, large_complex_initialization=large_complex_initialization, static_no_dropout=static_no_dropout, subbatch_size=candidate_subbatch)
+            prediction_shape = self._prediction_shape_key(model, padded_residue_count, num_recycle=num_recycle, target_flexibility=target_flexibility, large_complex_initialization=large_complex_initialization, static_no_dropout=static_no_dropout, subbatch_size=candidate_subbatch)
+            exec_key = (prediction_shape, arg_sig)
+            with self._state_lock:
+                executable = self.prediction_executables.get(exec_key)
+                marked_compiled = self._compiled_predict_exec_keys.get(exec_key)
+                already_compiled = executable is not None or marked_compiled is not None
+                needs_fence = executable is None or exec_key not in executed_prediction_shapes
+                observed_gen = predict_exec_gen.get(exec_key, 0)
+            compile_ready = already_compiled
+            def _wider_cached_locked() -> bool:
+                for wider_sb in full_subbatch_ladder:
+                    if not _subbatch_is_wider(wider_sb, candidate_subbatch):
+                        break
+                    wider_shape = self._prediction_shape_key(model, padded_residue_count, num_recycle=num_recycle, target_flexibility=target_flexibility, large_complex_initialization=large_complex_initialization, static_no_dropout=static_no_dropout, subbatch_size=wider_sb)
+                    if (wider_shape, arg_sig) in self.prediction_executables.compiled_functions:
+                        return True
+                return False
+            try:
+                if not already_compiled:
+                    with self._shape_lock(('predict', prediction_shape)):
+                        with self._state_lock:
+                            executable = self.prediction_executables.get(exec_key)
+                            marked_compiled = self._compiled_predict_exec_keys.get(exec_key)
+                            already_compiled = executable is not None or marked_compiled is not None
+                            needs_fence = executable is None or exec_key not in executed_prediction_shapes
+                            observed_gen = predict_exec_gen.get(exec_key, 0)
+                        if not already_compiled:
+                            with one_worker_compiles(prediction_shape, compile_blocking) as compiling:
+                                if compiling:
+                                    compiled_exec = compiled_prediction.lower(*prediction_arguments).compile()
+                                    with self._state_lock:
+                                        if _wider_cached_locked():
+                                            # A wider healthy executable is already cached; execute this
+                                            # late fallback once without evicting the wider cache entry.
+                                            if callable(compiled_exec):
+                                                executable = compiled_exec
+                                            needs_fence = True
+                                        else:
+                                            self.compiled_shapes.add(prediction_shape)
+                                            self._compiled_predict_exec_keys.set(exec_key, True)
+                                            if callable(compiled_exec):
+                                                self.prediction_executables.set(exec_key, compiled_exec)
+                                                executable = compiled_exec
+                                            observed_gen = predict_exec_gen.get(exec_key, 0) + 1
+                                            predict_exec_gen[exec_key] = observed_gen
+                                            executed_prediction_shapes.intersection_update(self.prediction_executables.compiled_functions)
+                                            executed_prediction_shapes.discard(exec_key)
+                                            needs_fence = True
+                                    _record_disk_cache_shape(('predict', prediction_shape))
+                                    compile_ready = True
+                        else:
+                            compile_ready = True
+                self._tls.predict_compile_ready = compile_ready
+                if compile_only:
+                    if compile_ready:
+                        with self._state_lock:
+                            _reconcile_learned_subbatch_locked(candidate_subbatch, allow_upgrade=False)
+                    return StructurePrediction(protein_complex=protein_complex, metrics={})
+                if executable is not None:
+                    positions, mask, metrics = executable(*prediction_arguments)
+                else:
+                    positions, mask, metrics = compiled_prediction(*prediction_arguments)
+                if needs_fence:
+                    jax.block_until_ready((positions, mask, metrics))
+                    with self._state_lock:
+                        if (
+                            executable is not None
+                            and self.prediction_executables.compiled_functions.get(exec_key) is executable
+                            and predict_exec_gen.get(exec_key, 0) == observed_gen
+                        ):
+                            executed_prediction_shapes.add(exec_key)
+                        executed_prediction_shapes.intersection_update(self.prediction_executables.compiled_functions)
+                with self._state_lock:
+                    still_live = (
+                        executable is not None
+                        and self.prediction_executables.compiled_functions.get(exec_key) is executable
+                        and predict_exec_gen.get(exec_key, 0) == observed_gen
+                    )
+                    _reconcile_learned_subbatch_locked(candidate_subbatch, allow_upgrade=still_live)
+                self.last_subbatch_size = candidate_subbatch
+                last_oom = None
+                break
+            except Exception as predict_failure:
+                if is_cuda_graph_launch_error(predict_failure):
+                    raise RuntimeError(_format_cuda_graph_launch_diagnostic(predict_failure)) from predict_failure
+                if not is_out_of_memory(predict_failure):
+                    raise
+                positions = mask = metrics = None
+                with self._state_lock:
+                    current_exec = self.prediction_executables.compiled_functions.get(exec_key)
+                    same_exec = (
+                        predict_exec_gen.get(exec_key, 0) == observed_gen
+                        and (executable is None or current_exec is executable)
+                    )
+                    if same_exec:
+                        self.prediction_executables.compiled_functions.pop(exec_key, None)
+                        self._compiled_predict_exec_keys.compiled_functions.pop(exec_key, None)
+                        executed_prediction_shapes.discard(exec_key)
+                    has_replacement = (not same_exec) and (current_exec is not None)
+                last_oom = predict_failure
+                if has_replacement and idx not in retried_stale:
+                    retried_stale.add(idx)
+                    continue
+                if idx + 1 < len(candidate_subbatches):
+                    print(
+                        f'{padded_residue_count} padded residues ran out of memory predicting at subbatch size '
+                        f'{candidate_subbatch}; retrying with narrower subbatch size {candidate_subbatches[idx + 1]}',
+                        flush=True,
+                    )
+                    idx += 1
+                    continue
+                raise
+        if last_oom is not None:
+            raise last_oom
         positions, mask = positions[:residue_count], mask[:residue_count]
         metrics = {name: trim_prediction_padding(value, residue_count) for name, value in metrics.items()}
         if not self.fast_kernels:
@@ -1203,7 +1379,7 @@ class AlphaFoldDesignModel(DifferentiableProteinPredictor):
     def _widest_shard_that_fits(self, model: str, complex_shapes: tuple, reference_shapes: tuple, losses: dict[str, DesignLoss], gradient_arguments: tuple, shape_signature: tuple, attention_backend: str, residue_total: int, max_state_residues: int | None=None, *, num_recycle: int | None=None, target_flexibility: float | None=None, large_complex_initialization: bool | None=None) -> tuple[Callable, str, int | None | str]:
         query_length = residue_total if max_state_residues is None else max_state_residues
         ladder = self.subbatch_ladder(residue_total, attention_backend)
-        last_compiled: tuple[Callable, int | None | str] | None = None
+        best_compiled: tuple[Callable, int | None | str, float | None] | None = None
         last_compile_oom: Exception | None = None
         for subbatch_size in ladder:
             compiled_gradient = self._compiled_sequence_gradients(model, complex_shapes, reference_shapes, losses, attention_backend, subbatch_size, num_recycle=num_recycle, target_flexibility=target_flexibility, large_complex_initialization=large_complex_initialization)
@@ -1217,18 +1393,20 @@ class AlphaFoldDesignModel(DifferentiableProteinPredictor):
                 last_compile_oom = compile_failure
                 print(f'{residue_total} padded residues ran out of memory compiling at subbatch size {subbatch_size}; trying a narrower shard', flush=True)
                 continue
-            last_compiled = (compiled_gradient, subbatch_size)
+            claimed = executable_claimed_bytes(executable)
+            if best_compiled is None or (claimed is not None and (best_compiled[2] is None or claimed < best_compiled[2])):
+                best_compiled = (compiled_gradient, subbatch_size, claimed)
             if executable_fits(executable):
                 return compiled_gradient, attention_backend, subbatch_size
             print(f'{residue_total} padded residues need more than this worker may allocate at subbatch size {subbatch_size}; trying a narrower shard', flush=True)
         if attention_backend == ATTENTION_FALLBACK_BACKEND:
-            if last_compiled is not None:
-                return last_compiled[0], attention_backend, last_compiled[1]
+            if best_compiled is not None:
+                return best_compiled[0], attention_backend, best_compiled[1]
             assert last_compile_oom is not None
             raise last_compile_oom
         if not self._allow_cuda_chunked_fallback(query_length):
-            if last_compiled is not None:
-                return last_compiled[0], attention_backend, last_compiled[1]
+            if best_compiled is not None:
+                return best_compiled[0], attention_backend, best_compiled[1]
             raise RuntimeError(
                 f'{attention_backend} attention ran out of memory compiling at every subbatch size for {residue_total} '
                 f'padded residues (max state length {query_length}), and automatic CUDA BF16 query-chunking is disabled '

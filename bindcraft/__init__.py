@@ -5,6 +5,7 @@ import ast
 import functools
 import importlib.util
 import os
+import sys
 import warnings
 import pkgutil
 
@@ -15,12 +16,70 @@ _configure_before_jax()
 def append_xla_flags(flags: str) -> None:
     os.environ['XLA_FLAGS'] = f"{os.environ.get('XLA_FLAGS', '')} {flags}".strip()
 
+def _cuda_visible_devices_disabled(mapping: dict[str, str]) -> bool:
+    if 'CUDA_VISIBLE_DEVICES' not in mapping:
+        return False
+    raw = mapping['CUDA_VISIBLE_DEVICES'].strip()
+    if not raw:
+        return True
+    tokens = [tok.strip().lower() for tok in raw.split(',') if tok.strip()]
+    return not tokens or tokens[0] in ('-1', 'none', 'nodevfiles') or all(tok in ('-1', 'none', 'nodevfiles') for tok in tokens)
+
+
+def _jax_platform_excludes_cuda(mapping: dict[str, str]) -> bool:
+    for key in ('JAX_PLATFORMS', 'JAX_PLATFORM_NAME'):
+        raw = mapping.get(key, '').strip().lower()
+        if not raw:
+            continue
+        tokens = [tok.strip() for tok in raw.split(',') if tok.strip()]
+        if tokens and not any(tok in ('cuda', 'gpu') for tok in tokens):
+            return True
+    return False
+
+
+def resolve_cuda_allocator_env(
+    env: dict[str, str] | None = None,
+    *,
+    is_metal: bool | None = None,
+    platform: str | None = None,
+    has_wsl_cuda: bool | None = None,
+    has_nvidia_dev: bool | None = None,
+) -> dict[str, str]:
+    """Resolve XLA CUDA allocator env defaults before PJRT init without clobbering user overrides.
+
+    Keeps `XLA_PYTHON_CLIENT_PREALLOCATE=false` by default so parent launchers
+    (`preflight_campaign`), shared GPUs, and multi-worker setups never pre-reserve VRAM at
+    import/init time, and defaults Linux NVIDIA CUDA processes to CUDA's VMM-backed
+    `cuda_async` pool to eliminate BFC multi-region fragmentation across cold XLA
+    autotuning and mixed-length trajectories.
+    """
+    mapping = os.environ if env is None else env
+    updates: dict[str, str] = {}
+    if 'XLA_PYTHON_CLIENT_PREALLOCATE' not in mapping:
+        updates['XLA_PYTHON_CLIENT_PREALLOCATE'] = 'false'
+
+    metal = _metal_requested() if is_metal is None else bool(is_metal)
+    plat = sys.platform if platform is None else platform
+    if metal or not plat.startswith('linux'):
+        return updates
+
+    if _jax_platform_excludes_cuda(mapping) or _cuda_visible_devices_disabled(mapping):
+        return updates
+
+    wsl = os.path.exists('/usr/lib/wsl/lib/libcuda.so.1') if has_wsl_cuda is None else bool(has_wsl_cuda)
+    nv_dev = (
+        os.path.exists('/dev/nvidiactl') or os.path.exists('/dev/nvidia0')
+        if has_nvidia_dev is None else bool(has_nvidia_dev)
+    )
+    if (wsl or nv_dev) and 'XLA_PYTHON_CLIENT_ALLOCATOR' not in mapping:
+        updates['XLA_PYTHON_CLIENT_ALLOCATOR'] = 'cuda_async'
+    return updates
+
 os.environ.setdefault('TF_CPP_MIN_LOG_LEVEL', '3')
-os.environ.setdefault('XLA_PYTHON_CLIENT_PREALLOCATE', 'false')
+for _k, _v in resolve_cuda_allocator_env().items():
+    os.environ.setdefault(_k, _v)
 if os.environ.get('BINDCRAFT_WORKER_CPUS') and hasattr(os, 'sched_setaffinity'):
     os.sched_setaffinity(0, {int(cpu) for cpu in os.environ['BINDCRAFT_WORKER_CPUS'].split(',') if cpu.strip()})
-if not _metal_requested() and os.path.exists('/usr/lib/wsl/lib/libcuda.so.1'):
-    os.environ.setdefault('XLA_PYTHON_CLIENT_ALLOCATOR', 'cuda_async')
 def _private_tmp_cache_dir(prefix: str) -> str:
     import stat
     import tempfile

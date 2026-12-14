@@ -157,7 +157,7 @@ A campaign uses **every GPU it can see, without being asked** (1 worker per GPU 
 
 ### How a campaign fills a card
 
-Visible cards are read from `CUDA_VISIBLE_DEVICES`, and from `nvidia-smi` when that is unset. With TurboCraft2's fused kernels (`fast_kernels=true`, default), `workers_per_gpu="auto"` defaults to **1 worker per GPU** because a single worker already saturates GPU compute while cutting peak GPU memory by 59%–62% on medium complexes (and 87% vs. upstream's 6-worker default on PD-L1); pass `--set workers_per_gpu=2` to pack manually, or `--set fast_kernels=false` to restore upstream's legacy 7-worker automatic packing ceiling.
+Visible cards are read from `CUDA_VISIBLE_DEVICES`, and from `nvidia-smi` when that is unset. With TurboCraft2's fused kernels (`fast_kernels=true`, default), `workers_per_gpu="auto"` defaults to **1 worker per GPU** because a single worker already saturates GPU compute while cutting peak GPU memory by **68%–72%** on medium complexes (`IL-2R`, `457 aa`) and **88%** vs. upstream's 6-worker default on `PD-L1`; pass `--set workers_per_gpu=2` to pack manually, or `--set fast_kernels=false` to restore upstream's legacy 7-worker automatic packing ceiling.
 
 If `trajectory_only` is set in a campaign, or a card whose memory cannot be read, BindCraft2 runs **one worker per card**.
 
@@ -180,15 +180,16 @@ The first six carry an environment variable that takes precedence over the setti
 | `auto_multi_gpu` | — | true | False keeps one process on one card. |
 | `subbatch_size` | — | `auto` | An integer splits large calculations to save memory; `null` disables chunking. |
 | `length_bucket_size` | — | 32 | Pad lengths to reuse compiled shapes; 1 disables padding. |
-| `compile_next_length` | `BC2_BG_COMPILE` (`0` disables bg thread) | true | Prepare the next length and validation graph in the background while the current trajectory runs. |
+| `compile_next_length` | `BC2_BG_COMPILE` (`0` disables bg thread) | true | Prepare the next length and validation graph in the background while the current trajectory runs (`v1.0.3` enables tiered background compilation on 16–24 GB GPUs as well as 48–96 GB cards). |
 | `attention_backend` | — | `auto` | Choose the attention implementation; options: 'auto', 'cudnn', 'chunked', 'stock'. With `fast_kernels=true` on CUDA, `auto` selects `cuEquivariance` Flash attention and refuses silent fallback to CUDA BF16 query-chunked attention unless opted in via `BC2_ALLOW_CUDA_CHUNKED_ATTENTION=1`. |
 | `use_cueq` | `BC2_CUDA_TRI_MUL_IMPL` (`pg4` / `val_cueq` / `cueq`) | false | Enable optional cuEquivariance triangle multiplication kernels (`pg4` is default when `fast_kernels=true`; `val_cueq` enables cuEq TriMul on validation only). |
+| *(CUDA allocator)* | `XLA_PYTHON_CLIENT_ALLOCATOR` | `cuda_async` (native Linux CUDA) | `v1.0.3` defaults native Linux NVIDIA CUDA hosts to `cuda_async` (with `XLA_PYTHON_CLIENT_PREALLOCATE=false`) to eliminate BFC pool fragmentation and cut NVML peak VRAM by 22%–57%. Must be set **before Python imports `bindcraft`/`jax`**; set **`XLA_PYTHON_CLIENT_ALLOCATOR=default`** before launch on restricted vGPU, MIG, or pre-R460 hosts where CUDA stream-ordered memory pools are unsupported (or if you want to recover the ~18–35 ms per-call `cuda_async` overhead on small `179 aa` validation probes). |
 
 `BINDCRAFT_WORKER_ID`, `BINDCRAFT_WORKER_COUNT` and `BINDCRAFT_BINDER_LENGTHS` are set **for** each worker by the campaign. **Do not set them; a process that carries `BINDCRAFT_WORKER_ID` believes it is a worker and will not fan out.**
 
 ### How large a design your card will hold
 
-> **TurboCraft2 VRAM note:** The multi-worker packing counts and conservative ceilings below reflect upstream BindCraft2's `fast_kernels=false` planner estimates. With TurboCraft2's default `fast_kernels=true`, `workers_per_gpu="auto"` runs 1 worker per GPU, cuts peak GPU memory by **59%–62%** during `457 aa` `IL-2R` campaigns (`32.5–33.2 → 12.5–13.5 GiB`), and completes unchunked single design steps up to **`896 aa`** on an `L40 48 GB` (`21.1 GiB` JAX allocator / `33.8 GiB` sampled process peak; `768 aa` at `15.6 GiB` JAX / `20.5 GiB` process peak; see [Benchmarks](benchmarks.md)).
+> **TurboCraft2 VRAM note (`v1.0.3`):** The multi-worker packing counts and conservative ceilings below reflect upstream BindCraft2's `fast_kernels=false` planner estimates. With TurboCraft2's default `fast_kernels=true` and `cuda_async` pooling, `workers_per_gpu="auto"` runs 1 worker per GPU, cuts peak GPU memory by **68%–72%** during `457 aa` `IL-2R` campaigns (`32.5–33.2 → 9.1–10.5 GiB`), runs unchunked (`subbatch_size="auto"`) up to **`480 aa`** on 16 GB cards (`512 aa` chunked) and **`640 aa`** on 24 GB cards (passing full `457 aa` `IL-2R` on 16 GB RTX 5080 and `544 aa` `hIL2R_large` on 24 GB RTX 4090), and completes single unchunked design steps up to **`1,280 aa`** on **`L40 48 GB`** (`42.56 GiB` JAX / `43.93 GiB` NVML) as well as A100, H100, and RTX PRO 6000 (see [Benchmarks](benchmarks.md)). Note that `v1.0.3` `cuda_async` defaults were qualified on single-GPU Linux CUDA 13 hosts; on CUDA 12, MIG, restricted vGPU, or physical multi-GPU nodes, verify with `selfcheck` or export `XLA_PYTHON_CLIENT_ALLOCATOR=default` before launch if CUDA memory pools are unavailable.
 
 Memory is sized from the **padded complex**: the longest target chain plus the longest binder,
 rounded up to `length_bucket_size` (32 by default). A 350-residue target with binders of 60-120
@@ -251,7 +252,7 @@ Trouble shoot working down this list; each step costs less than the one below it
 
 Memory is sized from the padded complex, so a large target costs the same on every trajectory. Per worker that formula gives 7.1 GB at 64 residues, 8.0 at 128, 11.8 at 256, 18.0 at 384 and 26.7 at 512, which is what to divide a card by.
 
-**The host-memory cap reads the node's available memory, not your job's memory limit**, so on a shared node it can be generous. `XLA_PYTHON_CLIENT_PREALLOCATE` is already false, which is what lets each packed worker grow into its share rather than reserve it up front, and `XLA_FLAGS` already carries the setting BindCraft2 needs. Leave both alone unless you are diagnosing JAX itself.
+**The host-memory cap reads the node's available memory, not your job's memory limit**, so on a shared node it can be generous. `XLA_PYTHON_CLIENT_PREALLOCATE` is already `false` (and `XLA_PYTHON_CLIENT_ALLOCATOR` defaults to `cuda_async` on native Linux CUDA), which lets workers grow without reserving BFC pool chunks up front while eliminating cold fragmentation; `XLA_FLAGS` already carries the setting BindCraft2 needs. Leave them alone unless you are diagnosing JAX itself or running on a host that requires `XLA_PYTHON_CLIENT_ALLOCATOR=default`.
 
 **Unset an override rather than clearing it.** An exported but empty variable counts as a value, so `BINDCRAFT_WORKERS_PER_GPU=` fails on an empty string instead of falling back to the setting.
 

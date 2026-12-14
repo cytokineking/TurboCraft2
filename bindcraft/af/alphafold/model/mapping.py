@@ -16,6 +16,7 @@
 
 import functools
 import inspect
+import numbers
 
 from typing import Any, Callable, Optional, Sequence, Union
 
@@ -136,9 +137,32 @@ def sharded_apply(
     last_shard_size = shard_size if last_shard_size == 0 else last_shard_size
 
     def apply_fun_to_slice(slice_start, slice_size):
-      input_slice = jax.tree_util.tree_map(
-          lambda array, axis: _maybe_slice(array, slice_start, slice_size, axis
-                                          ), args, in_axes_)
+      # Deduplicate identical (array, axis) slices within each shard so aliased
+      # self-attention inputs (e.g. batched_args=[pair_act, pair_act, bias])
+      # preserve `q_data is m_data` for fused CUDA attention dispatch and avoid
+      # redundant dynamic_slice_in_dim ops.
+      slice_cache = {}
+
+      def _slice_cached(array, axis):
+        if axis is PROXY:
+          return array
+        if isinstance(axis, numbers.Integral) and not isinstance(axis, bool):
+          axis_int = int(axis)
+          norm_axis = (
+              axis_int + array.ndim
+              if axis_int < 0 and hasattr(array, 'ndim')
+              else axis_int
+          )
+          slice_axis = axis_int
+        else:
+          norm_axis = axis
+          slice_axis = axis
+        key = (id(array), type(norm_axis), norm_axis)
+        if key not in slice_cache:
+          slice_cache[key] = _maybe_slice(array, slice_start, slice_size, slice_axis)
+        return slice_cache[key]
+
+      input_slice = jax.tree_util.tree_map(_slice_cached, args, in_axes_)
       return fun(*input_slice)
 
     remainder_shape_dtype = hk.eval_shape(

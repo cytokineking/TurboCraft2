@@ -8,7 +8,7 @@ import threading
 import time
 from dataclasses import dataclass
 import jax
-from bindcraft import _apple
+from bindcraft import _apple, protein_preparation as _protein_preparation
 from bindcraft.af2 import AlphaFoldDesignModel, MONOMER_POOL, MULTIMER_POOL, campaign_length_bucket, pad_design_chains, padded_prediction_complex, padded_prediction_length
 from bindcraft.campaign_output import trajectory_output_path, CampaignProgress, DEFAULT_PROJECT_FOLDER, RANKING_METRIC, RANK_STAGE, REFOLD_STAGE, TRAJECTORY_STAGE, accepted_state_suffixes, append_accepted_design, append_campaign_metrics, archive_trajectory_folder, claimed_trajectory_directory, designed_span_stamp, discard_trajectory_structures, drawn_weight_stamp, model_score_stamp, rank_accepted_designs, reprediction_facts, structure_metadata, stage_folder, stage_table, target_ordered_row, timing_stamp, weighted_target_order, write_campaign_metadata, write_campaign_summary
 from bindcraft.campaign_log import binder_optimization, campaign_budget_exhausted, campaign_closed, campaign_header, campaign_label, design_worker_index, speaks_for_the_campaign, trajectory_already_designed, trajectory_design_label, trajectory_header
@@ -110,39 +110,106 @@ def _padded_state_shape_key(protein_states: dict) -> tuple:
         for state_name, protein_complex in sorted(protein_states.items())
     )
 
+def _padded_binder_total_length(
+    drawn_binder_length: int,
+    bucket_size: int,
+    binder_copies: int = 1,
+    binder_chain_lengths: tuple[int, ...] | None = None,
+) -> int:
+    """Return total padded binder residues matching af2.padded_prediction_complex per-copy padding."""
+    if bucket_size <= 1:
+        return int(drawn_binder_length)
+    if binder_chain_lengths is not None:
+        return sum(padded_prediction_length(int(cl), bucket_size) for cl in binder_chain_lengths)
+    copies = max(1, int(binder_copies))
+    if copies <= 1:
+        return padded_prediction_length(int(drawn_binder_length), bucket_size)
+    base_len, rem = divmod(int(drawn_binder_length), copies)
+    return sum(
+        padded_prediction_length(base_len + (1 if idx < rem else 0), bucket_size)
+        for idx in range(copies)
+    )
+
+
 def _grad_length_bucket_key(
     drawn_binder_length: int,
     trajectory_targets: dict,
     bucket_size: int,
     target_pad_length: int = 0,
     binder_copies: int = 1,
+    binder_chain_lengths: tuple[int, ...] | None = None,
 ) -> tuple:
     """Complex-aligned gradient bucket key matching pad_design_chains for variable-length campaigns."""
+    copies = max(1, int(binder_copies))
+    n_binder_chains = len(binder_chain_lengths) if binder_chain_lengths is not None else copies
     target_lens = tuple(
         (name, max(len(p), target_pad_length) if target_pad_length else len(p))
         for name, p in sorted(trajectory_targets.items())
     )
     if bucket_size <= 1:
-        return (int(drawn_binder_length), int(binder_copies), target_lens)
-    if binder_copies <= 1 and len(target_lens) == 1:
+        return (int(drawn_binder_length), n_binder_chains, target_lens)
+    if n_binder_chains <= 1 and len(target_lens) == 1:
         t_name, t_len = target_lens[0]
         aligned_total = padded_prediction_length(int(drawn_binder_length) + t_len, bucket_size)
         return ((t_name, t_len, aligned_total),)
-    binder_bucket = padded_prediction_length(int(drawn_binder_length), bucket_size)
+    binder_bucket = _padded_binder_total_length(
+        drawn_binder_length, bucket_size, binder_copies=copies, binder_chain_lengths=binder_chain_lengths
+    )
     return (
         binder_bucket,
-        int(binder_copies),
+        n_binder_chains,
         tuple((t_name, t_len, padded_prediction_length(binder_bucket + t_len, bucket_size)) for t_name, t_len in target_lens),
     )
 
-def trajectory_length_bucket(design_settings, key: jax.Array, trajectory_number: int, target_pad_length: int = 0) -> tuple:
-    drawn, targets = sampled_trajectory_values(design_settings, jax.random.fold_in(key, trajectory_number))
+def _bucket_key_max_residues(bucket_key: tuple) -> int:
+    """Return the maximum padded complex residue count encoded by a _grad_length_bucket_key tuple."""
+    if not bucket_key:
+        return 0
+    if len(bucket_key) == 1 and isinstance(bucket_key[0], tuple) and len(bucket_key[0]) == 3:
+        return int(bucket_key[0][2])
+    if len(bucket_key) == 3 and isinstance(bucket_key[2], tuple):
+        if bucket_key[2] and isinstance(bucket_key[2][0], tuple) and len(bucket_key[2][0]) == 3:
+            return max((int(item[2]) for item in bucket_key[2]), default=int(bucket_key[0]))
+        return int(bucket_key[0]) + max((int(item[1]) for item in bucket_key[2]), default=0)
+    return 0
+
+
+def trajectory_length_bucket(design_settings, key: jax.Array, trajectory_number: int, target_pad_length: int = 0, known_targets: dict | None = None) -> tuple:
+    traj_key = jax.random.fold_in(key, trajectory_number)
+    if not design_settings.binder.scaffold:
+        binder_init_key, conf_key = jax.random.split(jax.random.split(traj_key)[0])
+        length_key, _ = jax.random.split(binder_init_key)
+        copies = max(1, int(getattr(design_settings.binder, 'copies', 1)))
+        protomer_len = int(_protein_preparation.sampled_binder_length(design_settings.binder.lengths, length_key))
+        drawn_len = protomer_len * copies
+        if known_targets is not None and not crops_a_disordered_target(design_settings):
+            targets = known_targets
+        else:
+            trajectory_seed = int(jax.random.randint(conf_key, (), 0, 2 ** 30))
+            targets = prepare_targets(design_settings, trajectory_seed)
+        return _grad_length_bucket_key(
+            drawn_len,
+            targets,
+            campaign_length_bucket(design_settings.settings),
+            target_pad_length=target_pad_length,
+            binder_copies=copies,
+            binder_chain_lengths=(protomer_len,) * copies,
+        )
+    binder_init_key, conf_key = jax.random.split(jax.random.split(traj_key)[0])
+    binder_chains = _protein_preparation.prepare_binder_chains(design_settings, binder_init_key)
+    chain_lens = tuple(len(p) for p in binder_chains.values())
+    if known_targets is not None and not crops_a_disordered_target(design_settings):
+        targets = known_targets
+    else:
+        trajectory_seed = int(jax.random.randint(conf_key, (), 0, 2 ** 30))
+        targets = prepare_targets(design_settings, trajectory_seed)
     return _grad_length_bucket_key(
-        int(drawn['binder_length']),
+        sum(chain_lens),
         targets,
         campaign_length_bucket(design_settings.settings),
         target_pad_length=target_pad_length,
         binder_copies=max(1, int(getattr(design_settings.binder, 'copies', 1))),
+        binder_chain_lengths=chain_lens,
     )
 
 def resolved_attention_route(design_settings, alphafold_model, key: jax.Array) -> str:
@@ -209,7 +276,7 @@ def _single_state_gradient_slices(protein_states: dict, losses: dict) -> list[tu
     return slices or [(protein_states, losses)]
 
 
-def _background_compile_allowed(max_state_residues: int = 0) -> bool:
+def _background_compile_allowed(max_state_residues: int = 0, *, include_next_bucket: bool = False) -> bool:
     if _apple.is_metal_backend():
         return False
     if os.environ.get('BC2_BG_COMPILE', '1').strip().lower() in ('0', 'false', 'f', 'no', 'n', 'off'):
@@ -218,12 +285,15 @@ def _background_compile_allowed(max_state_residues: int = 0) -> bool:
     if not _accel_cuda.is_cuda_backend():
         return False
     vram_gib = _accel_cuda.effective_cuda_vram_gib()
-    if vram_gib > 0.0:
-        if vram_gib < 18.0:
-            return False
-        if max_state_residues > 640 and vram_gib < 40.0:
-            return False
-    return True
+    if vram_gib <= 0.0:
+        return _bg_compile_forced()
+    if max_state_residues > 640:
+        return vram_gib >= 40.0
+    if include_next_bucket:
+        min_vram = 16.0 if max_state_residues <= 320 else 28.0
+        return vram_gib >= min_vram
+    min_vram = 11.5 if max_state_residues <= 320 else 16.0
+    return vram_gib >= min_vram
 
 
 def _validation_warmup_states(design_settings, trajectory_random_key: jax.Array, trajectory_seed: int, targets: dict | None=None) -> dict:
@@ -292,13 +362,10 @@ class _CampaignBackgroundCompiler:
         self._executor = concurrent.futures.ThreadPoolExecutor(max_workers=1, thread_name_prefix='tc2_bg_compile')
         self._lock = threading.Lock()
         self._queued: set[tuple] = set()
+        self._pending: list[concurrent.futures.Future] = []
         self._closed = False
 
     def submit_once(self, task_key: tuple, fn) -> None:
-        with self._lock:
-            if self._closed or task_key in self._queued:
-                return
-            self._queued.add(task_key)
         ctx = contextvars.copy_context()
         from bindcraft.af import accel
         fast_override = accel._FAST_KERNELS_CTX.get()
@@ -318,16 +385,47 @@ class _CampaignBackgroundCompiler:
                 if not completed:
                     with self._lock:
                         self._queued.discard(task_key)
-        try:
-            self._executor.submit(_wrapped)
-        except RuntimeError:
-            with self._lock:
+        with self._lock:
+            if self._closed or task_key in self._queued:
+                return
+            self._queued.add(task_key)
+            try:
+                fut = self._executor.submit(_wrapped)
+            except RuntimeError:
                 self._queued.discard(task_key)
+                return
+            self._pending = [f for f in self._pending if not f.done()]
+            self._pending.append(fut)
+
+    def wait_idle(self) -> None:
+        """Wait for all in-flight background tasks (including any queued while waiting)."""
+        while True:
+            with self._lock:
+                pending = [f for f in self._pending if not f.done()]
+                self._pending = pending
+            if not pending:
+                return
+            for fut in pending:
+                try:
+                    fut.result()
+                except Exception:
+                    pass
 
     def close(self, wait: bool=True) -> None:
         with self._lock:
             self._closed = True
         self._executor.shutdown(wait=wait, cancel_futures=True)
+
+
+def _trajectory_binder_chain_lengths(design_settings, trajectory_random_key: jax.Array, drawn_binder_length: int) -> tuple[int, ...]:
+    """Return per-chain binder residue lengths matching initialize_design_trajectory / trajectory_length_bucket."""
+    if getattr(design_settings.binder, 'scaffold', None):
+        binder_init_key, _ = jax.random.split(jax.random.split(trajectory_random_key)[0])
+        binder_chains = _protein_preparation.prepare_binder_chains(design_settings, binder_init_key)
+        return tuple(len(p) for p in binder_chains.values())
+    copies = max(1, int(getattr(design_settings.binder, 'copies', 1)))
+    base_len, rem = divmod(int(drawn_binder_length), copies)
+    return tuple(base_len + (1 if idx < rem else 0) for idx in range(copies))
 
 
 def _make_bg_scheduler(
@@ -350,64 +448,105 @@ def _make_bg_scheduler(
     val_cfg: tuple | None,
     compiled_length_buckets: set,
     compiled_buckets_lock: threading.Lock,
+    binder_chain_lengths: tuple[int, ...] | None = None,
 ):
     """Build a snapshot-bound background compile scheduler with zero loop-variable capture."""
     bucket_size = getattr(alphafold_model, 'length_bucket_size', 32)
     target_pad_len = getattr(alphafold_model, 'target_pad_length', 0)
-    # Exact padded predict complex length key (handles binder-bucket vs complex-bucket splits!)
-    if target_pad_len:
-        predict_complex_lens = tuple(
-            padded_prediction_length(trajectory_length + target_pad_len, bucket_size)
-            for _ in sorted(trajectory_targets)
+    copies = max(1, int(getattr(design_settings.binder, 'copies', 1)))
+    n_binder_chains = len(binder_chain_lengths) if binder_chain_lengths is not None else copies
+    binder_base = (
+        _padded_binder_total_length(
+            drawn_binder_length, bucket_size, binder_copies=copies, binder_chain_lengths=binder_chain_lengths
         )
-    else:
-        predict_complex_lens = tuple(
-            padded_prediction_length(drawn_binder_length + len(p), bucket_size)
-            for _, p in sorted(trajectory_targets.items())
+        if (bucket_size > 1 and n_binder_chains > 1)
+        else int(drawn_binder_length)
+    )
+    # Exact padded predict complex length key matching af2.padded_prediction_complex!
+    predict_complex_lens = tuple(
+        (
+            padded_prediction_length(
+                binder_base + (max(len(p), target_pad_len) if target_pad_len else len(p)),
+                bucket_size,
+            )
+            if bucket_size > 1
+            else int(drawn_binder_length) + (max(len(p), target_pad_len) if target_pad_len else len(p))
         )
+        for _, p in sorted(trajectory_targets.items())
+    )
     needs_unbound_val = (
         validates_unbound_binder(design_settings.filters)
         or any(BINDER_ALONE in group for group in design_settings.binder_shapes)
     )
     has_val_crop_flank = crops_a_disordered_target(design_settings) and bool(resolve_validation_crop_flank(design_settings.settings))
-    # drawn_binder_length is already summed across all binder chains.
-    unbound_val_len = padded_prediction_length(drawn_binder_length, bucket_size)
-    val_predict_lens = predict_complex_lens + ((unbound_val_len,) if needs_unbound_val else ())
+    val_crop_flank = int(resolve_validation_crop_flank(design_settings.settings) or 0) if has_val_crop_flank else 0
+    cropped_state_names = {
+        getattr(st, 'name', None)
+        for st in getattr(design_settings, 'prepared_states', ())
+        if getattr(st, 'crop_length_bounds', None) is not None and getattr(st, 'name', None) is not None
+    }
+    # drawn_binder_length is already summed across all binder chains; pad per-chain when multi-chain.
+    unbound_val_len = _padded_binder_total_length(
+        drawn_binder_length, bucket_size, binder_copies=copies, binder_chain_lengths=binder_chain_lengths
+    )
+    # Add validation crop flanks BEFORE bucket rounding ONLY on cropped targets (matching validation_target_states).
+    val_complex_lens = tuple(
+        (
+            padded_prediction_length(
+                binder_base + (
+                    max(len(p) + (2 * val_crop_flank if (not cropped_state_names or t_name in cropped_state_names) else 0), target_pad_len)
+                    if target_pad_len
+                    else (len(p) + (2 * val_crop_flank if (not cropped_state_names or t_name in cropped_state_names) else 0))
+                ),
+                bucket_size,
+            )
+            if bucket_size > 1
+            else int(drawn_binder_length) + (
+                max(len(p) + (2 * val_crop_flank if (not cropped_state_names or t_name in cropped_state_names) else 0), target_pad_len)
+                if target_pad_len
+                else (len(p) + (2 * val_crop_flank if (not cropped_state_names or t_name in cropped_state_names) else 0))
+            )
+        )
+        for t_name, p in sorted(trajectory_targets.items())
+    )
+    val_predict_lens = val_complex_lens + ((unbound_val_len,) if needs_unbound_val else ())
     force_bg = _bg_compile_forced()
 
+    design_max_res = max(predict_complex_lens, default=unbound_val_len)
+    val_max_res = max(val_predict_lens, default=design_max_res)
+    future_max_res = max(design_max_res, _bucket_key_max_residues(next_length_bucket)) if next_length_bucket is not None else design_max_res
+
     def _schedule() -> None:
-        max_res = trajectory_length + max((len(p) for p in trajectory_targets.values()), default=0)
-        if not _background_compile_allowed(max_res):
-            return
         # Priority 1: design model's forward predict (used by mutate at end of current trajectory).
         # Skip only when already loaded in-process RAM; if only on persistent disk cache, preload
         # in the background during T1's gradient steps so mutate never stalls foreground tracing/deserialization.
-        for d_rep in design_reps:
-            d_fam = alphafold_model.model_families[d_rep]
-            d_skip_key = ('design_predict', predict_complex_lens, d_fam, design_cfg)
-            if (
-                not force_bg
-                and hasattr(alphafold_model, 'has_in_memory_prediction_shape')
-                and all(
-                    alphafold_model.has_in_memory_prediction_shape(
-                        d_rep, clen, num_recycle=design_cfg[0], target_flexibility=design_cfg[1], large_complex_initialization=design_cfg[2]
+        if _background_compile_allowed(design_max_res):
+            for d_rep in design_reps:
+                d_fam = alphafold_model.model_families[d_rep]
+                d_skip_key = ('design_predict', predict_complex_lens, d_fam, design_cfg)
+                if (
+                    not force_bg
+                    and hasattr(alphafold_model, 'has_in_memory_prediction_shape')
+                    and all(
+                        alphafold_model.has_in_memory_prediction_shape(
+                            d_rep, clen, num_recycle=design_cfg[0], target_flexibility=design_cfg[1], large_complex_initialization=design_cfg[2]
+                        )
+                        for clen in predict_complex_lens
                     )
-                    for clen in predict_complex_lens
-                )
-            ):
-                continue
-            def _compile_design_predict(rep_name=d_rep) -> bool:
-                p_states, _mcb, _ls = initialize_design_trajectory(design_settings, jax.random.split(trajectory_random_key)[0], trajectory_targets)
-                alphafold_model.predict(p_states, model=rep_name, compile_only=True, compile_blocking=False)
-                return bool(getattr(getattr(alphafold_model, '_tls', None), 'predict_compile_ready', True))
-            bg_compiler.submit_once(d_skip_key, _compile_design_predict)
+                ):
+                    continue
+                def _compile_design_predict(rep_name=d_rep) -> bool:
+                    p_states, _mcb, _ls = initialize_design_trajectory(design_settings, jax.random.split(trajectory_random_key)[0], trajectory_targets)
+                    alphafold_model.predict(p_states, model=rep_name, compile_only=True, compile_blocking=False)
+                    return bool(getattr(getattr(alphafold_model, '_tls', None), 'predict_compile_ready', True))
+                bg_compiler.submit_once(d_skip_key, _compile_design_predict)
 
         # Priority 2: held-out validation model (complex + unbound monomer) needed right after mutate.
-        if validation_model is not None and validation_models:
+        if validation_model is not None and validation_models and _background_compile_allowed(val_max_res):
             val_reps = _representative_models_by_family(validation_model, validation_models)
             for val_rep in val_reps:
                 val_fam = validation_model.model_families[val_rep]
-                v_skip_key = ('val_predict', predict_complex_lens, trajectory_length, val_fam, val_cfg)
+                v_skip_key = ('val_predict', val_predict_lens, val_fam, val_cfg)
                 if (
                     not force_bg
                     and not has_val_crop_flank
@@ -427,25 +566,29 @@ def _make_bg_scheduler(
                     return bool(getattr(getattr(validation_model, '_tls', None), 'predict_compile_ready', True))
                 bg_compiler.submit_once(v_skip_key, _compile_val)
 
-        # Priority 3: next trajectory's length bucket lookahead (only if distinct and not yet compiled)
-        if next_length_bucket is not None:
+        # Priority 3: next trajectory's length bucket lookahead (gated by max of current & future padded bucket size)
+        if next_length_bucket is not None and _background_compile_allowed(future_max_res, include_next_bucket=True):
             with compiled_buckets_lock:
                 already = next_length_bucket in compiled_length_buckets
             if not already:
                 def _compile_next() -> bool:
                     n_states, _mcb, n_losses = initialize_design_trajectory(design_settings, jax.random.split(jax.random.fold_in(key, next_trajectory_number))[0])
                     grad_slices = _single_state_gradient_slices(n_states, n_losses)
-                    all_ready = True
+                    grad_ready = True
                     for d_rep in design_reps:
                         for active_states, active_losses in grad_slices:
                             alphafold_model.sequence_gradients(active_states, active_losses, model=d_rep, compile_only=True, compile_blocking=False)
                             if not getattr(getattr(alphafold_model, '_tls', None), 'grad_compile_ready', True):
-                                all_ready = False
+                                grad_ready = False
+                    pred_ready = True
+                    for d_rep in design_reps:
+                        alphafold_model.predict(n_states, model=d_rep, compile_only=True, compile_blocking=False)
+                        if not getattr(getattr(alphafold_model, '_tls', None), 'predict_compile_ready', True):
+                            pred_ready = False
+                    all_ready = grad_ready and pred_ready
                     if all_ready:
                         with compiled_buckets_lock:
                             compiled_length_buckets.add(next_length_bucket)
-                    for d_rep in design_reps:
-                        alphafold_model.predict(n_states, model=d_rep, compile_only=True, compile_blocking=False)
                     return all_ready
                 bg_compiler.submit_once(('next_bucket', next_length_bucket, design_cfg), _compile_next)
 
@@ -505,6 +648,11 @@ def run_campaign_arm(settings: dict, project_folder: str, alphafold_model, valid
                 print(desperation, flush=True)
             design_settings = build_design_settings(tuned_settings) if tuned_settings != design_settings.settings else design_settings
             trajectory_random_key = jax.random.fold_in(key, trajectory_number)
+            if bg_compiler is not None:
+                # Drain any still-in-flight background compile from the previous trajectory BEFORE
+                # mutating model pools/keys/desperation settings so prior BG tasks never observe
+                # trajectory k+1's mutated config or overlap trajectory k+1's first gradient.
+                bg_compiler.wait_idle()
             validation_model, validation_models = desperate_prediction_pools(alphafold_model, validation_model, tuned_settings, build_validation_model)
             for prediction_model in (alphafold_model, validation_model, mpnn_model):
                 if prediction_model is not None:
@@ -523,12 +671,14 @@ def run_campaign_arm(settings: dict, project_folder: str, alphafold_model, valid
             bucket_size = campaign_length_bucket(settings)
             target_pad_len = getattr(alphafold_model, 'target_pad_length', 0)
             trajectory_length = padded_prediction_length(drawn['binder_length'], bucket_size)
+            binder_chain_lengths = _trajectory_binder_chain_lengths(design_settings, trajectory_random_key, int(drawn['binder_length']))
             grad_bucket_key = _grad_length_bucket_key(
                 int(drawn['binder_length']),
                 trajectory_targets,
                 bucket_size,
                 target_pad_length=target_pad_len,
                 binder_copies=max(1, int(getattr(design_settings.binder, 'copies', 1))),
+                binder_chain_lengths=binder_chain_lengths,
             )
             with compiled_buckets_lock:
                 compiled_fresh = grad_bucket_key not in compiled_length_buckets
@@ -542,7 +692,19 @@ def run_campaign_arm(settings: dict, project_folder: str, alphafold_model, valid
                 and has_multiple_lengths
                 and more_trajectories_expected
             )
-            next_length_bucket = trajectory_length_bucket(design_settings, key, trajectory_number + 1, target_pad_length=target_pad_len) if allow_lookahead else None
+            next_length_bucket = None
+            next_lookahead_trajectory = trajectory_number + 1
+            if allow_lookahead:
+                cand_bucket = trajectory_length_bucket(
+                    design_settings,
+                    key,
+                    next_lookahead_trajectory,
+                    target_pad_length=target_pad_len,
+                    known_targets=trajectory_targets,
+                )
+                with compiled_buckets_lock:
+                    if cand_bucket not in compiled_length_buckets:
+                        next_length_bucket = cand_bucket
             if bg_compiler is not None:
                 schedule_bg = _make_bg_scheduler(
                     bg_compiler=bg_compiler,
@@ -557,20 +719,23 @@ def run_campaign_arm(settings: dict, project_folder: str, alphafold_model, valid
                     drawn_binder_length=int(drawn['binder_length']),
                     trajectory_length=trajectory_length,
                     next_length_bucket=next_length_bucket,
-                    next_trajectory_number=trajectory_number + 1,
+                    next_trajectory_number=next_lookahead_trajectory,
                     design_reps=_representative_models_by_family(alphafold_model, tuple(alphafold_model.models)),
                     design_cfg=_model_compile_config(alphafold_model),
                     val_cfg=_model_compile_config(validation_model) if validation_model is not None else None,
                     compiled_length_buckets=compiled_length_buckets,
                     compiled_buckets_lock=compiled_buckets_lock,
+                    binder_chain_lengths=binder_chain_lengths,
                 )
-                if compiled_fresh and hasattr(alphafold_model, 'set_post_first_gradient_hook'):
-                    # Defer background compiles until T1's foreground compile & step 1 complete (zero GIL/XLA contention!)
+                if hasattr(alphafold_model, 'set_post_first_gradient_hook'):
+                    # Always defer background compiles until step 1's execution fence completes:
+                    # prevents GIL/XLA contention on cold compile AND cuDNN graph.deserialize races
+                    # on the first execution of a lookahead-precompiled bucket.
                     alphafold_model.set_post_first_gradient_hook(schedule_bg)
                 else:
                     schedule_bg()
             elif next_length_bucket is not None and next_length_bucket not in compiled_length_buckets and (compiling_next_length is None or not compiling_next_length.is_alive()):
-                compiling_next_length = compile_next_length_bucket(design_settings, alphafold_model, key, trajectory_number + 1)
+                compiling_next_length = compile_next_length_bucket(design_settings, alphafold_model, key, next_lookahead_trajectory)
                 compiled_length_buckets.add(next_length_bucket)
             design_started = time.time()
             try:

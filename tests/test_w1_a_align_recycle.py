@@ -430,7 +430,9 @@ def test_alphafold_runner_disables_remat_on_intermediate_recycle(monkeypatch, mo
 # ---------------------------------------------------------------------------
 
 
-def test_subbatch_ladder_preserves_flash_32_step():
+def test_subbatch_ladder_preserves_flash_32_step(monkeypatch):
+    monkeypatch.setattr(af2._apple, "is_metal_backend", lambda: False)
+    monkeypatch.setenv("BC2_CUDA_MAX_UNCHUNKED_LEN", "384")
     assert af2.SUBBATCH_LADDER == (None, 256, 128, 64, 32)
     dummy = object.__new__(af2.AlphaFoldDesignModel)
     dummy.subbatch_size = "auto"
@@ -474,6 +476,8 @@ def test_cuda_error_classification_never_misclassifies_generic_cuda_error_unknow
 
 
 def test_runtime_oom_steps_down_flash_subbatch_ladder_before_chunked(monkeypatch):
+    monkeypatch.setattr(af2._apple, "is_metal_backend", lambda: False)
+    monkeypatch.setenv("BC2_CUDA_MAX_UNCHUNKED_LEN", "384")
     monkeypatch.setattr(af2.af_model, "RunModel", _mock_runner_factory())
     monkeypatch.setattr(af2.af_data, "get_model_haiku_params", lambda **kwargs: {})
     monkeypatch.setattr(af2, "executable_fits", lambda _exe: True)

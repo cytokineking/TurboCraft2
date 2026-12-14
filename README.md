@@ -1,6 +1,6 @@
 # TurboCraft2
 
-**Up to 2.75× faster end-to-end binder design campaigns, up to 3.0× faster on nanobodies, and up to 62% lower GPU memory — on NVIDIA GPUs and Apple Silicon Macs.**
+**Up to 2.84× faster end-to-end binder design campaigns, up to 3.04× faster on nanobodies, up to 72% lower GPU memory, and major speed & capacity unlocks on 16–24 GB consumer GPUs — on NVIDIA GPUs and Apple Silicon Macs.**
 
 TurboCraft2 is an independent accelerated fork maintained by **Ariax Bio, LLC** and derived from **[BindCraft2](https://github.com/PacesaLab/BindCraft2)** (`b972681`). The BindCraft2 contributors developed the binder design workflow; TurboCraft2 keeps full workflow, preset, and CLI compatibility while accelerating design, compilation, and structure validation on NVIDIA CUDA (12 & 13) GPUs and Apple Silicon Macs (Metal backend ported from [FreeBindCraft](https://github.com/cytokineking/FreeBindCraft); see [NOTICE](NOTICE)).
 
@@ -9,12 +9,13 @@ TurboCraft2 is an independent accelerated fork maintained by **Ariax Bio, LLC** 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/.assets/turbocraft2_hero_dark.svg">
   <source media="(prefers-color-scheme: light)" srcset="docs/.assets/turbocraft2_hero_light.svg">
-  <img alt="TurboCraft2 v1.0.2 vs. upstream BindCraft2 (b972681): paired 140-round campaign speedups on RTX PRO 6000, longest tested unchunked complexes across L40, A100, H100, and RTX PRO 6000, and memory and step-speed scaling" src="docs/.assets/turbocraft2_hero_light.svg">
+  <img alt="TurboCraft2 v1.0.3 vs. upstream BindCraft2 (b972681): paired 140-round campaign speedups on RTX PRO 6000, longest tested unchunked complexes reaching 1,280 aa across L40, A100, H100, and RTX PRO 6000, and memory and step-speed scaling" src="docs/.assets/turbocraft2_hero_light.svg">
 </picture>
 
-- **2.3×–2.8× faster end-to-end binder campaigns:** Across four NVIDIA GPUs, `v1.0.2` completes four variable-length `PD-L1` trajectories (140 rounds each, 8 candidate refolds) in **4.0–5.9 minutes** instead of 11.1–15.2 minutes (`2.26×–2.75×` faster than upstream; **17.9%–20.9% less wall time** than `v1.0.1`). On RTX PRO 6000, a two-trajectory `IL-2R` receptor campaign (`457 aa`) drops from **18.5 to 7.3 minutes** (`2.53×`), and paired `VHH` nanobody / `scFv` antibody campaigns finish **2.28×–2.71× faster** end-to-end (`PD-L1 + VHH`: **3.1 min** vs. **8.4 min**, with the second trajectory taking **63 s** = **`57.0 traj/hr`**, **`3.02×`** upstream's `18.9 /hr`).
-- **Faster first launch & repeat runs:** From an empty compilation cache, the first fixed-length `PD-L1` trajectory finishes in **95.5–135.7 s** across the four NVIDIA GPUs (`2.30×–2.70×` faster than upstream; `280.2 → 91.5 s`, `3.06×`, on variable-length `PD-L1` RTX). With a persistent cache, repeat launches complete their first trajectory in **52.1–89.4 s** after a prior run (`1.60×–1.78×` vs. cached upstream) or **56.7–94.5 s** after `turbocraft2 warmup` (`1.56×–1.68×` vs. cached upstream, excluding one-time warmup; `warmup` itself takes **16%–26% less time** than `v1.0.1`).
-- **59%–62% lower peak GPU memory & larger complexes without chunking:** Peak GPU memory during the `457 aa` `IL-2R` campaign falls from **32.5–33.2 GiB to 12.5–13.5 GiB** (**32.8 → 12.8 GiB** on RTX PRO 6000), and default-worker six-trajectory `PD-L1` runs finish **1.87× faster** using **87% less GPU memory** (`37.2 → 4.8 GiB`, 1 worker vs. 6 upstream workers). Single unchunked design steps (target + binder) reach **1,280 residues** on RTX PRO 6000, H100, and **A100** (newly unlocked in `v1.0.2`, up from `1,152 aa`; `13.2 s/step` on RTX PRO 6000 — faster than upstream ran `896 aa` at `14.9 s/step`) and **896 residues** on **L40 48 GB** (restored from `768 aa` in `v1.0.1`).
+- **2.3×–2.8× faster end-to-end binder campaigns:** Across four server NVIDIA GPUs, `v1.0.3` completes four variable-length `PD-L1` trajectories (140 rounds each, 8 candidate refolds) in **3.9–6.0 minutes** instead of 11.1–15.2 minutes (`2.27×–2.84×` faster than upstream). On RTX PRO 6000, a two-trajectory `IL-2R` receptor campaign (`457 aa`) drops from **18.5 to 7.3 minutes** (`2.56×`), and paired `VHH` nanobody / `scFv` antibody campaigns finish **2.23×–2.70× faster** end-to-end (`PD-L1 + VHH`: **3.1 min** vs. **8.4 min**, second trajectory **`57.4 traj/hr`**, **`3.04×`** upstream's `18.9 /hr`).
+- **Major 16 GB & 24 GB consumer GPU speed & capacity unlocks (`v1.0.3`):** On physical **RTX 5080 (16 GB)** and **RTX 4090 (24 GB)** cards vs. `v1.0.2`, recalibrated unchunked tiers, native `cuda_async` pooling, and tiered background compilation deliver **`1.40×–1.63×`** faster warm steps (`457–640 aa`), turn **`OOM → PASS`** on full `IL-2R` (`457 aa` on 16 GB), `hIL2R_large` (`544 aa` on 24 GB), `512 aa` design steps (16 GB), and **`544 / 608 / 640 aa`** unchunked design steps (24 GB), and speed up cold multi-trajectory campaigns **`1.08×–1.28×`** (**`-109.7 s`** / **`+28%`** warm throughput on 24 GB variable-length `PD-L1`).
+- **68%–72% lower peak GPU memory & 1,280 aa unchunked on all 4 server GPUs:** Native `cuda_async` memory pooling lowers peak GPU memory during the `457 aa` `IL-2R` campaign from **32.5–33.2 GiB to 9.1–10.5 GiB** (**32.8 → 9.6 GiB** on RTX PRO 6000, **22%–27%** lower than `v1.0.2`), and default-worker six-trajectory `PD-L1` runs finish **1.90× faster** using **88% less GPU memory** (`37.2 → 4.5 GiB`, 1 worker vs. 6 upstream workers). Single unchunked design steps (target + binder) now reach **`1,280 residues`** on **all four server GPUs** — unlocking **NVIDIA L40 48 GB** (`896 → 1,280 aa`, `+43%` vs. `v1.0.2`, `+107%` vs. upstream's `617 aa`) alongside RTX PRO 6000 (`13.2 s/step`), H100, and A100.
+- **Faster first launch & repeat runs:** From an empty compilation cache, the first fixed-length `PD-L1` trajectory finishes in **93.8–137.6 s** across the four server GPUs (`2.29×–2.75×` faster than upstream; `280.2 → 90.0 s`, `3.11×`, on variable-length `PD-L1` RTX). With a persistent cache, repeat launches complete their first trajectory in **52.0–91.6 s** after a prior run (`1.60×–1.74×` vs. cached upstream) or **54.9–94.1 s** after `turbocraft2 warmup` (`1.55×–1.69×` vs. cached upstream, excluding one-time `77.3–110.7 s` warmup).
 - **Native Apple Silicon (Metal) acceleration:** Runs out of the box on macOS arm64 — on an Apple M5 Max (`128 GB`, benchmarked at `v1.0.1`), the same four-trajectory `PD-L1` campaign completes in **10.8 minutes** (`23.4 /hr` warm), fixed `PD-L1` runs at **26.8 /hr** warm, and single unchunked design steps reach **1,024 residues** (`33.7 GiB` peak unified memory).
 
 ---
@@ -54,20 +55,33 @@ turbocraft2 design examples/pdl1.json --modality VHH --humanize --set 'project_f
 
 ## Benchmarks
 
-Paired 140-round benchmark campaigns (`--core benchmark`, `workers_per_gpu=1`, identical seeds, binder lengths, and candidate refold counts under relaxed filters) comparing **TurboCraft2 `v1.0.2`** against **upstream BindCraft2 (`b972681`)** on NVIDIA GPUs. Raw JSON provenance lives in [`benchmarks/ledger/`](benchmarks/ledger/):
+Paired 140-round benchmark campaigns (`--core benchmark`, `workers_per_gpu=1`, identical seeds, binder lengths, and candidate refold counts under relaxed filters) comparing **TurboCraft2 `v1.0.3`** against **upstream BindCraft2 (`b972681`)** on server NVIDIA GPUs. Raw JSON provenance lives in [`benchmarks/ledger/`](benchmarks/ledger/):
 
 | NVIDIA GPU | First Fixed PD-L1 Trajectory (Empty Cache) | 4 Variable-Length PD-L1 Trajectories (Total Wall) | IL-2R Campaign (`457 aa`, 2t Wall · Warm Rate) | IL-2R Peak GPU Memory | Longest Tested Unchunked Step |
 | --- | --- | --- | --- | --- | --- |
-| **RTX PRO 6000** (`96 GB`) | `257.9 → 95.5 s` (**`2.70×`**) | `11.1 → 4.0 min` (**`2.75×`**) | `18.5 → 7.3 min` (**`2.53×`**) · `19.0 /hr` | `32.8 → 12.8 GiB` (**`-61%`**) | `896 → 1,280 aa*` |
-| **NVIDIA H100 PCIe** (`80 GB`) | `268.4 → 113.2 s` (**`2.37×`**) | `11.2 → 4.9 min` (**`2.27×`**) | `18.3 → 10.1 min` (**`1.81×`**) · `13.3 /hr` | `32.7 → 12.7 GiB` (**`-61%`**) | `896 → 1,280 aa*` |
-| **NVIDIA A100 PCIe** (`80 GB`) | `285.7 → 124.5 s` (**`2.30×`**) | `13.1 → 5.8 min` (**`2.26×`**) | `27.0 → 13.1 min` (**`2.06×`**) · `9.9 /hr` | `32.5 → 12.5 GiB` (**`-62%`**) | `896 → 1,280 aa*` |
-| **NVIDIA L40** (`48 GB`) | `353.2 → 135.7 s` (**`2.60×`**) | `15.2 → 5.9 min` (**`2.55×`**) | `38.2 → 17.2 min` (**`2.23×`**) · `7.6 /hr` | `33.2 → 13.5 GiB` (**`-59%`**) | `617 → 896 aa` |
+| **RTX PRO 6000** (`96 GB`) | `257.9 → 93.8 s` (**`2.75×`**) | `11.1 → 3.9 min` (**`2.84×`**) | `18.5 → 7.3 min` (**`2.56×`**) · `19.2 /hr` | `32.8 → 9.6 GiB` (**`-71%`**) | `896 → 1,280 aa*` |
+| **NVIDIA H100 PCIe** (`80 GB`) | `268.4 → 116.1 s` (**`2.31×`**) | `11.2 → 4.9 min` (**`2.27×`**) | `18.3 → 10.2 min` (**`1.79×`**) · `13.2 /hr` | `32.7 → 9.6 GiB` (**`-71%`**) | `896 → 1,280 aa*` |
+| **NVIDIA A100 PCIe** (`80 GB`) | `285.7 → 124.5 s` (**`2.29×`**) | `13.1 → 5.7 min` (**`2.29×`**) | `27.0 → 12.8 min` (**`2.12×`**) · `10.3 /hr` | `32.5 → 9.1 GiB` (**`-72%`**) | `896 → 1,280 aa*` |
+| **NVIDIA L40** (`48 GB`) | `353.2 → 137.6 s` (**`2.57×`**) | `15.2 → 6.0 min` (**`2.53×`**) | `38.2 → 17.3 min` (**`2.21×`**) · `7.5 /hr` | `33.2 → 10.5 GiB` (**`-68%`**) | `617 → 1,280 aa*` |
 
 *\*`1,280 aa` was the largest single unchunked design step tested (target + binder); benchmark runs measure compute speed on matched prescribed work rather than experimental binding success.*
 
+### Consumer 16 GB & 24 GB NVIDIA GPUs (`v1.0.3` vs. `v1.0.2`)
+
+Matched same-GPU CUDA 13 benchmarks on physical **RTX 5080 (16 GB)** and **RTX 4090 (24 GB)** cards (`10/10` passing campaign pairs `design_hash`-paired, `0` new OOMs; raw JSON in [`benchmarks/ledger/supplemental/consumer_16gb_24gb_v103.json`](benchmarks/ledger/supplemental/consumer_16gb_24gb_v103.json)):
+
+- **RTX 5080 (`16 GB`):** `457/480 aa` gradient steps **`1.63×` faster** (`4.56 → 2.80 s`, unchunked, `-3.69 GiB` NVML), `512 aa` grad **`OOM → PASS`** (`9.89 GiB`), full 2-trajectory **`IL-2R` (`457 aa`)** campaign **`OOM → PASS`** (`9.36 GiB` cold / `9.03 GiB` reload, `9.5 /hr`), and `PD-L1` cold campaigns **`1.08×–1.12×` faster** (`1.19×–1.20×` faster first trajectory).
+- **RTX 4090 (`24 GB`):** `544 / 608 / 640 aa` gradient steps all **`OOM → PASS` unchunked** (`9.34 / 11.01 / 12.18 GiB`, `-6.7` to `-9.6 GiB` below `v1.0.2`'s OOM crash), `544–640 aa` validation **`1.48×–1.55×` faster**, full **`hIL2R_large` (`544 aa`)** campaign **`OOM → PASS`** (`11.88 GiB` cold, `7.0 /hr`), and `PD-L1` variable-length cold campaign **`1.28×` faster** (`507.1 → 397.4 s`, **`-109.7 s`**, warm rate **`+28%`**).
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/.assets/turbocraft2_consumer_gpus_dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="docs/.assets/turbocraft2_consumer_gpus_light.svg">
+  <img alt="TurboCraft2 v1.0.3 vs v1.0.2 on physical 16 GB RTX 5080 and 24 GB RTX 4090 consumer GPUs: unchunked step speedups, OOM-to-PASS unlocks up to 640 aa, and end-to-end 140-round campaign wall-time gains" src="docs/.assets/turbocraft2_consumer_gpus_light.svg">
+</picture>
+
 ### Apple Silicon (Metal, benchmarked at `v1.0.1`)
 
-TurboCraft2 also supports macOS arm64 via Metal (`v1.0.2` changes target NVIDIA CUDA; Apple M5 Max `128 GB` results below come from the `v1.0.1` Metal ledger, comparing accelerated kernels against the same commit with `fast_kernels=false`):
+TurboCraft2 also supports macOS arm64 via Metal (`v1.0.2–v1.0.3` changes target NVIDIA CUDA; Apple M5 Max `128 GB` results below come from the `v1.0.1` Metal ledger, comparing accelerated kernels against the same commit with `fast_kernels=false`):
 
 - **140-round campaigns:** `PD-L1` fixed (`179 aa`): `153.2 s` first trajectory, **`26.8 /hr`** warm · `PD-L1` variable-length (4 trajectories): **`10.8 min`** total wall (`23.4 /hr` warm) · `IL-2R` (`457 aa`): **`3.4 /hr`** warm (`12.3 GiB` allocator peak on a `457 aa` step) · Longest tested unchunked single step: **`≤ 1,024 aa`** (`33.7 GiB` unified memory).
 
@@ -77,7 +91,7 @@ TurboCraft2 also supports macOS arm64 via Metal (`v1.0.2` changes target NVIDIA 
   <img alt="TurboCraft2 v1.0.1 Apple Silicon M5 Max Metal step latencies, speedups vs matched portable Metal baseline, 140-round campaign throughput, and 1,024 aa unchunked single-step capacity" src="docs/.assets/turbocraft2_apple_silicon_light.svg">
 </picture>
 
-See **[Full benchmark results, methodology & technical notes](docs/source/benchmarks.md)** for `b972681 → v1.0.0 → v1.0.1 → v1.0.2` progression, paired `VHH` & `scFv` antibody benchmarks, persistent-cache / `warmup` tables, 4-GPU capacity ladders, per-step scaling, numerical parity, and reproduction instructions.
+See **[Full benchmark results, methodology & technical notes](docs/source/benchmarks.md)** for `b972681 → v1.0.0 → v1.0.1 → v1.0.2 → v1.0.3` progression, consumer 16 GB & 24 GB tables, paired `VHH` & `scFv` antibody benchmarks, persistent-cache / `warmup` tables, 4-GPU capacity ladders, per-step scaling, numerical parity, and reproduction instructions.
 
 ---
 

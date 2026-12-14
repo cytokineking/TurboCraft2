@@ -34,15 +34,43 @@ _CUEQ_ACTIVE_PAD_KV8: dict[str, bool] = {}
 _MIXED_CUDA_WARNED = False
 
 # Empirically calibrated allocator-capped GiB tiers for true O(N^2) cueq_tri_attn unchunking
-# (from FreeBindCraft RTX PRO 6000 / H100 / A100 / L40 probes):
-#   < 14.5 GiB -> 384 (16 GB cards)
-#   14.5..22.0 -> 512 (24 GB cards; measured N=512 multimer grad peak ~8.75 GiB)
+# with the full 7-model AF2 pool (5 multimer + 2 monomer) + ProteinMPNN resident (~2.44 GiB),
+# calibrated so `claimed(max_len) + 2.44 GiB <= 0.80 * min_gib` holds at every tier lower edge
+# (preventing multi-compile ladder thrash into sb=32; executable_fits() still gates every shape):
+#   < 9.25 GiB -> 384 (8-12 GB cards / tight multi-worker shares)
+#   9.25..10.25 -> 416
+#   10.25..11.25 -> 448 (shared 16 GB / 14 GB)
+#   11.25..12.25 -> 480 (physical 16 GB cards; ~11.94-11.99 GiB budget; N=480 sum=8.74 <= 9.55 GiB;
+#                        N=512 fits cleanly at sb=256 in 1 compile, sum=9.39 <= 9.55 GiB)
+#   12.25..13.5 -> 512
+#   13.5..14.5 -> 544
+#   14.5..16.0 -> 576 (20 GB / shared 24 GB)
+#   16.0..17.0 -> 608
+#   17.0..22.0 -> 640 (physical 24 GB cards; ~17.6-17.99 GiB budget; N=544..640 all fit in 1 compile,
+#                      N=640 sum=13.35 <= 14.39 GiB, real NVML peak 14.72 GiB)
 #   22.0..42.0 -> 768 (32-48 GB cards; measured N=768 peak ~17.49 GiB)
 #   >= 42.0    -> 1024 (64-96+ GB cards; measured N=1024 peak ~29.63 GiB)
 CUDA_UNCHUNKED_TIERS_GIB: tuple[tuple[float, int], ...] = (
-    (14.5, 512),
+    (9.25, 416),
+    (10.25, 448),
+    (11.25, 480),
+    (12.25, 512),
+    (13.5, 544),
+    (14.5, 576),
+    (16.0, 608),
+    (17.0, 640),
     (22.0, 768),
     (42.0, 1024),
+)
+
+# Forward-only AF2 validation (`predict()`) holds no backward activation checkpoints
+# (~1.4 GiB claimed at N=640), allowing higher VRAM-gated unchunked ceilings while
+# still staying bounded on 8-12 GB cards and tight multi-worker shares.
+CUDA_INFERENCE_UNCHUNKED_TIERS_GIB: tuple[tuple[float, int], ...] = (
+    (8.0, 512),
+    (10.5, 640),
+    (14.5, 768),
+    (22.0, 1024),
 )
 
 _EXPLICIT_NVIDIA_PRELOADS_BY_MAJOR: dict[int, tuple[tuple[tuple[str, ...], tuple[str, ...]], ...]] = {
@@ -298,15 +326,81 @@ def cuda_device_info() -> dict:
     return info
 
 
+def _cuda_default_mempool_lib_and_handle():
+    """Return (libcuda, CUmemoryPool) for device 0 under cuda_async, or (None, None)."""
+    if os.environ.get("XLA_PYTHON_CLIENT_ALLOCATOR", "").strip().lower() != "cuda_async":
+        return None, None
+    if not is_cuda_backend():
+        return None, None
+    try:
+        dev_ordinal = int(getattr(jax.devices()[0], "local_hardware_id", 0) or 0)
+    except Exception:
+        dev_ordinal = 0
+    try:
+        lib = ctypes.CDLL("libcuda.so.1")
+        lib.cuInit.argtypes = [ctypes.c_uint]
+        lib.cuInit.restype = ctypes.c_int
+        lib.cuDeviceGet.argtypes = [ctypes.POINTER(ctypes.c_int), ctypes.c_int]
+        lib.cuDeviceGet.restype = ctypes.c_int
+        lib.cuDeviceGetAttribute.argtypes = [ctypes.POINTER(ctypes.c_int), ctypes.c_int, ctypes.c_int]
+        lib.cuDeviceGetAttribute.restype = ctypes.c_int
+        lib.cuDeviceGetDefaultMemPool.argtypes = [ctypes.POINTER(ctypes.c_void_p), ctypes.c_int]
+        lib.cuDeviceGetDefaultMemPool.restype = ctypes.c_int
+        lib.cuMemPoolGetAttribute.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p]
+        lib.cuMemPoolGetAttribute.restype = ctypes.c_int
+        lib.cuMemPoolSetAttribute.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p]
+        lib.cuMemPoolSetAttribute.restype = ctypes.c_int
+
+        if lib.cuInit(0) != 0:
+            return None, None
+        cu_dev = ctypes.c_int(0)
+        if lib.cuDeviceGet(ctypes.byref(cu_dev), dev_ordinal) != 0:
+            return None, None
+        cu_dev_attr_memory_pools_supported = 115
+        mempool_supported = ctypes.c_int(0)
+        if lib.cuDeviceGetAttribute(ctypes.byref(mempool_supported), cu_dev_attr_memory_pools_supported, cu_dev) != 0 or not mempool_supported.value:
+            return None, None
+        pool = ctypes.c_void_p()
+        if lib.cuDeviceGetDefaultMemPool(ctypes.byref(pool), cu_dev) != 0 or not pool.value:
+            return None, None
+        return lib, pool
+    except Exception:
+        return None, None
+
+
+def cuda_default_mempool_reserved_bytes() -> int:
+    """Return bytes currently reserved in the active CUDA device's default async mempool.
+
+    Under `XLA_PYTHON_CLIENT_ALLOCATOR=cuda_async`, `nvidia-smi` counts cached free pool
+    pages as used while JAX `memory_stats()` only reports live `bytes_in_use`. Adding back
+    `CU_MEMPOOL_ATTR_RESERVED_MEM_CURRENT` keeps worker VRAM budget estimates invariant to
+    our own cached async pool pages while still accurately reflecting co-tenant usage.
+    """
+    lib, pool = _cuda_default_mempool_lib_and_handle()
+    if lib is None or pool is None:
+        return 0
+    try:
+        cu_mempool_attr_reserved_mem_current = 5
+        val = ctypes.c_uint64(0)
+        if lib.cuMemPoolGetAttribute(pool, cu_mempool_attr_reserved_mem_current, ctypes.byref(val)) != 0:
+            return 0
+        return int(val.value)
+    except Exception:
+        return 0
+
+
 def effective_cuda_vram_gib() -> float:
     """Estimate effective per-worker CUDA VRAM budget in GiB (0.0 if unknown).
 
-    Unlike upstream BC2's worker_memory_budget_bytes() which hardcodes 0.75 * 0.80 = 60%
-    when XLA_PYTHON_CLIENT_MEM_FRACTION is unset (even when preallocate=false), this
-    reads live JAX bytes_limit or nvidia-smi total VRAM and respects explicit fractions
-    without artificial 60% double-capping on single-worker runs.
+    Reads live JAX `bytes_limit` when populated (e.g. preallocated BFC or explicit
+    async limit) or queries `nvidia-smi` (`memory.free,memory.total`) when `bytes_limit`
+    is 0 (e.g. `cuda_async` + `PREALLOCATE=false`), adding back this worker's own
+    resident/pool/async-mempool-reserved bytes so co-tenant VRAM usage is respected
+    without double-counting our own loaded weights or cached async pool pages.
     """
     total_gib = 0.0
+    free_gib: float | None = None
+    self_held_gib = 0.0
     from_jax_limit = False
     if is_cuda_backend():
         try:
@@ -315,21 +409,39 @@ def effective_cuda_vram_gib() -> float:
             if b_lim and int(b_lim) > 0:
                 total_gib = float(b_lim) / (1024.0 ** 3)
                 from_jax_limit = True
+            else:
+                self_bytes = max(
+                    int(stats.get("bytes_in_use") or 0),
+                    int(stats.get("pool_bytes") or 0),
+                    cuda_default_mempool_reserved_bytes(),
+                )
+                if self_bytes > 0:
+                    self_held_gib = float(self_bytes) / (1024.0 ** 3)
         except Exception:
             pass
     if total_gib <= 0.0:
-        cmd = ["nvidia-smi", "--query-gpu=memory.total", "--format=csv,noheader,nounits"]
-        cvd = os.environ.get("CUDA_VISIBLE_DEVICES", "").strip()
-        if cvd:
-            first_dev = cvd.split(",", 1)[0].strip()
-            if first_dev and first_dev != "-1":
-                cmd.extend(["-i", first_dev])
+        if "CUDA_VISIBLE_DEVICES" in os.environ:
+            cvd_raw = os.environ["CUDA_VISIBLE_DEVICES"].strip()
+            cvd_tokens = [tok.strip() for tok in cvd_raw.split(",") if tok.strip()]
+            if not cvd_tokens or cvd_tokens[0].lower() in ("-1", "none", "nodevfiles") or all(tok.lower() in ("-1", "none", "nodevfiles") for tok in cvd_tokens):
+                return 0.0
+            first_dev = next((tok for tok in cvd_tokens if tok.lower() not in ("-1", "none", "nodevfiles")), "")
+        else:
+            first_dev = ""
+        cmd = ["nvidia-smi", "--query-gpu=memory.free,memory.total", "--format=csv,noheader,nounits"]
+        if first_dev:
+            cmd.extend(["-i", first_dev])
         try:
             out = subprocess.check_output(
                 cmd, text=True, timeout=5, stderr=subprocess.DEVNULL
             ).strip()
             if out:
-                total_gib = float(out.splitlines()[0].strip()) / 1024.0
+                parts = [part.strip() for part in out.splitlines()[0].split(",")]
+                if len(parts) >= 2:
+                    free_gib = float(parts[0]) / 1024.0
+                    total_gib = float(parts[1]) / 1024.0
+                elif len(parts) == 1 and parts[0]:
+                    total_gib = float(parts[0]) / 1024.0
         except Exception:
             total_gib = 0.0
     if total_gib <= 0.0:
@@ -349,11 +461,21 @@ def effective_cuda_vram_gib() -> float:
                     frac = parsed
             except ValueError:
                 pass
-        total_gib *= frac
+        budget_gib = total_gib * frac
+        if free_gib is not None and free_gib >= 0.0:
+            avail_gib = min(total_gib, free_gib + self_held_gib)
+            # Reserve ~1.5 GiB physical headroom for CUDA context / XLA autotune on shared GPUs.
+            shared_cap_gib = max(0.0, avail_gib - 1.5)
+            return min(budget_gib, shared_cap_gib)
+        return budget_gib
     return total_gib
 
 
-def recommended_cuda_unchunked_max_len(effective_vram_gib: float | None = None) -> int:
+def recommended_cuda_unchunked_max_len(
+    effective_vram_gib: float | None = None,
+    *,
+    is_inference: bool = False,
+) -> int:
     """Choose unchunked length ceiling for true O(N^2) cueq_tri_attn by VRAM budget."""
     override = os.environ.get("BC2_CUDA_MAX_UNCHUNKED_LEN", "").strip()
     if override:
@@ -364,11 +486,47 @@ def recommended_cuda_unchunked_max_len(effective_vram_gib: float | None = None) 
     gib = effective_cuda_vram_gib() if effective_vram_gib is None else float(effective_vram_gib)
     if gib <= 0.0:
         return 384
+    tiers = CUDA_INFERENCE_UNCHUNKED_TIERS_GIB if is_inference else CUDA_UNCHUNKED_TIERS_GIB
     cap = 384
-    for min_gib, max_len in CUDA_UNCHUNKED_TIERS_GIB:
+    for min_gib, max_len in tiers:
         if gib >= min_gib:
             cap = max_len
     return cap
+
+
+def configure_cuda_async_mempool_release_threshold(threshold_bytes: int | None = None) -> bool:
+    """Raise CUDA's default mempool release threshold lazily for AF2 worker processes.
+
+    Under `XLA_PYTHON_CLIENT_ALLOCATOR=cuda_async` + `XLA_PYTHON_CLIENT_PREALLOCATE=false`,
+    XLA leaves `CU_MEMPOOL_ATTR_RELEASE_THRESHOLD = 0`, causing CUDA to unmap and re-fault
+    activation pools on every gradient step (+2.5-5% step latency). Setting the release
+    threshold to the worker's safe VRAM budget inside `AlphaFoldDesignModel.__init__` recovers
+    full `PREALLOCATE=true` step throughput while preallocating 0 bytes upfront and keeping
+    parent launcher processes (`preflight_campaign`) at ~0 GiB VRAM.
+
+    Never overwrites a non-zero release threshold already configured by XLA or the operator.
+    """
+    if _env_disabled("BC2_CUDA_ASYNC_RELEASE_THRESHOLD"):
+        return False
+    lib, pool = _cuda_default_mempool_lib_and_handle()
+    if lib is None or pool is None:
+        return False
+    if threshold_bytes is None:
+        eff_gib = effective_cuda_vram_gib()
+        threshold_bytes = int(eff_gib * (1024.0 ** 3)) if eff_gib > 0.0 else 0
+    if threshold_bytes <= 0:
+        return False
+    try:
+        cu_mempool_attr_release_threshold = 4
+        current = ctypes.c_uint64(0)
+        if lib.cuMemPoolGetAttribute(pool, cu_mempool_attr_release_threshold, ctypes.byref(current)) != 0:
+            return False
+        if current.value != 0:
+            return False
+        desired = ctypes.c_uint64(int(threshold_bytes))
+        return lib.cuMemPoolSetAttribute(pool, cu_mempool_attr_release_threshold, ctypes.byref(desired)) == 0
+    except Exception:
+        return False
 
 
 def _pad_kv_multiple8(k, v, mask, bias):

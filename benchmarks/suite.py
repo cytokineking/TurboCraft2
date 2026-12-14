@@ -10,6 +10,9 @@ Supports:
   --qualify-cuda (CUDA selfcheck + boundary/Threefry/direct-API/cache qualification before benchmarking)
   --abort-on-red (stop early if Canary host-qualification gate returns 'red' or 'failed')
   --seed-canary (persist initial Canary calibration block onto frozen v1.0.0 anchor record)
+  --events-jsonl PATH (new .jsonl sidecar and replicates under LEDGER_DIR/diagnostics only)
+    Recursive statistics tools must exclude records with a diagnostic marker.
+  --detailed-events (also observe compiler, policy and background events)
   --dry-run (print resolved plan, SKUs, and CLI commands without launching GPU workloads)
 
 Example (full Epoch-1 seed on a CUDA GPU):
@@ -41,6 +44,7 @@ import threading
 import time
 import zipfile
 from collections import Counter
+from contextvars import ContextVar
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -79,6 +83,10 @@ from benchmarks.telemetry import (
     make_hermetic_env,
 )
 
+# Set only by the CLI for the duration of a diagnostic arm. Old worktrees
+# need no copy of the observer, and untraced children never import it.
+_EVENT_SETTINGS = ContextVar("benchmark_event_settings", default=None)
+
 # Strict import-isolation preamble shared by ALL child scripts:
 # Strips any editable-install finder mapped to another checkout, pins sys.path[0] to repo,
 # restricts bindcraft.__path__ strictly to the active worktree, and raises explicit
@@ -98,6 +106,7 @@ if not _actual.startswith(_repo + os.sep):
     raise RuntimeError(f"Out-of-tree bindcraft import: {_actual} vs {_repo}")
 _pkg_dir = os.path.join(_repo, "bindcraft")
 bindcraft.__path__ = [_pkg_dir]
+_event_log = globals().get("_event_log")
 """
 
 CLI_IMPORT_SHIM = _IMPORT_GUARD_PREAMBLE + r"""
@@ -108,6 +117,8 @@ _orig_ucc = getattr(_bc_cli, "use_campaign_compile_cache", None)
 if callable(_orig_ucc):
     def _traced_ucc(*args, **kwargs):
         res = _orig_ucc(*args, **kwargs)
+        if _event_log and _detailed:
+            _event_module["install_observers"](_event_log, background=True)
         try:
             import jax.monitoring as _jm
             _jm.register_event_listener(
@@ -124,6 +135,7 @@ atexit.register(
     if _jax_cache_events
     else None
 )
+print("TC2_EFFECTIVE_ALLOCATOR:" + (os.environ.get("XLA_PYTHON_CLIENT_ALLOCATOR") or "default"), flush=True)
 _bc_cli.main(sys.argv[1:])
 """
 
@@ -171,6 +183,22 @@ def sync_tree(obj, *, materialize_lazy=False):
         val = getattr(obj, attr, None)
         if val is not None:
             sync_tree(val, materialize_lazy=materialize_lazy)
+"""
+
+# The existing child fences still define all synchronized samples. Detailed
+# hooks start only after imports, configuration and existing input preparation.
+_PROBE_EVENTS = r"""
+if _event_log:
+    _event_log.identity["raw_size"] = int(real_len)
+    if _detailed:
+        _event_module["install_observers"](_event_log)
+
+    def record_sample(event, start_ns, index=0):
+        plan = getattr(model, "last_subbatch_size", "auto")
+        _event_log.emit(event, start_ns=start_ns, sample=index, outcome="success",
+                        source="synchronized_probe", selected_plan="full" if plan is None else
+                        (str(plan) if plan != "auto" else None), reason="cache_not_attributed")
+    _sample_start = time.monotonic_ns()
 """
 
 # Isolated Tier 1 microbenchmark child script (compatible with b972681, v1.0.0, and v1.0.1+)
@@ -246,10 +274,13 @@ def run_once():
     sync_tree(out, materialize_lazy=True)
     return out
 
+""" + _PROBE_EVENTS + r"""
 # Cold call (compilation + first synchronized execution)
 t0 = time.perf_counter()
 out0 = run_once()
 cold_total_s = time.perf_counter() - t0
+if _event_log:
+    record_sample("first_call", _sample_start)
 del out0
 
 # Warmup calls
@@ -260,9 +291,13 @@ for _ in range(int(cfg["warmup_reps"])):
 # Timed synchronized calls
 samples_ms = []
 for _ in range(int(cfg["timed_reps"])):
+    if _event_log:
+        _sample_start = time.monotonic_ns()
     ts = time.perf_counter()
     out_t = run_once()
     samples_ms.append((time.perf_counter() - ts) * 1000.0)
+    if _event_log:
+        record_sample("warm_sample", _sample_start, len(samples_ms))
     del out_t
 
 samples_sorted = sorted(samples_ms)
@@ -288,17 +323,23 @@ shape_sb = getattr(model, "shape_subbatch_size", None)
 if isinstance(shape_sb, dict) and shape_sb:
     exec_subbatch = next(iter(shape_sb.values()))
 elif cfg["mode"] == "val":
-    try:
-        from bindcraft.af2 import resolve_subbatch_size
-        sig_rs = inspect.signature(resolve_subbatch_size).parameters
-        rk = {}
-        if "fast_kernels" in sig_rs:
-            rk["fast_kernels"] = getattr(model, "fast_kernels", True)
-        if "attention_backend" in sig_rs:
-            rk["attention_backend"] = getattr(model, "attention_backend", "auto")
-        exec_subbatch = resolve_subbatch_size(val_padded_len, model.subbatch_size, **rk)
-    except Exception:
-        exec_subbatch = model.subbatch_size
+    last_sb = getattr(model, "last_subbatch_size", "auto")
+    if last_sb != "auto":
+        exec_subbatch = last_sb
+    else:
+        try:
+            from bindcraft.af2 import resolve_subbatch_size
+            sig_rs = inspect.signature(resolve_subbatch_size).parameters
+            rk = {}
+            if "fast_kernels" in sig_rs:
+                rk["fast_kernels"] = getattr(model, "fast_kernels", True)
+            if "attention_backend" in sig_rs:
+                rk["attention_backend"] = getattr(model, "attention_backend", "auto")
+            if "is_inference" in sig_rs:
+                rk["is_inference"] = True
+            exec_subbatch = resolve_subbatch_size(val_padded_len, model.subbatch_size, **rk)
+        except Exception:
+            exec_subbatch = model.subbatch_size
 
 tri_mul_mode = "stock"
 if os.path.isfile(os.path.join(_pkg_dir, "_accel_cuda.py")):
@@ -321,6 +362,7 @@ out = {
     "cold_total_s": round(cold_total_s, 4),
     "warm_median_ms": round(med_ms, 3),
     "warm_iqr_ms": round(iqr_ms, 3),
+    # A first-call overhead estimate, never evidence of a cache miss.
     "net_compile_s": round(max(0.0, cold_total_s - med_ms / 1000.0), 4),
     "samples_ms": [round(x, 3) for x in samples_ms],
     "jax_peak_vram_gib": jax_peak_gib(),
@@ -329,6 +371,7 @@ out = {
     "tri_mul_mode": tri_mul_mode,
     "fast_kernels": getattr(model, "fast_kernels", False),
     "backend": jax.default_backend(),
+    "effective_allocator": os.environ.get("XLA_PYTHON_CLIENT_ALLOCATOR") or "default",
     "effective_jax_cache_dir": str(getattr(jax.config, "jax_compilation_cache_dir", "") or ""),
     "effective_min_compile_secs": getattr(jax.config, "jax_persistent_cache_min_compile_time_secs", None),
     "effective_min_entry_bytes": getattr(jax.config, "jax_persistent_cache_min_entry_size_bytes", None),
@@ -427,18 +470,25 @@ try:
 except Exception:
     pass
 
+""" + _PROBE_EVENTS + r"""
 t0 = time.perf_counter()
 out0 = model.sequence_gradients(p_states, losses, model=cfg["model_name"])
 sync_tree(out0)
 cold_total_s = time.perf_counter() - t0
+if _event_log:
+    record_sample("first_call", _sample_start)
 del out0  # Release before warm steps so prior outputs never inflate memory frontier
 
 warm_ms = []
 for _ in range(2):
+    if _event_log:
+        _sample_start = time.monotonic_ns()
     ts = time.perf_counter()
     out_w = model.sequence_gradients(p_states, losses, model=cfg["model_name"])
     sync_tree(out_w)
     warm_ms.append((time.perf_counter() - ts) * 1000.0)
+    if _event_log:
+        record_sample("warm_sample", _sample_start, len(warm_ms))
     del out_w
 
 exec_attn = getattr(model, "last_attention_backend", getattr(model, "attention_backend", "unknown"))
@@ -464,6 +514,7 @@ out = {
     "auto_unchunked_eligible": auto_unchunked_eligible,
     "fast_kernels": getattr(model, "fast_kernels", False),
     "backend": jax.default_backend(),
+    "effective_allocator": os.environ.get("XLA_PYTHON_CLIENT_ALLOCATOR") or "default",
 }
 print("TC2_BENCH_JSON:" + json.dumps(out), flush=True)
 """
@@ -593,6 +644,7 @@ check(_accel_cuda.cueq_tri_attn_available() is True, "cueq_tri_attn_available() 
 results["cueq_tri_attn_available"] = True
 results["tri_mul_mode_default"] = _accel_cuda.active_tri_mul_mode(True)
 check(results["tri_mul_mode_default"] == "pg4", f"Unexpected default TriMul: {results['tri_mul_mode_default']}")
+results["effective_allocator"] = os.environ.get("XLA_PYTHON_CLIENT_ALLOCATOR") or "default"
 results["ok"] = True
 print("TC2_BENCH_JSON:" + json.dumps(results), flush=True)
 """
@@ -618,6 +670,7 @@ def _run_monitored_subprocess(
     gpu_index: int = 0,
     stream_prefix: str | None = None,
     line_callback=None,
+    event_stage: str | None = None,
 ) -> dict[str, Any]:
     """Run a child subprocess in its own process group with a continuous reader thread & GPU monitor.
 
@@ -627,7 +680,31 @@ def _run_monitored_subprocess(
     lines: list[str] = []
     timed_out = False
 
+    log = None
+    settings = _EVENT_SETTINGS.get()
+    if settings and event_stage:
+        from benchmarks import events
+        from uuid import uuid4
+
+        path, detailed, host, arm, sha = settings
+        identity = dict(run_id=uuid4().hex, stage=event_stage, arm=arm, host=host, build_id=sha,
+                        signature=events.digest(event_stage),
+                        cache_lineage=events.digest(env.get("JAX_COMPILATION_CACHE_DIR", "")),
+                        requested_plan="full" if event_stage.startswith("capacity/") else "auto")
+        log = events.EventLog(path, **identity)
+        log.emit("scheduled", detailed=detailed, reason="awaiting_child")
+        # Load only this dependency-free observer by path. Never add this
+        # checkout to a historical arm's import path.
+        preamble = (
+            f"import runpy\n_event_module = runpy.run_path({events.__file__!r})\n"
+            f"_event_log = _event_module['EventLog']({str(path)!r}, **{identity!r})\n"
+            f"_detailed = {detailed!r}\n"
+        )
+        cmd = [*cmd[:2], preamble + cmd[2], *cmd[3:]]
+
     with GpuTelemetryMonitor(gpu_index=gpu_index, interval_s=0.05) as mon:
+        if log:
+            started = time.monotonic_ns()
         t0 = time.monotonic()
         proc = subprocess.Popen(
             cmd,
@@ -642,10 +719,24 @@ def _run_monitored_subprocess(
         mon.set_root_pid(proc.pid)
         assert proc.stdout is not None
 
+        retries = 0
+
         def _drain() -> None:
+            nonlocal retries
             for line in iter(proc.stdout.readline, ""):
                 ts_rel = time.monotonic() - t0
                 lines.append(line)
+                if log and "retrying with narrower subbatch size" in line:
+                    match = re.search(
+                        r"(\d+) padded residues ran out of memory (?:executing|predicting) at subbatch size "
+                        r"(None|\d+); retrying with narrower subbatch size (\d+)", line,
+                    )
+                    if match:
+                        retries += 1
+                        size, failed, next_plan = match.groups()
+                        log.emit("execution_retry", pid=proc.pid, attempt=retries, padded_size=int(size),
+                                 failed_plan="full" if failed == "None" else failed, next_plan=next_plan,
+                                 source="stdout", outcome="execution_failed", reason="out_of_memory")
                 if line_callback is not None:
                     line_callback(ts_rel, line)
                 if stream_prefix and (
@@ -671,9 +762,22 @@ def _run_monitored_subprocess(
             rc = proc.wait(timeout=30)
         reader.join(timeout=10.0)
         wall_s = time.monotonic() - t0
+        if log:
+            ended = time.monotonic_ns()
 
     # Strictly post-join telemetry summary
     telem = mon.summary()
+    if log:
+        probe = _extract_json_marker("".join(lines)) or {}
+        peak = probe.get("jax_peak_vram_gib")
+        log.emit("board_memory", pid=proc.pid, **mon.board_event())
+        ok = rc == 0 and not timed_out
+        log.emit("process", start_ns=started, end_ns=ended, pid=proc.pid, source="child_exit",
+                 raw_size=probe.get("real_len"), padded_size=probe.get("padded_len", probe.get("grad_padded_len")),
+                 allocator_peak_bytes=round(peak * 1024**3) if peak is not None else None,
+                 returncode=rc, outcome=("recovered" if retries else "success") if ok else "execution_failed",
+                 reason="timeout" if timed_out else ("nonzero_exit" if rc else
+                         ("allocator_unavailable" if peak is None else None)))
     return {
         "returncode": rc,
         "timed_out": timed_out,
@@ -862,6 +966,7 @@ def parse_campaign_outputs(
             "design_s": round(float(t_parsed.get("design", 0.0)), 3),
             "start_epoch_s": float(t_parsed["start"]) if isinstance(t_parsed.get("start"), (int, float)) else None,
             "worker_id": str(t_parsed.get("worker", "0")),
+            # A first visit, independent of the persistent cache.
             "compiled_flag": int(float(t_parsed.get("compiled", 0))),
             "refolded_count": int(refolds_by_design.get(dname, 0)),
             "losses_rows": lrows,
@@ -1053,6 +1158,7 @@ def run_micro_probe(
         }
         res = _run_monitored_subprocess(
             cmd=[py_bin, "-c", MICRO_CHILD_SCRIPT, json.dumps(cfg)],
+            event_stage=f"micro/{case.name}/{mode}",
             cwd=repo_dir,
             env=env,
             timeout_s=900.0,
@@ -1187,8 +1293,14 @@ def _run_single_campaign_invocation(
     mpnn_start_ts: list[float] = []
     campaign_done_box: list[float] = []
     jax_cache_events: dict[str, int] = {}
+    effective_allocator_box: list[str] = []
 
     def _on_line(ts_rel: float, line: str) -> None:
+        if line.startswith("TC2_EFFECTIVE_ALLOCATOR:"):
+            val = line.split("TC2_EFFECTIVE_ALLOCATOR:", 1)[1].strip()
+            if val:
+                effective_allocator_box.append(val)
+            return
         if line.startswith("TC2_JAX_CACHE_EVENTS:"):
             try:
                 jax_cache_events.update(json.loads(line.split("TC2_JAX_CACHE_EVENTS:", 1)[1]))
@@ -1207,6 +1319,7 @@ def _run_single_campaign_invocation(
     cache_before = cache_dir_stats(cache_paths["jax_cache"])
     res = _run_monitored_subprocess(
         cmd=[py_bin, "-c", CLI_IMPORT_SHIM, *cli_args],
+        event_stage=f"campaign/{case_tag}",
         cwd=repo_dir,
         env=env,
         timeout_s=timeout_s,
@@ -1232,6 +1345,8 @@ def _run_single_campaign_invocation(
     parsed["nvml_peak_vram_gib"] = res["gpu_telemetry"].get("effective_peak_gib")
     parsed["nvml_peak_source"] = res["gpu_telemetry"].get("peak_source")
     parsed["gpu_telemetry"] = res["gpu_telemetry"]
+    if effective_allocator_box:
+        parsed["effective_allocator"] = effective_allocator_box[-1]
     cache_after = cache_dir_stats(cache_paths["jax_cache"])
     delta_files = int(cache_after["files"]) - int(cache_before["files"])
     delta_large = int(cache_after["large_files_ge_1mib"]) - int(cache_before["large_files_ge_1mib"])
@@ -1383,12 +1498,18 @@ def run_tier2_campaigns(
                     )
                     wu_run = _run_monitored_subprocess(
                         cmd=[py_bin, "-c", CLI_IMPORT_SHIM, *wu_args],
+                        event_stage=f"warmup/{case.name}",
                         cwd=repo_dir,
                         env=env_wu,
                         timeout_s=1200.0,
                         gpu_index=gpu_index,
                         stream_prefix=f"{arm_label}:{case.name}:warmup",
                     )
+                    wu_alloc_vals = [
+                        ln.split("TC2_EFFECTIVE_ALLOCATOR:", 1)[1].strip()
+                        for ln in wu_run["stdout"].splitlines()
+                        if ln.startswith("TC2_EFFECTIVE_ALLOCATOR:")
+                    ]
                     wu_info: dict[str, Any] = {
                         "ok": wu_run["returncode"] == 0 and not wu_run["timed_out"],
                         "warmup_wall_s": wu_run["wall_s"],
@@ -1398,6 +1519,8 @@ def run_tier2_campaigns(
                             1 for ln in wu_run["stdout"].splitlines() if "warmup microkernel" in ln and "skipped" in ln
                         ),
                     }
+                    if wu_alloc_vals and wu_alloc_vals[-1]:
+                        wu_info["effective_allocator"] = wu_alloc_vals[-1]
                     if wu_info["ok"]:
                         iso_wu_run = tempfile.mkdtemp(prefix=f"camp_{arm_label}_{case.name}_afterwu_", dir=work_root)
                         try:
@@ -1531,6 +1654,7 @@ def run_tier3_capacity(
             }
             res = _run_monitored_subprocess(
                 cmd=[py_bin, "-c", CAPACITY_CHILD_SCRIPT, json.dumps(cfg)],
+                event_stage=f"capacity/{rung.total_len}",
                 cwd=repo_dir,
                 env=env,
                 timeout_s=900.0,
@@ -1641,6 +1765,37 @@ def run_cuda_qualification(
         shutil.rmtree(iso_dir, ignore_errors=True)
 
 
+def _derive_arm_allocator_policy(
+    rec_tiers: dict[str, Any],
+    qual_result: dict[str, Any] | None = None,
+) -> str | list[str]:
+    """Derive runtime-observed allocator policy across all executed benchmark child tiers."""
+    observed: set[str] = set()
+
+    def _collect(node: Any) -> None:
+        if isinstance(node, dict):
+            eff = node.get("effective_allocator")
+            if isinstance(eff, str) and eff.strip():
+                observed.add(eff.strip())
+            for v in node.values():
+                if isinstance(v, (dict, list)):
+                    _collect(v)
+        elif isinstance(node, list):
+            for item in node:
+                if isinstance(item, (dict, list)):
+                    _collect(item)
+
+    _collect(rec_tiers.get("micro"))
+    _collect(rec_tiers.get("campaign"))
+    _collect((rec_tiers.get("capacity") or {}).get("rungs"))
+    _collect(qual_result)
+    if len(observed) == 1:
+        return next(iter(observed))
+    if len(observed) > 1:
+        return sorted(observed)
+    return "unknown"
+
+
 def _create_worktrees(repo_dir: str, arms: list[tuple[str, str]], wt_root: str) -> list[tuple[str, str, str]]:
     """Create isolated detached git worktrees for EVERY arm ref (never runs against mutable checkout)."""
     created: list[tuple[str, str, str]] = []
@@ -1717,7 +1872,13 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--max-capacity-len", type=int, default=None, help="Optional ceiling on Tier 3 capacity rungs")
     parser.add_argument("--metal-baseline", action="store_true", help="On Metal, run portable fast_kernels=false arm alongside fast_kernels=true")
     parser.add_argument("--dry-run", action="store_true", help="Print resolved telemetry, arms, and CLI plan without executing GPU code")
+    parser.add_argument("--events-jsonl", type=Path, help="New diagnostic event file. Save replicates only.")
+    parser.add_argument("--detailed-events", action="store_true", help="Observe JAX lookups, fits and background work")
     args = parser.parse_args(argv)
+    if args.events_jsonl and args.events_jsonl.suffix != ".jsonl":
+        parser.error("--events-jsonl requires a new file with a .jsonl suffix")
+    if args.detailed_events and not args.events_jsonl:
+        parser.error("--detailed-events requires --events-jsonl")
 
     repo_dir = os.path.realpath(args.repo_dir)
     # Preserve venv symlink path (abspath, NOT realpath!) before changing child cwd
@@ -1768,6 +1929,16 @@ def main(argv: list[str] | None = None) -> int:
     print(f"=== TurboCraft2 Benchmark Suite ({LEDGER_SCHEMA_VERSION}) ===", flush=True)
     print(f"Epoch: {epoch_id} | SKU: {sku} | GPU#{gpu_index} ({pinned_cuda_vis}) | Preflight: {preflight}", flush=True)
 
+    if args.events_jsonl:
+        from uuid import uuid4
+        event_path = args.events_jsonl.absolute()
+        event_path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            event_path.touch(mode=0o600, exist_ok=False)
+        except FileExistsError:
+            parser.error(f"event file already exists: {event_path}")
+        host = "host-" + uuid4().hex[:12]
+
     work_root = tempfile.mkdtemp(prefix="tc2_bench_work_")
     wt_root = tempfile.mkdtemp(prefix="tc2_bench_wt_")
     requested_wt_specs = list(arm_specs)
@@ -1776,6 +1947,7 @@ def main(argv: list[str] | None = None) -> int:
 
     worktrees: list[tuple[str, str, str]] = []
     arm_records: dict[str, dict[str, Any]] = {}
+    event_token = _EVENT_SETTINGS.set(None)
     try:
         worktrees = _create_worktrees(repo_dir, requested_wt_specs, wt_root)
         wt_by_label = {lbl: (sha, path) for lbl, sha, path in worktrees}
@@ -1805,6 +1977,8 @@ def main(argv: list[str] | None = None) -> int:
             if not c_sha.startswith(CANARY_ANCHOR_SHA[:12]):
                 raise RuntimeError(f"Canary anchor {CANARY_ANCHOR_VERSION} resolved to {c_sha}, expected {CANARY_ANCHOR_SHA}")
             print(f"[CANARY] Running frozen anchor {CANARY_ANCHOR_VERSION} ({c_sha[:8]}) ...", flush=True)
+            if args.events_jsonl:
+                _EVENT_SETTINGS.set((event_path, args.detailed_events, host, f"canary:{CANARY_ANCHOR_VERSION}", c_sha))
             canary_raw_probes = run_tier1_micros(
                 py_bin=py_bin,
                 repo_dir=c_path,
@@ -1841,6 +2015,8 @@ def main(argv: list[str] | None = None) -> int:
         if canary_gate is not None and canary_gate["status"] in ("red", "failed"):
             all_ok = False
         for label, sha, path, fk_val in exec_arms:
+            if args.events_jsonl:
+                _EVENT_SETTINGS.set((event_path, args.detailed_events, host, label, sha))
             supports_fk = _arm_supports_fast_kernels(path)
             supports_wu = _arm_supports_warmup(path)
             rec_tiers: dict[str, Any] = {}
@@ -1912,6 +2088,10 @@ def main(argv: list[str] | None = None) -> int:
                     if rung_rec.get("status") in ("timeout", "error", "killed_sigkill"):
                         all_ok = False
 
+            arm_allocator_policy = _derive_arm_allocator_policy(
+                rec_tiers,
+                qual_result if label == exec_arms[-1][0] else None,
+            )
             record: dict[str, Any] = {
                 "schema_version": LEDGER_SCHEMA_VERSION,
                 "epoch_id": epoch_id,
@@ -1919,6 +2099,7 @@ def main(argv: list[str] | None = None) -> int:
                 "git_sha": sha,
                 "git_dirty": git_dirty,
                 "hardware_sku": sku,
+                "allocator_policy": arm_allocator_policy,
                 "timestamp_utc": datetime.now(timezone.utc).isoformat(),
                 "telemetry": telemetry,
                 "preflight": preflight,
@@ -1926,8 +2107,20 @@ def main(argv: list[str] | None = None) -> int:
                 "cuda_qualification": qual_result if label == exec_arms[-1][0] else None,
                 "tiers": rec_tiers,
             }
-            # Write immutable diagnostic replicate FIRST (do NOT promote to canonical until pairing passes!)
-            rep_path, _ = write_ledger_record(args.ledger_dir, record, write_canonical=False)
+            # Keep traced samples outside the normal replicate tree. Also mark
+            # them explicitly for callers scanning arbitrary subdirectories.
+            replicate_root = Path(args.ledger_dir)
+            if args.events_jsonl:
+                from benchmarks.events import SCHEMA
+
+                replicate_root /= "diagnostics"
+                record["diagnostic"] = {
+                    "event_schema": SCHEMA,
+                    "mode": "detailed" if args.detailed_events else "light",
+                    "host": host,
+                    "performance_eligible": False,
+                }
+            rep_path, _ = write_ledger_record(replicate_root, record, write_canonical=False)
             arm_records[label] = record
             print(f"[REPLICATE] Saved {label} -> {rep_path}", flush=True)
 
@@ -1964,6 +2157,10 @@ def main(argv: list[str] | None = None) -> int:
             )
             return 6
 
+        if args.events_jsonl:
+            print(f"[DIAGNOSTIC] Saved {args.events_jsonl} and replicates only", flush=True)
+            return 0
+
         for label, record in arm_records.items():
             record["pairing_verification"] = {
                 k.split(":", 1)[1]: v for k, v in pairing_summary.items() if k.startswith(f"{label}:")
@@ -1978,6 +2175,7 @@ def main(argv: list[str] | None = None) -> int:
 
         return 0
     finally:
+        _EVENT_SETTINGS.reset(event_token)
         _remove_worktrees(repo_dir, worktrees, wt_root)
         shutil.rmtree(work_root, ignore_errors=True)
 

@@ -45,7 +45,9 @@ POLLUTED_ENV_KEYS: tuple[str, ...] = (
     "BC2_SKIP_DEAD_DROPOUT",
     "BC2_ALLOW_CUDA_CHUNKED_ATTENTION",
     "XLA_PYTHON_CLIENT_PREALLOCATE",
+    "XLA_PYTHON_CLIENT_ALLOCATOR",
     "XLA_PYTHON_CLIENT_MEM_FRACTION",
+    "XLA_CLIENT_MEM_FRACTION",
     "JAX_PLATFORMS",
     "JAX_PLATFORM_NAME",
     "JAX_ENABLE_COMPILATION_CACHE",
@@ -598,6 +600,17 @@ class GpuTelemetryMonitor:
                 pass
             self._nvml = None
             self._nvml_handle = None
+
+    def board_event(self) -> dict[str, Any]:
+        """Report board samples separately from process peaks, after monitor exit."""
+        peak = int(self.peak_board_mib * 1024**2) if self.peak_board_mib > 0 else None
+        return {
+            "source": self.instrument,
+            "board_peak_bytes": peak,
+            "sample_interval_s": self.interval_s if peak is not None else None,
+            "outcome": "success" if peak is not None else "unknown",
+            "reason": None if peak is not None else "board_telemetry_unavailable",
+        }
 
     def summary(self) -> dict[str, Any]:
         def _pct(vals: list[float], q: float) -> float | None:
