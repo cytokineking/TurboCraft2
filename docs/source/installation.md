@@ -16,7 +16,7 @@ bash install.sh
 source .venv/bin/activate
 ```
 
-`install.sh` builds `.venv` beside the repository when no environment is active, installs TurboCraft2 (both `turbocraft2` and `bindcraft` CLI entrypoints) and its accelerator wheels, downloads the AlphaFold parameters and verifies the install. **The install is editable, so the clone is the installation**: moving, renaming or deleting the checkout breaks the CLI. Re-running `bash install.sh` is safe, reuses an existing `.venv`, does not download the parameters again, and is how you switch accelerator. Activate `.venv` once per terminal. Allow about 20 GB of free space.
+`install.sh` builds `.venv` beside the repository when no environment is active, installs TurboCraft2 (both `turbocraft2` and `bindcraft` CLI entrypoints) and its accelerator wheels, downloads the AlphaFold parameters, builds native `cf-af3` with Mol-1 weights (on CUDA/Metal; opt out with `--no-mol1`), and verifies the install. **The install is editable, so the clone is the installation**: moving, renaming or deleting the checkout breaks the CLI. Re-running `bash install.sh` is safe, reuses an existing `.venv`, does not download the parameters again, and is how you switch accelerator. Activate `.venv` once per terminal. Allow about 20 GB of free space.
 
 | Your machine | What to run |
 | --- | --- |
@@ -38,7 +38,8 @@ source .venv/bin/activate
 | `cuda13` | CUDA 13 wheels; needs compute capability 7.5 or newer. |
 | `cuda12` | CUDA 12 wheels; the choice for Volta, Pascal and Maxwell cards. |
 | `rocm` | AMD accelerators, against a local ROCm 7 installation. |
-| `--no-weights` | Skip the one-time AlphaFold download; run `turbocraft2 fetch-weights` later (closing check verifies shipped checkpoints only). |
+| `--no-weights` | Skip the one-time AlphaFold and Mol-1 weight downloads; run `turbocraft2 fetch-weights` (and `bash scripts/install_mol1.sh`) later. |
+| `--no-mol1` | Skip building native `cf-af3` (`colabfold-cuda`/`colabfold-metal`) and fetching Mol-1 weights. |
 | `--no-backend-check` | Skip the live Metal compute probe during `install.sh`. |
 
 Automatic selection reads the CUDA version `nvidia-smi` reports, then the oldest visible card's compute capability. A driver serving CUDA 13 or 14 selects `cuda13`, a driver serving 12 selects `cuda12`, and a card below compute capability 7.5 moves the choice back to `cuda12` however new the driver is. **A machine with no driver selects `cuda13` and says so**, which is the ordinary case on a login node where the card belongs to the job rather than to the machine doing the installing. It never falls back to CPU wheels. A driver older than CUDA 12 reads the same way and prints the same line, because only 12, 13 and 14 are matched, so name `cuda12` yourself on such a machine.

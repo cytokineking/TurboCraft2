@@ -11,7 +11,7 @@ from bindcraft.campaign_output import CONFIDENCE_METRIC, DEFAULT_PROJECT_FOLDER,
 DESIGN_TABLES = {'accepted': RANK_STAGE, 'candidates': REFOLD_STAGE, 'trajectories': TRAJECTORY_STAGE}
 METADATA_FILENAMES = ('campaign_metadata.json',)
 DESIGN_COLUMNS = ('design',)
-TEXT_COLUMNS = ('rank', 'design', 'terminated', 'failed_filters', 'Binder_Sequence', 'Interface_Binder_Residues', 'Interface_Target_Residues', TARGET_NAME_COLUMN, TARGET_WEIGHT_COLUMN)
+TEXT_COLUMNS = ('rank', 'BC2_Rank', 'design', 'terminated', 'failed_filters', 'Mol1_Status', 'Binder_Sequence', 'Interface_Binder_Residues', 'Interface_Target_Residues', TARGET_NAME_COLUMN, TARGET_WEIGHT_COLUMN)
 HYDROPHOBIC_SEQUENCE_LETTERS = 'ACVILMPFWY'
 STRUCTURE_FOLDERS = (RANK_STAGE, os.path.join(REFOLD_STAGE, 'Complexes'), REFOLD_STAGE, 'accepted', 'candidates', '.')
 
@@ -22,7 +22,8 @@ LOWER_IS_BETTER_METRICS = frozenset(('i_pAE', 'i_pAE_detarget', 'i_pTM_detarget'
                                      'Oligomer_Symmetry_RMSD', 'Binder_RMSD', 'Scaffold_Framework_RMSD', 'Surface_Hydrophobicity',
                                      'Target_Crop_Length', 'Termini_Distance', 'Binder_Hydrophobic_Fraction', 'Binder_Cysteines',
                                      'All_Atom_Clashes', 'Binder_Mass_kDa', 'Exposed_Loop_Fraction', 'Protease_Site_Score',
-                                     'Interface_Hydrophobicity', 'Interface_Loop_Fraction', 'Target_RMSD'))
+                                     'Interface_Hydrophobicity', 'Interface_Loop_Fraction', 'Target_RMSD',
+                                     'BC2_Rank', 'Mol1_i_pAE_min', 'Mol1_Pose_RMSD', 'Mol1_has_clash'))
 
 MODALITY_METRICS = {
  'every campaign': {'i_pDAE': 'interface pDAE, how well the two sides agree on the pose (the default)',
@@ -83,6 +84,15 @@ MODALITY_METRICS = {
                                        'Binder_Mass_kDa': 'mass of the binder assembly',
                                        'Binder_pI': 'isoelectric point of the binder',
                                        'Interface_<AA>_Count': 'one count per amino acid at the interface, e.g. Interface_W_Count'},
+ 'Mol-1 orthogonal validation': {'Mol1_i_pTM': 'mean Mol-1 target-binder interface ipTM across diffusion samples',
+                                 'Mol1_Best_i_pTM': 'best-sample Mol-1 target-binder interface ipTM',
+                                 'Mol1_Pose_RMSD': 'target-aligned binder CA RMSD (Angstrom) between BC2 and Mol-1',
+                                 'Mol1_Pose_Pass': '1 when Mol1_Pose_RMSD passes the max-RMSD gate, else 0',
+                                 'Mol1_i_pAE_min': 'mean minimum cross-interface Mol-1 PAE (Angstrom)',
+                                 'Mol1_Binder_pLDDT': 'mean Mol-1 binder pLDDT normalized to 0-1',
+                                 'Mol1_pTM': 'mean Mol-1 whole-complex pTM',
+                                 'Mol1_has_clash': '1 if top Mol-1 sample has clashes, else 0',
+                                 'Mol1_Ranking_Score': 'top-sample Mol-1 ranking score (0.8*ipTM + 0.2*pTM - 100*clash)'},
  'read off the binder sequence': {'Binder_Length': 'residues in the binder',
                                   'Binder_Net_Charge': 'K+R minus D+E',
                                   'Binder_Hydrophobic_Fraction': 'hydrophobic fraction of the sequence',
@@ -106,7 +116,14 @@ def campaign_settings(project_folder: str) -> dict:
     return {}
 
 def detarget_target_names(settings: dict) -> set[str]:
-    return {target['name'] for target in settings.get('targets', []) if target.get('objective') == 'detarget'}
+    detargets = set()
+    for target in settings.get('targets', []):
+        if not isinstance(target, dict) or not target.get('name'):
+            continue
+        weight = numeric_value(target.get('weight'))
+        if target.get('objective') == 'detarget' or (weight is not None and weight < 0):
+            detargets.add(target['name'])
+    return detargets
 
 def declared_direction(metric: str, settings: dict | None=None) -> bool | None:
     entry = (settings or {}).get('filters', {}).get(metric.partition('.')[0], {})

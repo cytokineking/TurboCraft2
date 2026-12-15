@@ -1,0 +1,1263 @@
+# Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
+# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.0
+# Governed by the Ariax Bio Source-Available License 1.0 (see LICENSE).
+
+"""Native cf-af3 Mol-1 runner, multi-sample metric aggregation, and target-aligned pose-RMSD gate."""
+from __future__ import annotations
+
+import fcntl
+import glob
+import itertools
+import json
+import math
+import os
+import platform
+import shutil
+import signal
+import statistics
+import subprocess
+import sys
+import tempfile
+import threading
+from dataclasses import asdict, dataclass
+from pathlib import Path
+
+import numpy as np
+from scipy.optimize import linear_sum_assignment
+
+from bindcraft._mol1_inputs import (
+    ChainStructure,
+    Mol1JobSpec,
+    build_cyclic_job_json,
+    read_structure_chains,
+    resolve_design_chain_roles,
+    resolve_mol1_msa_server,
+)
+
+DEFAULT_MOL1_RECYCLES = 19
+DEFAULT_MOL1_SAMPLES = 5
+DEFAULT_MOL1_STEPS = 200
+DEFAULT_MOL1_SEED = 101
+DEFAULT_MOL1_MAX_RMSD = 2.5
+DEFAULT_MOL1_TIMEOUT_SECONDS = 900
+DEFAULT_INLINE_MIN_CUDA_FREE_GIB = 8.5
+DEFAULT_INLINE_MIN_CUDA_FREE_MSA_GIB = 17.5
+DEFAULT_INLINE_MIN_METAL_TOTAL_GIB = 64.0
+MAX_SYMMETRY_PERMUTATIONS = 24
+
+_REPO_ROOT = Path(__file__).resolve().parent.parent
+
+_MEMORY_REFUSAL_MARKERS = (
+    "out of memory",
+    "does not fit",
+    "would not fit",
+    "not fit on",
+    "too large for",
+    "exceeds",
+    "insufficient memory",
+    "cudaerrormemoryallocation",
+    "recommendedmaxworkingsetsize",
+    "cannot allocate",
+    "memory budget",
+    "oom",
+)
+
+_TERMINAL_CACHEABLE_STATUSES = frozenset(("ok", "unverified_pose", "pose_mismatch", "clash"))
+_CUDA_DISABLED_TOKENS = frozenset(("-1", "none", "nodevfiles"))
+
+
+@dataclass(frozen=True)
+class Mol1Config:
+    recycles: int = DEFAULT_MOL1_RECYCLES
+    samples: int = DEFAULT_MOL1_SAMPLES
+    steps: int = DEFAULT_MOL1_STEPS
+    seed: int = DEFAULT_MOL1_SEED
+    max_rmsd: float = DEFAULT_MOL1_MAX_RMSD
+    use_msa: bool = True
+    msa_server: str = ""
+    no_target_template: bool = False
+    no_binder_template: bool = False
+    no_fp8: bool = False
+    score_detargets: bool = False
+    inline: str = "auto"
+    binary: str = ""
+    weights_dir: str = ""
+
+
+@dataclass
+class Mol1StateResult:
+    design: str
+    state_name: str
+    status: str  # ok | unverified_pose | pose_mismatch | clash | deferred | failed
+    job_digest: str
+    i_ptm: float | None = None
+    best_i_ptm: float | None = None
+    ptm: float | None = None
+    i_pae_min: float | None = None
+    binder_plddt: float | None = None
+    has_clash: int | None = None
+    ranking_score: float | None = None
+    pose_rmsd: float | None = None
+    pose_pass: int | None = None
+    samples_parsed: int = 0
+    prediction_cif: str = ""
+    error: str = ""
+    warnings: tuple[str, ...] = ()
+
+
+def _coerce_int(name: str, value, default: int) -> int:
+    if value is None:
+        return default
+    if isinstance(value, bool):
+        raise ValueError(f"{name} must be an integer; got boolean {value!r}")
+    try:
+        if isinstance(value, float) and not value.is_integer():
+            raise ValueError(f"{name} must be an integer; got {value!r}")
+        return int(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{name} must be an integer; got {value!r}") from exc
+
+
+def _coerce_float(name: str, value, default: float) -> float:
+    if value is None:
+        return default
+    if isinstance(value, bool):
+        raise ValueError(f"{name} must be a number; got boolean {value!r}")
+    try:
+        num = float(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{name} must be a number; got {value!r}") from exc
+    if not math.isfinite(num):
+        raise ValueError(f"{name} must be finite; got {value!r}")
+    return num
+
+
+def _coerce_bool(value, default: bool) -> bool:
+    if value is None:
+        return default
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        low = value.strip().lower()
+        if low in ("1", "true", "yes", "on"):
+            return True
+        if low in ("0", "false", "no", "off", ""):
+            return False
+    return bool(value)
+
+
+def resolve_mol1_binary(explicit: str = "") -> str | None:
+    """Locate the native `cf-af3` executable from explicit path, `CF_AF3_BIN`, local tools, or PATH."""
+    candidates = (
+        explicit,
+        os.environ.get("CF_AF3_BIN", ""),
+        str(_REPO_ROOT / ".bindcraft-tools" / "cf-af3"),
+    )
+    for raw in candidates:
+        raw = str(raw or "").strip()
+        if not raw:
+            continue
+        expanded = os.path.expanduser(raw)
+        if os.path.isfile(expanded) and os.access(expanded, os.X_OK):
+            return os.path.abspath(expanded)
+    on_path = shutil.which("cf-af3")
+    return os.path.abspath(on_path) if on_path else None
+
+
+def resolve_mol1_weights_dir(explicit: str = "") -> str:
+    for raw in (explicit, os.environ.get("LOCALFOLD_WEIGHTS_DIR", "")):
+        raw = str(raw or "").strip()
+        if raw:
+            return os.path.abspath(os.path.expanduser(raw))
+    return ""
+
+
+def resolve_mol1_inline_mode(settings: dict) -> str:
+    env_raw = os.environ.get("BINDCRAFT_MOL1_INLINE", "").strip().lower()
+    if env_raw in ("1", "true", "yes", "on", "always"):
+        return "always"
+    if env_raw in ("0", "false", "no", "off", "never"):
+        return "never"
+    if env_raw == "auto":
+        return "auto"
+    raw_val = settings.get("mol1_inline")
+    val = str("auto" if raw_val is None else raw_val).strip().lower() or "auto"
+    if val in ("1", "true", "yes", "on", "always"):
+        return "always"
+    if val in ("0", "false", "no", "off", "never"):
+        return "never"
+    if val == "auto":
+        return "auto"
+    raise ValueError(f"mol1_inline must be 'auto', 'always', or 'never'; got {val!r}")
+
+
+def resolve_mol1_config(settings: dict | None = None, **overrides) -> Mol1Config:
+    """Resolve and validate effective Mol-1 configuration, treating JSON `null` / omitted overrides as defaults."""
+    src = settings or {}
+
+    def _pick(override_key: str, setting_key: str):
+        val = overrides.get(override_key)
+        if val is not None and val != "":
+            return val
+        return src.get(setting_key)
+
+    recycles = _coerce_int("mol1_recycles", _pick("recycles", "mol1_recycles"), DEFAULT_MOL1_RECYCLES)
+    samples = _coerce_int("mol1_samples", _pick("samples", "mol1_samples"), DEFAULT_MOL1_SAMPLES)
+    steps = _coerce_int("mol1_steps", _pick("steps", "mol1_steps"), DEFAULT_MOL1_STEPS)
+    seed = _coerce_int("mol1_seed", _pick("seed", "mol1_seed"), DEFAULT_MOL1_SEED)
+    max_rmsd = _coerce_float("mol1_max_rmsd", _pick("max_rmsd", "mol1_max_rmsd"), DEFAULT_MOL1_MAX_RMSD)
+
+    raw_msa = overrides.get("use_msa")
+    use_msa = _coerce_bool(src.get("mol1_msa") if raw_msa is None else raw_msa, True)
+
+    msa_server_raw = str(overrides.get("msa_server") or src.get("mol1_msa_server") or "").strip()
+    if use_msa:
+        resolve_mol1_msa_server(msa_server_raw, src)
+
+    def _pick_bool(override_key: str, setting_key: str, default: bool = False) -> bool:
+        val = overrides.get(override_key)
+        return _coerce_bool(src.get(setting_key) if val is None else val, default)
+
+    inline_mode = resolve_mol1_inline_mode(
+        {**src, **({"mol1_inline": overrides["inline"]} if overrides.get("inline") is not None else {})}
+    )
+
+    if recycles < 0:
+        raise ValueError(f"mol1_recycles must be >= 0; got {recycles}")
+    if samples < 1:
+        raise ValueError(f"mol1_samples must be >= 1; got {samples}")
+    if steps < 1:
+        raise ValueError(f"mol1_steps must be >= 1; got {steps}")
+
+    binary = str(overrides.get("binary") or src.get("mol1_binary") or "").strip()
+    weights_dir = str(overrides.get("weights_dir") or src.get("mol1_weights_dir") or "").strip()
+
+    return Mol1Config(
+        recycles=recycles,
+        samples=samples,
+        steps=steps,
+        seed=seed,
+        max_rmsd=max_rmsd,
+        use_msa=use_msa,
+        msa_server=msa_server_raw,
+        no_target_template=_pick_bool("no_target_template", "mol1_no_target_template", False),
+        no_binder_template=_pick_bool("no_binder_template", "mol1_no_binder_template", False),
+        no_fp8=_pick_bool("no_fp8", "mol1_no_fp8", False),
+        score_detargets=_pick_bool("score_detargets", "mol1_score_detargets", False),
+        inline=inline_mode,
+        binary=binary,
+        weights_dir=weights_dir,
+    )
+
+
+def preflight_mol1(settings: dict) -> str:
+    """Validate Mol-1 settings and verify `cf-af3` is executable before starting expensive design work."""
+    cfg = resolve_mol1_config(settings)
+    binary = resolve_mol1_binary(cfg.binary)
+    if not binary:
+        hint = (
+            "Install cf-af3 from sokrypton/colabfold-cuda (NVIDIA) or sokrypton/colabfold-metal "
+            "(Apple Silicon) via `bash scripts/install_mol1.sh`, put `cf-af3` on PATH, or set "
+            "`CF_AF3_BIN=/path/to/cf-af3` (or `--set mol1_binary=/path/to/cf-af3`)."
+        )
+        if cfg.binary:
+            raise ValueError(f"Mol-1 binary not found or not executable at {cfg.binary!r}. {hint}")
+        raise ValueError(f"Mol-1 validation requested (`--mol1`), but `cf-af3` was not found. {hint}")
+
+    try:
+        probe = subprocess.run(
+            [binary, "--help"],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise ValueError(f"Mol-1 binary at {binary!r} failed to execute `--help`: {exc}") from exc
+
+    combined = f"{probe.stdout or ''}\n{probe.stderr or ''}".strip()
+    if probe.returncode != 0 or "--model" not in combined:
+        detail = combined.splitlines()
+        summary = detail[0] if detail else f"exit code {probe.returncode}"
+        raise ValueError(
+            f"Mol-1 binary at {binary!r} failed `--help` check (expected exit 0 and `--model` flag): {summary}"
+        )
+
+    weights_dir = resolve_mol1_weights_dir(cfg.weights_dir)
+    if weights_dir and not os.path.isdir(weights_dir):
+        raise ValueError(f"Mol-1 weights directory does not exist or is not a directory: {weights_dir!r}")
+    return binary
+
+
+def live_cuda_free_gib(gpu_id: str | None = None) -> float | None:
+    """Query live free VRAM (GiB) for the active CUDA GPU via nvidia-smi without importing JAX."""
+    if gpu_id is None:
+        raw_cvd = os.environ.get("CUDA_VISIBLE_DEVICES")
+        if raw_cvd is not None:
+            tokens = [tok.strip() for tok in raw_cvd.split(",") if tok.strip()]
+            if not tokens or tokens[0].lower() in _CUDA_DISABLED_TOKENS:
+                return None
+            target = tokens[0]
+        else:
+            target = ""
+    else:
+        target = str(gpu_id).split(",")[0].strip()
+        if target.lower() in _CUDA_DISABLED_TOKENS:
+            return None
+
+    try:
+        listing = subprocess.run(
+            ["nvidia-smi", "--query-gpu=index,uuid,memory.free", "--format=csv,noheader,nounits"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=True,
+        ).stdout
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+    rows: list[tuple[str, str, float]] = []
+    for line in listing.splitlines():
+        parts = [p.strip() for p in line.split(",")]
+        if len(parts) != 3:
+            continue
+        try:
+            rows.append((parts[0], parts[1], float(parts[2]) / 1024.0))
+        except ValueError:
+            continue
+    if not rows:
+        return None
+    if not target:
+        return rows[0][2]
+    for idx, uuid, free_gib in rows:
+        if target == idx or target == uuid:
+            return free_gib
+    return None
+
+
+def total_system_memory_gib() -> float | None:
+    """Return total unified/host RAM in GiB (used for Apple Silicon inline gating)."""
+    if sys.platform == "darwin":
+        try:
+            out = subprocess.run(
+                ["sysctl", "-n", "hw.memsize"],
+                capture_output=True,
+                text=True,
+                timeout=5,
+                check=True,
+            ).stdout.strip()
+            return int(out) / (1024.0 ** 3)
+        except (OSError, ValueError, subprocess.SubprocessError):
+            return None
+    try:
+        with open("/proc/meminfo") as fh:
+            for line in fh:
+                if line.startswith("MemTotal:"):
+                    return int(line.split()[1]) / (1024.0 ** 2)
+    except (OSError, ValueError):
+        return None
+    return None
+
+
+def should_run_inline_mol1(
+    settings: dict,
+    *,
+    gpu_shared: bool = False,
+    is_metal: bool = False,
+    free_cuda_gib: float | None = None,
+    system_ram_gib: float | None = None,
+    use_msa: bool | None = None,
+) -> tuple[bool, str]:
+    """Decide whether to execute Mol-1 inline right after acceptance or defer safely (fail-closed on probe failure)."""
+    mode = resolve_mol1_inline_mode(settings)
+    if mode == "never":
+        return False, "deferred by mol1_inline=never"
+    if mode == "always":
+        return True, "forced by mol1_inline=always"
+    if gpu_shared:
+        return False, "GPU shared across multiple design workers"
+    if is_metal:
+        ram = total_system_memory_gib() if system_ram_gib is None else system_ram_gib
+        if ram is None:
+            return False, "unable to query Apple Silicon unified memory; deferring to end-of-campaign catch-up"
+        if ram < DEFAULT_INLINE_MIN_METAL_TOTAL_GIB:
+            return (
+                False,
+                f"Apple Silicon unified memory {ram:.0f} GiB < {DEFAULT_INLINE_MIN_METAL_TOTAL_GIB:.0f} GiB inline threshold",
+            )
+        return True, "single-worker Apple Silicon Metal"
+
+    raw_msa = settings.get("mol1_msa")
+    cfg_msa = _coerce_bool(raw_msa, True)
+    eff_msa = (
+        (cfg_msa and ("targets" not in settings or bool(settings.get("targets"))))
+        if use_msa is None
+        else bool(use_msa)
+    )
+    min_cuda_gib = DEFAULT_INLINE_MIN_CUDA_FREE_MSA_GIB if eff_msa else DEFAULT_INLINE_MIN_CUDA_FREE_GIB
+    free_gib = live_cuda_free_gib() if free_cuda_gib is None else free_cuda_gib
+    if free_gib is None:
+        return False, "unable to query live free CUDA VRAM; deferring to end-of-campaign catch-up"
+    if free_gib < min_cuda_gib:
+        mode_label = "target MSA" if eff_msa else "no-MSA"
+        return (
+            False,
+            f"only {free_gib:.1f} GiB free CUDA VRAM while design worker is resident (< {min_cuda_gib:.1f} GiB for {mode_label})",
+        )
+    return True, "single-worker CUDA with sufficient VRAM headroom"
+
+
+def inline_mol1_memory_cap_gb(
+    free_cuda_gib: float | None = None,
+    *,
+    is_metal: bool = False,
+) -> int | None:
+    """Compute a conservative `--memory=<GB>` ceiling for inline CUDA `cf-af3` runs."""
+    if is_metal:
+        return None
+    free_gib = live_cuda_free_gib() if free_cuda_gib is None else free_cuda_gib
+    if free_gib is None or not math.isfinite(free_gib):
+        return None
+    return max(6, int(math.floor(free_gib - 1.5)))
+
+
+def is_memory_refusal(stderr: str, stdout: str = "") -> bool:
+    combined = f"{stderr}\n{stdout}".lower()
+    return any(marker in combined for marker in _MEMORY_REFUSAL_MARKERS)
+
+
+def build_cf_af3_command(
+    binary: str,
+    spec: Mol1JobSpec,
+    out_cif: str,
+    *,
+    recycles: int = DEFAULT_MOL1_RECYCLES,
+    samples: int = DEFAULT_MOL1_SAMPLES,
+    steps: int = DEFAULT_MOL1_STEPS,
+    seed: int = DEFAULT_MOL1_SEED,
+    no_fp8: bool = False,
+    weights_dir: str = "",
+    job_json_path: str = "",
+    memory_gb: int | None = None,
+) -> list[str]:
+    """Construct the native `cf-af3 --model=mol1` argv list (never passing `--defaults`)."""
+    cmd = [
+        binary,
+        "--model=mol1",
+        f"--out={out_cif}",
+        f"--recycles={int(recycles)}",
+        f"--samples={int(samples)}",
+        f"--steps={int(steps)}",
+    ]
+    if spec.cyclize_peptide:
+        if not job_json_path:
+            raise ValueError("cyclic_peptide Mol-1 job requires job_json_path")
+        cmd.append(f"--job={job_json_path}")
+        if spec.template_arg:
+            cmd.append(f"--template={spec.template_arg}")
+    else:
+        cmd.append(f"--sequence={':'.join(spec.all_sequences)}")
+        cmd.append(f"--seed={int(seed)}")
+        if spec.template_arg:
+            cmd.append(f"--template={spec.template_arg}")
+        if spec.a3m_paths:
+            cmd.append(f"--a3m={','.join(spec.a3m_paths)}")
+    if no_fp8:
+        cmd.append("--no-fp8")
+    if weights_dir:
+        cmd.append(f"--weights-dir={weights_dir}")
+    if memory_gb is not None and int(memory_gb) > 0:
+        cmd.append(f"--memory={int(memory_gb)}")
+    return cmd
+
+
+def _normalize_plddt(val: float | None) -> float | None:
+    if val is None or not math.isfinite(val):
+        return None
+    return val / 100.0 if val > 1.0 else val
+
+
+def _finite_float(val) -> float | None:
+    try:
+        num = float(val)
+    except (TypeError, ValueError):
+        return None
+    return num if math.isfinite(num) else None
+
+
+def parse_single_summary_confidences(
+    data: dict,
+    target_indices: tuple[int, ...],
+    binder_indices: tuple[int, ...],
+    binder_lengths: tuple[int, ...] = (),
+) -> dict[str, float | int | None]:
+    """Extract target<->binder interface metrics from one `cf-af3` summary_confidences JSON dict.
+
+    Strictly isolates `target_indices x binder_indices` pairs in `chain_pair_iptm` and
+    `chain_pair_pae_min`, excluding intra-target (e.g. hIL2R A-B) and intra-binder (e.g. scFv/Fab H-L) pairs.
+    """
+    pair_iptm = data.get("chain_pair_iptm")
+    pair_pae = data.get("chain_pair_pae_min")
+    pair_contact = data.get("chain_pair_max_contact")
+
+    i_ptm: float | None = None
+    if isinstance(pair_iptm, list) and pair_iptm:
+        if target_indices and binder_indices:
+            weighted_sum = 0.0
+            weight_total = 0.0
+            raw_vals: list[float] = []
+            for t in target_indices:
+                for b in binder_indices:
+                    if t >= len(pair_iptm) or b >= len(pair_iptm):
+                        continue
+                    v1 = _finite_float(pair_iptm[t][b]) if b < len(pair_iptm[t]) else None
+                    v2 = _finite_float(pair_iptm[b][t]) if t < len(pair_iptm[b]) else None
+                    pair_vals = [v for v in (v1, v2) if v is not None]
+                    if not pair_vals:
+                        continue
+                    val = statistics.fmean(pair_vals)
+                    raw_vals.append(val)
+                    w = 0.0
+                    if (
+                        isinstance(pair_contact, list)
+                        and t < len(pair_contact)
+                        and b < len(pair_contact)
+                    ):
+                        c1 = _finite_float(pair_contact[t][b]) if b < len(pair_contact[t]) else None
+                        c2 = _finite_float(pair_contact[b][t]) if t < len(pair_contact[b]) else None
+                        c_vals = [c for c in (c1, c2) if c is not None and c > 0.0]
+                        w = max(c_vals) if c_vals else 0.0
+                    if w > 0.0:
+                        weighted_sum += w * val
+                        weight_total += w
+            if weight_total > 0.0:
+                i_ptm = weighted_sum / weight_total
+            elif raw_vals:
+                i_ptm = max(raw_vals)
+        elif len(binder_indices) >= 2:
+            # Targetless homo-oligomer: aggregate off-diagonal binder-binder pairs.
+            off_diag: list[float] = []
+            for i in binder_indices:
+                for j in binder_indices:
+                    if i == j or i >= len(pair_iptm) or j >= len(pair_iptm[i]):
+                        continue
+                    v = _finite_float(pair_iptm[i][j])
+                    if v is not None:
+                        off_diag.append(v)
+            if off_diag:
+                i_ptm = statistics.fmean(off_diag)
+    elif len(target_indices) == 1 and len(binder_indices) == 1:
+        i_ptm = _finite_float(data.get("iptm"))
+
+    i_pae_min: float | None = None
+    if isinstance(pair_pae, list) and pair_pae:
+        pae_vals: list[float] = []
+        pairs = (
+            [(t, b) for t in target_indices for b in binder_indices]
+            if (target_indices and binder_indices)
+            else [(i, j) for i in binder_indices for j in binder_indices if i != j]
+        )
+        for i, j in pairs:
+            if i < len(pair_pae) and j < len(pair_pae[i]):
+                v1 = _finite_float(pair_pae[i][j])
+                if v1 is not None:
+                    pae_vals.append(v1)
+            if j < len(pair_pae) and i < len(pair_pae[j]):
+                v2 = _finite_float(pair_pae[j][i])
+                if v2 is not None:
+                    pae_vals.append(v2)
+        if pae_vals:
+            i_pae_min = min(pae_vals)
+
+    binder_plddt: float | None = None
+    chain_plddt = data.get("chain_plddt")
+    if isinstance(chain_plddt, list) and binder_indices:
+        b_vals: list[tuple[float, float]] = []
+        for pos, b in enumerate(binder_indices):
+            if b < len(chain_plddt):
+                v = _normalize_plddt(_finite_float(chain_plddt[b]))
+                if v is not None:
+                    w = float(binder_lengths[pos]) if pos < len(binder_lengths) and binder_lengths[pos] > 0 else 1.0
+                    b_vals.append((v, w))
+        if b_vals:
+            binder_plddt = sum(v * w for v, w in b_vals) / sum(w for _, w in b_vals)
+
+    raw_clash = data.get("has_clash")
+    has_clash: int | None = None
+    if raw_clash is not None:
+        if isinstance(raw_clash, bool):
+            has_clash = int(raw_clash)
+        else:
+            clash_num = _finite_float(raw_clash)
+            if clash_num is not None:
+                has_clash = 1 if clash_num > 0.0 else 0
+
+    return {
+        "i_ptm": i_ptm,
+        "ptm": _finite_float(data.get("ptm")),
+        "i_pae_min": i_pae_min,
+        "binder_plddt": binder_plddt,
+        "has_clash": has_clash,
+        "ranking_score": _finite_float(data.get("ranking_score")),
+    }
+
+
+def _discover_sample_summary_paths(out_cif: str, samples: int, seed: int) -> tuple[str | None, list[str]]:
+    """Find the top-ranked summary JSON and all expected per-sample summary JSONs written by `cf-af3`."""
+    stem = str(Path(out_cif).with_suffix(""))
+    top_summary = f"{stem}_summary_confidences.json"
+    top_path = top_summary if os.path.isfile(top_summary) else None
+
+    if samples <= 1:
+        if top_path:
+            return top_path, [top_path]
+        for fallback in (
+            f"{stem}_sample0_summary_confidences.json",
+            f"{stem}_seed{seed}_sample0_summary_confidences.json",
+        ):
+            if os.path.isfile(fallback):
+                return fallback, [fallback]
+        return None, []
+
+    sample_paths: list[str] = []
+    for k in range(samples):
+        direct = f"{stem}_sample{k}_summary_confidences.json"
+        seeded = f"{stem}_seed{seed}_sample{k}_summary_confidences.json"
+        if os.path.isfile(direct):
+            sample_paths.append(direct)
+        elif os.path.isfile(seeded):
+            sample_paths.append(seeded)
+    return top_path, sample_paths
+
+
+def _kabsch_align(mobile: np.ndarray, target: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Pure-NumPy SVD Kabsch superposition: returns `(R, mobile_center, target_center)`."""
+    m_center = mobile.mean(axis=0)
+    t_center = target.mean(axis=0)
+    cov = (mobile - m_center).T @ (target - t_center)
+    u, _s, vt = np.linalg.svd(cov)
+    det = np.linalg.det(vt.T @ u.T)
+    diag = np.array([1.0, 1.0, 1.0 if det >= 0.0 else -1.0], dtype=np.float64)
+    rot = (vt.T * diag) @ u.T
+    return rot, m_center, t_center
+
+
+def _sequence_identical_permutations(sequences: list[str], cap: int = MAX_SYMMETRY_PERMUTATIONS) -> list[tuple[int, ...]]:
+    """Lazily enumerate up to `cap` chain permutations within sequence-identical groups (O(1) memory even for large N)."""
+    n = len(sequences)
+    identity = tuple(range(n))
+    if n <= 1:
+        return [identity]
+    groups: dict[str, list[int]] = {}
+    for idx, seq in enumerate(sequences):
+        groups.setdefault(seq, []).append(idx)
+    if all(len(g) == 1 for g in groups.values()):
+        return [identity]
+
+    group_lists = [g for g in groups.values() if len(g) > 1]
+    perms: list[tuple[int, ...]] = []
+
+    def _emit(group_idx: int, current: list[int]) -> None:
+        if len(perms) >= cap:
+            return
+        if group_idx == len(group_lists):
+            perms.append(tuple(current))
+            return
+        positions = group_lists[group_idx]
+        for perm in itertools.islice(itertools.permutations(positions), cap):
+            for dst, src in zip(positions, perm):
+                current[dst] = src
+            _emit(group_idx + 1, current)
+            if len(perms) >= cap:
+                return
+
+    _emit(0, list(range(n)))
+    return perms
+
+
+def _optimal_binder_rmsd(
+    ref_b: list[ChainStructure],
+    pred_b: list[ChainStructure],
+    rot: np.ndarray,
+    p_center: np.ndarray,
+    r_center: np.ndarray,
+) -> float | None:
+    """Compute exact minimum binder CA RMSD across any identical-sequence binder copies via Hungarian assignment."""
+    aligned_pred = [(c.ca_coords - p_center) @ rot.T + r_center for c in pred_b]
+    groups: dict[str, list[int]] = {}
+    for idx, chain in enumerate(ref_b):
+        groups.setdefault(chain.sequence, []).append(idx)
+
+    total_sq_dist = 0.0
+    total_atoms = 0
+    for positions in groups.values():
+        k = len(positions)
+        if k == 1:
+            i = positions[0]
+            valid = ref_b[i].ca_mask & pred_b[i].ca_mask
+            n_valid = int(valid.sum())
+            if n_valid > 0:
+                diff = aligned_pred[i][valid] - ref_b[i].ca_coords[valid]
+                total_sq_dist += float(np.sum(diff * diff))
+                total_atoms += n_valid
+            continue
+
+        cost = np.zeros((k, k), dtype=np.float64)
+        counts = np.zeros((k, k), dtype=np.int64)
+        for r_idx, ref_pos in enumerate(positions):
+            for c_idx, pred_pos in enumerate(positions):
+                valid = ref_b[ref_pos].ca_mask & pred_b[pred_pos].ca_mask
+                n_valid = int(valid.sum())
+                counts[r_idx, c_idx] = n_valid
+                if n_valid > 0:
+                    diff = aligned_pred[pred_pos][valid] - ref_b[ref_pos].ca_coords[valid]
+                    cost[r_idx, c_idx] = float(np.sum(diff * diff))
+        row_ind, col_ind = linear_sum_assignment(cost)
+        for r_idx, c_idx in zip(row_ind, col_ind):
+            total_sq_dist += float(cost[r_idx, c_idx])
+            total_atoms += int(counts[r_idx, c_idx])
+
+    if total_atoms < 1:
+        return None
+    rmsd = math.sqrt(total_sq_dist / total_atoms)
+    return rmsd if math.isfinite(rmsd) else None
+
+
+def compute_target_aligned_binder_rmsd(
+    ref_cif: str,
+    pred_cif: str,
+    target_indices: tuple[int, ...],
+    binder_indices: tuple[int, ...],
+) -> float | None:
+    """Compute target-aligned binder C-alpha RMSD (Angstrom) with exact sequence checks & homomer invariance."""
+    if not ref_cif or not os.path.isfile(ref_cif) or not pred_cif or not os.path.isfile(pred_cif):
+        return None
+    if not target_indices or not binder_indices:
+        return None
+    try:
+        ref_chains_map = read_structure_chains(ref_cif)
+        pred_chains_map = read_structure_chains(pred_cif)
+    except Exception:
+        return None
+
+    ref_avail = list(ref_chains_map.keys())
+    ref_t_names, ref_b_names = resolve_design_chain_roles(ref_cif, ref_avail)
+    pred_list: list[ChainStructure] = list(pred_chains_map.values())
+    if max(max(target_indices), max(binder_indices)) >= len(pred_list):
+        return None
+
+    ref_t = [ref_chains_map[c] for c in ref_t_names if c in ref_chains_map]
+    ref_b = [ref_chains_map[c] for c in ref_b_names if c in ref_chains_map]
+    pred_t = [pred_list[i] for i in target_indices]
+    pred_b = [pred_list[i] for i in binder_indices]
+
+    if len(ref_t) != len(pred_t) or len(ref_b) != len(pred_b):
+        return None
+    if any(r.sequence != p.sequence for r, p in zip(ref_t, pred_t)):
+        return None
+    if any(r.sequence != p.sequence for r, p in zip(ref_b, pred_b)):
+        return None
+
+    t_perms = _sequence_identical_permutations([c.sequence for c in pred_t])
+    best_rmsd: float | None = None
+    for tp in t_perms:
+        ref_t_ca = np.concatenate([ref_t[i].ca_coords for i in range(len(ref_t))], axis=0)
+        pred_t_ca = np.concatenate([pred_t[tp[i]].ca_coords for i in range(len(ref_t))], axis=0)
+        t_valid = np.concatenate(
+            [ref_t[i].ca_mask & pred_t[tp[i]].ca_mask for i in range(len(ref_t))], axis=0
+        )
+        if int(t_valid.sum()) < 3:
+            continue
+        rot, p_center, r_center = _kabsch_align(pred_t_ca[t_valid], ref_t_ca[t_valid])
+        rmsd = _optimal_binder_rmsd(ref_b, pred_b, rot, p_center, r_center)
+        if rmsd is not None and (best_rmsd is None or rmsd < best_rmsd):
+            best_rmsd = rmsd
+    return best_rmsd
+
+
+def classify_mol1_state(
+    *,
+    has_clash: int | None,
+    pose_rmsd: float | None,
+    max_rmsd: float,
+    has_target: bool = True,
+    has_reference_cif: bool = True,
+) -> tuple[int | None, str]:
+    """Apply clash and target-aligned pose-RMSD disqualification gate."""
+    pose_pass: int | None
+    if max_rmsd <= 0.0:
+        pose_pass = 1
+    elif not has_target or not has_reference_cif:
+        pose_pass = None
+    elif pose_rmsd is None or not math.isfinite(pose_rmsd):
+        # Reference CIF exists with target chains, yet RMSD could not be computed (e.g. corrupt pred CIF).
+        return None, "failed"
+    elif pose_rmsd <= max_rmsd:
+        pose_pass = 1
+    else:
+        pose_pass = 0
+
+    if has_clash == 1:
+        return pose_pass, "clash"
+    if pose_pass == 0:
+        return 0, "pose_mismatch"
+    if max_rmsd > 0.0 and has_target and not has_reference_cif:
+        return None, "unverified_pose"
+    return pose_pass, "ok"
+
+
+def _write_json_atomic(path: str, payload: dict) -> None:
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    partial = f"{path}.{platform.node()}.{os.getpid()}.{threading.get_ident()}.partial"
+    Path(partial).write_text(json.dumps(payload, indent=2, sort_keys=True))
+    os.replace(partial, path)
+
+
+def _load_cached_result(
+    result_json_path: str,
+    spec: Mol1JobSpec,
+    max_rmsd: float,
+) -> Mol1StateResult | None:
+    if not os.path.isfile(result_json_path):
+        return None
+    try:
+        cached = json.loads(Path(result_json_path).read_text())
+    except (OSError, ValueError):
+        return None
+    if not isinstance(cached, dict):
+        return None
+    if cached.get("job_digest") != spec.job_digest:
+        return None
+    if cached.get("status") not in _TERMINAL_CACHEABLE_STATUSES:
+        return None
+    pred_cif = str(cached.get("prediction_cif") or "")
+    if not pred_cif or not os.path.isfile(pred_cif):
+        return None
+    i_ptm = _finite_float(cached.get("i_ptm"))
+    has_clash = cached.get("has_clash")
+    if i_ptm is None or has_clash is None:
+        return None
+
+    has_target = bool(spec.target_chain_indices)
+    has_ref = bool(spec.reference_cif and os.path.isfile(spec.reference_cif))
+    # Re-evaluate fast pure-NumPy Kabsch RMSD against the current reference CIF on every cache hit.
+    pose_rmsd = (
+        compute_target_aligned_binder_rmsd(
+            spec.reference_cif, pred_cif, spec.target_chain_indices, spec.binder_chain_indices
+        )
+        if (has_target and has_ref)
+        else None
+    )
+    pose_pass, status = classify_mol1_state(
+        has_clash=int(has_clash),
+        pose_rmsd=pose_rmsd,
+        max_rmsd=max_rmsd,
+        has_target=has_target,
+        has_reference_cif=has_ref,
+    )
+    if status == "failed":
+        return None
+    return Mol1StateResult(
+        design=spec.design,
+        state_name=spec.state_name,
+        status=status,
+        job_digest=spec.job_digest,
+        i_ptm=i_ptm,
+        best_i_ptm=_finite_float(cached.get("best_i_ptm")),
+        ptm=_finite_float(cached.get("ptm")),
+        i_pae_min=_finite_float(cached.get("i_pae_min")),
+        binder_plddt=_finite_float(cached.get("binder_plddt")),
+        has_clash=int(has_clash),
+        ranking_score=_finite_float(cached.get("ranking_score")),
+        pose_rmsd=pose_rmsd,
+        pose_pass=pose_pass,
+        samples_parsed=int(cached.get("samples_parsed") or 0),
+        prediction_cif=pred_cif,
+        warnings=tuple(cached.get("warnings") or ()),
+    )
+
+
+def load_cached_mol1_job(spec: Mol1JobSpec, out_dir: str, max_rmsd: float) -> Mol1StateResult | None:
+    """Return a valid cached `Mol1StateResult` (re-gated at `max_rmsd`) without invoking `cf-af3`."""
+    stem_name = f"{spec.design}_{spec.state_name}" if spec.state_name else spec.design
+    result_json_path = os.path.join(out_dir, f"{stem_name}_mol1_result.json")
+    return _load_cached_result(result_json_path, spec, max_rmsd)
+
+
+def _terminate_process_group(proc: subprocess.Popen) -> None:
+    try:
+        os.killpg(proc.pid, signal.SIGTERM)
+    except OSError:
+        try:
+            proc.terminate()
+        except OSError:
+            pass
+    try:
+        proc.wait(timeout=3.0)
+        return
+    except subprocess.TimeoutExpired:
+        pass
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except OSError:
+        try:
+            proc.kill()
+        except OSError:
+            pass
+    try:
+        proc.wait(timeout=2.0)
+    except subprocess.TimeoutExpired:
+        pass
+
+
+def _run_subprocess_pgrp(
+    cmd: list[str],
+    *,
+    env: dict[str, str],
+    timeout_seconds: int,
+) -> tuple[int, str, str]:
+    """Run `cmd` in its own session/process group so timeout or interrupt kills child GPU processes cleanly."""
+    proc = subprocess.Popen(
+        cmd,
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+    )
+    try:
+        stdout, stderr = proc.communicate(timeout=timeout_seconds)
+        return int(proc.returncode or 0), stdout or "", stderr or ""
+    except BaseException:
+        _terminate_process_group(proc)
+        raise
+
+
+def _publish_work_outputs(work_dir: str, out_dir: str, stem_name: str) -> None:
+    """Atomically replace previous outputs for `stem_name` with verified outputs from `work_dir`."""
+    esc_dir = glob.escape(out_dir)
+    esc_stem = glob.escape(stem_name)
+    for stale_pattern in (
+        f"{esc_stem}_sample*.json",
+        f"{esc_stem}_sample*.cif",
+        f"{esc_stem}_seed*_sample*.json",
+        f"{esc_stem}_seed*_sample*.cif",
+    ):
+        for stale in glob.glob(os.path.join(esc_dir, stale_pattern)):
+            try:
+                os.unlink(stale)
+            except OSError:
+                pass
+    for entry in os.scandir(work_dir):
+        if entry.is_file():
+            os.replace(entry.path, os.path.join(out_dir, entry.name))
+
+
+def run_mol1_job(
+    spec: Mol1JobSpec,
+    out_dir: str,
+    *,
+    binary: str,
+    recycles: int = DEFAULT_MOL1_RECYCLES,
+    samples: int = DEFAULT_MOL1_SAMPLES,
+    steps: int = DEFAULT_MOL1_STEPS,
+    seed: int = DEFAULT_MOL1_SEED,
+    max_rmsd: float = DEFAULT_MOL1_MAX_RMSD,
+    no_fp8: bool = False,
+    weights_dir: str = "",
+    rescore: bool = False,
+    timeout_seconds: int = DEFAULT_MOL1_TIMEOUT_SECONDS,
+    gpu_device: str | None = None,
+    memory_gb: int | None = None,
+) -> Mol1StateResult:
+    """Execute one isolated `cf-af3 --model=mol1` prediction, validate sample completeness, and gate pose RMSD."""
+    os.makedirs(out_dir, exist_ok=True)
+    stem_name = f"{spec.design}_{spec.state_name}" if spec.state_name else spec.design
+    out_cif = os.path.join(out_dir, f"{stem_name}.cif")
+    result_json_path = os.path.join(out_dir, f"{stem_name}_mol1_result.json")
+
+    lock_path = os.path.join(out_dir, f".{stem_name}.lock")
+    lock_fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o644)
+    try:
+        fcntl.flock(lock_fd, fcntl.LOCK_EX)
+        if not rescore:
+            cached = _load_cached_result(result_json_path, spec, max_rmsd)
+            if cached is not None:
+                return cached
+
+        work_dir = tempfile.mkdtemp(prefix=f".tmp_{stem_name}_", dir=out_dir)
+        try:
+            work_cif = os.path.join(work_dir, f"{stem_name}.cif")
+            job_json_path = ""
+            if spec.cyclize_peptide:
+                job_json_path = os.path.join(work_dir, f"{stem_name}_job.json")
+                _write_json_atomic(job_json_path, build_cyclic_job_json(spec, seed))
+
+            cmd = build_cf_af3_command(
+                binary,
+                spec,
+                work_cif,
+                recycles=recycles,
+                samples=samples,
+                steps=steps,
+                seed=seed,
+                no_fp8=no_fp8,
+                weights_dir=weights_dir,
+                job_json_path=job_json_path,
+                memory_gb=memory_gb,
+            )
+            env = dict(os.environ)
+            if gpu_device is not None:
+                env["CUDA_VISIBLE_DEVICES"] = str(gpu_device)
+
+            def _has_existing_valid_result() -> bool:
+                if not (os.path.isfile(out_cif) and os.path.isfile(result_json_path)):
+                    return False
+                try:
+                    prev = json.loads(Path(result_json_path).read_text())
+                    return isinstance(prev, dict) and prev.get("status") in _TERMINAL_CACHEABLE_STATUSES
+                except (OSError, ValueError):
+                    return False
+
+            def _fail(status: str, error: str) -> Mol1StateResult:
+                res = Mol1StateResult(
+                    design=spec.design,
+                    state_name=spec.state_name,
+                    status=status,
+                    job_digest=spec.job_digest,
+                    error=error,
+                    warnings=spec.warnings,
+                )
+                if not _has_existing_valid_result():
+                    _write_json_atomic(result_json_path, asdict(res))
+                return res
+
+            try:
+                rc, proc_stdout, proc_stderr = _run_subprocess_pgrp(
+                    cmd,
+                    env=env,
+                    timeout_seconds=timeout_seconds,
+                )
+            except subprocess.TimeoutExpired:
+                return _fail("failed", f"cf-af3 timed out after {timeout_seconds}s")
+            except OSError as exc:
+                return _fail("failed", f"failed to launch cf-af3: {exc}")
+
+            if rc != 0:
+                err_text = (proc_stderr or proc_stdout or f"exit code {rc}").strip()
+                status = "deferred" if is_memory_refusal(proc_stderr, proc_stdout) else "failed"
+                return _fail(status, err_text[-500:])
+
+            top_summary_path, sample_summary_paths = _discover_sample_summary_paths(work_cif, samples, seed)
+            if not os.path.isfile(work_cif) or len(sample_summary_paths) != int(samples):
+                return _fail(
+                    "failed",
+                    f"cf-af3 exited 0 but expected .cif and {samples} sample summary JSON(s); found {len(sample_summary_paths)}",
+                )
+
+            binder_lens = tuple(len(s) for s in spec.binder_sequences)
+            parsed_samples: list[dict[str, float | int | None]] = []
+            for spath in sample_summary_paths:
+                try:
+                    sdata = json.loads(Path(spath).read_text())
+                    parsed_samples.append(
+                        parse_single_summary_confidences(
+                            sdata, spec.target_chain_indices, spec.binder_chain_indices, binder_lens
+                        )
+                    )
+                except (OSError, ValueError) as exc:
+                    return _fail("failed", f"corrupt cf-af3 summary JSON {os.path.basename(spath)}: {exc}")
+
+            top_parsed = parsed_samples[0]
+            if top_summary_path and os.path.isfile(top_summary_path):
+                try:
+                    top_parsed = parse_single_summary_confidences(
+                        json.loads(Path(top_summary_path).read_text()),
+                        spec.target_chain_indices,
+                        spec.binder_chain_indices,
+                        binder_lens,
+                    )
+                except (OSError, ValueError) as exc:
+                    return _fail("failed", f"corrupt top summary JSON: {exc}")
+
+            all_i_ptms = [float(p["i_ptm"]) for p in parsed_samples if p.get("i_ptm") is not None]
+            if len(all_i_ptms) != int(samples):
+                return _fail(
+                    "failed",
+                    f"incomplete interface ipTM across samples ({len(all_i_ptms)}/{samples} valid)",
+                )
+            if top_parsed.get("has_clash") is None:
+                return _fail("failed", "cf-af3 summary_confidences.json missing explicit has_clash field")
+
+            def _mean_field(key: str) -> float | None:
+                vals = [float(p[key]) for p in parsed_samples if p.get(key) is not None]
+                return statistics.fmean(vals) if vals else None
+
+            mean_i_ptm = statistics.fmean(all_i_ptms)
+            best_i_ptm = max(all_i_ptms)
+            has_clash = int(top_parsed["has_clash"])
+            ranking_score = (
+                float(top_parsed["ranking_score"])
+                if top_parsed.get("ranking_score") is not None
+                else _mean_field("ranking_score")
+            )
+
+            has_target = bool(spec.target_chain_indices)
+            has_ref = bool(spec.reference_cif and os.path.isfile(spec.reference_cif))
+            pose_rmsd = (
+                compute_target_aligned_binder_rmsd(
+                    spec.reference_cif,
+                    work_cif,
+                    spec.target_chain_indices,
+                    spec.binder_chain_indices,
+                )
+                if (has_target and has_ref)
+                else None
+            )
+            pose_pass, status = classify_mol1_state(
+                has_clash=has_clash,
+                pose_rmsd=pose_rmsd,
+                max_rmsd=max_rmsd,
+                has_target=has_target,
+                has_reference_cif=has_ref,
+            )
+            if status == "failed":
+                return _fail("failed", "unable to compute target-aligned binder CA RMSD against reference CIF")
+
+            _publish_work_outputs(work_dir, out_dir, stem_name)
+            res = Mol1StateResult(
+                design=spec.design,
+                state_name=spec.state_name,
+                status=status,
+                job_digest=spec.job_digest,
+                i_ptm=mean_i_ptm,
+                best_i_ptm=best_i_ptm,
+                ptm=_mean_field("ptm"),
+                i_pae_min=_mean_field("i_pae_min"),
+                binder_plddt=_mean_field("binder_plddt"),
+                has_clash=has_clash,
+                ranking_score=ranking_score,
+                pose_rmsd=pose_rmsd,
+                pose_pass=pose_pass,
+                samples_parsed=len(parsed_samples),
+                prediction_cif=out_cif,
+                warnings=spec.warnings,
+            )
+            _write_json_atomic(result_json_path, asdict(res))
+            return res
+        finally:
+            shutil.rmtree(work_dir, ignore_errors=True)
+    finally:
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_UN)
+        finally:
+            os.close(lock_fd)
+
+
+def _fmt_metric(value: float | int | None) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, bool):
+        return "1" if value else "0"
+    if isinstance(value, int):
+        return str(value)
+    if not math.isfinite(value):
+        return ""
+    rounded = round(float(value), 3 if abs(value) <= 1.0 else 2)
+    return f"{rounded:g}"
+
+
+def aggregate_design_mol1_results(
+    state_results: dict[str, Mol1StateResult],
+    ordered_target_names: list[str],
+    detarget_names: set[str] | frozenset[str] = frozenset(),
+) -> dict[str, str]:
+    """Format per-target Mol-1 results into BindCraft2-compatible CSV row columns."""
+    if not ordered_target_names:
+        ordered_target_names = list(state_results.keys()) or [""]
+
+    positive_names = [name for name in ordered_target_names if name not in detarget_names] or list(ordered_target_names)
+    positive_results = [state_results.get(name) for name in positive_names]
+
+    statuses = [r.status if r is not None else "deferred" for r in positive_results]
+    if any(s == "deferred" for s in statuses):
+        overall_status = "deferred"
+    elif any(s == "failed" for s in statuses):
+        overall_status = "failed"
+    elif any(s == "clash" for s in statuses):
+        overall_status = "clash"
+    elif any(s == "pose_mismatch" for s in statuses):
+        overall_status = "pose_mismatch"
+    elif any(s == "unverified_pose" for s in statuses):
+        overall_status = "unverified_pose"
+    else:
+        overall_status = "ok"
+
+    pose_passes = [r.pose_pass for r in positive_results if r is not None and r.pose_pass is not None]
+    if overall_status in ("deferred", "failed", "unverified_pose") or not pose_passes:
+        overall_pose_pass = ""
+    elif len(pose_passes) == len(positive_results) and all(p == 1 for p in pose_passes):
+        overall_pose_pass = "1"
+    else:
+        overall_pose_pass = "0"
+
+    def _join_field(attr: str) -> str:
+        if len(ordered_target_names) <= 1:
+            r = state_results.get(ordered_target_names[0])
+            return _fmt_metric(getattr(r, attr, None) if r is not None else None)
+        return ";".join(
+            _fmt_metric(getattr(state_results.get(name), attr, None) if state_results.get(name) is not None else None)
+            for name in ordered_target_names
+        )
+
+    return {
+        "Mol1_Status": overall_status,
+        "Mol1_i_pTM": _join_field("i_ptm"),
+        "Mol1_Best_i_pTM": _join_field("best_i_ptm"),
+        "Mol1_Pose_RMSD": _join_field("pose_rmsd"),
+        "Mol1_Pose_Pass": overall_pose_pass,
+        "Mol1_i_pAE_min": _join_field("i_pae_min"),
+        "Mol1_Binder_pLDDT": _join_field("binder_plddt"),
+        "Mol1_pTM": _join_field("ptm"),
+        "Mol1_has_clash": _join_field("has_clash"),
+        "Mol1_Ranking_Score": _join_field("ranking_score"),
+    }
+
+
+def mol1_row_sort_key(
+    row: dict,
+    *,
+    on_target_mean_fn,
+    bc2_metric: str = "i_pDAE",
+) -> tuple:
+    """Four-tier sort key for Mol-1 ranking inside `3_Ranked/!_Ranked.csv` (and candidate tables).
+
+    Tier 0: Pose-verified & clash-free (`ok`)
+    Tier 1: Clash-free but pose unverified due to missing reference CIF (`unverified_pose`)
+    Tier 2: Disqualified (`pose_mismatch` or `clash`) — strictly below qualified designs
+    Tier 3: Deferred / failed / unscored — at bottom in BC2 `i_pDAE` order
+    """
+    status = str(row.get("Mol1_Status") or "").strip().lower()
+    mol1_iptm = on_target_mean_fn(row, "Mol1_i_pTM")
+    mol1_best = on_target_mean_fn(row, "Mol1_Best_i_pTM")
+    bc2_val = on_target_mean_fn(row, bc2_metric)
+    design = str(row.get("design") or "")
+
+    iptm_key = -mol1_iptm if mol1_iptm is not None else math.inf
+    best_key = -mol1_best if mol1_best is not None else math.inf
+    bc2_key = -bc2_val if bc2_val is not None else math.inf
+
+    if status == "ok" and mol1_iptm is not None:
+        return (0, iptm_key, best_key, bc2_key, design)
+    if status == "unverified_pose" and mol1_iptm is not None:
+        return (1, iptm_key, best_key, bc2_key, design)
+    if status in ("pose_mismatch", "clash"):
+        return (2, iptm_key, best_key, bc2_key, design)
+    return (3, bc2_key, iptm_key, best_key, design)
+
+
+def has_mol1_scores(rows: list[dict]) -> bool:
+    return any(
+        str(row.get("Mol1_Status") or "").strip() or str(row.get("Mol1_i_pTM") or "").strip()
+        for row in rows
+    )

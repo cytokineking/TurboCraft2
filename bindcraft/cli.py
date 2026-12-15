@@ -13,13 +13,14 @@ from bindcraft import OPERATOR_COMPILATION_CACHE, OPERATOR_TRITON_CACHE, command
 from bindcraft.model_weights import missing_model_weights, model_weights
 
 COMMANDS = ('design', 'warmup', 'archive', 'unarchive', 'fetch-weights')
-COMMAND_MODULES = {'filter': 'campaign_filter'}
+COMMAND_MODULES = {'filter': 'campaign_filter', 'mol1-rank': 'mol1_rank'}
 CAMPAIGN_PRESETS = Path(__file__).parent.parent / 'settings'
 USAGE = '\n'.join(('usage: bindcraft design <settings.json> [--core NAME] [--modality NAME[,NAME]] [--humanize ...] [--metadata <metadata.json>] [--set KEY=VALUE]...',
                    '       bindcraft design --list-targets | --list-modalities | --list-properties | --list-core | --list-settings',
                    '       bindcraft warmup <settings.json> [--core NAME] [--modality NAME[,NAME]] [--set KEY=VALUE]...',
                    '       bindcraft score <design.cif> [--binder CHAINS] [--target CHAINS] [--hotspots SPANS]',
                    '       bindcraft rank <campaign folder> [--on METRIC] [--list]',
+                   '       bindcraft mol1-rank <campaign folder> [--table accepted|candidates] [--top N] [--max-rmsd 2.5] [--no-msa] [--msa-server URL]',
                    '       bindcraft filter <campaign folder> [--where METRIC>=VALUE]... [--filters FILE] [--list]',
                    '       bindcraft campaign_output [<campaign folder> ...]',
                    '       bindcraft archive|unarchive <campaign folder>',

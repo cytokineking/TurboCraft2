@@ -14,6 +14,7 @@ import shutil
 import statistics
 import subprocess
 import sys
+import threading
 import zipfile
 from contextlib import contextmanager
 from datetime import datetime, timezone
@@ -27,8 +28,8 @@ if TYPE_CHECKING:
     from bindcraft.settings import BinderDesignSettings, PreparedTargetState
     from bindcraft.af2 import AlphaFoldDesignModel
     from bindcraft.proteinmpnn import ProteinMPNNSequenceModel
-from bindcraft.campaign_log import ALWAYS_SUPPRESSED_METRICS, VERSION, campaign_metadata_written, length_choices, sampled_binder_lengths
-from bindcraft.protein import ResidueFlags, is_binder_chain, read_structure_metadata, recorded_number, stamp_keyword, written_chains
+from bindcraft._scaffold_edits import ResidueFlags
+from bindcraft.campaign_log import ALWAYS_SUPPRESSED_METRICS, VERSION, campaign_metadata_written, length_choices, recorded_number, sampled_binder_lengths
 
 DEFAULT_PROJECT_FOLDER = 'Binders'
 CAMPAIGN_METADATA_NAME = 'campaign_metadata'
@@ -90,8 +91,8 @@ def csv_row_count(path: str) -> int:
 def is_recorded_reading(value) -> bool:
     return isinstance(value, float) or (getattr(value, 'ndim', None) == 0 and getattr(value, 'dtype', None) is not None and value.dtype.kind == 'f')
 
-DESIGN_IDENTITY_COLUMNS = ('rank', 'trajectory', 'design', 'length', 'outcome')
-LEADING_CONFIDENCE_COLUMNS = (RANKING_METRIC, 'i_pTM', 'pLDDT', 'pTM', 'i_pAE', 'Unbound_Binder_pLDDT', 'Target_pLDDT')
+DESIGN_IDENTITY_COLUMNS = ('rank', 'BC2_Rank', 'trajectory', 'design', 'length', 'outcome')
+LEADING_CONFIDENCE_COLUMNS = ('Mol1_i_pTM', 'Mol1_Best_i_pTM', 'Mol1_Pose_RMSD', 'Mol1_Pose_Pass', 'Mol1_Status', RANKING_METRIC, 'i_pTM', 'pLDDT', 'pTM', 'i_pAE', 'Unbound_Binder_pLDDT', 'Target_pLDDT')
 SEQUENCE_COLUMNS = ('Binder_Sequence', 'Interface_Binder_Residues', 'Interface_Target_Residues')
 TRAILING_METADATA_COLUMNS = ('Timing', 'failed_filters', 'hash', 'phase', 'round', 'terminated', 'autotuned', TARGET_NAME_COLUMN, TARGET_WEIGHT_COLUMN, 'settings_core', 'settings_modality', 'settings_property', 'settings_target', 'settings_overrides')
 
@@ -130,7 +131,7 @@ def append_metric_row(csv_path: str, row: dict) -> None:
             column_names = list(reader.fieldnames or [])
     column_names = ordered_csv_columns(column_names + [name for name in row if name not in column_names])
     os.makedirs(os.path.dirname(csv_path) or '.', exist_ok=True)
-    partial_path = f'{csv_path}.{platform.node()}.{os.getpid()}.partial'
+    partial_path = f'{csv_path}.{platform.node()}.{os.getpid()}.{threading.get_ident()}.partial'
     with open(partial_path, 'w', newline='') as metrics_file:
         writer = csv.DictWriter(metrics_file, fieldnames=column_names, restval='')
         writer.writeheader()
@@ -172,7 +173,7 @@ class CampaignProgress:
                     print(f'campaign state rebuilt from the recorded tables: {self.state_path} was not readable ({unreadable})', flush=True)
                 state = self.recovered_state()
             yield state
-            partial_path = f'{self.state_path}.{platform.node()}.{os.getpid()}.partial'
+            partial_path = f'{self.state_path}.{platform.node()}.{os.getpid()}.{threading.get_ident()}.partial'
             Path(partial_path).write_text(json.dumps(state, sort_keys=True))
             os.replace(partial_path, self.state_path)
 
@@ -293,16 +294,22 @@ def mean_target_value(value) -> float | None:
     return statistics.fmean(values) if values else None
 
 def on_target_mean(row: dict, metric: str) -> float | None:
-    #rank on the attract (positive-weight) targets only: a detarget reading is already gated at acceptance (Interface_Residues_detarget), so averaging it in would reward binding the off-target
-    values = recorded_target_values(row.get(metric))
-    if not values:
+    #rank on the attract (positive-weight) targets only: preserve positional alignment across empty `;` slots so a missing positive target never averages in a detarget reading
+    raw = row.get(metric)
+    if raw is None:
         return None
-    weights = recorded_target_values(row.get(TARGET_WEIGHT_COLUMN))
-    if len(weights) == len(values):
-        attract = [value for value, weight in zip(values, weights) if weight > 0]
-        if attract:
-            values = attract
-    return statistics.fmean(values)
+    parsed_parts = [numeric_value(part) for part in str(raw).split(TARGET_VALUE_SEPARATOR)]
+    raw_weights = row.get(TARGET_WEIGHT_COLUMN)
+    if raw_weights is not None:
+        weight_parts = [numeric_value(part) for part in str(raw_weights).split(TARGET_VALUE_SEPARATOR)]
+        if len(weight_parts) == len(parsed_parts):
+            attract = [value for value, weight in zip(parsed_parts, weight_parts) if value is not None and weight is not None and weight > 0]
+            if attract:
+                return statistics.fmean(attract)
+            if any(weight is not None and weight > 0 for weight in weight_parts):
+                return None
+    values = [value for value in parsed_parts if value is not None]
+    return statistics.fmean(values) if values else None
 
 def read_metric_rows(path: str) -> list[dict]:
     if not os.path.exists(path):
@@ -386,7 +393,7 @@ def archive_trajectory_folder(trajectory_directory: str) -> str | None:
     if not os.path.isdir(trajectory_directory):
         return None
     archive_path = f'{trajectory_directory}{TRAJECTORY_ARCHIVE_SUFFIX}'
-    partial_path = f'{archive_path}.{platform.node()}.{os.getpid()}.partial'
+    partial_path = f'{archive_path}.{platform.node()}.{os.getpid()}.{threading.get_ident()}.partial'
     with zipfile.ZipFile(partial_path, 'w', zipfile.ZIP_DEFLATED) as archive:
         for directory, _, filenames in os.walk(trajectory_directory):
             for filename in sorted(filenames):
@@ -438,7 +445,7 @@ def summarize_campaign(project_folder: str, campaign: str | None=None) -> list[d
     for scope, path in (('final', stage_table(project_folder, TRAJECTORY_STAGE)), ('candidate', stage_table(project_folder, REFOLD_STAGE)), ('accepted', accepted_table(project_folder))):
         for row in read_metric_rows(path):
             for metric, value in row.items():
-                if metric in ('rank', 'design', 'terminated', 'failed_filters', TARGET_NAME_COLUMN, TARGET_WEIGHT_COLUMN):
+                if metric in ('rank', 'BC2_Rank', 'design', 'terminated', 'failed_filters', 'Mol1_Status', TARGET_NAME_COLUMN, TARGET_WEIGHT_COLUMN):
                     continue
                 for target_name, number in per_target_readings(row, metric).items():
                     recorded_values.setdefault((f'{scope}:{target_name}' if target_name else scope, metric), []).append(number)
@@ -447,9 +454,9 @@ def summarize_campaign(project_folder: str, campaign: str | None=None) -> list[d
 
 def write_csv_rows(rows: list[dict], path: str, column_names=SUMMARY_FIELDS) -> str:
     os.makedirs(os.path.dirname(path) or '.', exist_ok=True)
-    partial_path = f'{path}.{platform.node()}.{os.getpid()}.partial'
+    partial_path = f'{path}.{platform.node()}.{os.getpid()}.{threading.get_ident()}.partial'
     with open(partial_path, 'w', newline='') as csv_file:
-        writer = csv.DictWriter(csv_file, fieldnames=list(column_names))
+        writer = csv.DictWriter(csv_file, fieldnames=list(column_names), restval='')
         writer.writeheader()
         writer.writerows([recorded_row(row) for row in rows])
     os.replace(partial_path, path)
@@ -467,15 +474,48 @@ def accepted_structure_present(rank_folder: str, design: str) -> bool:
     written = list(Path(rank_folder).glob(f'{design}.cif')) + list(Path(rank_folder).glob(f'{design}_*.cif'))
     return any(not path.name.endswith('_monomer.cif') for path in written)
 
+def _prior_bc2_tie_key(row: dict, orig_idx: int, total: int, already_mol1_ranked: bool) -> tuple[int, int]:
+    raw_bc2 = str(row.get('BC2_Rank') or '').strip()
+    if raw_bc2.isdigit():
+        return (0, int(raw_bc2))
+    if not already_mol1_ranked:
+        raw_rank = str(row.get('rank') or '').strip()
+        if raw_rank.isdigit():
+            return (0, int(raw_rank))
+    return (1, total + orig_idx)
+
+def _rank_rows_with_mol1(rows: list[dict], bc2_metric: str=RANKING_METRIC) -> list[dict]:
+    from bindcraft._mol1 import has_mol1_scores, mol1_row_sort_key
+    indexed = list(enumerate(rows))
+    already_mol1 = has_mol1_scores(rows) and any(str(r.get('BC2_Rank') or '').strip().isdigit() for r in rows)
+    total = len(rows)
+    bc2_sorted = sorted(
+        indexed,
+        key=lambda pair: (-ranking_value(pair[1], bc2_metric), _prior_bc2_tie_key(pair[1], pair[0], total, already_mol1), pair[0]),
+    )
+    bc2_ranks = {orig_idx: pos for pos, (orig_idx, _) in enumerate(bc2_sorted, start=1)}
+    enriched = [{**row, 'BC2_Rank': bc2_ranks[orig_idx]} for orig_idx, row in indexed]
+    ordered = sorted(enriched, key=lambda row: mol1_row_sort_key(row, on_target_mean_fn=on_target_mean, bc2_metric=bc2_metric))
+    return [{**row, 'rank': rank} for rank, row in enumerate(ordered, start=1)]
+
+def _write_ranked_rows(project_folder: str, accepted_rows: list[dict], metric: str) -> str | None:
+    if not accepted_rows:
+        return None
+    from bindcraft._mol1 import has_mol1_scores
+    use_mol1 = metric == 'Mol1_i_pTM' or (metric == RANKING_METRIC and has_mol1_scores(accepted_rows))
+    if use_mol1:
+        ranked_rows = _rank_rows_with_mol1(accepted_rows, bc2_metric=RANKING_METRIC)
+    else:
+        ranked_rows = [{**row, 'rank': rank} for rank, row in enumerate(sorted(accepted_rows, key=lambda row: -ranking_value(row, metric)), start=1)]
+    all_columns = list(dict.fromkeys(name for row in ranked_rows for name in row))
+    return write_csv_rows(ranked_rows, stage_table(project_folder, RANK_STAGE), ordered_csv_columns(all_columns))
+
 def write_ranked_designs(project_folder: str, metric: str, reconcile: bool=False) -> str | None:
     accepted_rows = read_metric_rows(accepted_table(project_folder))
     if reconcile:
         rank_folder = stage_folder(project_folder, RANK_STAGE)
         accepted_rows = [row for row in accepted_rows if accepted_structure_present(rank_folder, row.get('design', ''))]
-    if not accepted_rows:
-        return None
-    ranked_rows = [{**row, 'rank': rank} for rank, row in enumerate(sorted(accepted_rows, key=lambda row: -ranking_value(row, metric)), start=1)]
-    return write_csv_rows(ranked_rows, stage_table(project_folder, RANK_STAGE), ordered_csv_columns(ranked_rows[0]))
+    return _write_ranked_rows(project_folder, accepted_rows, metric)
 
 def rank_accepted_designs(project_folder: str, metric: str=RANKING_METRIC) -> str | None:
     if not os.path.exists(accepted_table(project_folder)):
@@ -487,6 +527,19 @@ def append_accepted_design(project_folder: str, row: dict, metric: str=RANKING_M
     with locked_campaign_folder(accepted_table(project_folder)):
         append_metric_row(accepted_table(project_folder), row)
         return write_ranked_designs(project_folder, metric)
+
+def update_accepted_design_metrics(project_folder: str, updates_by_design: dict[str, dict], metric: str=RANKING_METRIC) -> str | None:
+    if not updates_by_design:
+        return None
+    table_path = accepted_table(project_folder)
+    if not os.path.exists(table_path):
+        return None
+    with locked_campaign_folder(table_path):
+        rows = read_metric_rows(table_path)
+        if not rows:
+            return None
+        merged = [{**row, **updates_by_design[row.get('design', '')]} if row.get('design', '') in updates_by_design else row for row in rows]
+        return _write_ranked_rows(project_folder, merged, metric)
 
 @functools.cache
 def source_revision() -> str:
@@ -549,6 +602,7 @@ def flagged_residue_spans(chain_letter: str, protein, flag: ResidueFlags) -> lis
     return [f'{chain_letter}{run[0]}' if len(run) == 1 else f'{chain_letter}{run[0]}-{run[-1]}' for run in runs]
 
 def designed_span_stamp(protein_complex: dict, receptor_chains: dict[str, tuple[tuple[str, int, int], ...]] | None=None) -> dict[str, str]:
+    from bindcraft.protein import is_binder_chain, written_chains
     #the letter a written structure gives the binder moves when a multi-chain receptor takes more than one, so the spans are read off the same split
     letters = {written.complex_chain: written.letter for written in written_chains(protein_complex, receptor_chains)}
     stamped = {}
@@ -565,6 +619,7 @@ def model_score_stamp(model_metrics: dict[str, dict[str, float]]) -> dict[str, f
     return {f'{metric}.{model_name}': recorded_number(value) for model_name, metrics in model_metrics.items() for metric, value in metrics.items() if isinstance(value, (int, float)) and not isinstance(value, bool)}
 
 def design_model_scores(structure: str) -> dict[str, dict[str, float]]:
+    from bindcraft.protein import read_structure_metadata, stamp_keyword
     stamp = read_structure_metadata(structure)
     models = tuple(stamp.get('validation_models', '').split())
     scores: dict[str, dict[str, float]] = {}
@@ -597,22 +652,38 @@ def write_campaign_metadata(project_folder: str, settings: dict, settings_path: 
     print(campaign_metadata_written(record['version'], record['settings_path'], metadata_path), flush=True)
     return metadata_path
 
+def _has_campaign_stage(path: str) -> bool:
+    return any(
+        os.path.exists(stage_table(path, stage)) or os.path.isdir(stage_folder(path, stage))
+        for stage in DESIGN_STAGES
+    ) or os.path.exists(accepted_table(path))
+
 def campaign_folders(path: str) -> list[str]:
-    if os.path.exists(stage_table(path, TRAJECTORY_STAGE)) or os.path.isdir(stage_folder(path, TRAJECTORY_STAGE)):
+    if not os.path.isdir(path):
+        return []
+    if _has_campaign_stage(path):
         return [path]
-    return [os.path.join(path, name) for name in sorted(os.listdir(path)) if os.path.isdir(os.path.join(path, name))] if os.path.isdir(path) else []
+    subfolders = [
+        os.path.join(path, name)
+        for name in sorted(os.listdir(path))
+        if os.path.isdir(os.path.join(path, name)) and not name.startswith('.')
+    ]
+    matched = [sub for sub in subfolders if _has_campaign_stage(sub)]
+    return matched or subfolders
 
 def main(arguments: list[str] | None=None) -> None:
     paths = list(sys.argv[1:] if arguments is None else arguments) or [DEFAULT_PROJECT_FOLDER]
     if {'-h', '--help'} & set(paths):
         print('usage: bindcraft campaign_output [<campaign folder> ...]')
         return
+    from bindcraft._mol1 import has_mol1_scores
     combined: list[dict] = []
     for path in paths:
         for project_folder in campaign_folders(path):
             ranked_path = rank_accepted_designs(project_folder)
             if ranked_path:
-                print(f'{os.path.basename(os.path.normpath(project_folder))} accepted designs ranked by {RANKING_METRIC}: {ranked_path}', flush=True)
+                ranked_metric = 'Mol1_i_pTM' if has_mol1_scores(read_metric_rows(ranked_path)) else RANKING_METRIC
+                print(f'{os.path.basename(os.path.normpath(project_folder))} accepted designs ranked by {ranked_metric}: {ranked_path}', flush=True)
             rows = summarize_campaign(project_folder)
             if not rows:
                 continue

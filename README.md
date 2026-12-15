@@ -1,10 +1,10 @@
 # TurboCraft2
 
-**Up to 2.84× faster end-to-end binder design campaigns, up to 3.04× faster on nanobodies, up to 72% lower GPU memory, and major speed & capacity unlocks on 16–24 GB consumer GPUs — on NVIDIA GPUs and Apple Silicon Macs.**
+**Up to 2.84× faster binder design campaigns (3.04× on VHH), up to 72% lower GPU memory, major 16–24 GB consumer GPU unlocks, Apple Silicon Metal support, and fast native Mol-1 validation.**
 
-TurboCraft2 is an independent accelerated fork maintained by **Ariax Bio, LLC** and derived from **[BindCraft2](https://github.com/PacesaLab/BindCraft2)** (`b972681`). The BindCraft2 contributors developed the binder design workflow; TurboCraft2 keeps full workflow, preset, and CLI compatibility while accelerating design, compilation, and structure validation on NVIDIA CUDA (12 & 13) GPUs and Apple Silicon Macs (Metal backend ported from [FreeBindCraft](https://github.com/cytokineking/FreeBindCraft); see [NOTICE](NOTICE)).
+TurboCraft2 is an independent accelerated fork maintained by **[Ariax Bio, LLC](https://www.ariax.bio)** and derived from **[BindCraft2](https://github.com/PacesaLab/BindCraft2)** (`b972681`). It preserves full BindCraft2 workflow, preset, and CLI compatibility while accelerating design, compilation, and validation on NVIDIA CUDA (12 & 13) GPUs and Apple Silicon Macs (Metal backend ported from [FreeBindCraft](https://github.com/cytokineking/FreeBindCraft); see [NOTICE](NOTICE)).
 
-[Quickstart](#quickstart) · [Benchmarks](#benchmarks) · [License](#license) · [Upstream BindCraft2 Guide](#upstream-bindcraft2-guide) · [Design guide](docs/source/design-guide.md) · [Docs](docs/source/installation.md) · [Citation](#citation-temporary)
+[Quickstart](#quickstart) · [Mol-1 Validation](#mol-1-co-folding-validation--ranking) · [Benchmarks](#benchmarks) · [Changelog](#changelog) · [Acknowledgements](#acknowledgements) · [License](#license) · [Upstream BindCraft2 Guide](#upstream-bindcraft2-guide)
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/.assets/turbocraft2_hero_dark.svg">
@@ -12,50 +12,56 @@ TurboCraft2 is an independent accelerated fork maintained by **Ariax Bio, LLC** 
   <img alt="TurboCraft2 v1.0.3 vs. upstream BindCraft2 (b972681): paired 140-round campaign speedups on RTX PRO 6000, longest tested unchunked complexes reaching 1,280 aa across L40, A100, H100, and RTX PRO 6000, and memory and step-speed scaling" src="docs/.assets/turbocraft2_hero_light.svg">
 </picture>
 
-- **2.3×–2.8× faster end-to-end binder campaigns:** Across four server NVIDIA GPUs, `v1.0.3` completes four variable-length `PD-L1` trajectories (140 rounds each, 8 candidate refolds) in **3.9–6.0 minutes** instead of 11.1–15.2 minutes (`2.27×–2.84×` faster than upstream). On RTX PRO 6000, a two-trajectory `IL-2R` receptor campaign (`457 aa`) drops from **18.5 to 7.3 minutes** (`2.56×`), and paired `VHH` nanobody / `scFv` antibody campaigns finish **2.23×–2.70× faster** end-to-end (`PD-L1 + VHH`: **3.1 min** vs. **8.4 min**, second trajectory **`57.4 traj/hr`**, **`3.04×`** upstream's `18.9 /hr`).
-- **Major 16 GB & 24 GB consumer GPU speed & capacity unlocks (`v1.0.3`):** On physical **RTX 5080 (16 GB)** and **RTX 4090 (24 GB)** cards vs. `v1.0.2`, recalibrated unchunked tiers, native `cuda_async` pooling, and tiered background compilation deliver **`1.40×–1.63×`** faster warm steps (`457–640 aa`), turn **`OOM → PASS`** on full `IL-2R` (`457 aa` on 16 GB), `hIL2R_large` (`544 aa` on 24 GB), `512 aa` design steps (16 GB), and **`544 / 608 / 640 aa`** unchunked design steps (24 GB), and speed up cold multi-trajectory campaigns **`1.08×–1.28×`** (**`-109.7 s`** / **`+28%`** warm throughput on 24 GB variable-length `PD-L1`).
-- **68%–72% lower peak GPU memory & 1,280 aa unchunked on all 4 server GPUs:** Native `cuda_async` memory pooling lowers peak GPU memory during the `457 aa` `IL-2R` campaign from **32.5–33.2 GiB to 9.1–10.5 GiB** (**32.8 → 9.6 GiB** on RTX PRO 6000, **22%–27%** lower than `v1.0.2`), and default-worker six-trajectory `PD-L1` runs finish **1.90× faster** using **88% less GPU memory** (`37.2 → 4.5 GiB`, 1 worker vs. 6 upstream workers). Single unchunked design steps (target + binder) now reach **`1,280 residues`** on **all four server GPUs** — unlocking **NVIDIA L40 48 GB** (`896 → 1,280 aa`, `+43%` vs. `v1.0.2`, `+107%` vs. upstream's `617 aa`) alongside RTX PRO 6000 (`13.2 s/step`), H100, and A100.
-- **Faster first launch & repeat runs:** From an empty compilation cache, the first fixed-length `PD-L1` trajectory finishes in **93.8–137.6 s** across the four server GPUs (`2.29×–2.75×` faster than upstream; `280.2 → 90.0 s`, `3.11×`, on variable-length `PD-L1` RTX). With a persistent cache, repeat launches complete their first trajectory in **52.0–91.6 s** after a prior run (`1.60×–1.74×` vs. cached upstream) or **54.9–94.1 s** after `turbocraft2 warmup` (`1.55×–1.69×` vs. cached upstream, excluding one-time `77.3–110.7 s` warmup).
-- **Native Apple Silicon (Metal) acceleration:** Runs out of the box on macOS arm64 — on an Apple M5 Max (`128 GB`, benchmarked at `v1.0.1`), the same four-trajectory `PD-L1` campaign completes in **10.8 minutes** (`23.4 /hr` warm), fixed `PD-L1` runs at **26.8 /hr** warm, and single unchunked design steps reach **1,024 residues** (`33.7 GiB` peak unified memory).
+- **2.3×–2.84× faster end-to-end campaigns (up to 3.04× on VHH):** Four variable-length `PD-L1` trajectories finish in **3.9–6.0 min** instead of 11.1–15.2 min across server NVIDIA GPUs; `IL-2R` (`457 aa`) drops from **18.5 → 7.3 min** on RTX PRO 6000, and `PD-L1 + VHH` runs **3.04×** faster warm (`57.4` vs. `18.9 traj/hr`).
+- **Up to 72% lower VRAM & larger complexes on 16–96 GB GPUs:** Native `cuda_async` pooling drops `IL-2R` peak VRAM from **32.5–33.2 → 9.1–10.5 GiB**, fits **1,280 aa** unchunked across L40/A100/H100/RTX PRO 6000, and turns **`OOM → PASS`** on 16 GB RTX 5080 (`IL-2R 457 aa`, `512 aa` grad) and 24 GB RTX 4090 (`hIL2R_large 544 aa`, up to `640 aa` unchunked).
+- **Apple Silicon Metal & native Mol-1 validation:** Runs natively on macOS arm64 (`M5 Max`: 4t `PD-L1` in **10.8 min**, `≤ 1,024 aa` unchunked) and includes **[Mol-1](https://github.com/molence/Mol-1)** co-folding validation (`--mol1` / `turbocraft2 mol1-rank`) powered by Sergey Ovchinnikov's native C++/CUDA/Metal `cf-af3` (~4× faster than PyTorch Mol-1, zero PyTorch dependency).
 
 ---
 
 ## Quickstart
 
-From the root of a `TurboCraft2` checkout on Linux (NVIDIA CUDA 12/13) or macOS (Apple Silicon arm64), start in a terminal without an active Python or Conda environment:
+From a `TurboCraft2` checkout on Linux (NVIDIA CUDA 12/13) or macOS (Apple Silicon arm64), start in a clean terminal without an active Python or Conda environment:
 
 ```bash
 bash install.sh
 source .venv/bin/activate
 ```
 
-`install.sh` auto-detects `cuda13`, `cuda12`, or `metal` and verifies the installed backend with `python -m bindcraft.selfcheck`. Both `turbocraft2` and `bindcraft` CLI entrypoints are installed and resolve to the same CLI. See the [installation and running guide](docs/source/installation.md) for clusters, containers, existing environments, and GPU/memory controls.
+`install.sh` auto-detects `cuda13`, `cuda12`, or `metal`, installs both `turbocraft2` and `bindcraft` CLI entrypoints, fetches AF2 weights, and builds native `cf-af3` + Mol-1 weights by default (opt out with `--no-mol1` or `--no-weights`). See the [installation guide](docs/source/installation.md) for clusters, containers, and GPU controls.
+
+If you prefer not to manage local GPUs, TurboCraft2 is also available as a hosted runner on [Ariax Bio](https://www.ariax.bio/resources/faster-bindcraft-and-bindcraft2) ([project setup guide](https://www.ariax.bio/docs/bindcraft2-project-setup)).
 
 ### Run your first design
 
 ```bash
-turbocraft2 design examples/pdl1.json
+turbocraft2 design examples/pdl1.json                              # 10 accepted PD-L1 binders -> results/pdl1/
+turbocraft2 design examples/pdl1.json --modality VHH --humanize \
+  --set 'project_folder=results/pdl1_vhh'                          # humanized VHH binders
+turbocraft2 warmup examples/pdl1.json                              # optional: pre-compile CUDA XLA cache once
 ```
 
-The [PD-L1 campaign](examples/pdl1.json) selects the shipped [hPDL1 target](settings/target/hPDL1.json), writes outputs to `results/pdl1/`, and runs until it reaches 10 accepted binders (with no limit on design attempts).
+### Mol-1 co-folding validation & ranking
 
-To pre-compile a campaign once into a persistent cache before repeated or multi-worker launches:
+Orthogonal **[Mol-1](https://github.com/molence/Mol-1)** ([Molence Bio](https://www.molence.com), Apache-2.0) validation runs through Sergey Ovchinnikov's native `cf-af3` binary ([`colabfold-cuda`](https://github.com/sokrypton/colabfold-cuda) / [`colabfold-metal`](https://github.com/sokrypton/colabfold-metal), Beerware) — installed by default via `install.sh` (or run `bash scripts/install_mol1.sh` standalone).
 
 ```bash
-turbocraft2 warmup examples/pdl1.json
+# Validate & rank accepted designs live during a campaign (updates 3_Ranked/!_Ranked.csv)
+turbocraft2 design examples/pdl1.json --mol1
+
+# Post-hoc validation, offline mode (--no-msa), or candidate rescue without loading JAX
+turbocraft2 mol1-rank results/pdl1
+turbocraft2 mol1-rank results/pdl1 --table candidates --top 50 --no-msa
 ```
 
-To design humanized VHH binders against the same target:
-
-```bash
-turbocraft2 design examples/pdl1.json --modality VHH --humanize --set 'project_folder=results/pdl1_vhh'
-```
+- **Target-only MSA + modality-aware templates:** Caches one target-only ColabFold MSA per campaign (`≥ 15 aa`, never sending binders; `--no-msa` for offline, `--msa-server URL` for custom MMseqs2) alongside structural templates (Slot 0 target; Slot 1 CDR-stripped framework for `VHH`/`scFv`/`Fab`/`ARP`; AF3 JSON `bondedAtomPairs` for `cyclic_peptide`).
+- **Full Mol-1 defaults & pose gate:** Runs 20 trunk passes (`recycles=19`) × 5 mean-aggregated samples (~13–16 s/design at 401 aa on RTX PRO 6000), ranking inside `3_Ranked/!_Ranked.csv` (preserving `BC2_Rank`) by interface `Mol1_i_pTM` with a `2.5 Å` target-aligned binder Cα RMSD gate (`--max-rmsd`).
+- **VRAM-safe execution:** Scores inline right after acceptance when single-worker VRAM headroom permits (with `--memory` capping), automatically handing off tight or multi-worker GPUs to post-worker catch-up after JAX exits.
 
 ---
 
 ## Benchmarks
 
-Paired 140-round benchmark campaigns (`--core benchmark`, `workers_per_gpu=1`, identical seeds, binder lengths, and candidate refold counts under relaxed filters) comparing **TurboCraft2 `v1.0.3`** against **upstream BindCraft2 (`b972681`)** on server NVIDIA GPUs. Raw JSON provenance lives in [`benchmarks/ledger/`](benchmarks/ledger/):
+Paired 140-round campaigns (`--core benchmark`, `workers_per_gpu=1`, identical seeds and binder lengths) comparing **TurboCraft2 `v1.0.3`** (AF2 design/validation kernels unchanged in `v1.1.0`) against **upstream BindCraft2 (`b972681`)** ([raw ledgers](benchmarks/ledger/)):
 
 | NVIDIA GPU | First Fixed PD-L1 Trajectory (Empty Cache) | 4 Variable-Length PD-L1 Trajectories (Total Wall) | IL-2R Campaign (`457 aa`, 2t Wall · Warm Rate) | IL-2R Peak GPU Memory | Longest Tested Unchunked Step |
 | --- | --- | --- | --- | --- | --- |
@@ -64,14 +70,12 @@ Paired 140-round benchmark campaigns (`--core benchmark`, `workers_per_gpu=1`, i
 | **NVIDIA A100 PCIe** (`80 GB`) | `285.7 → 124.5 s` (**`2.29×`**) | `13.1 → 5.7 min` (**`2.29×`**) | `27.0 → 12.8 min` (**`2.12×`**) · `10.3 /hr` | `32.5 → 9.1 GiB` (**`-72%`**) | `896 → 1,280 aa*` |
 | **NVIDIA L40** (`48 GB`) | `353.2 → 137.6 s` (**`2.57×`**) | `15.2 → 6.0 min` (**`2.53×`**) | `38.2 → 17.3 min` (**`2.21×`**) · `7.5 /hr` | `33.2 → 10.5 GiB` (**`-68%`**) | `617 → 1,280 aa*` |
 
-*\*`1,280 aa` was the largest single unchunked design step tested (target + binder); benchmark runs measure compute speed on matched prescribed work rather than experimental binding success.*
+*\*`1,280 aa` was the largest single unchunked step tested; benchmarks measure compute speed on matched work rather than experimental binding yield.*
 
-### Consumer 16 GB & 24 GB NVIDIA GPUs (`v1.0.3` vs. `v1.0.2`)
+### Consumer 16 GB & 24 GB GPUs (`RTX 5080` & `RTX 4090`, `v1.0.3` vs. `v1.0.2`)
 
-Matched same-GPU CUDA 13 benchmarks on physical **RTX 5080 (16 GB)** and **RTX 4090 (24 GB)** cards (`10/10` passing campaign pairs `design_hash`-paired, `0` new OOMs; raw JSON in [`benchmarks/ledger/supplemental/consumer_16gb_24gb_v103.json`](benchmarks/ledger/supplemental/consumer_16gb_24gb_v103.json)):
-
-- **RTX 5080 (`16 GB`):** `457/480 aa` gradient steps **`1.63×` faster** (`4.56 → 2.80 s`, unchunked, `-3.69 GiB` NVML), `512 aa` grad **`OOM → PASS`** (`9.89 GiB`), full 2-trajectory **`IL-2R` (`457 aa`)** campaign **`OOM → PASS`** (`9.36 GiB` cold / `9.03 GiB` reload, `9.5 /hr`), and `PD-L1` cold campaigns **`1.08×–1.12×` faster** (`1.19×–1.20×` faster first trajectory).
-- **RTX 4090 (`24 GB`):** `544 / 608 / 640 aa` gradient steps all **`OOM → PASS` unchunked** (`9.34 / 11.01 / 12.18 GiB`, `-6.7` to `-9.6 GiB` below `v1.0.2`'s OOM crash), `544–640 aa` validation **`1.48×–1.55×` faster**, full **`hIL2R_large` (`544 aa`)** campaign **`OOM → PASS`** (`11.88 GiB` cold, `7.0 /hr`), and `PD-L1` variable-length cold campaign **`1.28×` faster** (`507.1 → 397.4 s`, **`-109.7 s`**, warm rate **`+28%`**).
+- **RTX 5080 (`16 GB`):** `457–480 aa` steps **`1.63×` faster** (`-3.69 GiB`), **`OOM → PASS`** on `512 aa` grad and full `IL-2R` (`457 aa`) campaigns, and `1.08×–1.12×` faster cold `PD-L1` campaigns.
+- **RTX 4090 (`24 GB`):** **`OOM → PASS`** unchunked on `544 / 608 / 640 aa` steps and full `hIL2R_large` (`544 aa`) campaigns, `1.48×–1.55×` faster `544–640 aa` validation, and **`1.28×` faster** (`-109.7 s`) cold variable-length `PD-L1`.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/.assets/turbocraft2_consumer_gpus_dark.svg">
@@ -79,11 +83,9 @@ Matched same-GPU CUDA 13 benchmarks on physical **RTX 5080 (16 GB)** and **RTX 4
   <img alt="TurboCraft2 v1.0.3 vs v1.0.2 on physical 16 GB RTX 5080 and 24 GB RTX 4090 consumer GPUs: unchunked step speedups, OOM-to-PASS unlocks up to 640 aa, and end-to-end 140-round campaign wall-time gains" src="docs/.assets/turbocraft2_consumer_gpus_light.svg">
 </picture>
 
-### Apple Silicon (Metal, benchmarked at `v1.0.1`)
+### Apple Silicon (Metal, `M5 Max 128 GB`)
 
-TurboCraft2 also supports macOS arm64 via Metal (`v1.0.2–v1.0.3` changes target NVIDIA CUDA; Apple M5 Max `128 GB` results below come from the `v1.0.1` Metal ledger, comparing accelerated kernels against the same commit with `fast_kernels=false`):
-
-- **140-round campaigns:** `PD-L1` fixed (`179 aa`): `153.2 s` first trajectory, **`26.8 /hr`** warm · `PD-L1` variable-length (4 trajectories): **`10.8 min`** total wall (`23.4 /hr` warm) · `IL-2R` (`457 aa`): **`3.4 /hr`** warm (`12.3 GiB` allocator peak on a `457 aa` step) · Longest tested unchunked single step: **`≤ 1,024 aa`** (`33.7 GiB` unified memory).
+Fixed `PD-L1` (`179 aa`): **`26.8 /hr`** warm (`153.2 s` first trajectory) · Variable-length `PD-L1` (4t): **`10.8 min`** total (`23.4 /hr` warm) · `IL-2R` (`457 aa`): **`3.4 /hr`** warm · Unchunked single step: **`≤ 1,024 aa`** (`33.7 GiB`).
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/.assets/turbocraft2_apple_silicon_dark.svg">
@@ -91,7 +93,64 @@ TurboCraft2 also supports macOS arm64 via Metal (`v1.0.2–v1.0.3` changes targe
   <img alt="TurboCraft2 v1.0.1 Apple Silicon M5 Max Metal step latencies, speedups vs matched portable Metal baseline, 140-round campaign throughput, and 1,024 aa unchunked single-step capacity" src="docs/.assets/turbocraft2_apple_silicon_light.svg">
 </picture>
 
-See **[Full benchmark results, methodology & technical notes](docs/source/benchmarks.md)** for `b972681 → v1.0.0 → v1.0.1 → v1.0.2 → v1.0.3` progression, consumer 16 GB & 24 GB tables, paired `VHH` & `scFv` antibody benchmarks, persistent-cache / `warmup` tables, 4-GPU capacity ladders, per-step scaling, numerical parity, and reproduction instructions.
+Full multi-release tables, VHH/scFv antibody runs, cache/`warmup` timings, parity checks, and reproduction commands live in **[docs/source/benchmarks.md](docs/source/benchmarks.md)**.
+
+---
+
+## Changelog
+
+### What's new in v1.1.0 — Native Mol-1 co-folding validation & ranking
+- **Zero-PyTorch Mol-1 integration (`--mol1`, `turbocraft2 mol1-rank`):** Added orthogonal [Mol-1](https://github.com/molence/Mol-1) validation via Sergey Ovchinnikov's native `cf-af3` ([`colabfold-cuda`](https://github.com/sokrypton/colabfold-cuda) / [`colabfold-metal`](https://github.com/sokrypton/colabfold-metal)), installed by default in `install.sh` (opt out with `--no-mol1`) and ~4× faster than stock PyTorch Mol-1.
+- **Modality-aware conditioning & pose-RMSD gate:** Batched, cached target-only ColabFold MSAs (`--no-msa` offline mode, `--msa-server` custom override), Slot-0 target templates, Slot-1 CDR-stripped framework templates (`VHH`/`scFv`/`Fab`/`ARP`), cyclic peptide `bondedAtomPairs` + target template, multi-target/detarget/sweep/FASTA multi-crop support, and a `2.5 Å` target-aligned binder Cα RMSD disqualification gate.
+- **Live inline scoring + safe VRAM handoff:** Scores newly accepted designs inline with `--memory` caps when VRAM permits, routes single-worker CUDA `--mol1` runs through a child worker so JAX exits and releases 100% of VRAM before catch-up, supports offline cache-only `--max-rmsd` re-gating, and enables `2_Refolded` candidate rescue (`--table candidates --top N`).
+
+<details>
+<summary><strong>v1.0.3</strong> — <code>cuda_async</code> memory pooling, 16–24 GB consumer GPU unlocks &amp; L40 1,280 aa capacity</summary>
+
+- **Native `cuda_async` pooling:** Enabled `XLA_PYTHON_CLIENT_ALLOCATOR=cuda_async` + `PREALLOCATE=false` on Linux CUDA hosts (opt out via `XLA_PYTHON_CLIENT_ALLOCATOR=default`), cutting peak NVML VRAM **20%–57%** across campaigns (`IL-2R` down to `9.1–10.5 GiB`, **−68% to −72%** vs. upstream).
+- **16–24 GB consumer GPU & L40 unlocks:** Recalibrated unchunked memory tiers and added `predict()` OOM fallback ladders — turning **`OOM → PASS`** on RTX 5080 16 GB (`IL-2R 457 aa`, `512 aa` grad) and RTX 4090 24 GB (`hIL2R_large 544 aa`, `544–640 aa` unchunked), boosting `457–640 aa` warm steps **1.40×–1.63×**, and raising L40 48 GB unchunked capacity from **`896 → 1,280 aa`**.
+- **Faster cold consumer campaigns & attention fix:** Tiered background compilation below 18 GiB + binder bucket deduplication cut cold variable-length `PD-L1` wall time by **−109.7 s (`1.28×`)** on 24 GB and fixed `sharded_apply` self-attention aliasing.
+
+</details>
+
+<details>
+<summary><strong>v1.0.2</strong> — Fused Pallas Triton LayerNorm, complex-aligned padding &amp; dead-dropout bypass</summary>
+
+- **Fused Pallas Triton BF16 LayerNorm:** Forward + split-`dx` backward kernels for widths `64/128/256/512` (`BC2_CUDA_LN_IMPL=pallas|stock`), removing multi-pass XLA LayerNorm overhead on NVIDIA CUDA.
+- **Complex-aligned padding & recycle optimizations:** `N % 8` cuEquivariance-aligned chain padding (`pad_design_chains`), no-remat intermediate recycle passes, dead-dropout ThreeFry RNG elimination, post-transpose PG4 TriMul bias, and state-cascaded early-exit validation for multi-state filters.
+- **End-to-end impact:** Cut variable-length `PD-L1` warm cycle time another **16%–19%** and `IL-2R` warm cycle time **15%–22%** across all 4 server NVIDIA GPUs (`2.23×–2.75×` vs. upstream).
+
+</details>
+
+<details>
+<summary><strong>v1.0.1</strong> — Rolled-recycle validation, <code>warmup</code> CLI &amp; async pipeline</summary>
+
+- **Rolled-recycle validation & background precompilation:** Switched validation recycles to `jax.lax.scan` (**2.8×–3.2×** faster validation compiles), overlapped validation compilation in the background, and added asynchronous gradient-step execution plus compiled mutate/`cKDTree` filter paths.
+- **New `turbocraft2 warmup` CLI:** Pre-populates the persistent CUDA XLA compilation cache once before repeated or multi-worker runs (cutting first-trajectory latency to **54.9–94.1 s**).
+- **Benchmark harness:** Added the reproducible Epoch-Ledger benchmark suite (`benchmarks/`) across 4 server NVIDIA GPUs, Apple M5 Max Metal, and paired VHH/scFv antibody campaigns.
+
+</details>
+
+<details>
+<summary><strong>v1.0.0</strong> — Initial accelerated fork vs. upstream BindCraft2 (<code>b972681</code>)</summary>
+
+- **NVIDIA CUDA 12 & 13 acceleration:** Integrated cuEquivariance 0.14+ Flash Triangle Attention (with Blackwell SM100f `pad_kv8` and dead-row guards), fused QKVG projections, PG4 `TriangleMultiplication`, flat-2D `Transition`, shallow-MSA bilinear `OuterProductMean`, and VRAM-tiered unchunking (**1.45×–1.80×** warm throughput and **23%–40%** lower peak memory vs. upstream `b972681`).
+- **Native Apple Silicon Metal backend:** Ported Metal acceleration from [FreeBindCraft](https://github.com/cytokineking/FreeBindCraft) (`metaljax 0.11.9+fbc3/+fbc4`, M5 NAX Flash Triangle Attention, 1-dispatch Haiku LayerNorm & Threefry2x32, zero-copy PG4 TriMul, cyclic Jacobi quaternion alignment; **2.3×–11.6×** faster warm steps on M5 Max).
+- **Pipeline & runtime optimizations:** Unused head pruning, dead `ExtraMsaStack` short-circuit, lazy prediction unpacking, compiled relaxation and sequence updates, per-pass Biotite filter caching, and single-worker GPU saturation defaults.
+
+</details>
+
+---
+
+## Acknowledgements
+
+In addition to the [upstream BindCraft2 acknowledgements](#acknowledgements-1), TurboCraft2 builds on and integrates:
+
+- **[BindCraft2](https://github.com/PacesaLab/BindCraft2)** (Martin Pacesa, University of Zurich, and contributors) — upstream binder design methodology, settings hierarchy, modalities, and validation pipeline.
+- **[Mol-1](https://github.com/molence/Mol-1)** ([technical report](https://arxiv.org/abs/2612.08103), [Molence Bio](https://www.molence.com), Apache-2.0) — open biomolecular co-folding model used for orthogonal binder validation and ranking (`--mol1` / `turbocraft2 mol1-rank`).
+- **[colabfold-cuda](https://github.com/sokrypton/colabfold-cuda)** and **[colabfold-metal](https://github.com/sokrypton/colabfold-metal)** (Sergey Ovchinnikov, Beerware) — native CUDA and Apple Silicon Metal `cf-af3` inference engines (plus [`af3-any-model`](https://huggingface.co/sokrypton/af3-any-model) quantized weights and the ColabFold MMseqs2 MSA API).
+- **[FreeBindCraft](https://github.com/cytokineking/FreeBindCraft)** and **[metaljax](https://github.com/cytokineking/metaljax)** (upstream [eterevsky/metaljax](https://github.com/eterevsky/metaljax)) — Apple Silicon Metal backend and CUDA/Metal acceleration utilities.
+- **[NVIDIA cuEquivariance](https://github.com/NVIDIA/cuEquivariance)** — accelerated CUDA triangle-attention and triangle-multiplication kernels.
 
 ---
 

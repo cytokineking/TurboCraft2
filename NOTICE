@@ -35,6 +35,9 @@ whose restriction that use triggers:
       https://github.com/cytokineking/FreeBindCraft, Ariax Bio, LLC,
       LicenseRef-AriaxBio-SAL-1.0; earlier commits under Elastic License 2.0)
     - bindcraft/_apple.py
+    - bindcraft/_mol1.py, bindcraft/_mol1_inputs.py, bindcraft/_scaffold_edits.py,
+      bindcraft/mol1_rank.py, scripts/install_mol1.sh, settings/property/mol1.json,
+      tests/test_mol1.py
     - benchmarks/ (Epoch-Ledger benchmark harness, plotter & canonical ledger JSONs)
     - docs/source/benchmarks.md and docs/.assets/turbocraft2_*.svg
     - .dockerignore
@@ -60,7 +63,7 @@ whose restriction that use triggers:
       bindcraft/campaign_output.py, bindcraft/cli.py, bindcraft/design_identity.py,
       bindcraft/design_workers.py, bindcraft/filters.py, bindcraft/loss.py,
       bindcraft/prediction.py, bindcraft/preflight.py, bindcraft/protein.py,
-      bindcraft/proteinmpnn.py, bindcraft/selfcheck.py,
+      bindcraft/proteinmpnn.py, bindcraft/rank.py, bindcraft/selfcheck.py,
       bindcraft/sequence_optimization.py, bindcraft/settings.py,
       bindcraft/target_schedule.py, bindcraft/trajectory.py,
       bindcraft/trajectory_output.py
@@ -124,3 +127,13 @@ whose restriction that use triggers:
 - `metaljax` (`0.11.9+fbc3` / `0.11.9+fbc4`): https://github.com/cytokineking/metaljax
   (upstream: https://github.com/eterevsky/metaljax), distributed separately under
   Apache-2.0 with vendored Apple `MLX` under MIT (`Copyright (c) 2023 Apple Inc.`).
+- `colabfold-cuda` (https://github.com/sokrypton/colabfold-cuda) and
+  `colabfold-metal` (https://github.com/sokrypton/colabfold-metal) by Sergey
+  Ovchinnikov: native `cf-af3` executables built at install time by `install.sh`
+  (opt out with `--no-mol1`) and distributed separately under the Beerware License
+  (Revision 42). When invoked with `--model=mol1`, `cf-af3` loads quantized weights
+  for Mol-1 (https://github.com/molence/Mol-1; https://arxiv.org/abs/2612.08103;
+  Molence Bio, https://www.molence.com, Apache-2.0; converted weights hosted via
+  https://huggingface.co/sokrypton/af3-any-model). Neither `cf-af3` nor Mol-1
+  weights are bundled in TurboCraft2 and both retain their upstream open-source
+  licenses.

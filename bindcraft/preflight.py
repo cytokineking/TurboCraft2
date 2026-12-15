@@ -135,7 +135,17 @@ def metal_backend_problems(design_settings: BinderDesignSettings) -> list[str]:
             problems.append('collective_softness requires QR/LU linear algebra solves unsupported by the active Metal JAX plugin; upgrade to metaljax>=0.11.9+fbc4 or drop collective_softness')
     return problems
 
-FEATURE_VALIDATORS = (paratope_declaration_problems, target_rotation_problems, induced_fit_problems, feature_conflict_problems, modality_conflict_problems, metal_backend_problems)
+def mol1_problems(design_settings: BinderDesignSettings) -> list[str]:
+    if not design_settings.settings.get('mol1'):
+        return []
+    from bindcraft._mol1 import preflight_mol1
+    try:
+        preflight_mol1(design_settings.settings)
+    except (ValueError, OSError) as error:
+        return [str(error)]
+    return []
+
+FEATURE_VALIDATORS = (paratope_declaration_problems, target_rotation_problems, induced_fit_problems, feature_conflict_problems, modality_conflict_problems, metal_backend_problems, mol1_problems)
 
 def feature_problems(design_settings: BinderDesignSettings) -> list[str]:
     return [problem for validate in FEATURE_VALIDATORS for problem in validate(design_settings)]

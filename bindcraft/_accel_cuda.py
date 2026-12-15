@@ -529,6 +529,22 @@ def configure_cuda_async_mempool_release_threshold(threshold_bytes: int | None =
         return False
 
 
+def trim_cuda_async_mempool(min_bytes_to_keep: int = 0) -> bool:
+    """Release idle cached pages from CUDA's default async mempool without touching live JAX arrays.
+
+    Useful immediately before launching a short-lived external GPU subprocess (such as `cf-af3`)
+    so cached gradient-step buffers are returned to the driver while AF2/MPNN weights and XLA
+    executables remain resident.
+    """
+    lib, pool = _cuda_default_mempool_lib_and_handle()
+    if lib is None or pool is None:
+        return False
+    try:
+        return lib.cuMemPoolTrimTo(pool, ctypes.c_size_t(max(0, int(min_bytes_to_keep)))) == 0
+    except Exception:
+        return False
+
+
 def _pad_kv_multiple8(k, v, mask, bias):
     """Pad S_kv to a multiple of 8 with mask=False for SM100f (cc 10.x) kernels."""
     s_kv = int(k.shape[3])

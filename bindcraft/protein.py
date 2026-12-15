@@ -14,10 +14,11 @@ import jax.numpy as jnp
 import numpy as _np
 import optax
 from dataclasses import dataclass, replace
-from enum import IntFlag
 from itertools import accumulate
 from typing import Any, Callable, NamedTuple
 from jax import Array
+from bindcraft import _scaffold_edits
+from bindcraft.campaign_log import recorded_number
 
 AMINO_ACIDS = 'ARNDCQEGHILKMFPSTWYV'
 AMINO_ACID_INDEX: dict[str, int] = {amino_acid: index for index, amino_acid in enumerate(AMINO_ACIDS)}
@@ -42,16 +43,7 @@ def is_target_chain(chain_name: str, target_chain_prefix: str) -> bool:
 def is_binder_chain(chain_name: str) -> bool:
     return chain_name == BINDER_CHAIN_PREFIX or chain_name.startswith(f'{BINDER_CHAIN_PREFIX}_')
 
-class ResidueFlags(IntFlag):
-    NONE = 0
-    DESIGN = 1 << 0
-    TEMPLATE = 1 << 1
-    SEQUENCE = 1 << 2
-    CONTACT = 1 << 3
-    HOTSPOT = 1 << 4
-    COLDSPOT = 1 << 5
-    CYCLIC = 1 << 6
-    PADDING = 1 << 7
+ResidueFlags = _scaffold_edits.ResidueFlags
 
 def has_residue_flag(flags: Array, flag: ResidueFlags) -> Array:
     return flags & flag != 0
@@ -536,10 +528,6 @@ def declared_quality_metric(definitions: dict, name: str, mode: str) -> str:
     definitions['mode'].append(mode)
     return definitions['id'][-1]
 
-def recorded_number(value: float) -> float:
-    number = float(value)
-    return round(number, 2 if abs(number) <= 1 else 1)
-
 def quality_metric_categories(atom_array, protein_complex: dict[str, Protein], residue_metrics: dict, scalar_metrics: dict, label_positions: dict, receptor_chains: dict[str, tuple[tuple[str, int, int], ...]] | None=None) -> dict:
     residue_starts = _struc.get_residue_starts(atom_array)
     tracks = {name: written_residue_values(protein_complex, values, receptor_chains) for name, values in residue_metrics.items()}
@@ -725,47 +713,11 @@ def atom37_arrays_from_records(records: list[dict]) -> tuple[list, list, list, l
             atom_coordinates[residue_positions[atom_record['res_id']]][atom_index] = atom_record['coord']
             atom_mask[residue_positions[atom_record['res_id']]][atom_index] = True
     return atom_coordinates, atom_mask, [AMINO_ACID_INDEX[ONE_LETTER_CODE[residue_names[residue_number]]] for residue_number in residue_index], residue_index
-_EDIT_RE = re.compile('(?P<chain>[A-Za-z]+)(?P<start>\\d+)(?:-(?P<end>\\d+))?(?:\\((?P<lengths>[^)]+)\\))?(?P<flags>(?:[+-][A-Za-z]+|[*!])*)')
-
-def parse_residue_length_choices(length_specification: str) -> list:
-    length_choices = []
-    for length_option in length_specification.split(','):
-        length_option = length_option.strip()
-        if '-' in length_option:
-            minimum_length, maximum_length = (int(length_value) for length_value in length_option.split('-', 1))
-            length_choices.extend(range(min(minimum_length, maximum_length), max(minimum_length, maximum_length) + 1))
-        else:
-            length_choices.append(int(length_option))
-    return length_choices
-
-def named_residue_flag(name: str) -> ResidueFlags:
-    if name not in ResidueFlags.__members__:
-        raise ValueError(f'residue span flag {name!r} is not a residue flag; the flags are {", ".join(flag.name for flag in ResidueFlags)}')
-    return ResidueFlags[name]
-
-def scaffold_edit_spans(edit_string: str, chain_letter: str, default_flags: ResidueFlags=ResidueFlags.DESIGN | ResidueFlags.CONTACT) -> list:
-    edit_spans, unmatched_text, parsed_position = [], [], 0
-    for residue_selection in _EDIT_RE.finditer(edit_string):
-        unmatched_text.append(edit_string[parsed_position:residue_selection.start()].strip(', '))
-        parsed_position = residue_selection.end()
-        if residue_selection.group('chain') != chain_letter:
-            continue
-        start = int(residue_selection.group('start'))
-        end = int(residue_selection.group('end')) if residue_selection.group('end') else start
-        start, end = min(start, end), max(start, end)
-        replacement_length_choices = residue_selection.group('lengths')
-        flags = default_flags
-        for flag_delta in re.findall('[+-][A-Za-z]+|[*!]', residue_selection.group('flags')):
-            flag = ResidueFlags.CONTACT if flag_delta == '*' else ResidueFlags.DESIGN if flag_delta == '!' else named_residue_flag(flag_delta[1:])
-            flags = flags | flag if flag_delta.startswith('+') else flags & ~flag
-        edit_spans.append((start, end, parse_residue_length_choices(replacement_length_choices) if replacement_length_choices else None, flags))
-    unmatched_text.append(edit_string[parsed_position:].strip(', '))
-    if any(unmatched_text):
-        raise ValueError(f'residue spans {edit_string!r} carry {" ".join(dict.fromkeys(text for text in unmatched_text if text))!r} outside any span; a span is written "A35", "A35-40", "A35-40(5-7)", "A35*" for a framework position, "A35!" to hold the residue unredesigned, or "A35+COLDSPOT" to set a flag by name')
-    return edit_spans
-
-def scaffold_edit_flags(edit_string: str) -> list:
-    return [flags for chain_letter in dict.fromkeys(match.group('chain') for match in _EDIT_RE.finditer(edit_string)) for _, _, _, flags in scaffold_edit_spans(edit_string, chain_letter)]
+_EDIT_RE = _scaffold_edits._EDIT_RE
+parse_residue_length_choices = _scaffold_edits.parse_residue_length_choices
+named_residue_flag = _scaffold_edits.named_residue_flag
+scaffold_edit_spans = _scaffold_edits.scaffold_edit_spans
+scaffold_edit_flags = _scaffold_edits.scaffold_edit_flags
 
 def coldspotted_framework_flags(residue_flags: list) -> list:
     """COLDSPOT on every residue a declared paratope leaves out, so the flags carry the repelled set.

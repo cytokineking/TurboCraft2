@@ -16,7 +16,8 @@ EXCLUDED_SETTING_NAMES = (
     'kept_sequences', 'enough_passing_sequences', 'number_of_final_designs', 'trajectory_only', 'validation_',
     '*autotune',
     'attention_backend', 'fast_kernels', 'subbatch_size', 'use_cueq', 'gpu_ids', 'auto_multi_gpu', 'design_workers',
-    'workers_per_gpu', 'max_workers_per_gpu', 'worker_launch_stagger', 'max_trajectories', 'resume')
+    'workers_per_gpu', 'max_workers_per_gpu', 'worker_launch_stagger', 'max_trajectories', 'resume',
+    'mol1', 'mol1_')
 EXCLUDED_TARGET_SETTING_NAMES = ('target_path',)
 
 def is_excluded_setting(name: str, excluded: tuple[str, ...]=EXCLUDED_SETTING_NAMES) -> bool:

@@ -1,0 +1,4 @@
+{
+  "description": "Validate and rank accepted designs with cf-af3 Mol-1 co-folding (cached target MSA + structural templates)",
+  "mol1": true
+}

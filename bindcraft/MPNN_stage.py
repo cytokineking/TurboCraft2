@@ -416,13 +416,13 @@ def write_refolded_candidate(refold_folder: str, candidate: str, predictions: St
     #a target that does not hold its own frame is superposed on the binder, so the targets can be read against each other
     framed_states = states_holding_the_frame({name: state for name, state in protein_states.items() if name != BINDER_ALONE}, frame_holding_target(design_settings), design_settings.target_chain_prefix) if design_settings and protein_states else set(predictions)
     written = os.path.join(refold_folder, 'Complexes', f'{candidate}{state_suffixes.get(prediction_state, "")}.cif')
-    write_structure(prediction.protein_complex, written, plddt=prediction.metrics.get('plddt'), metadata=metadata, receptor_chains=receptor_chains)
+    write_structure(prediction.protein_complex, written, plddt=prediction.metrics.get('plddt'), metadata={**metadata, 'state': prediction_state}, receptor_chains=receptor_chains)
     for target_state in predictions:
         if target_state in (prediction_state, BINDER_ALONE):
             continue
         state = predictions[target_state]
         state_complex = state.protein_complex if target_state in framed_states else superposed_on_binder(state.protein_complex, prediction.protein_complex)
-        write_structure(state_complex, os.path.join(refold_folder, 'Complexes', f'{candidate}{state_suffixes.get(target_state, f"_{target_state}")}.cif'), plddt=state.metrics.get('plddt'), metadata=metadata, receptor_chains=receptor_chains)
+        write_structure(state_complex, os.path.join(refold_folder, 'Complexes', f'{candidate}{state_suffixes.get(target_state, f"_{target_state}")}.cif'), plddt=state.metrics.get('plddt'), metadata={**metadata, 'state': target_state}, receptor_chains=receptor_chains)
     if BINDER_ALONE in predictions and settings.get('save_binder_monomers', DEFAULT_SETTINGS['save_binder_monomers']):
         monomer = predictions[BINDER_ALONE]
         write_structure(superposed_on_binder(monomer.protein_complex, prediction.protein_complex), os.path.join(refold_folder, 'BinderMonomer', f'{candidate}_monomer.cif'), plddt=monomer.metrics.get('plddt'), metadata=metadata, receptor_chains=receptor_chains)

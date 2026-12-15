@@ -3,6 +3,7 @@
 # SPDX-License-Identifier: LicenseRef-BindCraft2-SAL AND LicenseRef-AriaxBio-SAL-1.0
 import concurrent.futures
 import contextvars
+import gc
 import os
 import threading
 import time
@@ -10,13 +11,13 @@ from dataclasses import dataclass
 import jax
 from bindcraft import _apple, protein_preparation as _protein_preparation
 from bindcraft.af2 import AlphaFoldDesignModel, MONOMER_POOL, MULTIMER_POOL, campaign_length_bucket, pad_design_chains, padded_prediction_complex, padded_prediction_length
-from bindcraft.campaign_output import trajectory_output_path, CampaignProgress, DEFAULT_PROJECT_FOLDER, RANKING_METRIC, RANK_STAGE, REFOLD_STAGE, TRAJECTORY_STAGE, accepted_state_suffixes, append_accepted_design, append_campaign_metrics, archive_trajectory_folder, claimed_trajectory_directory, designed_span_stamp, discard_trajectory_structures, drawn_weight_stamp, model_score_stamp, rank_accepted_designs, reprediction_facts, structure_metadata, stage_folder, stage_table, target_ordered_row, timing_stamp, weighted_target_order, write_campaign_metadata, write_campaign_summary
+from bindcraft.campaign_output import trajectory_output_path, CampaignProgress, DEFAULT_PROJECT_FOLDER, RANKING_METRIC, RANK_STAGE, REFOLD_STAGE, TRAJECTORY_STAGE, accepted_state_suffixes, accepted_table, append_accepted_design, append_campaign_metrics, archive_trajectory_folder, campaign_folders, claimed_trajectory_directory, designed_span_stamp, discard_trajectory_structures, drawn_weight_stamp, model_score_stamp, rank_accepted_designs, read_metric_rows, reprediction_facts, structure_metadata, stage_folder, stage_table, target_ordered_row, timing_stamp, update_accepted_design_metrics, weighted_target_order, write_campaign_metadata, write_campaign_summary
 from bindcraft.campaign_log import binder_optimization, campaign_budget_exhausted, campaign_closed, campaign_header, campaign_label, design_worker_index, speaks_for_the_campaign, trajectory_already_designed, trajectory_design_label, trajectory_header
 from bindcraft.design_identity import design_hash, design_name
 from bindcraft.parameter_sweep import arm_trajectory_budget, autotuned_settings, autotuned_stamp, parameter_sweep_arms, parameter_sweep_options, sweep_block_budgets, write_sweep_record
 from bindcraft.MPNN_stage import redesign_and_validate_binders
 from bindcraft.filters import INTERFACE_PDAE_METRICS, _filter_pass_cache, all_atom_clashes_metric, backbone_clashes_metric, binder_chain_sequences, design_sequence_report, design_stage_filters, evaluate_design_filters, residue_confidence_tracks, validates_unbound_binder
-from bindcraft.design_workers import dispatch_design_workers, running_as_design_worker
+from bindcraft.design_workers import dispatch_design_workers, report_campaign_close, running_as_design_worker, selected_design_gpus
 from bindcraft.desperation import desperate_settings
 from bindcraft.loss import DISTOGRAM_DEPENDENT_LOSSES
 from bindcraft.model_weights import model_weights
@@ -594,6 +595,168 @@ def _make_bg_scheduler(
 
     return _schedule
 
+def _prefetch_campaign_mol1_msas(project_folder: str, settings: dict) -> None:
+    """Fetch and cache target-only ColabFold MSAs once at campaign start before spawning workers."""
+    from bindcraft._mol1 import resolve_mol1_config
+    from bindcraft._mol1_inputs import (
+        DEFAULT_MSA_INLINE_TIMEOUT_SECONDS,
+        campaign_target_entries,
+        fetch_colabfold_target_msas,
+        is_fasta_path,
+        read_structure_chains,
+        resolve_existing_structure_path,
+        resolve_mol1_msa_server,
+        selected_chain_names,
+    )
+    cfg = resolve_mol1_config(settings)
+    if not cfg.use_msa:
+        return
+    unique_seqs: list[str] = []
+    for entry in campaign_target_entries(settings):
+        if entry.get('objective') == 'detarget' and not cfg.score_detargets:
+            continue
+        raw_tpath = entry.get('target_path') or ''
+        if not raw_tpath or is_fasta_path(raw_tpath):
+            continue
+        resolved = resolve_existing_structure_path(raw_tpath, project_folder)
+        if not resolved:
+            continue
+        try:
+            chains_map = read_structure_chains(resolved)
+        except Exception:
+            continue
+        avail = list(chains_map.keys())
+        sel = selected_chain_names(entry.get('chains', ''), avail) or avail
+        for ch in sel:
+            if ch in chains_map and chains_map[ch].sequence not in unique_seqs:
+                unique_seqs.append(chains_map[ch].sequence)
+    if not unique_seqs:
+        return
+    msa_dir = (
+        os.path.join(project_folder, 'mol1_msas')
+        if parameter_sweep_arms(settings)
+        else os.path.join(stage_folder(project_folder, RANK_STAGE), 'mol1', 'msas')
+    )
+    fetch_colabfold_target_msas(
+        unique_seqs,
+        msa_dir,
+        server_url=resolve_mol1_msa_server(cfg.msa_server, settings),
+        timeout_seconds=DEFAULT_MSA_INLINE_TIMEOUT_SECONDS,
+        quiet=False,
+    )
+
+
+def _score_newly_accepted_mol1(project_folder: str, accepted_names: list[str], settings: dict, bg_compiler=None) -> None:
+    """Run optional inline Mol-1 validation on newly committed accepted designs without blocking BC2 acceptance."""
+    if not accepted_names or not settings.get('mol1'):
+        return
+    if bg_compiler is not None:
+        bg_compiler.wait_idle()
+    is_metal = _apple.is_metal_backend()
+    if is_metal:
+        from bindcraft import _accel_metal
+        _accel_metal.clear_metal_cache()
+    else:
+        from bindcraft import _accel_cuda
+        if _accel_cuda.is_cuda_backend():
+            _accel_cuda.trim_cuda_async_mempool()
+    from bindcraft._mol1 import inline_mol1_memory_cap_gb, live_cuda_free_gib, should_run_inline_mol1
+    from bindcraft._mol1_inputs import DEFAULT_MSA_INLINE_TIMEOUT_SECONDS
+    gpu_shared = os.environ.get('BINDCRAFT_GPU_SHARED') == '1'
+    free_gib = None if is_metal else live_cuda_free_gib()
+    allow_inline, reason = should_run_inline_mol1(
+        settings, gpu_shared=gpu_shared, is_metal=is_metal, free_cuda_gib=free_gib
+    )
+    if not allow_inline:
+        print(f'mol1 inline deferred for {len(accepted_names)} accepted design(s) ({reason})', flush=True)
+        update_accepted_design_metrics(project_folder, {d: {'Mol1_Status': 'deferred'} for d in accepted_names})
+        return
+    mem_cap = inline_mol1_memory_cap_gb(free_gib, is_metal=is_metal)
+    from bindcraft.mol1_rank import score_campaign_mol1
+    raw_cvd = os.environ.get('CUDA_VISIBLE_DEVICES', '').strip()
+    first_gpu = raw_cvd.split(',')[0].strip() if raw_cvd else ''
+    gpu_devices = [first_gpu] if (first_gpu and first_gpu.lower() not in ('-1', 'none', 'nodevfiles') and not is_metal) else [None]
+    try:
+        score_campaign_mol1(
+            project_folder,
+            table='accepted',
+            only_designs=set(accepted_names),
+            settings_override=settings,
+            msa_timeout_seconds=DEFAULT_MSA_INLINE_TIMEOUT_SECONDS,
+            gpu_devices=gpu_devices,
+            memory_gb=mem_cap,
+            quiet=False,
+        )
+    except Exception as exc:
+        print(f'mol1 inline validation deferred ({exc}); accepted designs preserved in 3_Ranked/ for catch-up', flush=True)
+        update_accepted_design_metrics(project_folder, {d: {'Mol1_Status': 'deferred'} for d in accepted_names})
+
+
+def _finalize_campaign_mol1(project_folder: str, settings: dict, *, workers_exited: bool) -> None:
+    """Catch up any deferred Mol-1 designs at campaign close, refresh summary.csv, and print a coverage summary."""
+    if not settings.get('mol1'):
+        return
+    from bindcraft.mol1_rank import _count_row_statuses, score_campaign_mol1
+    if not workers_exited:
+        try:
+            jax.clear_caches()
+        except Exception:
+            pass
+        gc.collect()
+        if _apple.is_metal_backend():
+            from bindcraft import _accel_metal
+            _accel_metal.clear_metal_cache()
+        else:
+            from bindcraft import _accel_cuda
+            if _accel_cuda.is_cuda_backend():
+                _accel_cuda.trim_cuda_async_mempool()
+    if _apple.is_metal_backend():
+        allowed_gpus: list[str | None] = [None]
+    else:
+        try:
+            selected = selected_design_gpus(os.environ.get('BINDCRAFT_GPU_IDS', settings.get('gpu_ids')))
+            allowed_gpus = list(selected) if selected else [None]
+        except ValueError:
+            allowed_gpus = [None]
+    for folder in campaign_folders(project_folder):
+        rows = read_metric_rows(accepted_table(folder))
+        if not rows:
+            continue
+        deferred = [r for r in rows if str(r.get('Mol1_Status') or '').strip().lower() in ('', 'deferred')]
+        if deferred:
+            print(f'mol1 catch-up: validating {len(deferred)} deferred design(s) in {folder}', flush=True)
+            try:
+                _out, rows, counts = score_campaign_mol1(
+                    folder,
+                    table='accepted',
+                    only_deferred=True,
+                    settings_override=settings,
+                    gpu_devices=allowed_gpus,
+                    quiet=False,
+                )
+                write_campaign_summary(folder)
+            except Exception as exc:
+                print(f'mol1 catch-up skipped ({exc})', flush=True)
+                counts = _count_row_statuses(rows)
+                counts['deferred'] = max(counts.get('deferred', 0), len(deferred))
+        else:
+            counts = _count_row_statuses(rows)
+        unv = f" unverified_pose={counts['unverified_pose']}" if counts.get('unverified_pose') else ''
+        print(
+            f"mol1 campaign summary ({folder}): {len(rows)} accepted | "
+            f"ok={counts.get('ok', 0)}{unv} pose_mismatch={counts.get('pose_mismatch', 0)} "
+            f"clash={counts.get('clash', 0)} deferred={counts.get('deferred', 0)} failed={counts.get('failed', 0)}",
+            flush=True,
+        )
+        if len(rows) > 0 and counts.get('ok', 0) == 0 and counts.get('deferred', 0) == 0:
+            print(
+                f"Warning: 0/{len(rows)} accepted design(s) in {folder} passed the Mol-1 Tier-0 pose/clash gate (ok=0).",
+                flush=True,
+            )
+        if counts.get('deferred', 0) > 0:
+            print(f'complete deferred Mol-1 validation with:\n  turbocraft2 mol1-rank {folder}', flush=True)
+
+
 def write_trajectory_design(design_settings, protein_states, predictions, trajectory_directory: str, receptor_chains: dict) -> None:
     """The fold the hallucination stage ended on, before ProteinMPNN redraws its sequence and before the monomer checks.
 
@@ -615,7 +778,7 @@ def write_trajectory_design(design_settings, protein_states, predictions, trajec
                         metadata=structure_metadata(campaign_label(design_settings.settings), prediction.metrics, design_settings, state=state, stage='trajectory'),
                         residue_metrics=residue_confidence_tracks(predictions, state), receptor_chains=receptor_chains)
 
-def run_campaign_arm(settings: dict, project_folder: str, alphafold_model, validation_model, mpnn_model, key: jax.Array, max_trajectories: int | None, build_validation_model, autotune: bool=True, closing: bool=True, metadata: dict[str, str] | None=None) -> int:
+def run_campaign_arm(settings: dict, project_folder: str, alphafold_model, validation_model, mpnn_model, key: jax.Array, max_trajectories: int | None, build_validation_model, autotune: bool=True, closing: bool=True, metadata: dict[str, str] | None=None, print_close: bool=True) -> int:
     requested_designs = int(settings.get('number_of_final_designs', 1))
     design_settings = build_design_settings(settings)
     target_chain_prefix = design_settings.target_chain_prefix
@@ -764,6 +927,7 @@ def run_campaign_arm(settings: dict, project_folder: str, alphafold_model, valid
                 if _apple.is_metal_backend():
                     from bindcraft import _accel_metal
                     _accel_metal.clear_metal_cache()
+                accepted_names: list[str] = []
                 for candidate_index, validated_binder in enumerate(validated_binders):
                     accepted_design_count, accepted_from_trajectory = campaign_progress.record_accepted_design(), accepted_from_trajectory + 1
                     candidate_name = f'{name}_seq{candidate_index}'
@@ -771,23 +935,26 @@ def run_campaign_arm(settings: dict, project_folder: str, alphafold_model, valid
                     primary_complex = validated_binder.predictions[primary_target].protein_complex
                     candidate_metadata = structure_metadata(campaign_label(settings), {**validated_binder.metrics, **model_score_stamp(validated_binder.model_metrics)}, design_settings, **{**designed_span_stamp(primary_complex, receptor_chains), **(metadata or {}), 'design': candidate_name, 'design_hash': identity, 'validation_models': ' '.join(validation_models), **reprediction_facts(mpnn_model, validation_model), **drawn_weight_stamp(drawn)})
                     state_suffixes = accepted_state_suffixes(design_settings.prepared_states, validated_binder.predictions)
-                    write_structure(primary_complex, os.path.join(accepted_dir, f'{candidate_name}{state_suffixes[primary_target]}.cif'), plddt=validated_binder.predictions[primary_target].metrics.get('plddt'), metadata=candidate_metadata, residue_metrics=residue_confidence_tracks(validated_binder.predictions, primary_target, binder_chain, f'{target_chain_prefix}_{primary_target}'), receptor_chains=receptor_chains)
+                    write_structure(primary_complex, os.path.join(accepted_dir, f'{candidate_name}{state_suffixes[primary_target]}.cif'), plddt=validated_binder.predictions[primary_target].metrics.get('plddt'), metadata={**candidate_metadata, 'state': primary_target}, residue_metrics=residue_confidence_tracks(validated_binder.predictions, primary_target, binder_chain, f'{target_chain_prefix}_{primary_target}'), receptor_chains=receptor_chains)
                     #for multitargeting and detargeting
                     for target_state in validated_binder.predictions:
                         if target_state in (primary_target, BINDER_ALONE):
                             continue
                         state_complex = validated_binder.predictions[target_state].protein_complex
-                        write_structure(state_complex if target_state in framed_states else superposed_on_binder(state_complex, primary_complex), os.path.join(accepted_dir, f'{candidate_name}{state_suffixes[target_state]}.cif'), plddt=validated_binder.predictions[target_state].metrics.get('plddt'), metadata=candidate_metadata, residue_metrics=residue_confidence_tracks(validated_binder.predictions, target_state, binder_chain, f'{target_chain_prefix}_{target_state}'), receptor_chains=receptor_chains)
+                        write_structure(state_complex if target_state in framed_states else superposed_on_binder(state_complex, primary_complex), os.path.join(accepted_dir, f'{candidate_name}{state_suffixes[target_state]}.cif'), plddt=validated_binder.predictions[target_state].metrics.get('plddt'), metadata={**candidate_metadata, 'state': target_state}, residue_metrics=residue_confidence_tracks(validated_binder.predictions, target_state, binder_chain, f'{target_chain_prefix}_{target_state}'), receptor_chains=receptor_chains)
                     #conformational switching case
                     if binder_alone_complex is not None and settings.get('save_binder_monomers', True):
                         write_structure(superposed_on_binder(validated_binder.predictions[BINDER_ALONE].protein_complex, primary_complex), os.path.join(accepted_dir, f'{candidate_name}_monomer.cif'), plddt=validated_binder.predictions[BINDER_ALONE].metrics.get('plddt'), metadata=candidate_metadata, residue_metrics=residue_confidence_tracks(validated_binder.predictions, BINDER_ALONE, binder_chain), receptor_chains=receptor_chains)
                     #relaxation case
                     if relaxed_complex is not None:
-                        write_structure(relaxed_complex, os.path.join(relaxed_dir, f'{candidate_name}{state_suffixes[primary_target]}.cif'), plddt=validated_binder.predictions[primary_target].metrics.get('plddt'), metadata=candidate_metadata, residue_metrics=residue_confidence_tracks(validated_binder.predictions, primary_target, binder_chain, f'{target_chain_prefix}_{primary_target}'), receptor_chains=receptor_chains)
+                        write_structure(relaxed_complex, os.path.join(relaxed_dir, f'{candidate_name}{state_suffixes[primary_target]}.cif'), plddt=validated_binder.predictions[primary_target].metrics.get('plddt'), metadata={**candidate_metadata, 'state': primary_target}, residue_metrics=residue_confidence_tracks(validated_binder.predictions, primary_target, binder_chain, f'{target_chain_prefix}_{primary_target}'), receptor_chains=receptor_chains)
                     copy_trajectory_animation(trajectory_directory, os.path.join(accepted_dir, f'{candidate_name}.html'))
                     append_accepted_design(project_folder, target_ordered_row({'design': candidate_name, 'length': binder_protomer_length(primary_complex, binder_chain), 'hash': identity, **validated_binder.metrics, **design_sequence_report(validated_binder.predictions, prediction_state=primary_target, binder=binder_chain, target=f'{target_chain_prefix}_{primary_target}', receptor_chains=receptor_chains), **(metadata or {})}, weighted_target_order(design_settings.prepared_states)))
+                    accepted_names.append(candidate_name)
                     if accepted_design_count >= requested_designs:
                         break
+                if accepted_names and settings.get('mol1'):
+                    _score_newly_accepted_mol1(project_folder, accepted_names, settings, bg_compiler)
             if not accepted_from_trajectory and not settings.get('save_failed_trajectories', True):
                 discard_trajectory_structures(trajectory_directory)
             if settings.get('archive_trajectories'):
@@ -796,12 +963,12 @@ def run_campaign_arm(settings: dict, project_folder: str, alphafold_model, valid
         if bg_compiler is not None:
             bg_compiler.close()
     accepted_design_count, trajectory_count = campaign_progress.campaign_status()
-    if closing and design_worker_index() is None and accepted_design_count < requested_designs and max_trajectories and trajectory_count >= max_trajectories:
+    if closing and print_close and design_worker_index() is None and accepted_design_count < requested_designs and max_trajectories and trajectory_count >= max_trajectories:
         print('\n' + campaign_budget_exhausted(max_trajectories, trajectory_count, accepted_design_count, requested_designs), flush=True)
     write_campaign_summary(project_folder)
     rank_accepted_designs(project_folder)
-    if design_worker_index() is None and closing:
-        print(campaign_closed(accepted_design_count, trajectory_count, RANKING_METRIC), flush=True)
+    if design_worker_index() is None and closing and print_close:
+        print(campaign_closed(accepted_design_count, trajectory_count, 'Mol1_i_pTM' if settings.get('mol1') else RANKING_METRIC), flush=True)
     return trajectory_count
 
 def print_campaign_header(settings: dict, project_folder: str, design_settings) -> None:
@@ -811,7 +978,7 @@ def print_campaign_header(settings: dict, project_folder: str, design_settings) 
     for line in campaign_header(campaign, settings, chain_residues, {name: loss.weight for name, loss in losses.items()}, tuple(design_settings.prepared_states)):
         print(line, flush=True)
 
-def run_campaign(settings: dict, project_folder: str, af2_weights: str | None=None, mpnn_weights: str | None=None, key: jax.Array | None=None, max_trajectories: int | None=None, metadata: dict[str, str] | None=None) -> int:
+def run_campaign(settings: dict, project_folder: str, af2_weights: str | None=None, mpnn_weights: str | None=None, key: jax.Array | None=None, max_trajectories: int | None=None, metadata: dict[str, str] | None=None, print_close: bool=True) -> int:
     from bindcraft.af import accel
     fast_kernels = resolve_fast_kernels(settings)
     if _apple.is_metal_backend():
@@ -843,7 +1010,7 @@ def run_campaign(settings: dict, project_folder: str, af2_weights: str | None=No
             max_trajectories = DEFAULT_TRAJECTORY_ONLY_BUDGET
         arms = parameter_sweep_arms(settings)
         if not arms:
-            return run_campaign_arm(settings, project_folder, alphafold_model, validation_model, mpnn_model, key, max_trajectories, build_validation_model, autotune=settings.get('autotune', True), metadata=metadata)
+            return run_campaign_arm(settings, project_folder, alphafold_model, validation_model, mpnn_model, key, max_trajectories, build_validation_model, autotune=settings.get('autotune', True), metadata=metadata, print_close=print_close)
         arm_trajectories = arm_trajectory_budget(max_trajectories, len(arms))
         reached = {}
         for budget in sweep_block_budgets(arm_trajectories, int(parameter_sweep_options(settings)['block_trajectories'])):
@@ -872,12 +1039,20 @@ def launch_campaign(settings_path: str, setting_overrides: list[str] | tuple[str
         loaded_checkpoints = preflight_campaign(settings, project_folder, af2_weights, mpnn_weights)
         if not running_as_design_worker():
             write_campaign_metadata(project_folder, settings, settings_path, loaded_checkpoints, metadata)
-        worker_status = dispatch_design_workers(settings, os.path.join(project_folder, 'workers'), design_residue_count(settings), worker_arguments=('--metadata', str(metadata_path)) if metadata_path else (), trajectory_budget=campaign_trajectory_budget(settings))
+            if settings.get('mol1'):
+                _prefetch_campaign_mol1_msas(project_folder, settings)
+        worker_status = dispatch_design_workers(settings, os.path.join(project_folder, 'workers'), design_residue_count(settings), worker_arguments=('--metadata', str(metadata_path)) if metadata_path else (), trajectory_budget=campaign_trajectory_budget(settings), report_close=not bool(settings.get('mol1')))
         if worker_status is not None:
             if parameter_sweep_arms(settings):
                 print(f'sweep record: {write_sweep_record(project_folder, build_design_settings(settings), parameter_sweep_arms(settings))}', flush=True)
+            if settings.get('mol1') and not running_as_design_worker():
+                _finalize_campaign_mol1(project_folder, settings, workers_exited=True)
+                report_campaign_close(tuple(campaign_folders(project_folder)) or (project_folder,), int(settings.get('number_of_final_designs', 1)), settings.get('max_trajectories'), ranking_metric='Mol1_i_pTM')
             return worker_status
-        run_campaign(settings, project_folder, af2_weights=af2_weights, mpnn_weights=mpnn_weights, metadata=metadata)
+        run_campaign(settings, project_folder, af2_weights=af2_weights, mpnn_weights=mpnn_weights, metadata=metadata, print_close=not bool(settings.get('mol1')))
+        if settings.get('mol1') and not running_as_design_worker():
+            _finalize_campaign_mol1(project_folder, settings, workers_exited=False)
+            report_campaign_close(tuple(campaign_folders(project_folder)) or (project_folder,), int(settings.get('number_of_final_designs', 1)), settings.get('max_trajectories'), ranking_metric='Mol1_i_pTM')
         return 0
 
 

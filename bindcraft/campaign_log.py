@@ -6,7 +6,10 @@ import os
 import tomllib
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
-from bindcraft.protein import recorded_number
+
+def recorded_number(value: float) -> float:
+    number = float(value)
+    return round(number, 2 if abs(number) <= 1 else 1)
 
 def source_tree_version() -> str | None:
     pyproject = Path(__file__).resolve().parents[1] / 'pyproject.toml'

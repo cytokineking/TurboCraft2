@@ -282,16 +282,18 @@ def supervise_design_worker(process: subprocess.Popen, log_file, console: Trajec
         if process.wait():
             console.aside(f'campaign lost design worker {worker_index}, {worker_stop_reason(process.returncode)} | {log_file.name}')
 
-def report_campaign_close(project_folders: tuple[str, ...], requested_designs: int=0, max_trajectories: int | None=None) -> None:
+def report_campaign_close(project_folders: tuple[str, ...], requested_designs: int=0, max_trajectories: int | None=None, ranking_metric: str | None=None) -> None:
+    from bindcraft._mol1 import has_mol1_scores
     from bindcraft.campaign_log import campaign_budget_exhausted, campaign_closed
-    from bindcraft.campaign_output import CampaignProgress, RANKING_METRIC
+    from bindcraft.campaign_output import CampaignProgress, RANKING_METRIC, accepted_table, read_metric_rows
     for project_folder in project_folders:
         accepted_design_count, trajectory_count = CampaignProgress(project_folder, 0).campaign_status()
         if requested_designs and accepted_design_count < requested_designs and max_trajectories and trajectory_count >= max_trajectories:
             print('\n' + campaign_budget_exhausted(max_trajectories, trajectory_count, accepted_design_count, requested_designs), flush=True)
-        print(campaign_closed(accepted_design_count, trajectory_count, RANKING_METRIC), flush=True)
+        metric = ranking_metric or ('Mol1_i_pTM' if has_mol1_scores(read_metric_rows(accepted_table(project_folder))) else RANKING_METRIC)
+        print(campaign_closed(accepted_design_count, trajectory_count, metric), flush=True)
 
-def launch_design_workers(plan: list[dict], log_directory: str, worker_command: list[str], launch_stagger_seconds: float=0.0, project_folders: tuple[str, ...]=(), requested_designs: int=0, max_trajectories: int | None=None) -> int:
+def launch_design_workers(plan: list[dict], log_directory: str, worker_command: list[str], launch_stagger_seconds: float=0.0, project_folders: tuple[str, ...]=(), requested_designs: int=0, max_trajectories: int | None=None, report_close: bool=True) -> int:
     os.makedirs(log_directory, exist_ok=True)
     processes, log_files, relays, console = [], [], [], TrajectoryOrderedConsole()
     workers_on_card, launch_order = {}, []
@@ -304,7 +306,8 @@ def launch_design_workers(plan: list[dict], log_directory: str, worker_command: 
             if rung != launched_rung and launch_stagger_seconds:
                 time.sleep(launch_stagger_seconds)
             launched_rung = rung
-            environment = {**os.environ, 'CUDA_VISIBLE_DEVICES': worker['gpu'], 'BINDCRAFT_WORKER_ID': str(worker_index), 'BINDCRAFT_WORKER_COUNT': str(len(plan))}
+            gpu_shared = '1' if workers_on_card.get(worker['gpu'], 0) >= 1 else '0'
+            environment = {**os.environ, 'CUDA_VISIBLE_DEVICES': worker['gpu'], 'BINDCRAFT_WORKER_ID': str(worker_index), 'BINDCRAFT_WORKER_COUNT': str(len(plan)), 'BINDCRAFT_GPU_SHARED': gpu_shared}
             if worker.get('memory_fraction'):
                 environment['XLA_PYTHON_CLIENT_MEM_FRACTION'] = str(worker['memory_fraction'])
             if worker.get('lengths'):
@@ -325,7 +328,8 @@ def launch_design_workers(plan: list[dict], log_directory: str, worker_command: 
         lost = sum(1 for exit_code in exit_codes if exit_code)
         if lost:
             console.aside(f'campaign closed {lost} of {len(exit_codes)} design worker(s) short: their trajectories are abandoned, and each is named above with its log')
-        report_campaign_close(project_folders, requested_designs, max_trajectories)
+        if report_close:
+            report_campaign_close(project_folders, requested_designs, max_trajectories)
         return campaign_exit_status(exit_codes)
     finally:
         for process in processes:
@@ -336,7 +340,7 @@ def launch_design_workers(plan: list[dict], log_directory: str, worker_command: 
         for log_file in log_files:
             log_file.close()
 
-def dispatch_design_workers(settings: dict, log_directory: str, residue_count: int | None=None, worker_command: list[str] | None=None, project_folders: tuple[str, ...]=(), worker_arguments: tuple[str, ...]=(), trajectory_budget: int | None=None) -> int | None:
+def dispatch_design_workers(settings: dict, log_directory: str, residue_count: int | None=None, worker_command: list[str] | None=None, project_folders: tuple[str, ...]=(), worker_arguments: tuple[str, ...]=(), trajectory_budget: int | None=None, report_close: bool=True) -> int | None:
     if running_as_design_worker() or not settings.get('auto_multi_gpu', True):
         return None
     plan = plan_design_workers(settings, residue_count, trajectory_budget)
@@ -345,7 +349,9 @@ def dispatch_design_workers(settings: dict, log_directory: str, residue_count: i
     if not plan:
         return None
     visible = visible_design_gpus()
-    if len(plan) == 1 and (not visible or plan[0]['gpu'] == visible[0]):
+    # Route even 1-worker CUDA `--mol1` runs through a child worker so JAX exits and releases
+    # 100% of GPU VRAM before end-of-campaign Mol-1 catch-up runs in the 0-VRAM parent.
+    if len(plan) == 1 and not settings.get('mol1') and (not visible or plan[0]['gpu'] == visible[0]):
         return None
     if worker_command is None:
         from bindcraft.campaign_output import json_compatible
@@ -363,4 +369,4 @@ def dispatch_design_workers(settings: dict, log_directory: str, residue_count: i
     for worker_index, worker in enumerate(plan):
         if worker.get('lengths'):
             print(f"worker={worker_index} gpu={worker['card']} draws {len(worker['lengths'])} binder lengths from {min(worker['lengths'])} to {max(worker['lengths'])}, folded at {worker['residue_count']} padded residues at {estimate_design_memory_gb(worker['residue_count'], fast_kernels=fast_kernels):.1f} GB", flush=True)
-    return launch_design_workers(plan, log_directory, worker_command, design_worker_launch_stagger(settings), project_folders or tuple(folder for folder in (settings.get('project_folder'),) if folder), int(settings.get('number_of_final_designs', 1)), trajectory_budget)
+    return launch_design_workers(plan, log_directory, worker_command, design_worker_launch_stagger(settings), project_folders or tuple(folder for folder in (settings.get('project_folder'),) if folder), int(settings.get('number_of_final_designs', 1)), trajectory_budget, report_close=report_close)
