@@ -238,20 +238,74 @@ def _select_primary_validation_state(protein_states: ProteinStates, stage_filter
             return state_name
     return non_monomer_states[0]
 
-def best_reachable_ensemble(model_predictions: dict[str, StructurePredictions], model_count: int, higher: bool) -> StructurePredictions:
+from jax import jit as _jax_jit
+
+_PROVED_FILTER_METRICS: dict[str, str] = {
+    'pLDDT': 'plddt',
+    'Unbound_Binder_pLDDT': 'plddt',
+    'Target_pLDDT': 'plddt',
+    'pTM': 'ptm',
+    'i_pTM': 'iptm',
+    'i_pTM_detarget': 'iptm',
+    'i_pAE': 'pae',
+    'i_pAE_detarget': 'pae',
+}
+
+@_jax_jit
+def _reachable_affine(total: Array, offset: float, denom: float) -> Array:
+    return (total + offset) / denom
+
+def _bounded_metric_names(bounded: dict) -> frozenset[str] | None:
+    needed: set[str] = set()
+    for name in bounded:
+        metric = _PROVED_FILTER_METRICS.get(name.partition('.')[0])
+        if metric is None:
+            return None
+        needed.add(metric)
+    return frozenset(needed)
+
+def _bounded_state_names(bounded: dict) -> frozenset[str] | None:
+    if not bounded or not all(design_filter.required_states for design_filter in bounded.values()):
+        return None
+    return frozenset().union(*(design_filter.required_states for design_filter in bounded.values()))
+
+def best_reachable_ensemble(
+    model_predictions: dict[str, StructurePredictions],
+    model_count: int,
+    higher: bool,
+    metric_names: Collection[str] | None = None,
+    state_names: Collection[str] | None = None,
+) -> StructurePredictions:
     folded = list(model_predictions.values())
     if not folded:
         return {}
+    allowed_metrics = None if metric_names is None else set(metric_names)
+    allowed_states = None if state_names is None else set(state_names)
     predictions: StructurePredictions = {}
     for name in folded[0]:
+        if allowed_states is not None and name not in allowed_states:
+            continue
         state_outputs = [model_outputs[name] for model_outputs in folded if name in model_outputs]
+        available = {metric_name for output in state_outputs for metric_name in output.metrics} - DESIGN_ONLY_METRICS
+        if allowed_metrics is not None:
+            available &= allowed_metrics
         metrics = {}
-        for metric_name in {metric_name for output in state_outputs for metric_name in output.metrics} - DESIGN_ONLY_METRICS:
+        for metric_name in available:
             values = [output.metrics[metric_name] for output in state_outputs if metric_name in output.metrics]
             bounds = REACHABLE_CONFIDENCE_BOUNDS.get(metric_name)
             proved_bound = (bounds[1] if higher else bounds[0]) if bounds else None
-            best = proved_bound if proved_bound is not None else (sum(values) / len(values))
-            metrics[metric_name] = (sum(values) + (model_count - len(values)) * best) / model_count
+            total = values[0]
+            for value in values[1:]:
+                total = total + value
+            remaining = model_count - len(values)
+            if proved_bound is None:
+                best = total / len(values)
+                metrics[metric_name] = (total + remaining * best) / model_count
+            elif remaining == 0 or proved_bound == 0.0:
+                metrics[metric_name] = total / model_count
+            else:
+                offset = float(remaining * proved_bound)
+                metrics[metric_name] = _reachable_affine(total, offset, float(model_count)) if isinstance(total, Array) else ((total + offset) / model_count)
         predictions[name] = StructurePrediction(protein_complex=state_outputs[0].protein_complex, metrics=metrics)
     return predictions
 
@@ -269,7 +323,16 @@ def checks_out_of_reach(stage_filters: dict, protein_states: ProteinStates, mode
             for name, design_filter in stage_filters.items()
             if design_filter.threshold is not None and design_filter.higher == higher and _filter_has_proved_bound(name, higher)
         }
-        failed = evaluate_design_filters(bounded, protein_states, best_reachable_ensemble(model_predictions, model_count, higher))[0] if bounded else True
+        if not bounded:
+            continue
+        reachable = best_reachable_ensemble(
+            model_predictions,
+            model_count,
+            higher,
+            metric_names=_bounded_metric_names(bounded),
+            state_names=_bounded_state_names(bounded),
+        )
+        failed = evaluate_design_filters(bounded, protein_states, reachable)[0]
         out_of_reach += [] if failed is True else list(failed)
     return out_of_reach
 

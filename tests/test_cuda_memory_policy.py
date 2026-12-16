@@ -51,7 +51,10 @@ def allocator(monkeypatch):
         (16.0, 576, 608),
         (17.0, 608, 640),
         (22.0, 640, 768),
-        (42.0, 768, 1024),
+        (32.0, 768, 896),
+        (33.5, 896, 960),
+        (42.0, 960, 1024),
+        (64.0, 1024, 1280),
     ],
 )
 def test_shipped_cutoffs_are_inclusive(cutoff, below, at):
@@ -69,6 +72,7 @@ def test_shipped_cutoffs_are_inclusive(cutoff, below, at):
         (10.5, 512, 640),
         (14.5, 640, 768),
         (22.0, 768, 1024),
+        (64.0, 1024, 1280),
     ],
 )
 def test_inference_unchunked_cutoffs_are_vram_gated(cutoff, below, at):

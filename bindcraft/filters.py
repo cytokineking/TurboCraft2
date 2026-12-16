@@ -248,10 +248,65 @@ def interface_residues_metric(protein_states: ProteinStates, predictions: Struct
 def tm_score_distance_scale(partner_count: jnp.ndarray) -> jnp.ndarray:
     return jnp.maximum(1.24 * (jnp.maximum(partner_count, 19.0) - 15.0) ** (1 / 3) - 1.8, 1.0)
 
+@jax.jit
 def anchored_interface_tm_scores(pae: jnp.ndarray, contact: jnp.ndarray) -> jnp.ndarray:
     partner_counts = contact.sum(-1).astype(jnp.float32)
     tm_scores = 1.0 / (1.0 + (pae / tm_score_distance_scale(partner_counts)[:, None]) ** 2)
     return jnp.where(contact, tm_scores, 0.0).sum(-1) / jnp.maximum(partner_counts, 1.0)
+
+@jax.jit
+def _interface_contact_matrix(binder_atoms: jnp.ndarray, binder_atom_mask: jnp.ndarray, target_atoms: jnp.ndarray, target_atom_mask: jnp.ndarray, cutoff: float) -> jnp.ndarray:
+    ca = ATOM_INDEX['CA']
+    binder_coords, binder_resolved = binder_atoms[:, ca].astype(jnp.float32), binder_atom_mask[:, ca].astype(jnp.float32)
+    target_coords, target_resolved = target_atoms[:, ca].astype(jnp.float32), target_atom_mask[:, ca].astype(jnp.float32)
+    return (pairwise_atom_distances(binder_coords, target_coords) <= cutoff) & (binder_resolved[:, None] * target_resolved[None, :] > 0)
+
+@jax.jit
+def _interface_pdae_summary(binder_atoms: jnp.ndarray, binder_atom_mask: jnp.ndarray, target_atoms: jnp.ndarray, target_atom_mask: jnp.ndarray, interface_pae: jnp.ndarray, cutoff: float) -> tuple[jnp.ndarray, jnp.ndarray, jnp.ndarray]:
+    contact = _interface_contact_matrix(binder_atoms, binder_atom_mask, target_atoms, target_atom_mask, cutoff)
+    binder_scores = anchored_interface_tm_scores(interface_pae, contact)
+    target_scores = anchored_interface_tm_scores(interface_pae.T, contact.T)
+    binder_track = jnp.where(contact.any(-1), binder_scores, jnp.nan)
+    target_track = jnp.where(contact.any(0), target_scores, jnp.nan)
+    max_score = jnp.maximum(binder_scores.max(), target_scores.max())
+    summary = jnp.stack([contact.any().astype(max_score.dtype), max_score])
+    return summary, binder_track, target_track
+
+@functools.partial(jax.jit, static_argnums=(6, 7, 8, 9))
+def _interface_pdae_summary_sliced(binder_atoms: jnp.ndarray, binder_atom_mask: jnp.ndarray, target_atoms: jnp.ndarray, target_atom_mask: jnp.ndarray, full_pae: jnp.ndarray, cutoff: float, b_start: int, b_stop: int, t_start: int, t_stop: int) -> tuple[jnp.ndarray, jnp.ndarray, jnp.ndarray]:
+    return _interface_pdae_summary(binder_atoms, binder_atom_mask, target_atoms, target_atom_mask, full_pae[b_start:b_stop, t_start:t_stop], cutoff)
+
+def _compute_interface_pdae(predictions: StructurePredictions, prediction_state: str, binder: str, target: str, cutoff: float) -> tuple[tuple[str, ...], str, jnp.ndarray, jnp.ndarray, jnp.ndarray] | None:
+    prediction_state = resolve_prediction_state(predictions, prediction_state)
+    metrics = predictions[prediction_state].metrics
+    if 'pae' not in metrics:
+        return None
+    protein_complex = predictions[prediction_state].protein_complex
+    target = resolve_target_chain(protein_complex, target, prediction_state)
+    binder_chains = tuple(binder_copy_chains(protein_complex, binder))
+    target_protein = protein_complex[target]
+    if not binder_chains or len(target_protein) == 0 or sum(len(protein_complex[name]) for name in binder_chains) == 0:
+        return None
+    chain_slices = chain_residue_slices(protein_complex)
+    full_pae = metrics['pae']
+    if len(binder_chains) == 1:
+        binder_protein = protein_complex[binder_chains[0]]
+        b_slice, t_slice = chain_slices[binder_chains[0]], chain_slices[target]
+        summary, binder_track, target_track = _interface_pdae_summary_sliced(
+            binder_protein.atoms, binder_protein.atom_mask,
+            target_protein.atoms, target_protein.atom_mask,
+            full_pae, cutoff, b_slice.start, b_slice.stop, t_slice.start, t_slice.stop,
+        )
+    else:
+        binder_atoms = jnp.concatenate([protein_complex[name].atoms for name in binder_chains], axis=0)
+        binder_atom_mask = jnp.concatenate([protein_complex[name].atom_mask for name in binder_chains], axis=0)
+        interface_pae = jnp.concatenate([full_pae[chain_slices[name], chain_slices[target]] for name in binder_chains], axis=0)
+        summary, binder_track, target_track = _interface_pdae_summary(
+            binder_atoms, binder_atom_mask,
+            target_protein.atoms, target_protein.atom_mask,
+            interface_pae, cutoff,
+        )
+    return binder_chains, target, summary, binder_track, target_track
 
 def interface_pae_directions(predictions: StructurePredictions, prediction_state: str, binder: str, target: str, cutoff: float) -> tuple[tuple[jnp.ndarray, jnp.ndarray], ...] | None:
     prediction_state = resolve_prediction_state(predictions, prediction_state)
@@ -260,13 +315,19 @@ def interface_pae_directions(predictions: StructurePredictions, prediction_state
     protein_complex = predictions[prediction_state].protein_complex
     target = resolve_target_chain(protein_complex, target, prediction_state)
     binder_chains = binder_copy_chains(protein_complex, binder)
-    target_ca_coordinates, target_resolved_ca = chain_atom_coordinates(protein_complex[target])
-    binder_ca = [chain_atom_coordinates(protein_complex[name]) for name in binder_chains]
-    contact = jnp.concatenate([(pairwise_atom_distances(coordinates, target_ca_coordinates) <= cutoff) & (resolved[:, None] * target_resolved_ca[None, :] > 0) for coordinates, resolved in binder_ca])
+    target_protein = protein_complex[target]
+    if len(binder_chains) == 1:
+        binder_protein = protein_complex[binder_chains[0]]
+        binder_atoms, binder_atom_mask = binder_protein.atoms, binder_protein.atom_mask
+    else:
+        binder_atoms = jnp.concatenate([protein_complex[name].atoms for name in binder_chains], axis=0)
+        binder_atom_mask = jnp.concatenate([protein_complex[name].atom_mask for name in binder_chains], axis=0)
+    contact = _interface_contact_matrix(binder_atoms, binder_atom_mask, target_protein.atoms, target_protein.atom_mask, cutoff)
     if not bool(contact.any()):
         return None
     chain_slices = chain_residue_slices(protein_complex)
-    interface_pae = jnp.concatenate([predictions[prediction_state].metrics['pae'][chain_slices[name], chain_slices[target]] for name in binder_chains])
+    full_pae = predictions[prediction_state].metrics['pae']
+    interface_pae = full_pae[chain_slices[binder_chains[0]], chain_slices[target]] if len(binder_chains) == 1 else jnp.concatenate([full_pae[chain_slices[name], chain_slices[target]] for name in binder_chains], axis=0)
     return ((interface_pae, contact), (interface_pae.T, contact.T))
 
 def residue_confidence_tracks(predictions: StructurePredictions, prediction_state: str='complex', binder: str='binder', target: str='target', cutoff: float=8.0) -> dict[str, np.ndarray]:
@@ -278,23 +339,27 @@ def residue_confidence_tracks(predictions: StructurePredictions, prediction_stat
     if 'pae' in metrics:
         tracks['PAE_mean'] = np.asarray(metrics['pae'], dtype=np.float32).mean(-1)
     protein_complex = predictions[state].protein_complex
-    directions = interface_pae_directions(predictions, prediction_state, binder, target, cutoff) if binder in protein_complex and len(protein_complex) > 1 else None
-    if directions is not None:
-        chain_slices = chain_residue_slices(protein_complex)
-        interface = np.full(sum(len(protein) for protein in protein_complex.values()), np.nan, dtype=np.float32)
-        for chains, (pae, contact) in zip((binder_copy_chains(protein_complex, binder), (resolve_target_chain(protein_complex, target, state),)), directions):
-            anchored = np.asarray(anchored_interface_tm_scores(pae, contact), dtype=np.float32)
-            scored, written = np.where(np.asarray(contact).sum(-1) > 0, anchored, np.nan), 0
-            for chain in chains:
-                interface[chain_slices[chain]] = scored[written:written + len(protein_complex[chain])]
-                written += len(protein_complex[chain])
-        tracks['i_pDAE'] = interface
+    computed = _compute_interface_pdae(predictions, prediction_state, binder, target, cutoff) if binder in protein_complex and len(protein_complex) > 1 else None
+    if computed is not None:
+        binder_chains, target_chain, summary, binder_track, target_track = computed
+        if float(np.asarray(summary)[0]) > 0.0:
+            chain_slices = chain_residue_slices(protein_complex)
+            interface = np.full(sum(len(protein) for protein in protein_complex.values()), np.nan, dtype=np.float32)
+            for chains, scored in zip((binder_chains, (target_chain,)), (np.asarray(binder_track, dtype=np.float32), np.asarray(target_track, dtype=np.float32))):
+                written = 0
+                for chain in chains:
+                    interface[chain_slices[chain]] = scored[written:written + len(protein_complex[chain])]
+                    written += len(protein_complex[chain])
+            tracks['i_pDAE'] = interface
     return tracks
 
 @filter_metric('i_pDAE')
 def interface_pdae_metric(protein_states: ProteinStates, predictions: StructurePredictions, prediction_state: str='complex', binder: str='binder', target: str='target', cutoff: float=8.0) -> float | None:
-    directions = interface_pae_directions(predictions, prediction_state, binder, target, cutoff)
-    return None if directions is None else float(max(anchored_interface_tm_scores(pae, contact).max() for pae, contact in directions))
+    computed = _compute_interface_pdae(predictions, prediction_state, binder, target, cutoff)
+    if computed is None:
+        return None
+    has_contact, max_score = np.asarray(computed[2]).tolist()
+    return float(max_score) if has_contact > 0.0 else None
 
 INTERFACE_PDAE_METRICS = {'i_pDAE': interface_pdae_metric}
 

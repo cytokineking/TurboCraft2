@@ -383,7 +383,7 @@ class _CampaignBackgroundCompiler:
             except Exception as compile_failure:
                 print(f'background compile ({task_key[0]}) skipped, leaving it to execution ({compile_failure})', flush=True)
             finally:
-                if not completed:
+                if not completed or task_key[0] == 'mpnn_predict':
                     with self._lock:
                         self._queued.discard(task_key)
         with self._lock:
@@ -450,6 +450,7 @@ def _make_bg_scheduler(
     compiled_length_buckets: set,
     compiled_buckets_lock: threading.Lock,
     binder_chain_lengths: tuple[int, ...] | None = None,
+    mpnn_model=None,
 ):
     """Build a snapshot-bound background compile scheduler with zero loop-variable capture."""
     bucket_size = getattr(alphafold_model, 'length_bucket_size', 32)
@@ -542,7 +543,103 @@ def _make_bg_scheduler(
                     return bool(getattr(getattr(alphafold_model, '_tls', None), 'predict_compile_ready', True))
                 bg_compiler.submit_once(d_skip_key, _compile_design_predict)
 
-        # Priority 2: held-out validation model (complex + unbound monomer) needed right after mutate.
+        # Priority 2a: ProteinMPNN sequence redesign (used immediately after mutate, before validation).
+        if mpnn_model is not None and hasattr(mpnn_model, 'compile_candidates'):
+            seq_candidates = int(design_settings.settings.get('sequence_candidates', DEFAULT_SETTINGS['sequence_candidates']))
+            if seq_candidates > 0:
+                detarget_states = {
+                    getattr(st, 'name', None)
+                    for st in getattr(design_settings, 'prepared_states', ())
+                    if getattr(st, 'objective', None) == 'detarget' and getattr(st, 'name', None) is not None
+                }
+                positive_targets = tuple(
+                    (t_name, p)
+                    for t_name, p in sorted(trajectory_targets.items())
+                    if t_name != BINDER_ALONE and t_name not in detarget_states
+                )
+                if positive_targets:
+                    mpnn_tied = bool(len(positive_targets) > 1 and design_settings.settings.get('multitarget_tied_redesign', True))
+                    mpnn_bucket = int(getattr(mpnn_model, 'length_bucket_size', bucket_size))
+                    mpnn_tpad = int(getattr(mpnn_model, 'target_pad_length', target_pad_len))
+                    eff_binder_lens = (
+                        binder_chain_lengths
+                        if binder_chain_lengths is not None
+                        else _trajectory_binder_chain_lengths(design_settings, trajectory_random_key, int(drawn_binder_length))
+                    )
+                    if mpnn_bucket > 1 and len(eff_binder_lens) == 1 and not mpnn_tied:
+                        mpnn_state_shapes = tuple(
+                            (
+                                t_name,
+                                padded_prediction_length(
+                                    int(drawn_binder_length) + (max(len(p), mpnn_tpad) if mpnn_tpad else len(p)),
+                                    mpnn_bucket,
+                                ) - (max(len(p), mpnn_tpad) if mpnn_tpad else len(p)),
+                                max(len(p), mpnn_tpad) if mpnn_tpad else len(p),
+                            )
+                            for t_name, p in positive_targets
+                        )
+                        mpnn_max_res = max((b_pad + t_pad for _, b_pad, t_pad in mpnn_state_shapes), default=design_max_res)
+                    else:
+                        padded_b_lens = tuple(
+                            padded_prediction_length(int(cl), mpnn_bucket) if mpnn_bucket > 1 else int(cl)
+                            for cl in eff_binder_lens
+                        )
+                        eff_t_lens = tuple(
+                            (t_name, max(len(p), mpnn_tpad) if mpnn_tpad else len(p))
+                            for t_name, p in positive_targets
+                        )
+                        mpnn_state_shapes = (padded_b_lens, eff_t_lens)
+                        raw_total = sum(padded_b_lens) * (len(eff_t_lens) if mpnn_tied else 1) + (
+                            sum(tl for _, tl in eff_t_lens) if mpnn_tied else max((tl for _, tl in eff_t_lens), default=0)
+                        )
+                        mpnn_max_res = padded_prediction_length(raw_total, mpnn_bucket) if mpnn_bucket > 1 else raw_total
+                    if _background_compile_allowed(mpnn_max_res):
+                        mpnn_skip_key = (
+                            'mpnn_predict',
+                            id(mpnn_model),
+                            mpnn_state_shapes,
+                            seq_candidates,
+                            mpnn_tied,
+                            mpnn_bucket,
+                            mpnn_tpad,
+                        )
+                        def _compile_mpnn(
+                            _detargets=detarget_states,
+                            _seq_candidates=seq_candidates,
+                            _tied=mpnn_tied,
+                        ) -> bool:
+                            p_states, _mcb, _ls = initialize_design_trajectory(
+                                design_settings,
+                                jax.random.split(trajectory_random_key)[0],
+                                trajectory_targets,
+                            )
+                            decode_states = {
+                                n: c for n, c in p_states.items()
+                                if n != BINDER_ALONE and n not in _detargets
+                            }
+                            if not decode_states:
+                                return True
+                            if _tied and hasattr(mpnn_model, 'compile_tied_candidates'):
+                                return bool(mpnn_model.compile_tied_candidates(
+                                    decode_states,
+                                    candidate_count=_seq_candidates,
+                                    compile_blocking=False,
+                                ))
+                            rotation = tuple(decode_states)
+                            assigned = [rotation[i % len(rotation)] for i in range(_seq_candidates)]
+                            ready = True
+                            for state_name in rotation:
+                                cnt = assigned.count(state_name)
+                                if cnt > 0 and not mpnn_model.compile_candidates(
+                                    {state_name: decode_states[state_name]},
+                                    candidate_count=cnt,
+                                    compile_blocking=False,
+                                ):
+                                    ready = False
+                            return ready
+                        bg_compiler.submit_once(mpnn_skip_key, _compile_mpnn)
+
+        # Priority 2b: held-out validation model (complex + unbound monomer) needed right after MPNN.
         if validation_model is not None and validation_models and _background_compile_allowed(val_max_res):
             val_reps = _representative_models_by_family(validation_model, validation_models)
             for val_rep in val_reps:
@@ -889,6 +986,7 @@ def run_campaign_arm(settings: dict, project_folder: str, alphafold_model, valid
                     compiled_length_buckets=compiled_length_buckets,
                     compiled_buckets_lock=compiled_buckets_lock,
                     binder_chain_lengths=binder_chain_lengths,
+                    mpnn_model=mpnn_model,
                 )
                 if hasattr(alphafold_model, 'set_post_first_gradient_hook'):
                     # Always defer background compiles until step 1's execution fence completes:

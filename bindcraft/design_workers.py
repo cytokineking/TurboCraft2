@@ -167,13 +167,23 @@ def design_worker_launch_stagger(settings: dict) -> float:
 
 def campaign_length_buckets(settings: dict) -> tuple[tuple[int, ...], ...]:
     from bindcraft.af2 import campaign_length_bucket, padded_prediction_length
+    from bindcraft.protein_preparation import crops_a_disordered_target, prepare_targets
     from bindcraft.settings import build_design_settings
     design_settings = build_design_settings(settings)
     binder_lengths = None if design_settings.binder.scaffold else design_settings.binder.lengths  #fold conditioning case
+    unique_lengths = sorted(set(binder_lengths or ()))
     bucket_size = campaign_length_bucket(settings)
+    target_offset = 0
+    if len(unique_lengths) > 1 and design_settings.binder.copies == 1 and design_settings.targets and not crops_a_disordered_target(design_settings):
+        try:
+            target_lengths = {len(protein) for protein in prepare_targets(design_settings, longest_crop=True, validation_crop=True).values()}
+            if len(target_lengths) == 1:
+                target_offset = next(iter(target_lengths))
+        except Exception:
+            target_offset = 0
     buckets: dict[int, list[int]] = {}
-    for length in sorted(set(binder_lengths or ())):
-        buckets.setdefault(padded_prediction_length(length, bucket_size), []).append(length)
+    for length in unique_lengths:
+        buckets.setdefault(padded_prediction_length(target_offset + length, bucket_size), []).append(length)
     return tuple(tuple(bucket_lengths) for _, bucket_lengths in sorted(buckets.items()))
 
 def assign_worker_length_buckets(plan: list[dict], length_buckets: tuple[tuple[int, ...], ...]) -> list[dict]:

@@ -530,14 +530,24 @@ class _LazyMetricsDict(MutableMapping):
             self._real_positions = real_residue_positions(self._chain_lengths, self._true_lengths)
         return self._real_positions
 
+    @staticmethod
+    @jax.jit
+    def _gather_1d(value: Array, positions: Array) -> Array:
+        return value[positions]
+
+    @staticmethod
+    @jax.jit
+    def _gather_2d(value: Array, positions: Array) -> Array:
+        return value[positions[:, None], positions[None, :]]
+
     def _trim_value(self, value: Array) -> Array:
         ndim = getattr(value, 'ndim', 0)
         if not self._needs_trim or ndim == 0:
             return value
         positions = self._positions()
         if ndim == 1:
-            return value[positions]
-        return value[positions[:, None], positions[None, :]]
+            return self._gather_1d(value, positions)
+        return self._gather_2d(value, positions)
 
     def scalar_metrics(self) -> dict[str, Array]:
         result: dict[str, Array] = {}
@@ -771,9 +781,11 @@ SUBBATCH_LADDER = (None, 256, 128, 64, 32)
 def resolve_subbatch_size(residue_count: int, subbatch_size: int | None | str='auto', *, fast_kernels: bool=True, attention_backend: str | None=None, is_inference: bool=False) -> int | None:
     if subbatch_size != 'auto':
         return subbatch_size
+    if residue_count <= SUBBATCH_RESIDUE_THRESHOLD:
+        return None
     if _apple.is_metal_backend():
         if attention_backend == 'stock':
-            return LARGE_COMPLEX_SUBBATCH_SIZE if residue_count > SUBBATCH_RESIDUE_THRESHOLD else None
+            return LARGE_COMPLEX_SUBBATCH_SIZE
         from bindcraft import _accel_metal
         max_unchunked = _accel_metal.metal_unchunked_max_len(fast_kernels)
         return LARGE_COMPLEX_SUBBATCH_SIZE if residue_count > max_unchunked else None
@@ -782,7 +794,7 @@ def resolve_subbatch_size(residue_count: int, subbatch_size: int | None | str='a
         if _accel_cuda.is_cuda_backend() and _accel_cuda.cueq_tri_attn_available():
             max_unchunked = _accel_cuda.recommended_cuda_unchunked_max_len(is_inference=is_inference)
             return LARGE_COMPLEX_SUBBATCH_SIZE if residue_count > max_unchunked else None
-    return LARGE_COMPLEX_SUBBATCH_SIZE if residue_count > SUBBATCH_RESIDUE_THRESHOLD else None
+    return LARGE_COMPLEX_SUBBATCH_SIZE
 
 def _array_signature(value) -> tuple:
     sharding = getattr(value, 'sharding', None)
@@ -1182,14 +1194,27 @@ class AlphaFoldDesignModel(DifferentiableProteinPredictor):
         pred_base_key = self._prediction_base_shape_key(model, padded_residue_count, num_recycle=num_recycle, target_flexibility=target_flexibility, large_complex_initialization=large_complex_initialization, static_no_dropout=static_no_dropout)
         with self._state_lock:
             prediction_shape_subbatch = self.__dict__.setdefault('prediction_shape_subbatch', {})
+            prediction_default_subbatch = self.__dict__.setdefault('_prediction_default_subbatch', {})
             executed_prediction_shapes = self.__dict__.setdefault('executed_prediction_shapes', set())
             predict_exec_gen = self.__dict__.setdefault('_predict_exec_gen', {})
             learned_subbatch = prediction_shape_subbatch.get(pred_base_key, 'auto')
-        default_subbatch = resolve_subbatch_size(padded_residue_count, self.subbatch_size, fast_kernels=self.fast_kernels, attention_backend=self.attention_backend, is_inference=True)
-        if learned_subbatch != 'auto':
-            initial_subbatch = learned_subbatch
+            cached_default = prediction_default_subbatch.get(pred_base_key, 'auto')
+            if cached_default != 'auto' and self.subbatch_size == 'auto':
+                cached_shape = self._prediction_shape_key(model, padded_residue_count, num_recycle=num_recycle, target_flexibility=target_flexibility, large_complex_initialization=large_complex_initialization, static_no_dropout=static_no_dropout, subbatch_size=cached_default)
+                shape_is_cached = any(k[0] == cached_shape for k in self.prediction_executables.compiled_functions)
+            else:
+                shape_is_cached = False
+        if self.subbatch_size != 'auto':
+            default_subbatch = self.subbatch_size
+        elif cached_default != 'auto' and (learned_subbatch != 'auto' or shape_is_cached):
+            default_subbatch = cached_default
+        elif learned_subbatch != 'auto':
+            default_subbatch = SUBBATCH_LADDER[0]
         else:
-            initial_subbatch = default_subbatch
+            default_subbatch = resolve_subbatch_size(padded_residue_count, self.subbatch_size, fast_kernels=self.fast_kernels, attention_backend=self.attention_backend, is_inference=True)
+            with self._state_lock:
+                prediction_default_subbatch[pred_base_key] = default_subbatch
+        initial_subbatch = learned_subbatch if learned_subbatch != 'auto' else default_subbatch
         if self.subbatch_size == 'auto':
             full_subbatch_ladder = (default_subbatch,) + _narrower_subbatches(SUBBATCH_LADDER, default_subbatch)
             candidate_subbatches = (initial_subbatch,) + _narrower_subbatches(SUBBATCH_LADDER, initial_subbatch)

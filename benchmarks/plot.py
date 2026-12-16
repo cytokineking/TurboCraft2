@@ -906,6 +906,12 @@ def render_hero_svg(
                 )
 
     # Footnotes
+    vhh_p_wall = _finite_pos(vhh_p.get("process_wall_s")) if vhh_p.get("ok") else None
+    vhh_wall_note = (
+        f" (2-traj wall {vhh_p_wall / 60.0:.1f} → {vhh_v2_wall / 60.0:.1f} min, {vhh_p_wall / vhh_v2_wall:.2f}×)"
+        if (vhh_p_wall and vhh_v2_wall)
+        else ""
+    )
     parts.append(
         _text(
             24,
@@ -919,7 +925,7 @@ def render_hero_svg(
         _text(
             24,
             H - 9,
-            "† PD-L1 + VHH comes from the paired supplemental antibody ledger on RTX PRO 6000 (2-traj wall 8.4 → 3.1 min, 2.71×); raw JSON provenance in benchmarks/ledger/.",
+            f"† PD-L1 + VHH comes from the paired supplemental antibody ledger on RTX PRO 6000{vhh_wall_note}; raw JSON provenance in benchmarks/ledger/.",
             size=9.4,
             fill=th["muted"],
         )
@@ -966,6 +972,8 @@ def render_cold_warm_pareto_svg(data: dict[str, dict[str, Any]], theme: str = "l
         marker_legend.append("□ v1.0.1")
     if "v1.0.2" in versions and latest != "v1.0.2":
         marker_legend.append("△ v1.0.2")
+    if "v1.0.3" in versions and latest != "v1.0.3":
+        marker_legend.append("▽ v1.0.3")
     if latest != UPSTREAM_PARENT_VERSION:
         marker_legend.append(f"● {latest}")
     parts.append(_text(24, 52, f"Markers follow {ver_chain} ({', '.join(marker_legend)}); arrows break on missing versions", size=11.2, fill=th["muted"]))
@@ -1045,6 +1053,9 @@ def render_cold_warm_pareto_svg(data: dict[str, dict[str, Any]], theme: str = "l
                 px_dot, py_dot = _sx(xv), _sy(yv)
                 if idx_p == len(pts) - 1 and ver == latest:
                     parts.append(f'<circle cx="{px_dot:.1f}" cy="{py_dot:.1f}" r="4.8" fill="{col}" stroke="{th["panel"]}" stroke-width="1.3"/>')
+                elif ver == "v1.0.3":
+                    pts_t = f"{px_dot:.1f},{py_dot + 4.2:.1f} {px_dot + 3.9:.1f},{py_dot - 3.2:.1f} {px_dot - 3.9:.1f},{py_dot - 3.2:.1f}"
+                    parts.append(f'<polygon points="{pts_t}" fill="{th["panel"]}" stroke="{col}" stroke-width="1.7"/>')
                 elif ver == "v1.0.2":
                     pts_t = f"{px_dot:.1f},{py_dot - 4.2:.1f} {px_dot + 3.9:.1f},{py_dot + 3.2:.1f} {px_dot - 3.9:.1f},{py_dot + 3.2:.1f}"
                     parts.append(f'<polygon points="{pts_t}" fill="{th["panel"]}" stroke="{col}" stroke-width="1.7"/>')
@@ -1588,7 +1599,7 @@ def render_capacity_svg(data: dict[str, dict[str, Any]], theme: str = "light") -
                 else:
                     parts.append(_text(min(fx1 - 2.0, ex), ey - 7.5, f"{ev:.1f}G", size=8.6, weight="700", fill=th["teal_text"], anchor="end" if ex > fx1 - 24 else "middle"))
 
-    parts.append(_text(24, H - 8, "JAX allocator peak shown above; v1.0.3 cuda_async cuts real NVML peak VRAM by 20%–51% vs. v1.0.2 BFC (see Section 5 table).", size=9.2, fill=th["muted"]))
+    parts.append(_text(24, H - 8, f"JAX allocator peak shown above; {latest} cuda_async cuts real NVML peak VRAM by 20%–51% vs. v1.0.2 BFC (see Section 5 table).", size=9.2, fill=th["muted"]))
     return _svg_wrap(W, H, "Forced-unchunked memory scaling and tested size frontier across NVIDIA GPUs", "\n".join(parts), th)
 
 

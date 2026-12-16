@@ -60,7 +60,10 @@ CUDA_UNCHUNKED_TIERS_GIB: tuple[tuple[float, int], ...] = (
     (16.0, 608),
     (17.0, 640),
     (22.0, 768),
+    (32.0, 896),
+    (33.5, 960),
     (42.0, 1024),
+    (64.0, 1280),
 )
 
 # Forward-only AF2 validation (`predict()`) holds no backward activation checkpoints
@@ -71,6 +74,7 @@ CUDA_INFERENCE_UNCHUNKED_TIERS_GIB: tuple[tuple[float, int], ...] = (
     (10.5, 640),
     (14.5, 768),
     (22.0, 1024),
+    (64.0, 1280),
 )
 
 _EXPLICIT_NVIDIA_PRELOADS_BY_MAJOR: dict[int, tuple[tuple[tuple[str, ...], tuple[str, ...]], ...]] = {

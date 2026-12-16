@@ -1,4 +1,5 @@
 import os
+import threading
 import haiku as hk
 import jax
 import jax.numpy as jnp
@@ -7,7 +8,7 @@ from typing import Callable
 from jax import Array
 from bindcraft.prediction import ProteinPredictor, CompiledModelCache, residue_chain_ids, concatenate_chain_arrays, split_residue_arrays_by_chain
 from bindcraft.model_weights import MPNN_WEIGHT_VARIANTS, mpnn_variant_directory
-from bindcraft.af2 import DEFAULT_LENGTH_BUCKET, padded_prediction_complex
+from bindcraft.af2 import DEFAULT_LENGTH_BUCKET, one_worker_compiles, padded_prediction_complex, padded_prediction_length
 from bindcraft.mpnn.modules import ProteinMPNN
 from bindcraft.sequence_optimization import OMITTED_AMINO_ACID_LOGIT
 from bindcraft.protein import AMINO_ACIDS, ATOM_NAMES, StructurePrediction, StructurePredictions, Protein, ResidueFlags, ProteinStates, has_residue_flag, has_resolved_atom
@@ -85,10 +86,14 @@ class ProteinMPNNSequenceModel(ProteinPredictor):
             return ProteinMPNN(**self.mpnn_config).sample(inputs)
         self.mpnn_sampler = hk.transform(sample_backbone_sequence)
         self.prediction_compile_cache = CompiledModelCache(max_cache_size)
+        self._cache_lock = threading.Lock()
+        self._compile_locks: dict[tuple, threading.Lock] = {}
+        self._compiled_signatures: dict[tuple, Callable] = {}
 
     def _compiled_complex_prediction(self, chain_lengths: tuple[int, ...], tied_residue_groups: tuple=()) -> Callable:
         cache_key = chain_lengths, tied_residue_groups
-        compiled_sequence_prediction = self.prediction_compile_cache.get(cache_key)
+        with self._cache_lock:
+            compiled_sequence_prediction = self.prediction_compile_cache.get(cache_key)
         if compiled_sequence_prediction is None:
             chain_indices = residue_chain_ids(chain_lengths)
             grouped_residues = jnp.asarray(tied_residue_groups, dtype=jnp.int32) if tied_residue_groups else None
@@ -108,8 +113,126 @@ class ProteinMPNNSequenceModel(ProteinPredictor):
                 updated_sequence = jax.nn.one_hot(selected_amino_acids, 20).astype(jnp.float16)
                 return updated_sequence, sequence_negative_log_likelihood, sequence_recovery
             compiled_sequence_prediction = jax.jit(jax.vmap(predict_mpnn_sequence, in_axes=(None, 0, None, None, None, None, None, None)))
-            self.prediction_compile_cache.set(cache_key, compiled_sequence_prediction)
+            with self._cache_lock:
+                existing = self.prediction_compile_cache.get(cache_key)
+                if existing is not None:
+                    compiled_sequence_prediction = existing
+                else:
+                    self.prediction_compile_cache.set(cache_key, compiled_sequence_prediction)
         return compiled_sequence_prediction
+
+    def _signature_lock(self, compile_sig: tuple) -> threading.Lock:
+        with self._cache_lock:
+            lock = self._compile_locks.get(compile_sig)
+            if lock is None:
+                lock = threading.Lock()
+                self._compile_locks[compile_sig] = lock
+            return lock
+
+    def _pad_mpnn_complex(self, protein_complex: dict[str, Protein], chain_groups: tuple[tuple[str, ...], ...]=()) -> dict[str, Protein]:
+        padded = padded_prediction_complex(protein_complex, self.length_bucket_size, self.target_pad_length)
+        if (
+            self.length_bucket_size > 1
+            and not chain_groups
+            and 'binder' in padded
+            and not any(bool(has_residue_flag(p.flags, ResidueFlags.DESIGN).any()) for p in protein_complex.values())
+        ):
+            raw_total = sum(len(p) for p in padded.values())
+            aligned_total = padded_prediction_length(raw_total, self.length_bucket_size)
+            if aligned_total > raw_total:
+                padded = {
+                    **padded,
+                    'binder': padded['binder'].padded_to(len(padded['binder']) + (aligned_total - raw_total)),
+                }
+        return padded
+
+    def compile_complex_only(self, protein_complex: dict[str, Protein], tied_residue_groups: tuple=(), chain_groups: tuple[tuple[str, ...], ...]=(), candidate_count: int=1, *, atoms_dtype=None, compile_blocking: bool=True) -> bool:
+        if candidate_count <= 0 or not protein_complex:
+            return True
+        chain_names = tuple(sorted(protein_complex))
+        padded_complex = self._pad_mpnn_complex(protein_complex, chain_groups)
+        chain_lengths = tuple(len(padded_complex[name]) for name in chain_names)
+        resolved_tied_groups = tied_residue_groups or tied_chain_residue_groups(chain_names, chain_lengths, chain_groups or self.multi_chain_binders)
+        eff_atoms_dtype = jnp.dtype(atoms_dtype) if atoms_dtype is not None else jnp.result_type(*(padded_complex[name].atoms.dtype for name in chain_names))
+        mask_dtype = jnp.result_type(*(padded_complex[name].atom_mask.dtype for name in chain_names))
+        residx_dtype = jnp.result_type(*(padded_complex[name].residue_index.dtype for name in chain_names))
+        atom_slots = int(padded_complex[chain_names[0]].atoms.shape[1])
+        total_residues = sum(chain_lengths)
+        key_shape, key_dtype = self.key.shape, self.key.dtype
+        temp_spec = jax.eval_shape(jnp.asarray, self.temperature)
+        compile_sig = (
+            chain_lengths,
+            resolved_tied_groups,
+            int(candidate_count),
+            eff_atoms_dtype,
+            mask_dtype,
+            residx_dtype,
+            atom_slots,
+            key_shape,
+            key_dtype,
+            temp_spec.dtype,
+            temp_spec.weak_type,
+        )
+        compiled_sequence_prediction = self._compiled_complex_prediction(chain_lengths, resolved_tied_groups)
+        with self._cache_lock:
+            if self._compiled_signatures.get(compile_sig) is compiled_sequence_prediction:
+                return True
+        with self._signature_lock(compile_sig):
+            compiled_sequence_prediction = self._compiled_complex_prediction(chain_lengths, resolved_tied_groups)
+            with self._cache_lock:
+                if self._compiled_signatures.get(compile_sig) is compiled_sequence_prediction:
+                    return True
+            with one_worker_compiles(('mpnn', self.model_name, self.variant, compile_sig), blocking=compile_blocking) as compiling:
+                if not compiling:
+                    return False
+                compiled_sequence_prediction.lower(
+                    self.model_parameters,
+                    jax.ShapeDtypeStruct((candidate_count, *key_shape), key_dtype),
+                    jax.ShapeDtypeStruct((total_residues, atom_slots, 3), eff_atoms_dtype),
+                    jax.ShapeDtypeStruct((total_residues, atom_slots), mask_dtype),
+                    jax.ShapeDtypeStruct((total_residues,), residx_dtype),
+                    jax.ShapeDtypeStruct((total_residues, 20), jnp.float32),
+                    jax.ShapeDtypeStruct((total_residues,), jnp.bool_),
+                    temp_spec,
+                ).compile()
+                with self._cache_lock:
+                    live_fns = set(self.prediction_compile_cache.compiled_functions.values())
+                    self._compiled_signatures = {k: v for k, v in self._compiled_signatures.items() if v in live_fns}
+                    self._compiled_signatures[compile_sig] = compiled_sequence_prediction
+                return True
+
+    def compile_candidates(self, protein_states: ProteinStates, model: str | None=None, candidate_count: int=1, *, compile_blocking: bool=True) -> bool:
+        if model not in (None, self.model_name):
+            raise ValueError(f'ProteinMPNN loaded {self.model_name!r} and cannot redesign with {model!r}')
+        if candidate_count <= 0:
+            return True
+        all_ready = True
+        for protein_complex in protein_states.values():
+            if not self.compile_complex_only(protein_complex, candidate_count=candidate_count, compile_blocking=compile_blocking):
+                all_ready = False
+        return all_ready
+
+    def compile_tied_candidates(self, protein_states: ProteinStates, candidate_count: int=1, *, compile_blocking: bool=True) -> bool:
+        if candidate_count <= 0 or not protein_states:
+            return True
+        state_names = tuple(sorted(protein_states))
+        shared_chain_names = tuple(sorted(set.intersection(*(set(protein_complex) for protein_complex in protein_states.values()))))
+        separated_complex = {
+            f'{chain_name}.{state_name}': protein
+            for state_name in state_names
+            for chain_name, protein in protein_states[state_name].items()
+        }
+        decode_chain_groups = tuple(
+            tuple(f'{chain_name}.{state_name}' for chain_name in chain_group for state_name in state_names)
+            for chain_group in (self.multi_chain_binders or tuple((name,) for name in shared_chain_names))
+        )
+        return self.compile_complex_only(
+            separated_complex,
+            chain_groups=decode_chain_groups,
+            candidate_count=candidate_count,
+            atoms_dtype=jnp.float32,
+            compile_blocking=compile_blocking,
+        )
 
     def predict(self, protein_states: ProteinStates, model: str | None=None) -> StructurePredictions:
         return self.predict_candidates(protein_states, model)[0]
@@ -135,7 +258,7 @@ class ProteinMPNNSequenceModel(ProteinPredictor):
     def _predict_complex(self, protein_complex: dict[str, Protein], tied_residue_groups: tuple=(), chain_groups: tuple[tuple[str, ...], ...]=(), candidate_count: int=1) -> list[StructurePrediction]:
         chain_names = tuple(sorted(protein_complex))
         true_lengths = tuple(len(protein_complex[name]) for name in chain_names)
-        padded_complex = padded_prediction_complex(protein_complex, self.length_bucket_size, self.target_pad_length)
+        padded_complex = self._pad_mpnn_complex(protein_complex, chain_groups)
         chain_lengths = tuple(len(padded_complex[name]) for name in chain_names)
         chain_arrays = concatenate_chain_arrays(chain_names, padded_complex, 'atoms', 'atom_mask', 'residue_index', 'flags', 'sequence')
         atoms, atom_mask, residue_index, flags = chain_arrays['atoms'], chain_arrays['atom_mask'], chain_arrays['residue_index'], chain_arrays['flags']
