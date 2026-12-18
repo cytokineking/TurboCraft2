@@ -350,16 +350,14 @@ def make_hermetic_env(
 def cache_dir_stats(cache_root: str | Path) -> dict[str, Any]:
     root = Path(cache_root)
     if not root.is_dir():
-        return {"files": 0, "total_mib": 0.0, "large_files_ge_1mib": 0, "shape_markers": 0}
+        return {"files": 0, "total_mib": 0.0, "large_files_ge_1mib": 0}
     files = [p for p in root.rglob("*") if p.is_file() and not p.name.endswith(".lock") and not p.name.startswith(".")]
-    markers = [p for p in root.rglob(".tc2_shape_*.ok") if p.is_file()]
     total_bytes = sum(p.stat().st_size for p in files)
     large = sum(1 for p in files if p.stat().st_size >= 1024 * 1024)
     return {
         "files": len(files),
         "total_mib": round(total_bytes / (1024.0 ** 2), 2),
         "large_files_ge_1mib": large,
-        "shape_markers": len(markers),
     }
 
 

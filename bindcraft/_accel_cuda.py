@@ -25,6 +25,13 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
+from bindcraft._gpu_env import (
+    private_tmp_cache_dir as _private_tmp_cache_dir,
+    query_nvidia_smi_rows as _query_nvidia_smi_rows,
+    secure_writable_dir as _secure_writable_dir,
+    visible_cuda_device_tokens as _visible_cuda_device_tokens,
+)
+
 _FALSE_VALUES = frozenset({"0", "false", "f", "no", "n", "off"})
 _SELFTEST_SCHEMA_VERSION = "tc2_v3"
 
@@ -424,30 +431,24 @@ def effective_cuda_vram_gib() -> float:
         except Exception:
             pass
     if total_gib <= 0.0:
-        if "CUDA_VISIBLE_DEVICES" in os.environ:
-            cvd_raw = os.environ["CUDA_VISIBLE_DEVICES"].strip()
-            cvd_tokens = [tok.strip() for tok in cvd_raw.split(",") if tok.strip()]
-            if not cvd_tokens or cvd_tokens[0].lower() in ("-1", "none", "nodevfiles") or all(tok.lower() in ("-1", "none", "nodevfiles") for tok in cvd_tokens):
+        cvd_tokens = _visible_cuda_device_tokens()
+        if cvd_tokens is not None:
+            if not cvd_tokens:
                 return 0.0
-            first_dev = next((tok for tok in cvd_tokens if tok.lower() not in ("-1", "none", "nodevfiles")), "")
+            first_dev = cvd_tokens[0]
         else:
             first_dev = ""
-        cmd = ["nvidia-smi", "--query-gpu=memory.free,memory.total", "--format=csv,noheader,nounits"]
-        if first_dev:
-            cmd.extend(["-i", first_dev])
-        try:
-            out = subprocess.check_output(
-                cmd, text=True, timeout=5, stderr=subprocess.DEVNULL
-            ).strip()
-            if out:
-                parts = [part.strip() for part in out.splitlines()[0].split(",")]
+        rows = _query_nvidia_smi_rows("memory.free,memory.total", device=first_dev, timeout=5.0)
+        if rows:
+            parts = rows[0]
+            try:
                 if len(parts) >= 2:
                     free_gib = float(parts[0]) / 1024.0
                     total_gib = float(parts[1]) / 1024.0
                 elif len(parts) == 1 and parts[0]:
                     total_gib = float(parts[0]) / 1024.0
-        except Exception:
-            total_gib = 0.0
+            except ValueError:
+                total_gib = 0.0
     if total_gib <= 0.0:
         return 0.0
 
@@ -1105,48 +1106,25 @@ def _run_cueq_tri_mul_selftest(cuex, require_bwd: bool = False) -> tuple[bool, s
     return True, ""
 
 
-def _secure_writable_dir(path: str, *, require_private: bool = False) -> bool:
-    """Create and verify a non-symlink directory owned by the current UID (and 0700 when under shared /tmp)."""
-    import stat
-    try:
-        os.makedirs(path, mode=0o700 if require_private else 0o755, exist_ok=True)
-        st = os.lstat(path)
-        if not stat.S_ISDIR(st.st_mode):
-            return False
-        if hasattr(os, "getuid"):
-            if st.st_uid != os.getuid():
-                return False
-            if require_private and (st.st_mode & 0o077):
-                os.chmod(path, 0o700)
-        return os.access(path, os.W_OK)
-    except OSError:
-        return False
-
-
 def _ensure_writable_triton_cache_dir() -> None:
     """Ensure TRITON_CACHE_DIR points to a trusted writable directory for non-CLI library callers under read-only $HOME."""
     if os.environ.get("TRITON_CACHE_DIR", "").strip():
         return
     import bindcraft
     default_tmp = getattr(bindcraft, "_DEFAULT_TMP_XLA_CACHE", None)
-    candidates: list[tuple[str, bool]] = []
+    candidates: list[str] = []
     jax_cache = os.environ.get("JAX_COMPILATION_CACHE_DIR", "").strip()
-    # Only prefer <JAX_COMPILATION_CACHE_DIR>/triton ahead of ~/.cache when the operator or CLI chose a non-default cache root.
     if jax_cache and jax_cache != default_tmp:
-        candidates.append((os.path.join(jax_cache, "triton"), False))
+        candidates.append(os.path.join(jax_cache, "triton"))
     st_dir = _selftest_cache_dir()
     if st_dir:
-        candidates.append((os.path.join(st_dir, "triton"), False))
-    uid = os.getuid() if hasattr(os, "getuid") else None
-    tmp_root = os.environ.get("TMPDIR") or tempfile.gettempdir()
-    tmp_name = f"turbocraft2_triton_{uid}" if uid is not None else "turbocraft2_triton"
-    candidates.append((os.path.join(tmp_root, tmp_name), True))
-    for cand, require_private in candidates:
-        if _secure_writable_dir(cand, require_private=require_private):
+        candidates.append(os.path.join(st_dir, "triton"))
+    for cand in candidates:
+        if _secure_writable_dir(cand, require_private=False):
             os.environ["TRITON_CACHE_DIR"] = cand
             return
     try:
-        os.environ["TRITON_CACHE_DIR"] = tempfile.mkdtemp(prefix="turbocraft2_triton_", dir=tmp_root)
+        os.environ["TRITON_CACHE_DIR"] = _private_tmp_cache_dir("turbocraft2_triton")
     except OSError:
         pass
 
@@ -1317,21 +1295,14 @@ def cuda_tri_mul_forward(tm_module, left_act, left_mask):
         b_g = jnp.concatenate([b_lg, b_rg], axis=0)
 
     norm_2d = norm_act.reshape((n * n, c_in))
-    if not _env_disabled("BC2_CUDA_TRIMUL_POST_BIAS"):
-        pg = jnp.matmul(norm_2d, w_pg).reshape((n, n, 4 * c_mid))
-        pg_t = jnp.transpose(pg, (2, 0, 1))
-        p_t, g_t = jnp.split(pg_t, 2, axis=0)
-        ab_t = (
-            (p_t + b_p[:, None, None])
-            * jax.nn.sigmoid(g_t + b_g[:, None, None])
-            * left_mask[None, :, :].astype(norm_act.dtype)
-        )
-    else:
-        b_pg = jnp.concatenate([b_p, b_g], axis=0)
-        pg = (jnp.matmul(norm_2d, w_pg) + b_pg).reshape((n, n, 4 * c_mid))
-        p, g = jnp.split(pg, 2, axis=-1)
-        ab = p * jax.nn.sigmoid(g) * left_mask[..., None].astype(norm_act.dtype)
-        ab_t = jnp.transpose(ab, (2, 0, 1))
+    pg = jnp.matmul(norm_2d, w_pg).reshape((n, n, 4 * c_mid))
+    pg_t = jnp.transpose(pg, (2, 0, 1))
+    p_t, g_t = jnp.split(pg_t, 2, axis=0)
+    ab_t = (
+        (p_t + b_p[:, None, None])
+        * jax.nn.sigmoid(g_t + b_g[:, None, None])
+        * left_mask[None, :, :].astype(norm_act.dtype)
+    )
     a_t, b_t = jnp.split(ab_t, 2, axis=0)
     if incoming:
         act_t = jnp.matmul(jnp.swapaxes(b_t, -1, -2), a_t)
@@ -1447,7 +1418,6 @@ def active_cuda_layernorm_mode(fast_kernels: bool = True, *, allow_interpret: bo
     if (
         not fast_kernels
         or _env_disabled("BC2_FAST_KERNELS")
-        or _env_disabled("BC2_CUDA_FUSED_LN")
         or not (is_cuda_backend() or allow_interpret)
     ):
         return "stock"

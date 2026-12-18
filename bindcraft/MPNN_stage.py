@@ -1,5 +1,3 @@
-import functools
-import inspect
 import os
 import time
 from collections.abc import Collection
@@ -7,11 +5,11 @@ import jax.numpy as jnp
 from jax import Array
 from typing import NamedTuple
 from bindcraft.prediction import ProteinPredictor
-from bindcraft.filters import _filter_pass_cache, binder_assembly_sequence, binder_chain_sequences, binder_target_contact_masks, paired_cysteine_mask, confidence_stage_filters, design_sequence_report, design_stage_filters, evaluate_design_filters, protomer_identity_fraction, validates_unbound_binder, INTERFACE_PDAE_METRICS
+from bindcraft.filters import ANY_COMPLEX_STATE, _filter_pass_cache, binder_assembly_sequence, binder_chain_sequences, binder_target_contact_masks, paired_cysteine_mask, confidence_stage_filters, design_sequence_report, design_stage_filters, evaluate_design_filters, protomer_identity_fraction, validates_unbound_binder, INTERFACE_PDAE_METRICS
 from bindcraft.loss import align_binder_coordinates, binder_copy_chains, chain_atom_coordinates, chain_residue_slices, multidomain_linker_residues, resolve_prediction_state
 from bindcraft.protein import StructurePrediction, StructurePredictions, Protein, ResidueFlags, ProteinStates, has_residue_flag, has_resolved_atom, superposed_on_binder, write_structure, BINDER_ALONE
 from bindcraft.campaign_log import candidate_outcome, redesigns_kept, exhausted_redesign_window
-from bindcraft.campaign_output import CampaignProgress, RANKING_METRIC, REFOLD_STAGE, accepted_state_suffixes, append_campaign_metrics, ranking_value, redesigned_sequence, stage_folder, structure_metadata, target_ordered_row, timing_stamp, weighted_target_order
+from bindcraft.campaign_output import RANKING_METRIC, REFOLD_STAGE, accepted_state_suffixes, append_campaign_metrics, claim_redesigned_sequence, ranking_value, record_redesigned_sequence, release_redesigned_sequence, stage_folder, structure_metadata, target_ordered_row, timing_stamp, weighted_target_order
 from bindcraft.protein_preparation import frame_holding_target, receptor_chain_layouts, states_holding_the_frame
 from bindcraft.settings import BinderDesignSettings, DEFAULT_SETTINGS
 
@@ -138,30 +136,8 @@ _PROVED_FILTER_BOUNDS: dict[str, tuple[float | None, float | None]] = {
     'i_pAE_detarget': (0.0, None),
 }
 
-def _extract_partial_keywords(function) -> dict:
-    keywords: dict = {}
-    chain = []
-    current = function
-    while isinstance(current, functools.partial):
-        chain.append(current)
-        current = current.func
-    for partial_fn in reversed(chain):
-        if partial_fn.keywords:
-            keywords.update(partial_fn.keywords)
-    return keywords
-
-def _flatten_state_names(value) -> set[str]:
-    if isinstance(value, str):
-        return {value} if value else set()
-    if isinstance(value, (tuple, list, set, frozenset)):
-        names: set[str] = set()
-        for item in value:
-            names.update(_flatten_state_names(item))
-        return names
-    return set()
-
 def _evaluable_filters(filters: dict, available_states: Collection[str], all_states: Collection[str] | None=None) -> dict:
-    """Select only filters whose required states are guaranteed to be present in available_states."""
+    """Select only filters whose explicit state dependencies are guaranteed present in available_states."""
     if not filters:
         return {}
     available = set(available_states)
@@ -170,50 +146,23 @@ def _evaluable_filters(filters: dict, available_states: Collection[str], all_sta
     has_complex_state = any(state != BINDER_ALONE for state in available)
     evaluable = {}
     for name, design_filter in filters.items():
-        declared_required = set(getattr(design_filter, 'required_states', ()) or ())
-        required = set(declared_required)
-        has_state_spec = bool(declared_required)
-        needs_any_complex = False
-        fn = getattr(design_filter, 'function', None)
-        if fn is not None:
-            bound_keywords = _extract_partial_keywords(fn)
-            try:
-                parameters = inspect.signature(fn).parameters
-            except (TypeError, ValueError):
-                parameters = {}
-            pred_state = inspect.Parameter.empty
-            if 'prediction_state' in bound_keywords:
-                pred_state = bound_keywords['prediction_state']
-            elif 'prediction_state' in parameters:
-                pred_state = parameters['prediction_state'].default
-            if pred_state is not inspect.Parameter.empty and pred_state is not None:
-                has_state_spec = True
-                if pred_state == 'complex' and not declared_required:
-                    if all_states is not None and all_state_set is not None:
-                        target = 'complex' if 'complex' in all_state_set else next((s for s in all_states if s != BINDER_ALONE), None)
-                        if target is None:
-                            continue
-                        required.add(target)
-                    else:
-                        needs_any_complex = True
-                else:
-                    required.update(_flatten_state_names(pred_state))
-            for state_param in ('reference_state', 'binder_shapes'):
-                if state_param in bound_keywords:
-                    required.update(_flatten_state_names(bound_keywords[state_param]))
-                    has_state_spec = True
-                elif state_param in parameters:
-                    default_value = parameters[state_param].default
-                    if default_value is not inspect.Parameter.empty and default_value:
-                        required.update(_flatten_state_names(default_value))
-                        has_state_spec = True
-        if not has_state_spec:
+        deps = getattr(design_filter, 'state_dependencies', None)
+        if deps is None:
+            # Unknown/custom filter without explicit state_dependencies metadata: fail safe to requiring all states.
             if has_all_states:
                 evaluable[name] = design_filter
             continue
-        if needs_any_complex and not has_complex_state:
-            continue
-        if required <= available:
+        needs_any_complex = ANY_COMPLEX_STATE in deps
+        concrete = deps - {ANY_COMPLEX_STATE}
+        if needs_any_complex:
+            if all_states is not None and all_state_set is not None:
+                target = 'complex' if 'complex' in all_state_set else next((s for s in all_states if s != BINDER_ALONE), None)
+                if target is None:
+                    continue
+                concrete = concrete | {target}
+            elif not has_complex_state:
+                continue
+        if concrete <= available:
             evaluable[name] = design_filter
     return evaluable
 
@@ -443,7 +392,7 @@ def distinct_sequence_candidates(mpnn_model: ProteinPredictor, redesign: Redesig
         for rotation_state, decoded_complex in decode_sequence_candidates(mpnn_model, redesign.decode_states, redesign.joint_decode_states, request_count):
             designed_binder = {name: decoded_complex[name].replace(flags=protein_complex[name].flags) for name in binder_copy_chains(protein_complex, binder)}
             sequence = binder_assembly_sequence(designed_binder, binder)
-            if sequence in drawn or (project_folder and redesigned_sequence(project_folder, sequence)):
+            if sequence in drawn or (project_folder and claim_redesigned_sequence(project_folder, sequence)):
                 continue
             drawn.add(sequence)
             fresh += 1
@@ -516,54 +465,60 @@ def redesign_and_validate_binders(protein_complex: dict[str, Protein],
     accepted_binders: list[ValidatedBinder] = []
     candidate_number = 0
     unbound_binder = binder_alone_complex is not None or validates_unbound_binder(design_settings.filters)
-    campaign_progress = CampaignProgress(project_folder, 0) if project_folder else None
     refold_folder = stage_folder(project_folder, REFOLD_STAGE) if project_folder else None
     for candidate_number, (rotation_state, decoded_complex, designed_binder) in enumerate(distinct_sequence_candidates(mpnn_model, redesign, protein_complex, binder, candidate_count, project_folder), start=1):
-        protein_states = candidate_validation_states(redesign, designed_binder, binder, unbound_binder)
-        stage_filters = design_stage_filters(design_settings, protein_states, 'final', campaign_filters=design_settings.filters)
-        reprediction_started = time.time()
-        with _filter_pass_cache():
-            ensemble = predict_validation_ensemble(structure_predictor, protein_states, validation_models, stage_filters, primary_state=prediction_state if prediction_state in protein_states else None)
-            predictions = ensemble.predictions
-            expected_models = len(validation_models)
-            state_model_counts = {
-                name: sum(1 for model_preds in ensemble.model_predictions.values() if name in model_preds)
-                for name in protein_states
-            }
-            full_coverage_states = {name for name, count in state_model_counts.items() if count == expected_models}
-            all_states_complete = (expected_models > 0 and full_coverage_states == set(protein_states))
-            if not all_states_complete:
-                max_cov = max(state_model_counts.values(), default=0)
-                eval_state_names = full_coverage_states if full_coverage_states else {name for name, count in state_model_counts.items() if count == max_cov and count > 0}
-                eval_states = {name: state for name, state in protein_states.items() if name in eval_state_names}
-                eval_predictions = {name: predictions[name] for name in eval_state_names if name in predictions}
-                eval_filters = _evaluable_filters(stage_filters, set(eval_predictions), protein_states)
-            else:
-                eval_states = protein_states
-                eval_predictions = predictions
-                eval_filters = stage_filters
-            filter_result, metrics = evaluate_design_filters(eval_filters, eval_states, eval_predictions)
-            campaign_failures = [] if filter_result is True else list(filter_result)
-            failed_filters = list(ensemble.failed_confidence)
-            for name in (*ensemble.out_of_reach, *campaign_failures):
-                if name not in failed_filters:
-                    failed_filters.append(name)
-            if not all_states_complete and not failed_filters:
-                failed_filters = ['incomplete_validation']
-            metrics.update(decoded_sequence_metrics(decoded_complex, binder))
-            interface_pdae_scores = {name: interface_pdae(protein_states, predictions, prediction_state=prediction_state, binder=binder, target=target) for name, interface_pdae in INTERFACE_PDAE_METRICS.items()}
-            print(candidate_outcome(candidate_number, candidate_count, redesign.decode_source or rotation_state, failed_filters, metrics, bool(settings.get('binder_scaffold')), tuple(redesign.validation_states)), flush=True)
-            if candidates_csv:
-                append_campaign_metrics(candidates_csv, target_ordered_row({'design': f'{design}_candidate{candidate_number}', 'length': len(binder_chain_sequences(designed_binder, binder).split('/')[0]), 'hash': design_hash, 'outcome': 'rejected' if failed_filters else 'passed', 'failed_filters': ','.join(failed_filters), **design_sequence_report(predictions, prediction_state=prediction_state, binder=binder, target=target, receptor_chains=receptor_chain_layouts(design_settings)), **metrics, **interface_pdae_scores, 'Timing': timing_stamp(worker=os.environ.get('BINDCRAFT_WORKER_ID', '0'), start=reprediction_started, reprediction=time.time() - reprediction_started)}, weighted_target_order(design_settings.prepared_states)))
-            if refold_folder:
-                write_refolded_candidate(refold_folder, f'{design}_candidate{candidate_number}', predictions, prediction_state, failed_filters, settings, receptor_chain_layouts(design_settings), design_settings, protein_states)
-            if campaign_progress is not None:
-                campaign_progress.record_candidate_outcome(failed_filters)
-            if not failed_filters and all_states_complete:
-                model_metrics = per_model_design_scores(stage_filters, protein_states, ensemble.model_predictions, prediction_state, binder, target)
-                accepted_binders.append(ValidatedBinder(predictions, {**metrics, **interface_pdae_scores}, candidate_number, model_metrics))
-                if len(accepted_binders) >= accepted_sequence_limit:
-                    break
+        candidate_seq = binder_assembly_sequence(designed_binder, binder) if project_folder else ''
+        candidate_recorded = False
+        try:
+            protein_states = candidate_validation_states(redesign, designed_binder, binder, unbound_binder)
+            stage_filters = design_stage_filters(design_settings, protein_states, 'final', campaign_filters=design_settings.filters)
+            reprediction_started = time.time()
+            with _filter_pass_cache():
+                ensemble = predict_validation_ensemble(structure_predictor, protein_states, validation_models, stage_filters, primary_state=prediction_state if prediction_state in protein_states else None)
+                predictions = ensemble.predictions
+                expected_models = len(validation_models)
+                state_model_counts = {
+                    name: sum(1 for model_preds in ensemble.model_predictions.values() if name in model_preds)
+                    for name in protein_states
+                }
+                full_coverage_states = {name for name, count in state_model_counts.items() if count == expected_models}
+                all_states_complete = (expected_models > 0 and full_coverage_states == set(protein_states))
+                if not all_states_complete:
+                    max_cov = max(state_model_counts.values(), default=0)
+                    eval_state_names = full_coverage_states if full_coverage_states else {name for name, count in state_model_counts.items() if count == max_cov and count > 0}
+                    eval_states = {name: state for name, state in protein_states.items() if name in eval_state_names}
+                    eval_predictions = {name: predictions[name] for name in eval_state_names if name in predictions}
+                    eval_filters = _evaluable_filters(stage_filters, set(eval_predictions), protein_states)
+                else:
+                    eval_states = protein_states
+                    eval_predictions = predictions
+                    eval_filters = stage_filters
+                filter_result, metrics = evaluate_design_filters(eval_filters, eval_states, eval_predictions)
+                campaign_failures = [] if filter_result is True else list(filter_result)
+                failed_filters = list(ensemble.failed_confidence)
+                for name in (*ensemble.out_of_reach, *campaign_failures):
+                    if name not in failed_filters:
+                        failed_filters.append(name)
+                if not all_states_complete and not failed_filters:
+                    failed_filters = ['incomplete_validation']
+                metrics.update(decoded_sequence_metrics(decoded_complex, binder))
+                interface_pdae_scores = {name: interface_pdae(protein_states, predictions, prediction_state=prediction_state, binder=binder, target=target) for name, interface_pdae in INTERFACE_PDAE_METRICS.items()}
+                print(candidate_outcome(candidate_number, candidate_count, redesign.decode_source or rotation_state, failed_filters, metrics, bool(settings.get('binder_scaffold')), tuple(redesign.validation_states)), flush=True)
+                if refold_folder:
+                    write_refolded_candidate(refold_folder, f'{design}_candidate{candidate_number}', predictions, prediction_state, failed_filters, settings, receptor_chain_layouts(design_settings), design_settings, protein_states)
+                if candidates_csv:
+                    append_campaign_metrics(candidates_csv, target_ordered_row({'design': f'{design}_candidate{candidate_number}', 'length': len(binder_chain_sequences(designed_binder, binder).split('/')[0]), 'hash': design_hash, 'outcome': 'rejected' if failed_filters else 'passed', 'failed_filters': ','.join(failed_filters), **design_sequence_report(predictions, prediction_state=prediction_state, binder=binder, target=target, receptor_chains=receptor_chain_layouts(design_settings)), **metrics, **interface_pdae_scores, 'Timing': timing_stamp(worker=os.environ.get('BINDCRAFT_WORKER_ID', '0'), start=reprediction_started, reprediction=time.time() - reprediction_started)}, weighted_target_order(design_settings.prepared_states)))
+                if project_folder:
+                    record_redesigned_sequence(project_folder, candidate_seq)
+                    candidate_recorded = True
+                if not failed_filters and all_states_complete:
+                    model_metrics = per_model_design_scores(stage_filters, protein_states, ensemble.model_predictions, prediction_state, binder, target)
+                    accepted_binders.append(ValidatedBinder(predictions, {**metrics, **interface_pdae_scores}, candidate_number, model_metrics))
+                    if len(accepted_binders) >= accepted_sequence_limit:
+                        break
+        finally:
+            if project_folder and candidate_seq and not candidate_recorded:
+                release_redesigned_sequence(project_folder, candidate_seq)
     kept = sorted(accepted_binders, key=lambda candidate: -ranking_value(candidate.metrics, RANKING_METRIC))[:kept_sequence_count]
     if candidate_number < candidate_count and len(accepted_binders) < accepted_sequence_limit:
         print(exhausted_redesign_window(candidate_number, candidate_count), flush=True)

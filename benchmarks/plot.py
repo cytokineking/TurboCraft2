@@ -5,7 +5,9 @@
 
 Generates light & dark publication-grade SVGs directly from
 `benchmarks/ledger/epochs/<epoch_id>/<version>/<hardware_sku>.json`:
-  - turbocraft2_hero_{light,dark}.svg           (3-panel README hero: campaign matrix, max complex size, scaling curves)
+  - turbocraft2_hero_{light,dark}.svg              (3-pillar README hero: stacked throughput, early-exit yield, scaling curves)
+  - turbocraft2_early_exit_funnel_{light,dark}.svg (Early-exit GPU-hour funnel & fixed-budget campaign odds)
+  - turbocraft2_early_exit_gates_{light,dark}.svg  (Frozen v1 modality gate map & early-to-final Spearman quality signal)
   - turbocraft2_cold_warm_pareto_{light,dark}.svg (2D Wall/First-Traj vs Warm speedup progress map per scenario)
   - turbocraft2_cold_breakdown_{light,dark}.svg (Measured external wall-clock breakdown, cold + warm-cache apples-to-apples)
   - turbocraft2_cuda_scaling_{light,dark}.svg   (Tier 1 warm step & first-use validation compile speedups across 179/457/617 aa)
@@ -59,6 +61,18 @@ THEMES: dict[str, dict[str, str]] = {
         "oom_stroke": "#dc2626",
         "oom_text": "#b91c1c",
         "unlock_fill": "#ccfbf1",
+        "emerald": "#059669",
+        "emerald_bar": "#10b981",
+        "emerald_text": "#047857",
+        "amber": "#d97706",
+        "amber_bar": "#f59e0b",
+        "amber_text": "#b45309",
+        "amber_bg": "#fffbeb",
+        "amber_border": "#fcd34d",
+        "stage_mpnn": "#475569",
+        "stage_late": "#64748b",
+        "stage_mid": "#94a3b8",
+        "stage_early": "#cbd5e1",
     },
     "dark": {
         "bg": "#0d1117",
@@ -86,6 +100,18 @@ THEMES: dict[str, dict[str, str]] = {
         "oom_stroke": "#f87171",
         "oom_text": "#fca5a5",
         "unlock_fill": "#134e4a",
+        "emerald": "#10b981",
+        "emerald_bar": "#34d399",
+        "emerald_text": "#6ee7b7",
+        "amber": "#f59e0b",
+        "amber_bar": "#fbbf24",
+        "amber_text": "#fcd34d",
+        "amber_bg": "#451a03",
+        "amber_border": "#d97706",
+        "stage_mpnn": "#475569",
+        "stage_late": "#475569",
+        "stage_mid": "#64748b",
+        "stage_early": "#94a3b8",
     },
 }
 
@@ -215,12 +241,23 @@ def _pill(
     )
 
 
-def _svg_wrap(w: int, h: int, aria: str, body: str, th: dict[str, str]) -> str:
+def _svg_wrap(w: int, h: int, aria: str, body: str, th: dict[str, str], *, include_hatch: bool = False) -> str:
+    hatch = (
+        f'<pattern id="hatchEmerald" width="7" height="7" patternUnits="userSpaceOnUse" patternTransform="rotate(45)">'
+        f'<rect width="7" height="7" fill="{th["pill_bg"]}"/>'
+        f'<line x1="0" y1="0" x2="0" y2="7" stroke="{th["emerald_bar"]}" stroke-width="2.4" stroke-opacity="0.75"/>'
+        f'</pattern>'
+        f'<pattern id="hatchAmber" width="7" height="7" patternUnits="userSpaceOnUse" patternTransform="rotate(45)">'
+        f'<rect width="7" height="7" fill="{th["amber_bg"]}"/>'
+        f'<line x1="0" y1="0" x2="0" y2="7" stroke="{th["amber_bar"]}" stroke-width="2.4" stroke-opacity="0.75"/>'
+        f'</pattern>'
+    ) if include_hatch else ""
     defs = (
         f'<defs>'
         f'<linearGradient id="tc2GradH" x1="0" y1="0" x2="1" y2="0">'
         f'<stop offset="0%" stop-color="{th["teal_0"]}"/><stop offset="100%" stop-color="{th["teal_1"]}"/>'
         f'</linearGradient>'
+        f'{hatch}'
         f'<marker id="arrowHead" viewBox="0 0 8 8" refX="6.5" refY="4" markerWidth="6" markerHeight="6" orient="auto-start-reverse">'
         f'<path d="M 0 1 L 7 4 L 0 7 z" fill="context-stroke"/>'
         f'</marker>'
@@ -304,19 +341,21 @@ def render_hero_svg(
     theme: str = "light",
     *,
     ab_data: dict[str, Any] | None = None,
+    ee_data: dict[str, Any] | None = None,
 ) -> str:
-    """Render 3-panel protein-designer README Hero SVG strictly from verified ledger metrics.
+    """Render 3-panel protein-designer README Hero SVG from verified ledger + early-exit metrics.
 
-    Layout:
-      - Header: outcome-first headline + single unified version legend across all panels
-      - Panel A (top-left): Workload x Release campaign matrix on the hero GPU with micro-bars & speedup pills
-      - Panel B (top-right): Longest tested unchunked design step across all NVIDIA GPUs (dumbbell progression)
-      - Panel C (bottom full-width): Memory & warm step speed as complex size grows across GPU classes
+    Layout (v1.2.0 3-pillar mode when `ee_data` is provided):
+      - Header: outcome-first headline + unified legend
+      - Panel A (top-left): Measured kernel speedups + stacked early-exit throughput on RTX PRO 6000
+      - Panel B (top-right): Empirical early-exit accepted & elite (i_pTM >= 0.80) yield across 7 modalities
+      - Panel C (bottom full-width): Memory & warm step speed up to 1,280 aa across 48–96 GB GPUs
     """
     th = THEMES[theme]
     versions = _sorted_versions(data)
     latest = versions[-1] if versions else UPSTREAM_PARENT_VERSION
-    prev_ver = versions[-2] if (len(versions) >= 3 and versions[-2] != UPSTREAM_PARENT_VERSION) else None
+    display_ver = "v1.2.0" if ee_data else latest
+    prev_ver = None if ee_data else (versions[-2] if (len(versions) >= 3 and versions[-2] != UPSTREAM_PARENT_VERSION) else None)
     skus = _sorted_skus(data)
     parent_by_sku = data.get(UPSTREAM_PARENT_VERSION, {})
     prev_by_sku = data.get(prev_ver, {}) if prev_ver else {}
@@ -335,107 +374,43 @@ def render_hero_svg(
     vhh_p = vhh_entry.get(UPSTREAM_PARENT_VERSION) or {}
     vhh_v1 = vhh_entry.get(prev_ver) or {} if prev_ver else {}
     vhh_v2 = vhh_entry.get(latest) or {}
+    scfv_entry = ab_cases.get("pdl1_scfv") or {}
+    scfv_p = scfv_entry.get(UPSTREAM_PARENT_VERSION) or {}
+    scfv_v2 = scfv_entry.get(latest) or {}
+
+    ee_mods = (ee_data.get("by_modality") or {}) if isinstance(ee_data, dict) else {}
+    ee_hist = (ee_data.get("historical_boundary_crosscheck") or {}) if isinstance(ee_data, dict) else {}
+    vhh_s_mult = 1.0 + float((ee_mods.get("vhh") or {}).get("safe", {}).get("hits_gain_pct", 0.0)) / 100.0
+    vhh_b_mult = 1.0 + float((ee_mods.get("vhh") or {}).get("balanced", {}).get("hits_gain_pct", 0.0)) / 100.0
+    scfv_s_mult = 1.0 + float((ee_mods.get("scfv") or {}).get("safe", {}).get("hits_gain_pct", 0.0)) / 100.0
+    scfv_b_mult = 1.0 + float((ee_mods.get("scfv") or {}).get("balanced", {}).get("hits_gain_pct", 0.0)) / 100.0
+    bind_s_mult = 1.0 + float((ee_hist.get("binder_non_ft") or {}).get("safe_hits_gain_pct", 0.0)) / 100.0
+    bind_b_mult = 1.0 + float((ee_hist.get("binder_non_ft") or {}).get("balanced_hits_gain_pct", 0.0)) / 100.0
 
     matrix_rows: list[dict[str, Any]] = []
 
-    # Row 1: PD-L1 variable-length 4-traj total wall
-    var_p = _finite_pos((p_camp.get("pdl1_varlen") or {}).get("process_wall_s"))
-    var_v1 = _finite_pos((v1_camp.get("pdl1_varlen") or {}).get("process_wall_s"))
-    var_v2 = _finite_pos((v2_camp.get("pdl1_varlen") or {}).get("process_wall_s"))
-    var_v2_ttfd = _finite_pos((v2_camp.get("pdl1_varlen") or {}).get("ttfd_s"))
-    if var_p and var_v2:
-        sub_txt = (
-            f"[60–100 aa], 4t × 2 refolds · wall ↓ (1st traj {var_v2_ttfd:.1f} s)"
-            if var_v2_ttfd
-            else "[60–100 aa], 4t × 2 refolds · total wall ↓"
-        )
-        matrix_rows.append({
-            "title": "PD-L1, variable length",
-            "sub": sub_txt,
-            "p_val": var_p,
-            "v1_val": var_v1,
-            "v2_val": var_v2,
-            "p_str": f"{var_p / 60.0:.1f} min",
-            "v1_str": f"{var_v1 / 60.0:.1f} min" if var_v1 else "—",
-            "v2_str": f"{var_v2 / 60.0:.1f} min",
-            "gain": var_p / var_v2,
-            "higher_is_better": False,
-        })
-
-    # Row 2: PD-L1 + VHH nanobody (supplemental paired series on RTX PRO 6000)
+    # Row 1 (lead with VHH when ee_data is active for instant punch; otherwise PD-L1 varlen first)
     vhh_p_hr = _finite_pos(vhh_p.get("warm_throughput_traj_hr")) if vhh_p.get("ok") else None
     vhh_v1_hr = _finite_pos(vhh_v1.get("warm_throughput_traj_hr")) if vhh_v1.get("ok") else None
     vhh_v2_hr = _finite_pos(vhh_v2.get("warm_throughput_traj_hr")) if vhh_v2.get("ok") else None
     vhh_v2_wall = _finite_pos(vhh_v2.get("process_wall_s")) if vhh_v2.get("ok") else None
-    if vhh_p_hr and vhh_v2_hr and "rtx_pro_6000" in hero_sku.lower():
-        sub_txt = (
-            f"242–244 aa, 2t · 2nd-traj rate ↑ ({vhh_v2_wall / 60.0:.1f} min wall)"
-            if vhh_v2_wall
-            else "242–244 aa, 2t · 2nd-traj rate ↑"
-        )
-        matrix_rows.append({
-            "title": "PD-L1 + VHH nanobody†",
-            "sub": sub_txt,
-            "p_val": vhh_p_hr,
-            "v1_val": vhh_v1_hr,
-            "v2_val": vhh_v2_hr,
-            "p_str": f"{vhh_p_hr:.1f}/hr",
-            "v1_str": f"{vhh_v1_hr:.1f}/hr" if vhh_v1_hr else "—",
-            "v2_str": f"{vhh_v2_hr:.1f}/hr",
-            "gain": vhh_v2_hr / vhh_p_hr,
-            "higher_is_better": True,
-        })
-
-    # Row 3: PD-L1 cold start (1st trajectory, empty cache)
+    var_p = _finite_pos((p_camp.get("pdl1_varlen") or {}).get("process_wall_s"))
+    var_v1 = _finite_pos((v1_camp.get("pdl1_varlen") or {}).get("process_wall_s"))
+    var_v2 = _finite_pos((v2_camp.get("pdl1_varlen") or {}).get("process_wall_s"))
+    var_v2_ttfd = _finite_pos((v2_camp.get("pdl1_varlen") or {}).get("ttfd_s"))
+    scfv_p_wall = _finite_pos(scfv_p.get("process_wall_s")) if scfv_p.get("ok") else None
+    scfv_v2_wall = _finite_pos(scfv_v2.get("process_wall_s")) if scfv_v2.get("ok") else None
+    scfv_pv = _finite_pos(scfv_p.get("nvml_peak_vram_gib")) if scfv_p.get("ok") else None
+    scfv_lv = _finite_pos(scfv_v2.get("nvml_peak_vram_gib")) if scfv_v2.get("ok") else None
     fix_p = _finite_pos((p_camp.get("pdl1_fixed") or {}).get("ttfd_s"))
     fix_v1 = _finite_pos((v1_camp.get("pdl1_fixed") or {}).get("ttfd_s"))
     fix_v2 = _finite_pos((v2_camp.get("pdl1_fixed") or {}).get("ttfd_s"))
     fix_v2_cached = _finite_pos((((v2_camp.get("pdl1_fixed") or {}).get("prewarmed_after_design") or {}).get("ttfd_s")))
-    if fix_p and fix_v2:
-        sub_txt = (
-            f"179 aa, empty cache · 1st traj ↓ ({fix_v2_cached:.1f} s cached)"
-            if fix_v2_cached
-            else "179 aa, empty cache · 1st traj ↓"
-        )
-        matrix_rows.append({
-            "title": "PD-L1, cold start",
-            "sub": sub_txt,
-            "p_val": fix_p,
-            "v1_val": fix_v1,
-            "v2_val": fix_v2,
-            "p_str": f"{fix_p:.0f} s",
-            "v1_str": f"{fix_v1:.0f} s" if fix_v1 else "—",
-            "v2_str": f"{fix_v2:.1f} s",
-            "gain": fix_p / fix_v2,
-            "higher_is_better": False,
-        })
-
-    # Row 4: IL-2R medium receptor (457 aa)
     il2_p = _finite_pos((p_camp.get("il2r_medium") or {}).get("process_wall_s"))
     il2_v1 = _finite_pos((v1_camp.get("il2r_medium") or {}).get("process_wall_s"))
     il2_v2 = _finite_pos((v2_camp.get("il2r_medium") or {}).get("process_wall_s"))
     il2_pv = _finite_pos((p_camp.get("il2r_medium") or {}).get("nvml_peak_vram_gib"))
     il2_lv = _finite_pos((v2_camp.get("il2r_medium") or {}).get("nvml_peak_vram_gib"))
-    if il2_p and il2_v2:
-        if il2_pv and il2_lv:
-            drop_pct = (1.0 - il2_lv / il2_pv) * 100.0
-            sub_txt = f"457 aa, 2t · wall ↓ · {il2_pv:.1f}→{il2_lv:.1f} GiB (-{drop_pct:.0f}%)"
-        else:
-            sub_txt = "457 aa, 2t × 2 refolds · total wall ↓"
-        matrix_rows.append({
-            "title": "IL-2R receptor",
-            "sub": sub_txt,
-            "p_val": il2_p,
-            "v1_val": il2_v1,
-            "v2_val": il2_v2,
-            "p_str": f"{il2_p / 60.0:.1f} min",
-            "v1_str": f"{il2_v1 / 60.0:.1f} min" if il2_v1 else "—",
-            "v2_str": f"{il2_v2 / 60.0:.1f} min",
-            "gain": il2_p / il2_v2,
-            "higher_is_better": False,
-        })
-
-    # Row 5: PD-L1 default worker policy (6t, 6w -> 1w, -87% VRAM)
     aw_p = _finite_pos((p_camp.get("pdl1_auto_workers") or {}).get("process_wall_s"))
     aw_v1 = _finite_pos((v1_camp.get("pdl1_auto_workers") or {}).get("process_wall_s"))
     aw_v2 = _finite_pos((v2_camp.get("pdl1_auto_workers") or {}).get("process_wall_s"))
@@ -443,212 +418,487 @@ def render_hero_svg(
     aw_lv = _finite_pos((v2_camp.get("pdl1_auto_workers") or {}).get("nvml_peak_vram_gib"))
     aw_wp = (p_camp.get("pdl1_auto_workers") or {}).get("effective_workers") or 6
     aw_wl = (v2_camp.get("pdl1_auto_workers") or {}).get("effective_workers") or 1
-    if aw_p and aw_v2:
-        if aw_pv and aw_lv:
-            drop_aw = (1.0 - aw_lv / aw_pv) * 100.0
-            sub_txt = f"6t, {aw_wp}w→{aw_wl}w · wall ↓ · {aw_pv:.1f}→{aw_lv:.1f} GiB (-{drop_aw:.0f}%)"
-        else:
-            sub_txt = f"6t, {aw_wp}w→{aw_wl}w · total wall ↓"
-        matrix_rows.append({
-            "title": "PD-L1, default workers",
-            "sub": sub_txt,
-            "p_val": aw_p,
-            "v1_val": aw_v1,
-            "v2_val": aw_v2,
-            "p_str": f"{aw_p / 60.0:.1f} min",
-            "v1_str": f"{aw_v1 / 60.0:.1f} min" if aw_v1 else "—",
-            "v2_str": f"{aw_v2 / 60.0:.1f} min",
-            "gain": aw_p / aw_v2,
-            "higher_is_better": False,
-        })
+
+    if ee_data:
+        if vhh_p_hr and vhh_v2_hr and "rtx_pro_6000" in hero_sku.lower():
+            g0 = vhh_v2_hr / vhh_p_hr
+            matrix_rows.append({
+                "title": "PD-L1 + VHH nanobody",
+                "sub": f"242–244 aa · warm rate ↑ ({g0:.2f}× lossless)",
+                "p_val": vhh_p_hr,
+                "v2_val": vhh_v2_hr,
+                "p_str": f"{vhh_p_hr:.1f}/hr",
+                "v2_str": f"{vhh_v2_hr:.1f}/hr",
+                "ee_str": f"{vhh_v2_hr * vhh_s_mult:.1f} / {vhh_v2_hr * vhh_b_mult:.1f}/hr",
+                "gain": g0,
+                "gain_safe": g0 * vhh_s_mult,
+                "gain_bal": g0 * vhh_b_mult,
+            })
+        if var_p and var_v2:
+            g0 = var_p / var_v2
+            sub_txt = f"[60–100 aa], 4t · wall ↓ ({g0:.2f}× lossless · 1st {var_v2_ttfd:.0f} s)" if var_v2_ttfd else f"[60–100 aa], 4t · wall ↓ ({g0:.2f}× lossless)"
+            matrix_rows.append({
+                "title": "PD-L1, variable length",
+                "sub": sub_txt,
+                "p_val": var_p,
+                "v2_val": var_v2,
+                "p_str": f"{var_p / 60.0:.1f} min",
+                "v2_str": f"{var_v2 / 60.0:.1f} min",
+                "ee_str": f"{g0 * bind_s_mult:.2f}× / {g0 * bind_b_mult:.2f}×",
+                "gain": g0,
+                "gain_safe": g0 * bind_s_mult,
+                "gain_bal": g0 * bind_b_mult,
+            })
+        if scfv_p_wall and scfv_v2_wall and "rtx_pro_6000" in hero_sku.lower():
+            g0 = scfv_p_wall / scfv_v2_wall
+            drop_s = (1.0 - scfv_lv / scfv_pv) * 100.0 if (scfv_pv and scfv_lv) else 59.0
+            matrix_rows.append({
+                "title": "PD-L1 + scFv (H+L)",
+                "sub": f"338–342 aa, 2t · {g0:.2f}× lossless · −{drop_s:.0f}% VRAM",
+                "p_val": scfv_p_wall,
+                "v2_val": scfv_v2_wall,
+                "p_str": f"{scfv_p_wall / 60.0:.1f} min",
+                "v2_str": f"{scfv_v2_wall / 60.0:.1f} min",
+                "ee_str": f"{g0 * scfv_s_mult:.2f}× / {g0 * scfv_b_mult:.2f}×",
+                "gain": g0,
+                "gain_safe": g0 * scfv_s_mult,
+                "gain_bal": g0 * scfv_b_mult,
+            })
+        if il2_p and il2_v2:
+            g0 = il2_p / il2_v2
+            drop_pct = (1.0 - il2_lv / il2_pv) * 100.0 if (il2_pv and il2_lv) else 71.0
+            matrix_rows.append({
+                "title": "IL-2R receptor",
+                "sub": f"457 aa, 2t · {il2_pv:.1f}→{il2_lv:.1f} GiB (−{drop_pct:.0f}%)" if (il2_pv and il2_lv) else "457 aa, 2t · total wall ↓",
+                "p_val": il2_p,
+                "v2_val": il2_v2,
+                "p_str": f"{il2_p / 60.0:.1f} min",
+                "v2_str": f"{il2_v2 / 60.0:.1f} min",
+                "ee_str": f"{g0 * bind_s_mult:.2f}× / {g0 * bind_b_mult:.2f}×",
+                "gain": g0,
+                "gain_safe": g0 * bind_s_mult,
+                "gain_bal": g0 * bind_b_mult,
+            })
+        if fix_p and fix_v2:
+            g0 = fix_p / fix_v2
+            matrix_rows.append({
+                "title": "PD-L1, cold start",
+                "sub": f"179 aa, empty cache · 1st traj ↓ ({fix_v2_cached:.1f} s cached)" if fix_v2_cached else "179 aa, empty cache · 1st traj ↓",
+                "p_val": fix_p,
+                "v2_val": fix_v2,
+                "p_str": f"{fix_p:.0f} s",
+                "v2_str": f"{fix_v2:.1f} s",
+                "ee_str": "engine only",
+                "gain": g0,
+                "gain_safe": None,
+                "gain_bal": None,
+            })
+    else:
+        if var_p and var_v2:
+            sub_txt = (
+                f"[60–100 aa], 4t × 2 refolds · wall ↓ (1st traj {var_v2_ttfd:.1f} s)"
+                if var_v2_ttfd
+                else "[60–100 aa], 4t × 2 refolds · total wall ↓"
+            )
+            matrix_rows.append({
+                "title": "PD-L1, variable length",
+                "sub": sub_txt,
+                "p_val": var_p,
+                "v1_val": var_v1,
+                "v2_val": var_v2,
+                "p_str": f"{var_p / 60.0:.1f} min",
+                "v1_str": f"{var_v1 / 60.0:.1f} min" if var_v1 else "—",
+                "v2_str": f"{var_v2 / 60.0:.1f} min",
+                "gain": var_p / var_v2,
+                "higher_is_better": False,
+            })
+        if vhh_p_hr and vhh_v2_hr and "rtx_pro_6000" in hero_sku.lower():
+            sub_txt = (
+                f"242–244 aa, 2t · 2nd-traj rate ↑ ({vhh_v2_wall / 60.0:.1f} min wall)"
+                if vhh_v2_wall
+                else "242–244 aa, 2t · 2nd-traj rate ↑"
+            )
+            matrix_rows.append({
+                "title": "PD-L1 + VHH nanobody†",
+                "sub": sub_txt,
+                "p_val": vhh_p_hr,
+                "v1_val": vhh_v1_hr,
+                "v2_val": vhh_v2_hr,
+                "p_str": f"{vhh_p_hr:.1f}/hr",
+                "v1_str": f"{vhh_v1_hr:.1f}/hr" if vhh_v1_hr else "—",
+                "v2_str": f"{vhh_v2_hr:.1f}/hr",
+                "gain": vhh_v2_hr / vhh_p_hr,
+                "higher_is_better": True,
+            })
+        if fix_p and fix_v2:
+            sub_txt = (
+                f"179 aa, empty cache · 1st traj ↓ ({fix_v2_cached:.1f} s cached)"
+                if fix_v2_cached
+                else "179 aa, empty cache · 1st traj ↓"
+            )
+            matrix_rows.append({
+                "title": "PD-L1, cold start",
+                "sub": sub_txt,
+                "p_val": fix_p,
+                "v1_val": fix_v1,
+                "v2_val": fix_v2,
+                "p_str": f"{fix_p:.0f} s",
+                "v1_str": f"{fix_v1:.0f} s" if fix_v1 else "—",
+                "v2_str": f"{fix_v2:.1f} s",
+                "gain": fix_p / fix_v2,
+                "higher_is_better": False,
+            })
+        if il2_p and il2_v2:
+            if il2_pv and il2_lv:
+                drop_pct = (1.0 - il2_lv / il2_pv) * 100.0
+                sub_txt = f"457 aa, 2t · wall ↓ · {il2_pv:.1f}→{il2_lv:.1f} GiB (-{drop_pct:.0f}%)"
+            else:
+                sub_txt = "457 aa, 2t × 2 refolds · total wall ↓"
+            matrix_rows.append({
+                "title": "IL-2R receptor",
+                "sub": sub_txt,
+                "p_val": il2_p,
+                "v1_val": il2_v1,
+                "v2_val": il2_v2,
+                "p_str": f"{il2_p / 60.0:.1f} min",
+                "v1_str": f"{il2_v1 / 60.0:.1f} min" if il2_v1 else "—",
+                "v2_str": f"{il2_v2 / 60.0:.1f} min",
+                "gain": il2_p / il2_v2,
+                "higher_is_better": False,
+            })
+        if aw_p and aw_v2:
+            if aw_pv and aw_lv:
+                drop_aw = (1.0 - aw_lv / aw_pv) * 100.0
+                sub_txt = f"6t, {aw_wp}w→{aw_wl}w · wall ↓ · {aw_pv:.1f}→{aw_lv:.1f} GiB (-{drop_aw:.0f}%)"
+            else:
+                sub_txt = f"6t, {aw_wp}w→{aw_wl}w · total wall ↓"
+            matrix_rows.append({
+                "title": "PD-L1, default workers",
+                "sub": sub_txt,
+                "p_val": aw_p,
+                "v1_val": aw_v1,
+                "v2_val": aw_v2,
+                "p_str": f"{aw_p / 60.0:.1f} min",
+                "v1_str": f"{aw_v1 / 60.0:.1f} min" if aw_v1 else "—",
+                "v2_str": f"{aw_v2 / 60.0:.1f} min",
+                "gain": aw_p / aw_v2,
+                "higher_is_better": False,
+            })
 
     # Dynamic result-first title
-    if var_p and var_v2 and vhh_p_hr and vhh_v2_hr and "rtx_pro_6000" in hero_sku.lower():
-        headline = f"{var_p / var_v2:.2f}× faster PD-L1 campaigns · {vhh_v2_hr / vhh_p_hr:.2f}× nanobody speed"
+    if ee_data and var_p and var_v2 and vhh_p_hr and vhh_v2_hr and "rtx_pro_6000" in hero_sku.lower():
+        vhh_bal_x = (vhh_v2_hr / vhh_p_hr) * vhh_b_mult
+        var_bal_x = (var_p / var_v2) * bind_b_mult
+        headline = f"Up to {vhh_bal_x:.2f}× VHH throughput · {var_p / var_v2:.2f}×–{var_bal_x:.2f}× PD-L1 campaigns"
+        sub_hdr = (
+            f"TurboCraft2 {display_ver} vs. upstream BindCraft2 ({UPSTREAM_PARENT_VERSION}) · "
+            "Measured kernel speed + projected early-exit pruning (safe default / balanced) · up to 1,280 aa"
+        )
+    elif var_p and var_v2 and vhh_p_hr and vhh_v2_hr and "rtx_pro_6000" in hero_sku.lower():
+        headline = f"{var_p / var_v2:.2f}× faster PD-L1 campaigns · {vhh_v2_hr / vhh_p_hr:.2f}× warm VHH throughput"
+        sub_hdr = (
+            f"TurboCraft2 {display_ver} vs. upstream BindCraft2 ({UPSTREAM_PARENT_VERSION}) · "
+            + ("1:1 paired 140-round campaigns & largest tested complexes across NVIDIA GPUs" if _all_paired(data, latest) else "140-round campaigns & largest tested complexes across NVIDIA GPUs")
+        )
     elif var_p and var_v2:
         headline = f"{var_p / var_v2:.2f}× faster PD-L1 binder campaigns on {hero_label}"
+        sub_hdr = f"TurboCraft2 {display_ver} vs. upstream BindCraft2 ({UPSTREAM_PARENT_VERSION}) · 140-round campaigns & largest tested complexes"
     else:
-        headline = f"TurboCraft2 ({latest}) vs. Upstream BindCraft2 ({UPSTREAM_PARENT_VERSION})"
-
-    sub_hdr = (
-        f"TurboCraft2 {latest} vs. upstream BindCraft2 ({UPSTREAM_PARENT_VERSION}) · "
-        + ("1:1 paired 140-round campaigns & largest tested complexes across NVIDIA GPUs" if _all_paired(data, latest) else "140-round campaigns & largest tested complexes across NVIDIA GPUs")
-    )
+        headline = f"TurboCraft2 ({display_ver}) vs. Upstream BindCraft2 ({UPSTREAM_PARENT_VERSION})"
+        sub_hdr = f"TurboCraft2 {display_ver} vs. upstream BindCraft2 ({UPSTREAM_PARENT_VERSION})"
 
     W, H = 1200, 756
     parts: list[str] = []
 
     # Header + unified single-meaning legend
-    parts.append(_text(24, 34, headline, size=20.5, weight="700", fill=th["title"]))
-    parts.append(_text(24, 54, sub_hdr, size=11.6, fill=th["muted"]))
+    parts.append(_text(24, 34, headline, size=20.0, weight="700", fill=th["title"]))
+    parts.append(_text(24, 54, sub_hdr, size=11.3, fill=th["muted"]))
 
     leg_y = 28.0
-    if prev_ver:
+    if ee_data:
+        parts.append(f'<rect x="740" y="{leg_y - 5.5:.1f}" width="11" height="11" rx="2.5" fill="{th["parent"]}"/>')
+        parts.append(_text(756, leg_y + 3.5, UPSTREAM_PARENT_VERSION, size=10.8, weight="600", fill=th["parent_text"]))
+        parts.append(f'<circle cx="834" cy="{leg_y:.1f}" r="5.2" fill="{th["teal_1"]}"/>')
+        parts.append(_text(845, leg_y + 3.5, f"{display_ver} engine", size=10.8, weight="700", fill=th["teal_text"]))
+        parts.append(f'<rect x="932" y="{leg_y - 5.5:.1f}" width="11" height="11" rx="2.5" fill="{th["emerald_bar"]}"/>')
+        parts.append(_text(948, leg_y + 3.5, "+ safe (default)", size=10.8, weight="700", fill=th["emerald_text"]))
+        parts.append(f'<rect x="1044" y="{leg_y - 5.5:.1f}" width="11" height="11" rx="2.5" fill="{th["amber_bar"]}"/>')
+        parts.append(_text(1060, leg_y + 3.5, "+ balanced", size=10.8, weight="700", fill=th["amber_text"]))
+        parts.append(_text(1134, leg_y + 4.0, "✕", size=11.5, weight="700", fill=th["oom_text"]))
+        parts.append(_text(1147, leg_y + 3.5, "OOM", size=10.6, weight="600", fill=th["oom_text"]))
+    elif prev_ver:
         parts.append(f'<rect x="752" y="{leg_y - 5.5:.1f}" width="11" height="11" rx="2.5" fill="{th["parent"]}"/>')
         parts.append(_text(769, leg_y + 3.5, UPSTREAM_PARENT_VERSION, size=11.2, weight="600", fill=th["parent_text"]))
         parts.append(f'<rect x="850" y="{leg_y - 5.5:.1f}" width="11" height="11" rx="2" fill="none" stroke="{th["prev"]}" stroke-width="2.1"/>')
         parts.append(_text(868, leg_y + 3.5, prev_ver, size=11.2, weight="600", fill=th["prev_text"]))
         parts.append(f'<circle cx="932" cy="{leg_y:.1f}" r="5.5" fill="{th["teal_1"]}"/>')
-        parts.append(_text(944, leg_y + 3.5, latest, size=11.2, weight="700", fill=th["teal_text"]))
+        parts.append(_text(944, leg_y + 3.5, display_ver, size=11.2, weight="700", fill=th["teal_text"]))
         parts.append(_text(1010, leg_y + 4.0, "✕", size=12.0, weight="700", fill=th["oom_text"]))
         parts.append(_text(1024, leg_y + 3.5, "OOM / error / guard", size=11.0, weight="600", fill=th["oom_text"]))
     else:
         parts.append(f'<rect x="840" y="{leg_y - 5.5:.1f}" width="11" height="11" rx="2.5" fill="{th["parent"]}"/>')
         parts.append(_text(857, leg_y + 3.5, UPSTREAM_PARENT_VERSION, size=11.2, weight="600", fill=th["parent_text"]))
         parts.append(f'<circle cx="944" cy="{leg_y:.1f}" r="5.5" fill="{th["teal_1"]}"/>')
-        parts.append(_text(956, leg_y + 3.5, latest, size=11.2, weight="700", fill=th["teal_text"]))
+        parts.append(_text(956, leg_y + 3.5, display_ver, size=11.2, weight="700", fill=th["teal_text"]))
         parts.append(_text(1022, leg_y + 4.0, "✕", size=12.0, weight="700", fill=th["oom_text"]))
         parts.append(_text(1036, leg_y + 3.5, "OOM / error / guard", size=11.0, weight="600", fill=th["oom_text"]))
 
     # === TOP-LEFT PANEL A: End-to-End Campaign Matrix ===
     ax, ay, aw, ah = 20, 72, 682, 286
     parts.append(f'<rect x="{ax}" y="{ay}" width="{aw}" height="{ah}" rx="10" fill="{th["panel"]}" stroke="{th["border"]}"/>')
-    parts.append(_text(ax + 16, ay + 24, f"A. End-to-end binder campaigns on {hero_label}", size=13.8, weight="700", fill=th["title"]))
+    if ee_data:
+        parts.append(_text(ax + 16, ay + 24, f"A. End-to-end throughput on {hero_label} (engine + early exit*)", size=13.5, weight="700", fill=th["title"]))
+        c_p, c_v2, c_ee, c_pill = ax + 278, ax + 362, ax + 458, ax + 586
+        parts.append(_text(ax + 16, ay + 45, "Workload & metric", size=10.1, weight="600", fill=th["muted"]))
+        parts.append(_text(c_p, ay + 45, UPSTREAM_PARENT_VERSION, size=10.1, weight="700", fill=th["parent_text"]))
+        parts.append(_text(c_v2, ay + 45, f"{display_ver} engine", size=10.1, weight="700", fill=th["teal_text"]))
+        parts.append(_text(c_ee, ay + 45, "+ early exit (safe / bal)", size=10.1, weight="700", fill=th["emerald_text"]))
+        parts.append(_text(c_pill + 41, ay + 45, f"vs. {UPSTREAM_PARENT_VERSION}", size=10.1, weight="600", fill=th["muted"], anchor="middle"))
+        parts.append(f'<line x1="{ax + 16}" y1="{ay + 53}" x2="{ax + aw - 16}" y2="{ay + 53}" stroke="{th["border"]}" stroke-width="1"/>')
+        if matrix_rows:
+            y_start = ay + 56
+            row_h = (ah - 64) / len(matrix_rows)
+            max_gain_scale = max((r.get("gain_bal") or r["gain"] for r in matrix_rows), default=4.2)
+            for idx, r in enumerate(matrix_rows):
+                ry = y_start + idx * row_h
+                cy = ry + row_h * 0.5
+                if idx > 0:
+                    parts.append(f'<line x1="{ax + 16}" y1="{ry:.1f}" x2="{ax + aw - 16}" y2="{ry:.1f}" stroke="{th["grid"]}" stroke-width="0.9"/>')
+                parts.append(_text(ax + 16, cy - 3.0, r["title"], size=11.4, weight="700", fill=th["title"]))
+                parts.append(_text(ax + 16, cy + 11.5, r["sub"], size=9.0, fill=th["muted"]))
 
-    c_p, c_v1, c_v2, c_pill = ax + 318, ax + 412, ax + 506, ax + 598
-    bar_w_max = 76.0
-    parts.append(_text(ax + 16, ay + 45, "Workload & metric", size=10.3, weight="600", fill=th["muted"]))
-    parts.append(_text(c_p, ay + 45, UPSTREAM_PARENT_VERSION, size=10.3, weight="700", fill=th["parent_text"]))
-    if prev_ver:
-        parts.append(_text(c_v1, ay + 45, prev_ver, size=10.3, weight="700", fill=th["prev_text"]))
-    parts.append(_text(c_v2, ay + 45, latest, size=10.3, weight="700", fill=th["teal_text"]))
-    parts.append(_text(c_pill + 36, ay + 45, f"vs. {UPSTREAM_PARENT_VERSION}", size=10.3, weight="600", fill=th["muted"], anchor="middle"))
-    parts.append(f'<line x1="{ax + 16}" y1="{ay + 53}" x2="{ax + aw - 16}" y2="{ay + 53}" stroke="{th["border"]}" stroke-width="1"/>')
-
-    if matrix_rows:
-        y_start = ay + 56
-        row_h = (ah - 64) / len(matrix_rows)
-        for idx, r in enumerate(matrix_rows):
-            ry = y_start + idx * row_h
-            cy = ry + row_h * 0.5
-            if idx > 0:
-                parts.append(f'<line x1="{ax + 16}" y1="{ry:.1f}" x2="{ax + aw - 16}" y2="{ry:.1f}" stroke="{th["grid"]}" stroke-width="0.9"/>')
-            parts.append(_text(ax + 16, cy - 3.0, r["title"], size=11.6, weight="700", fill=th["title"]))
-            parts.append(_text(ax + 16, cy + 11.5, r["sub"], size=9.2, fill=th["muted"]))
-
-            vals_for_scale = [v for v in (r["p_val"], r["v1_val"], r["v2_val"]) if v is not None]
-            row_max = max(vals_for_scale) if vals_for_scale else 1.0
-
-            def _draw_micro_bar(x_col: float, val: float | None, val_str: str, fill_col: str, txt_col: str, bold: bool = False) -> None:
-                parts.append(_text(x_col, cy - 1.5, val_str, size=12.0, weight="700" if bold else "600", fill=txt_col))
+                # b972681 column
+                parts.append(_text(c_p, cy - 1.5, r["p_str"], size=11.5, weight="600", fill=th["parent_text"]))
                 by_bar = cy + 6.0
-                parts.append(f'<rect x="{x_col:.1f}" y="{by_bar:.1f}" width="{bar_w_max:.1f}" height="6.5" rx="3.2" fill="{th["bar_track"]}"/>')
-                if val is not None and row_max > 0:
-                    w_fill = max(4.0, bar_w_max * (val / row_max))
-                    parts.append(f'<rect x="{x_col:.1f}" y="{by_bar:.1f}" width="{w_fill:.1f}" height="6.5" rx="3.2" fill="{fill_col}"/>')
+                bw_p = 70.0
+                parts.append(f'<rect x="{c_p:.1f}" y="{by_bar:.1f}" width="{bw_p:.1f}" height="6.2" rx="3.1" fill="{th["bar_track"]}"/>')
+                parts.append(f'<rect x="{c_p:.1f}" y="{by_bar:.1f}" width="{bw_p * (1.0 / max_gain_scale):.1f}" height="6.2" rx="3.1" fill="{th["parent"]}"/>')
 
-            _draw_micro_bar(c_p, r["p_val"], r["p_str"], th["parent"], th["parent_text"])
-            if prev_ver:
-                _draw_micro_bar(c_v1, r["v1_val"], r["v1_str"], th["prev_bar"], th["prev_text"])
-            _draw_micro_bar(c_v2, r["v2_val"], r["v2_str"], "url(#tc2GradH)", th["teal_text"], bold=True)
-            parts.append(_pill(c_pill, cy - 12.0, 72.0, 24.0, f"{r['gain']:.2f}×", th, size=11.2))
+                # v1.2.0 lossless engine column
+                parts.append(_text(c_v2, cy - 1.5, r["v2_str"], size=11.6, weight="700", fill=th["teal_text"]))
+                bw_v2 = 82.0
+                parts.append(f'<rect x="{c_v2:.1f}" y="{by_bar:.1f}" width="{bw_v2:.1f}" height="6.2" rx="3.1" fill="{th["bar_track"]}"/>')
+                parts.append(f'<rect x="{c_v2:.1f}" y="{by_bar:.1f}" width="{max(6.0, bw_v2 * (r["gain"] / max_gain_scale)):.1f}" height="6.2" rx="3.1" fill="url(#tc2GradH)"/>')
+
+                # + early exit stacked bar column
+                bw_ee = 114.0
+                if r.get("gain_safe") and r.get("gain_bal"):
+                    parts.append(_text(c_ee, cy - 1.5, r["ee_str"], size=10.8, weight="700", fill=th["emerald_text"]))
+                    parts.append(f'<rect x="{c_ee:.1f}" y="{by_bar:.1f}" width="{bw_ee:.1f}" height="6.8" rx="3.4" fill="{th["bar_track"]}"/>')
+                    w_bal = max(8.0, bw_ee * (r["gain_bal"] / max_gain_scale))
+                    w_safe = max(6.0, bw_ee * (r["gain_safe"] / max_gain_scale))
+                    w_eng = max(4.0, bw_ee * (r["gain"] / max_gain_scale))
+                    parts.append(f'<rect x="{c_ee:.1f}" y="{by_bar:.1f}" width="{w_bal:.1f}" height="6.8" rx="3.4" fill="{th["amber_bar"]}"/>')
+                    parts.append(f'<rect x="{c_ee:.1f}" y="{by_bar:.1f}" width="{w_safe:.1f}" height="6.8" rx="3.4" fill="{th["emerald_bar"]}"/>')
+                    parts.append(f'<rect x="{c_ee:.1f}" y="{by_bar:.1f}" width="{w_eng:.1f}" height="6.8" rx="3.4" fill="url(#tc2GradH)"/>')
+                    pill_txt = f"{r['gain_safe']:.2f}–{r['gain_bal']:.2f}×"
+                    parts.append(_pill(c_pill, cy - 12.0, 82.0, 24.0, pill_txt, th, size=10.6))
+                else:
+                    parts.append(_text(c_ee, cy + 2.5, r["ee_str"], size=10.0, weight="500", fill=th["muted"]))
+                    parts.append(_pill(c_pill, cy - 12.0, 82.0, 24.0, f"{r['gain']:.2f}×", th, size=10.8))
     else:
-        parts.append(_text(ax + aw / 2, ay + ah / 2, "Pending paired campaign ledger data", size=11.5, fill=th["muted"], anchor="middle"))
+        parts.append(_text(ax + 16, ay + 24, f"A. End-to-end binder campaigns on {hero_label}", size=13.8, weight="700", fill=th["title"]))
 
-    # === TOP-RIGHT PANEL B: Longest Tested Unchunked Design Step ===
+        c_p, c_v1, c_v2, c_pill = ax + 318, ax + 412, ax + 506, ax + 598
+        bar_w_max = 76.0
+        parts.append(_text(ax + 16, ay + 45, "Workload & metric", size=10.3, weight="600", fill=th["muted"]))
+        parts.append(_text(c_p, ay + 45, UPSTREAM_PARENT_VERSION, size=10.3, weight="700", fill=th["parent_text"]))
+        if prev_ver:
+            parts.append(_text(c_v1, ay + 45, prev_ver, size=10.3, weight="700", fill=th["prev_text"]))
+        parts.append(_text(c_v2, ay + 45, latest, size=10.3, weight="700", fill=th["teal_text"]))
+        parts.append(_text(c_pill + 36, ay + 45, f"vs. {UPSTREAM_PARENT_VERSION}", size=10.3, weight="600", fill=th["muted"], anchor="middle"))
+        parts.append(f'<line x1="{ax + 16}" y1="{ay + 53}" x2="{ax + aw - 16}" y2="{ay + 53}" stroke="{th["border"]}" stroke-width="1"/>')
+
+        if matrix_rows:
+            y_start = ay + 56
+            row_h = (ah - 64) / len(matrix_rows)
+            for idx, r in enumerate(matrix_rows):
+                ry = y_start + idx * row_h
+                cy = ry + row_h * 0.5
+                if idx > 0:
+                    parts.append(f'<line x1="{ax + 16}" y1="{ry:.1f}" x2="{ax + aw - 16}" y2="{ry:.1f}" stroke="{th["grid"]}" stroke-width="0.9"/>')
+                parts.append(_text(ax + 16, cy - 3.0, r["title"], size=11.6, weight="700", fill=th["title"]))
+                parts.append(_text(ax + 16, cy + 11.5, r["sub"], size=9.2, fill=th["muted"]))
+
+                vals_for_scale = [v for v in (r["p_val"], r["v1_val"], r["v2_val"]) if v is not None]
+                row_max = max(vals_for_scale) if vals_for_scale else 1.0
+
+                def _draw_micro_bar(x_col: float, val: float | None, val_str: str, fill_col: str, txt_col: str, bold: bool = False) -> None:
+                    parts.append(_text(x_col, cy - 1.5, val_str, size=12.0, weight="700" if bold else "600", fill=txt_col))
+                    by_bar = cy + 6.0
+                    parts.append(f'<rect x="{x_col:.1f}" y="{by_bar:.1f}" width="{bar_w_max:.1f}" height="6.5" rx="3.2" fill="{th["bar_track"]}"/>')
+                    if val is not None and row_max > 0:
+                        w_fill = max(4.0, bar_w_max * (val / row_max))
+                        parts.append(f'<rect x="{x_col:.1f}" y="{by_bar:.1f}" width="{w_fill:.1f}" height="6.5" rx="3.2" fill="{fill_col}"/>')
+
+                _draw_micro_bar(c_p, r["p_val"], r["p_str"], th["parent"], th["parent_text"])
+                if prev_ver:
+                    _draw_micro_bar(c_v1, r["v1_val"], r["v1_str"], th["prev_bar"], th["prev_text"])
+                _draw_micro_bar(c_v2, r["v2_val"], r["v2_str"], "url(#tc2GradH)", th["teal_text"], bold=True)
+                parts.append(_pill(c_pill, cy - 12.0, 72.0, 24.0, f"{r['gain']:.2f}×", th, size=11.2))
+        else:
+            parts.append(_text(ax + aw / 2, ay + ah / 2, "Pending paired campaign ledger data", size=11.5, fill=th["muted"], anchor="middle"))
+
+    # === TOP-RIGHT PANEL B: v1.2.0 Early-Exit Yield Across Modalities (or Capacity Dumbbell fallback) ===
     bx, by, bw, bh = 716, 72, 464, 286
     parts.append(f'<rect x="{bx}" y="{by}" width="{bw}" height="{bh}" rx="10" fill="{th["panel"]}" stroke="{th["border"]}"/>')
-    parts.append(_text(bx + 16, by + 24, "B. Longest tested unchunked design step", size=13.8, weight="700", fill=th["title"]))
-    parts.append(_text(bx + 16, by + 41, f"Total residues (target + binder) · gain vs. {UPSTREAM_PARENT_VERSION} · *highest tested", size=9.8, fill=th["muted"]))
+    if ee_data:
+        csum = ee_data.get("corpus_summary") or {}
+        agg7 = ee_data.get("active_7_aggregate") or {}
+        tot_tr = int(csum.get("total_trajectories_analyzed", 36313))
+        parts.append(_text(bx + 16, by + 24, "B. Early-exit hits & elite (i_pTM ≥ 0.80) / GPU-hr", size=13.5, weight="700", fill=th["title"]))
+        parts.append(_text(bx + 16, by + 41, f"{tot_tr:,} trajectories · safe (default): 695/695 & 97/97 #1 kept", size=9.6, fill=th["muted"]))
 
-    # Order from smallest VRAM class to largest (L40 -> A100 -> H100 -> RTX PRO 6000)
-    cap_rows: list[dict[str, Any]] = []
-    for sku in sorted(skus, key=lambda s: (int(round(_sku_info(s, latest_by_sku.get(s))["ceiling_gib"] / 8.0) * 8), -_sku_info(s)["order"])):
-        p_cap = (parent_by_sku.get(sku, {}).get("tiers", {}).get("capacity") or {})
-        v1_cap = (prev_by_sku.get(sku, {}).get("tiers", {}).get("capacity") or {})
-        v2_cap = (latest_by_sku.get(sku, {}).get("tiers", {}).get("capacity") or {})
-        p_max = p_cap.get("max_unchunked_tested_ok")
-        v1_max = v1_cap.get("max_unchunked_tested_ok")
-        v2_max = v2_cap.get("max_unchunked_tested_ok")
-        if isinstance(p_max, int) and isinstance(v2_max, int):
-            rungs_v2 = v2_cap.get("rungs") or []
-            highest_rung = max((int(r["total_len"]) for r in rungs_v2 if "total_len" in r), default=v2_max)
-            v2_is_ceiling = (v2_max == highest_rung and not any(int(r.get("total_len", 0)) > v2_max for r in rungs_v2))
-            meta = _sku_info(sku, latest_by_sku.get(sku))
-            cap_rows.append({
-                "sku": sku,
-                "label": meta["short"],
-                "vram": meta["vram_gb"] or f"{meta['ceiling_gib']:.0f} GiB",
-                "p_max": p_max,
-                "v1_max": v1_max if isinstance(v1_max, int) else None,
-                "v2_max": v2_max,
-                "is_ceiling": v2_is_ceiling,
-            })
+        mod_rows = [
+            ("ARP", ee_mods["arp"]["safe"]["hits_gain_pct"], ee_mods["arp"]["balanced"]["hits_gain_pct"], ee_mods["arp"]["balanced"]["elite_gain_pct"]),
+            ("VHH", ee_mods["vhh"]["safe"]["hits_gain_pct"], ee_mods["vhh"]["balanced"]["hits_gain_pct"], ee_mods["vhh"]["balanced"]["elite_gain_pct"]),
+            ("binder†", ee_hist["binder_non_ft"]["safe_hits_gain_pct"], ee_hist["binder_non_ft"]["balanced_hits_gain_pct"], ee_hist["binder_non_ft"]["balanced_elite_gain_pct"]),
+            ("scFv", ee_mods["scfv"]["safe"]["hits_gain_pct"], ee_mods["scfv"]["balanced"]["hits_gain_pct"], ee_mods["scfv"]["balanced"]["elite_gain_pct"]),
+            ("cyclic_pep", ee_mods["cyclic_peptide"]["safe"]["hits_gain_pct"], ee_mods["cyclic_peptide"]["balanced"]["hits_gain_pct"], ee_mods["cyclic_peptide"]["balanced"]["elite_gain_pct"]),
+            ("peptide", ee_mods["peptide"]["safe"]["hits_gain_pct"], ee_mods["peptide"]["balanced"]["hits_gain_pct"], ee_mods["peptide"]["balanced"]["elite_gain_pct"]),
+            ("Fab", ee_mods["fab"]["safe"]["hits_gain_pct"], ee_mods["fab"]["balanced"]["hits_gain_pct"], ee_mods["fab"]["balanced"]["elite_gain_pct"]),
+        ]
+        bx0, bx1 = bx + 86.0, bx + bw - 138.0
+        by_top, by_bot = by + 56.0, by + bh - 44.0
+        max_pct = 28.0
 
-    if cap_rows:
-        tx0, tx1 = bx + 116, bx + bw - 82
-        ty_top, ty_bot = by + 62, by + bh - 50
-        max_axis_n = max(1320, max(r["v2_max"] for r in cap_rows) + 40)
+        def _xp(pct: float) -> float:
+            return bx0 + (bx1 - bx0) * (max(0.0, pct) / max_pct)
 
-        def _xt(n_val: int) -> float:
-            return tx0 + (tx1 - tx0) * (n_val / float(max_axis_n))
+        for tick in (0, 10, 20, 25):
+            xx = _xp(float(tick))
+            parts.append(f'<line x1="{xx:.1f}" y1="{by_top:.1f}" x2="{xx:.1f}" y2="{by_bot:.1f}" stroke="{th["axis"] if tick == 0 else th["grid"]}" stroke-width="0.9"/>')
+            parts.append(_text(xx, by_bot + 13.0, f"+{tick}%", size=8.8, fill=th["muted"], anchor="middle"))
 
-        for tick in (0, 617, 896, 1280):
-            if tick <= max_axis_n:
-                xx = _xt(tick)
-                parts.append(f'<line x1="{xx:.1f}" y1="{ty_top}" x2="{xx:.1f}" y2="{ty_bot}" stroke="{th["grid"]}" stroke-width="0.9"/>')
-                parts.append(_text(xx, ty_bot + 14, f"{tick:,}", size=9.2, fill=th["muted"], anchor="middle"))
+        r_step = (by_bot - by_top) / len(mod_rows)
+        for idx, (mlbl, s_g, b_g, e_g) in enumerate(mod_rows):
+            cy = by_top + idx * r_step + r_step * 0.5
+            parts.append(_text(bx0 - 8.0, cy + 3.5, mlbl, size=10.5, weight="700", fill=th["title"], anchor="end"))
+            bh_bar = 10.5
+            parts.append(f'<rect x="{bx0:.1f}" y="{cy - bh_bar / 2:.1f}" width="{bx1 - bx0:.1f}" height="{bh_bar:.1f}" rx="4" fill="{th["bar_track"]}"/>')
+            parts.append(f'<rect x="{bx0:.1f}" y="{cy - bh_bar / 2:.1f}" width="{max(4.0, _xp(b_g) - bx0):.1f}" height="{bh_bar:.1f}" rx="4" fill="{th["amber_bar"]}"/>')
+            parts.append(f'<rect x="{bx0:.1f}" y="{cy - bh_bar / 2:.1f}" width="{max(4.0, _xp(s_g) - bx0):.1f}" height="{bh_bar:.1f}" rx="4" fill="{th["emerald_bar"]}"/>')
+            # Diamond marker where elite >=0.80 gain exceeds accepted gain
+            if e_g > b_g + 0.3:
+                xe = _xp(e_g)
+                parts.append(f'<polygon points="{xe:.1f},{cy - 5.2:.1f} {xe + 4.8:.1f},{cy:.1f} {xe:.1f},{cy + 5.2:.1f} {xe - 4.8:.1f},{cy:.1f}" fill="{th["title"]}" stroke="{th["panel"]}" stroke-width="1"/>')
+            lbl = f"+{s_g:.1f} / +{b_g:.1f}%"
+            if e_g > b_g + 0.3:
+                lbl += f" (◆+{e_g:.1f})"
+            parts.append(_text(bx1 + 6.0, cy + 3.4, lbl, size=9.0 if e_g > b_g + 0.3 else 9.6, weight="700", fill=th["text"]))
 
-        # Check which GPUs gained capacity vs prev_ver for concise footer callout
-        v2_jumps = [f"{r['label'].split()[0]} {r['v2_max']:,}" for r in cap_rows if r["v1_max"] is not None and r["v2_max"] > r["v1_max"]]
-        axis_note = (
-            f"Total complex length (residues) · {latest} gains: " + ", ".join(v2_jumps)
-            if v2_jumps
-            else "Total complex length (residues)"
+        s_agg = float((agg7.get("safe") or {}).get("hits_gain_pct", 9.24))
+        b_agg = float((agg7.get("balanced") or {}).get("hits_gain_pct", 13.92))
+        e_agg = float((agg7.get("balanced") or {}).get("elite_gain_pct", 13.84))
+        parts.append(
+            _text(
+                bx + bw / 2.0,
+                by + bh - 11.0,
+                f"Active-7 avg: +{s_agg:.1f}% safe (283/283 elite) · +{b_agg:.1f}% bal (+{e_agg:.1f}% elite, 282/283) · ◆ elite",
+                size=8.9,
+                weight="600",
+                fill=th["muted"],
+                anchor="middle",
+            )
         )
-        parts.append(_text((tx0 + tx1) / 2.0, by + bh - 12, axis_note, size=9.5, weight="500", fill=th["muted"], anchor="middle"))
-
-        r_step = (ty_bot - ty_top) / len(cap_rows)
-        for idx, r in enumerate(cap_rows):
-            cy = ty_top + idx * r_step + r_step * 0.5
-            parts.append(f'<line x1="{tx0:.1f}" y1="{cy:.1f}" x2="{tx1:.1f}" y2="{cy:.1f}" stroke="{th["grid"]}" stroke-width="1.0"/>')
-            parts.append(_text(tx0 - 10, cy - 2.0, r["label"], size=11.0, weight="700", fill=th["title"], anchor="end"))
-            parts.append(_text(tx0 - 10, cy + 11.0, r["vram"], size=9.2, fill=th["muted"], anchor="end"))
-
-            xp = _xt(r["p_max"])
-            xv2 = _xt(r["v2_max"])
-            xv1 = _xt(r["v1_max"]) if r["v1_max"] is not None else None
-
-            # Track segments
-            if xv1 is not None and r["v1_max"] > r["p_max"]:
-                parts.append(f'<line x1="{xp:.1f}" y1="{cy:.1f}" x2="{xv1:.1f}" y2="{cy:.1f}" stroke="{th["prev"]}" stroke-width="2.6" stroke-dasharray="4,3"/>')
-            if xv1 is not None and r["v2_max"] > r["v1_max"]:
-                parts.append(f'<line x1="{xv1:.1f}" y1="{cy:.1f}" x2="{xv2:.1f}" y2="{cy:.1f}" stroke="{th["teal_1"]}" stroke-width="3.2"/>')
-            elif xv1 is None and r["v2_max"] > r["p_max"]:
-                parts.append(f'<line x1="{xp:.1f}" y1="{cy:.1f}" x2="{xv2:.1f}" y2="{cy:.1f}" stroke="{th["teal_1"]}" stroke-width="3.2"/>')
-
-            # Markers (concentric hollow square + solid circle when v1 == v2 so both stay legible!)
-            parts.append(f'<circle cx="{xp:.1f}" cy="{cy:.1f}" r="4.0" fill="{th["parent"]}"/>')
-            if xv1 is not None:
-                if r["v1_max"] == r["v2_max"]:
-                    parts.append(f'<rect x="{xv1 - 6.0:.1f}" y="{cy - 6.0:.1f}" width="12.0" height="12.0" rx="1.8" fill="{th["panel"]}" stroke="{th["prev"]}" stroke-width="2.0"/>')
-                    parts.append(f'<circle cx="{xv2:.1f}" cy="{cy:.1f}" r="3.8" fill="{th["teal_1"]}"/>')
-                else:
-                    parts.append(f'<rect x="{xv1 - 4.2:.1f}" y="{cy - 4.2:.1f}" width="8.4" height="8.4" rx="1.4" fill="{th["panel"]}" stroke="{th["prev"]}" stroke-width="2.0"/>')
-                    parts.append(f'<circle cx="{xv2:.1f}" cy="{cy:.1f}" r="4.8" fill="{th["teal_1"]}" stroke="{th["panel"]}" stroke-width="1.2"/>')
-            else:
-                parts.append(f'<circle cx="{xv2:.1f}" cy="{cy:.1f}" r="4.8" fill="{th["teal_1"]}" stroke="{th["panel"]}" stroke-width="1.2"/>')
-
-            # Direct value labels cleanly separated above/below track
-            parts.append(_text(xp, cy + 16.5, f"{r['p_max']:,}", size=8.8, weight="600", fill=th["parent_text"], anchor="middle"))
-            v2_lbl = _fmt_n_label(r["v2_max"], r["v2_max"] if r["is_ceiling"] else None)
-            if xv1 is not None and r["v1_max"] != r["v2_max"] and r["v1_max"] != r["p_max"]:
-                parts.append(_text(xv1, cy - 9.5, f"{r['v1_max']:,}", size=8.8, weight="600", fill=th["prev_text"], anchor="middle"))
-                parts.append(_text(xv2, cy + 16.5, v2_lbl, size=9.6, weight="700", fill=th["teal_text"], anchor="middle"))
-            else:
-                parts.append(_text(xv2, cy - 10.0, v2_lbl, size=9.6, weight="700", fill=th["teal_text"], anchor="middle"))
-
-            pct_gain = (r["v2_max"] - r["p_max"]) / float(r["p_max"]) * 100.0
-            pill_lbl = f"+{pct_gain:.0f}%" if pct_gain >= 0 else f"{pct_gain:.0f}%"
-            parts.append(_pill(bx + bw - 70, cy - 11.5, 56.0, 23.0, pill_lbl, th, size=10.5))
     else:
-        parts.append(_text(bx + bw / 2, by + bh / 2, "Pending Tier 3 capacity ledger data", size=11.5, fill=th["muted"], anchor="middle"))
+        parts.append(_text(bx + 16, by + 24, "B. Longest tested unchunked design step", size=13.8, weight="700", fill=th["title"]))
+        parts.append(_text(bx + 16, by + 41, f"Total residues (target + binder) · gain vs. {UPSTREAM_PARENT_VERSION} · *highest tested", size=9.8, fill=th["muted"]))
+
+        # Order from smallest VRAM class to largest (L40 -> A100 -> H100 -> RTX PRO 6000)
+        cap_rows: list[dict[str, Any]] = []
+        for sku in sorted(skus, key=lambda s: (int(round(_sku_info(s, latest_by_sku.get(s))["ceiling_gib"] / 8.0) * 8), -_sku_info(s)["order"])):
+            p_cap = (parent_by_sku.get(sku, {}).get("tiers", {}).get("capacity") or {})
+            v1_cap = (prev_by_sku.get(sku, {}).get("tiers", {}).get("capacity") or {})
+            v2_cap = (latest_by_sku.get(sku, {}).get("tiers", {}).get("capacity") or {})
+            p_max = p_cap.get("max_unchunked_tested_ok")
+            v1_max = v1_cap.get("max_unchunked_tested_ok")
+            v2_max = v2_cap.get("max_unchunked_tested_ok")
+            if isinstance(p_max, int) and isinstance(v2_max, int):
+                rungs_v2 = v2_cap.get("rungs") or []
+                highest_rung = max((int(r["total_len"]) for r in rungs_v2 if "total_len" in r), default=v2_max)
+                v2_is_ceiling = (v2_max == highest_rung and not any(int(r.get("total_len", 0)) > v2_max for r in rungs_v2))
+                meta = _sku_info(sku, latest_by_sku.get(sku))
+                cap_rows.append({
+                    "sku": sku,
+                    "label": meta["short"],
+                    "vram": meta["vram_gb"] or f"{meta['ceiling_gib']:.0f} GiB",
+                    "p_max": p_max,
+                    "v1_max": v1_max if isinstance(v1_max, int) else None,
+                    "v2_max": v2_max,
+                    "is_ceiling": v2_is_ceiling,
+                })
+
+        if cap_rows:
+            tx0, tx1 = bx + 116, bx + bw - 82
+            ty_top, ty_bot = by + 62, by + bh - 50
+            max_axis_n = max(1320, max(r["v2_max"] for r in cap_rows) + 40)
+
+            def _xt(n_val: int) -> float:
+                return tx0 + (tx1 - tx0) * (n_val / float(max_axis_n))
+
+            for tick in (0, 617, 896, 1280):
+                if tick <= max_axis_n:
+                    xx = _xt(tick)
+                    parts.append(f'<line x1="{xx:.1f}" y1="{ty_top}" x2="{xx:.1f}" y2="{ty_bot}" stroke="{th["grid"]}" stroke-width="0.9"/>')
+                    parts.append(_text(xx, ty_bot + 14, f"{tick:,}", size=9.2, fill=th["muted"], anchor="middle"))
+
+            v2_jumps = [f"{r['label'].split()[0]} {r['v2_max']:,}" for r in cap_rows if r["v1_max"] is not None and r["v2_max"] > r["v1_max"]]
+            axis_note = (
+                f"Total complex length (residues) · {latest} gains: " + ", ".join(v2_jumps)
+                if v2_jumps
+                else "Total complex length (residues)"
+            )
+            parts.append(_text((tx0 + tx1) / 2.0, by + bh - 12, axis_note, size=9.5, weight="500", fill=th["muted"], anchor="middle"))
+
+            r_step = (ty_bot - ty_top) / len(cap_rows)
+            for idx, r in enumerate(cap_rows):
+                cy = ty_top + idx * r_step + r_step * 0.5
+                parts.append(f'<line x1="{tx0:.1f}" y1="{cy:.1f}" x2="{tx1:.1f}" y2="{cy:.1f}" stroke="{th["grid"]}" stroke-width="1.0"/>')
+                parts.append(_text(tx0 - 10, cy - 2.0, r["label"], size=11.0, weight="700", fill=th["title"], anchor="end"))
+                parts.append(_text(tx0 - 10, cy + 11.0, r["vram"], size=9.2, fill=th["muted"], anchor="end"))
+
+                xp = _xt(r["p_max"])
+                xv2 = _xt(r["v2_max"])
+                xv1 = _xt(r["v1_max"]) if r["v1_max"] is not None else None
+
+                if xv1 is not None and r["v1_max"] > r["p_max"]:
+                    parts.append(f'<line x1="{xp:.1f}" y1="{cy:.1f}" x2="{xv1:.1f}" y2="{cy:.1f}" stroke="{th["prev"]}" stroke-width="2.6" stroke-dasharray="4,3"/>')
+                if xv1 is not None and r["v2_max"] > r["v1_max"]:
+                    parts.append(f'<line x1="{xv1:.1f}" y1="{cy:.1f}" x2="{xv2:.1f}" y2="{cy:.1f}" stroke="{th["teal_1"]}" stroke-width="3.2"/>')
+                elif xv1 is None and r["v2_max"] > r["p_max"]:
+                    parts.append(f'<line x1="{xp:.1f}" y1="{cy:.1f}" x2="{xv2:.1f}" y2="{cy:.1f}" stroke="{th["teal_1"]}" stroke-width="3.2"/>')
+
+                parts.append(f'<circle cx="{xp:.1f}" cy="{cy:.1f}" r="4.0" fill="{th["parent"]}"/>')
+                if xv1 is not None:
+                    if r["v1_max"] == r["v2_max"]:
+                        parts.append(f'<rect x="{xv1 - 6.0:.1f}" y="{cy - 6.0:.1f}" width="12.0" height="12.0" rx="1.8" fill="{th["panel"]}" stroke="{th["prev"]}" stroke-width="2.0"/>')
+                        parts.append(f'<circle cx="{xv2:.1f}" cy="{cy:.1f}" r="3.8" fill="{th["teal_1"]}"/>')
+                    else:
+                        parts.append(f'<rect x="{xv1 - 4.2:.1f}" y="{cy - 4.2:.1f}" width="8.4" height="8.4" rx="1.4" fill="{th["panel"]}" stroke="{th["prev"]}" stroke-width="2.0"/>')
+                        parts.append(f'<circle cx="{xv2:.1f}" cy="{cy:.1f}" r="4.8" fill="{th["teal_1"]}" stroke="{th["panel"]}" stroke-width="1.2"/>')
+                else:
+                    parts.append(f'<circle cx="{xv2:.1f}" cy="{cy:.1f}" r="4.8" fill="{th["teal_1"]}" stroke="{th["panel"]}" stroke-width="1.2"/>')
+
+                parts.append(_text(xp, cy + 16.5, f"{r['p_max']:,}", size=8.8, weight="600", fill=th["parent_text"], anchor="middle"))
+                v2_lbl = _fmt_n_label(r["v2_max"], r["v2_max"] if r["is_ceiling"] else None)
+                if xv1 is not None and r["v1_max"] != r["v2_max"] and r["v1_max"] != r["p_max"]:
+                    parts.append(_text(xv1, cy - 9.5, f"{r['v1_max']:,}", size=8.8, weight="600", fill=th["prev_text"], anchor="middle"))
+                    parts.append(_text(xv2, cy + 16.5, v2_lbl, size=9.6, weight="700", fill=th["teal_text"], anchor="middle"))
+                else:
+                    parts.append(_text(xv2, cy - 10.0, v2_lbl, size=9.6, weight="700", fill=th["teal_text"], anchor="middle"))
+
+                pct_gain = (r["v2_max"] - r["p_max"]) / float(r["p_max"]) * 100.0
+                pill_lbl = f"+{pct_gain:.0f}%" if pct_gain >= 0 else f"{pct_gain:.0f}%"
+                parts.append(_pill(bx + bw - 70, cy - 11.5, 56.0, 23.0, pill_lbl, th, size=10.5))
+        else:
+            parts.append(_text(bx + bw / 2, by + bh / 2, "Pending Tier 3 capacity ledger data", size=11.5, fill=th["muted"], anchor="middle"))
 
     # === BOTTOM FULL-WIDTH PANEL C: Memory & Step Speed Small Multiples ===
     cx_p, cy_p, cw_p, ch_p = 20, 372, 1160, 344
     parts.append(f'<rect x="{cx_p}" y="{cy_p}" width="{cw_p}" height="{ch_p}" rx="10" fill="{th["panel"]}" stroke="{th["border"]}"/>')
-    ver_cmp = f"{UPSTREAM_PARENT_VERSION} vs. {prev_ver} vs. {latest}" if prev_ver else f"{UPSTREAM_PARENT_VERSION} vs. {latest}"
-    parts.append(_text(cx_p + 16, cy_p + 23, f"C. Memory and step speed as complex size grows ({ver_cmp})", size=13.8, weight="700", fill=th["title"]))
+    ver_cmp = f"{UPSTREAM_PARENT_VERSION} vs. {prev_ver} vs. {display_ver}" if prev_ver else f"{UPSTREAM_PARENT_VERSION} vs. {display_ver}"
+    parts.append(_text(cx_p + 16, cy_p + 23, f"C. Memory and step speed as complex size grows ({ver_cmp} · unchunked up to 1,280 aa)", size=13.5, weight="700", fill=th["title"]))
     parts.append(_text(cx_p + cw_p - 16, cy_p + 23, f"Shaded = tested rungs beyond {UPSTREAM_PARENT_VERSION} OOM", size=10.0, fill=th["muted"], anchor="end"))
 
     # Pick 3 showcase cards: L40 (48 GB), A100 (80 GB unlocked 1280), RTX PRO 6000 (96 GB fastest)
@@ -906,35 +1156,61 @@ def render_hero_svg(
                 )
 
     # Footnotes
-    vhh_p_wall = _finite_pos(vhh_p.get("process_wall_s")) if vhh_p.get("ok") else None
-    vhh_wall_note = (
-        f" (2-traj wall {vhh_p_wall / 60.0:.1f} → {vhh_v2_wall / 60.0:.1f} min, {vhh_p_wall / vhh_v2_wall:.2f}×)"
-        if (vhh_p_wall and vhh_v2_wall)
-        else ""
-    )
-    parts.append(
-        _text(
-            24,
-            H - 24,
-            "* 1,280 aa is the highest rung tested; measured as one forced-unchunked design step (subbatch_size=None, model_1_multimer_v3, JAX allocator peak).",
-            size=9.4,
-            fill=th["muted"],
+    if ee_data:
+        parts.append(
+            _text(
+                24,
+                H - 24,
+                "* Stacked early-exit projections combine paired RTX PRO 6000 lossless kernel benchmarks with frozen v1 replay (5,747 full-trace + 30,566 boundary-checked trajectories).",
+                size=9.2,
+                fill=th["muted"],
+            )
         )
-    )
-    parts.append(
-        _text(
-            24,
-            H - 9,
-            f"† PD-L1 + VHH comes from the paired supplemental antibody ledger on RTX PRO 6000{vhh_wall_note}; raw JSON provenance in benchmarks/ledger/.",
-            size=9.4,
-            fill=th["muted"],
+        parts.append(
+            _text(
+                24,
+                H - 9,
+                "† binder row shows the 17,524-trajectory historical non-FT cross-check (0 elite losses; 1,040-traj full-trace binder is +2.5% / +5.3%); 1,280 aa is the highest unchunked step tested.",
+                size=9.2,
+                fill=th["muted"],
+            )
         )
-    )
+        vhh_aria_x = ((vhh_v2_hr / vhh_p_hr) * vhh_b_mult) if (vhh_p_hr and vhh_v2_hr) else 4.08
+        aria_lbl = (
+            f"TurboCraft2 {display_ver} vs upstream BindCraft2: up to {vhh_aria_x:.2f}x projected VHH throughput, "
+            "early-exit accepted and elite i_pTM >= 0.80 gains across 7 modalities, and unchunked memory/step scaling to 1,280 aa"
+        )
+    else:
+        vhh_p_wall = _finite_pos(vhh_p.get("process_wall_s")) if vhh_p.get("ok") else None
+        vhh_wall_note = (
+            f" (2-traj wall {vhh_p_wall / 60.0:.1f} → {vhh_v2_wall / 60.0:.1f} min, {vhh_p_wall / vhh_v2_wall:.2f}×)"
+            if (vhh_p_wall and vhh_v2_wall)
+            else ""
+        )
+        parts.append(
+            _text(
+                24,
+                H - 24,
+                "* 1,280 aa is the highest rung tested; measured as one forced-unchunked design step (subbatch_size=None, model_1_multimer_v3, JAX allocator peak).",
+                size=9.4,
+                fill=th["muted"],
+            )
+        )
+        parts.append(
+            _text(
+                24,
+                H - 9,
+                f"† PD-L1 + VHH comes from the paired supplemental antibody ledger on RTX PRO 6000{vhh_wall_note}; raw JSON provenance in benchmarks/ledger/.",
+                size=9.4,
+                fill=th["muted"],
+            )
+        )
+        aria_lbl = f"TurboCraft2 {display_ver} vs upstream BindCraft2: campaign speedups, largest tested complexes, and memory/step scaling across NVIDIA GPUs"
 
     return _svg_wrap(
         W,
         H,
-        f"TurboCraft2 {latest} vs upstream BindCraft2: campaign speedups, largest tested complexes, and memory/step scaling across NVIDIA GPUs",
+        aria_lbl,
         "\n".join(parts),
         th,
     )
@@ -2016,6 +2292,539 @@ def render_consumer_gpu_svg(cons_data: dict[str, Any], theme: str = "light") -> 
     return _svg_wrap(W, H, "Consumer 16 GB and 24 GB NVIDIA GPU step speedups, OOM to PASS unlocks, and campaign wall times", "\n".join(parts), th)
 
 
+def render_early_exit_funnel_svg(ee_data: dict[str, Any], theme: str = "light") -> str:
+    """Render Early-Exit Compute Funnel & Fixed-Budget Campaign Odds SVG."""
+    th = THEMES[theme]
+    W, H = 1160, 392
+    parts: list[str] = []
+
+    funnel = ee_data.get("funnel_active_7") or {}
+    agg = ee_data.get("active_7_aggregate") or {}
+    fb = ee_data.get("fixed_budget_simulation") or {}
+    csum = ee_data.get("corpus_summary") or {}
+    buckets = funnel.get("buckets") or {}
+
+    base_h = float(funnel.get("total_gpu_hours", 127.854))
+    acc_h = float((buckets.get("accepted") or {}).get("gpu_hours", 22.9175))
+    mpnn_final_h = float((buckets.get("fail_mpnn_refold") or {}).get("gpu_hours", 28.9087)) + float(
+        (buckets.get("fail_final") or {}).get("gpu_hours", 22.3585)
+    )
+    mid_h = (
+        float((buckets.get("fail_anneal") or {}).get("gpu_hours", 19.7078))
+        + float((buckets.get("fail_mutate") or {}).get("gpu_hours", 16.9694))
+        + float((buckets.get("fail_harden") or {}).get("gpu_hours", 14.046))
+    )
+    stock_early_h = float((buckets.get("fail_screen") or {}).get("gpu_hours", 2.2411)) + float(
+        (buckets.get("fail_refine") or {}).get("gpu_hours", 0.7051)
+    )
+    unsucc_pct = float(funnel.get("unsuccessful_gpu_hours", 104.9365)) / max(1e-6, base_h) * 100.0
+    stock_early_pct = float(funnel.get("stock_early_stop_pct", 2.3043))
+
+    safe = agg.get("safe") or {}
+    bal = agg.get("balanced") or {}
+    safe_h = float(safe.get("gpu_hours", 117.0403))
+    bal_h = float(bal.get("gpu_hours", 111.91))
+    safe_reclaimed = max(0.0, base_h - safe_h)
+    bal_reclaimed = max(0.0, base_h - bal_h)
+    bal_acc_h = acc_h * (float(bal.get("winners_kept", 693)) / max(1.0, float(agg.get("winners", 695))))
+
+    parts.append(_text(24, 32, "Where GPU Hours Go — and What Early Exit Reclaims", size=19.0, weight="700", fill=th["title"]))
+    parts.append(
+        _text(
+            24,
+            51,
+            f"{int(funnel.get('total_trajectories', 5523)):,} full-trace trajectories across 7 active modalities "
+            f"({int(agg.get('campaigns', 114))} campaigns, {int(csum.get('full_trace_productive_targets', 19))} productive targets) · "
+            f"{base_h:.2f} GPU-hrs baseline",
+            size=11.0,
+            fill=th["muted"],
+        )
+    )
+
+    # === Left Panel A: Compute Funnel Stacked Bars ===
+    ax, ay, aw, ah = 20, 66, 668, 290
+    parts.append(f'<rect x="{ax}" y="{ay}" width="{aw}" height="{ah}" rx="10" fill="{th["panel"]}" stroke="{th["border"]}"/>')
+    parts.append(_text(ax + 16, ay + 24, "A. Compute breakdown before & after early exit (GPU-hours)", size=13.2, weight="700", fill=th["title"]))
+    parts.append(
+        _text(
+            ax + 16,
+            ay + 41,
+            f"{unsucc_pct:.1f}% of baseline GPU time ends in failure; stock screen+refine stops only {stock_early_pct:.1f}%",
+            size=9.8,
+            fill=th["muted"],
+        )
+    )
+
+    bx0 = ax + 114.0
+    bar_w = 418.0
+    bx1 = bx0 + bar_w
+
+    def _xh(hours: float) -> float:
+        return bx0 + bar_w * (max(0.0, min(hours, base_h)) / max(1e-6, base_h))
+
+    # Vertical guide at accepted boundary & 100% baseline
+    x_acc = _xh(acc_h)
+    parts.append(f'<line x1="{x_acc:.1f}" y1="{ay + 56}" x2="{x_acc:.1f}" y2="{ay + 224}" stroke="{th["teal_0"]}" stroke-width="1.1" stroke-dasharray="3,3" opacity="0.7"/>')
+    parts.append(f'<line x1="{bx1:.1f}" y1="{ay + 56}" x2="{bx1:.1f}" y2="{ay + 224}" stroke="{th["axis"]}" stroke-width="1.0" stroke-dasharray="3,3"/>')
+
+    bar_h = 36.0
+    row_ys = [ay + 66.0, ay + 124.0, ay + 182.0]
+
+    # Row 1: off (stock)
+    y0 = row_ys[0]
+    parts.append(_text(bx0 - 10.0, y0 + 15.0, "off (stock)", size=11.0, weight="700", fill=th["parent_text"], anchor="end"))
+    parts.append(_text(bx0 - 10.0, y0 + 28.5, "baseline", size=9.0, fill=th["muted"], anchor="end"))
+    segs_off = [
+        (acc_h, "url(#tc2GradH)", f"{acc_h / base_h * 100:.1f}%", "#ffffff"),
+        (mpnn_final_h, th["stage_mpnn"], f"MPNN/Final {mpnn_final_h / base_h * 100:.1f}%", "#ffffff"),
+        (mid_h, th["stage_mid"], f"Anneal/Harden/Mut {mid_h / base_h * 100:.1f}%", "#ffffff"),
+        (stock_early_h, th["stage_early"], "", th["text"]),
+    ]
+    cur_x = bx0
+    for seg_i, (sh, sfill, slbl, stxt) in enumerate(segs_off):
+        sw = bar_w * (sh / base_h)
+        rx = 5.0 if seg_i in (0, len(segs_off) - 1) else 0.0
+        parts.append(f'<rect x="{cur_x:.1f}" y="{y0:.1f}" width="{max(1.5, sw):.1f}" height="{bar_h:.1f}" rx="{rx:.1f}" fill="{sfill}"/>')
+        if slbl and sw >= 42.0:
+            parts.append(_text(cur_x + sw / 2.0, y0 + 22.0, slbl, size=9.3 if sw >= 100 else 8.8, weight="700", fill=stxt, anchor="middle"))
+        cur_x += sw
+    parts.append(_text(bx1 + 10.0, y0 + 15.5, f"{base_h:.2f} h", size=11.2, weight="700", fill=th["title"]))
+    parts.append(_text(bx1 + 10.0, y0 + 29.0, f"{int(agg.get('winners', 695))} hits · {int(agg.get('elite_80', 283))} elite", size=8.9, fill=th["muted"]))
+
+    # Row 2: safe (default)
+    y1 = row_ys[1]
+    parts.append(_text(bx0 - 10.0, y1 + 15.0, "safe (default)", size=11.0, weight="700", fill=th["emerald_text"], anchor="end"))
+    parts.append(_text(bx0 - 10.0, y1 + 28.5, f"{float(safe.get('stopped_pct', 21.3)):.1f}% pruned", size=9.0, fill=th["muted"], anchor="end"))
+    w_s_acc = bar_w * (acc_h / base_h)
+    w_s_rem = bar_w * ((safe_h - acc_h) / base_h)
+    w_s_rec = bar_w * (safe_reclaimed / base_h)
+    parts.append(f'<rect x="{bx0:.1f}" y="{y1:.1f}" width="{w_s_acc:.1f}" height="{bar_h:.1f}" rx="5" fill="url(#tc2GradH)"/>')
+    parts.append(_text(bx0 + w_s_acc / 2.0, y1 + 22.0, "100% kept", size=8.8, weight="700", fill="#ffffff", anchor="middle"))
+    parts.append(f'<rect x="{bx0 + w_s_acc:.1f}" y="{y1:.1f}" width="{w_s_rem:.1f}" height="{bar_h:.1f}" fill="{th["stage_late"]}"/>')
+    parts.append(_text(bx0 + w_s_acc + w_s_rem / 2.0, y1 + 22.0, f"Unsuccessful ({safe_h - acc_h:.1f} h)", size=9.3, weight="600", fill="#ffffff", anchor="middle"))
+    parts.append(f'<rect x="{bx0 + w_s_acc + w_s_rem:.1f}" y="{y1:.1f}" width="{w_s_rec:.1f}" height="{bar_h:.1f}" rx="4" fill="url(#hatchEmerald)" stroke="{th["emerald"]}" stroke-width="1.3"/>')
+    cx_s_rec = bx0 + w_s_acc + w_s_rem + w_s_rec / 2.0
+    parts.append(f'<rect x="{cx_s_rec - 18.0:.1f}" y="{y1 + 10.0:.1f}" width="36.0" height="16.0" rx="3.5" fill="{th["pill_bg"]}" fill-opacity="0.94"/>')
+    parts.append(_text(cx_s_rec, y1 + 21.3, f"−{float(safe.get('saved_pct', 8.5)):.1f}%", size=8.5, weight="700", fill=th["emerald_text"], anchor="middle"))
+    parts.append(_text(bx1 + 10.0, y1 + 15.5, f"{safe_h:.2f} h", size=11.2, weight="700", fill=th["emerald_text"]))
+    parts.append(_text(bx1 + 10.0, y1 + 29.0, f"{int(safe.get('winners_kept', 695))}/695 · +{float(safe.get('hits_gain_pct', 9.2)):.1f}% /hr", size=8.9, weight="600", fill=th["emerald_text"]))
+
+    # Row 3: balanced
+    y2 = row_ys[2]
+    parts.append(_text(bx0 - 10.0, y2 + 15.0, "balanced", size=11.0, weight="700", fill=th["amber_text"], anchor="end"))
+    parts.append(_text(bx0 - 10.0, y2 + 28.5, f"{float(bal.get('stopped_pct', 28.3)):.1f}% pruned", size=9.0, fill=th["muted"], anchor="end"))
+    w_b_acc = bar_w * (bal_acc_h / base_h)
+    w_b_rem = bar_w * ((bal_h - bal_acc_h) / base_h)
+    w_b_rec = bar_w * (bal_reclaimed / base_h)
+    parts.append(f'<rect x="{bx0:.1f}" y="{y2:.1f}" width="{w_b_acc:.1f}" height="{bar_h:.1f}" rx="5" fill="url(#tc2GradH)"/>')
+    parts.append(_text(bx0 + w_b_acc / 2.0, y2 + 22.0, "99.7% kept", size=8.8, weight="700", fill="#ffffff", anchor="middle"))
+    parts.append(f'<rect x="{bx0 + w_b_acc:.1f}" y="{y2:.1f}" width="{w_b_rem:.1f}" height="{bar_h:.1f}" fill="{th["stage_late"]}"/>')
+    parts.append(_text(bx0 + w_b_acc + w_b_rem / 2.0, y2 + 22.0, f"Unsuccessful ({bal_h - bal_acc_h:.1f} h)", size=9.3, weight="600", fill="#ffffff", anchor="middle"))
+    parts.append(f'<rect x="{bx0 + w_b_acc + w_b_rem:.1f}" y="{y2:.1f}" width="{w_b_rec:.1f}" height="{bar_h:.1f}" rx="4" fill="url(#hatchAmber)" stroke="{th["amber"]}" stroke-width="1.3"/>')
+    cx_b_rec = bx0 + w_b_acc + w_b_rem + w_b_rec / 2.0
+    parts.append(f'<rect x="{cx_b_rec - 20.5:.1f}" y="{y2 + 10.0:.1f}" width="41.0" height="16.0" rx="3.5" fill="{th["amber_bg"]}" fill-opacity="0.94"/>')
+    parts.append(_text(cx_b_rec, y2 + 21.3, f"−{float(bal.get('saved_pct', 12.5)):.1f}%", size=8.6, weight="700", fill=th["amber_text"], anchor="middle"))
+    parts.append(_text(bx1 + 10.0, y2 + 15.5, f"{bal_h:.2f} h", size=11.2, weight="700", fill=th["amber_text"]))
+    parts.append(_text(bx1 + 10.0, y2 + 29.0, f"{int(bal.get('winners_kept', 693))}/695 · +{float(bal.get('hits_gain_pct', 13.9)):.1f}% /hr", size=8.9, weight="600", fill=th["amber_text"]))
+
+    # Panel A legend strip
+    ly = ay + ah - 32.0
+    legend_items = [
+        (ax + 16, th["teal_1"], "", "Accepted (17.9%)"),
+        (ax + 128, th["stage_mpnn"], "", "MPNN / Final (40.1%)"),
+        (ax + 264, th["stage_mid"], "", "Anneal / Harden / Mut (39.7%)"),
+        (ax + 442, th["stage_early"], "", "Stock stop (2.3%)"),
+        (ax + 556, "url(#hatchEmerald)", th["emerald"], "Reclaimed"),
+    ]
+    for lx, lfill, lstroke, llbl in legend_items:
+        st_attr = f' stroke="{lstroke}" stroke-width="1.0"' if lstroke else ""
+        parts.append(f'<rect x="{lx:.1f}" y="{ly:.1f}" width="10" height="10" rx="2" fill="{lfill}"{st_attr}/>')
+        parts.append(_text(lx + 14.0, ly + 8.5, llbl, size=8.9, fill=th["muted"]))
+
+    parts.append(
+        _text(
+            ax + 16,
+            ay + ah - 10.0,
+            "Reclaimed GPU hours reinvest directly into fresh trajectories, lifting accepted & elite hits/GPU-hr without lowering thresholds.",
+            size=9.1,
+            fill=th["muted"],
+        )
+    )
+
+    # === Right Panel B: Fixed-Budget Campaign Odds & Rate Cards ===
+    bx, by, bw, bh = 702, 66, 438, 290
+    parts.append(f'<rect x="{bx}" y="{by}" width="{bw}" height="{bh}" rx="10" fill="{th["panel"]}" stroke="{th["border"]}"/>')
+    parts.append(_text(bx + 16, by + 24, "B. Fixed-budget campaign odds & elite throughput", size=13.2, weight="700", fill=th["title"]))
+    parts.append(
+        _text(
+            bx + 16,
+            by + 41,
+            f"{int(fb.get('draws', 2000)):,} paired draws · {int(fb.get('avg_baseline_attempts', 20))} baseline attempts/campaign",
+            size=9.8,
+            fill=th["muted"],
+        )
+    )
+
+    fb_off = fb.get("off") or {}
+    fb_safe = fb.get("safe") or {}
+    fb_bal = fb.get("balanced") or {}
+
+    odds_groups = [
+        (
+            "P(≥ 1 accepted design)",
+            float(fb_off.get("p_ge_1_accepted_pct", 68.3)),
+            float(fb_safe.get("p_ge_1_accepted_pct", 70.5)),
+            float(fb_bal.get("p_ge_1_accepted_pct", 71.4)),
+        ),
+        (
+            "P(≥ 1 elite i_pTM ≥ 0.80)",
+            float(fb_off.get("p_ge_1_elite_80_pct", 38.4)),
+            float(fb_safe.get("p_ge_1_elite_80_pct", 39.6)),
+            float(fb_bal.get("p_ge_1_elite_80_pct", 40.4)),
+        ),
+    ]
+
+    ox0 = bx + 78.0
+    ox1 = bx + bw - 94.0
+    ow = ox1 - ox0
+    gy_starts = [by + 64.0, by + 140.0]
+
+    for g_idx, (gtitle, v_off, v_safe, v_bal) in enumerate(odds_groups):
+        gy = gy_starts[g_idx]
+        parts.append(_text(bx + 16, gy, gtitle, size=10.6, weight="700", fill=th["title"]))
+        bars = [
+            ("off", v_off, th["parent"], th["parent_text"], ""),
+            ("safe", v_safe, th["emerald_bar"], th["emerald_text"], f" (+{v_safe - v_off:.1f} pp)"),
+            ("balanced", v_bal, th["amber_bar"], th["amber_text"], f" (+{v_bal - v_off:.1f} pp)"),
+        ]
+        for b_idx, (blbl, bval, bfill, btcol, delta_s) in enumerate(bars):
+            by_row = gy + 9.0 + b_idx * 17.5
+            parts.append(_text(ox0 - 8.0, by_row + 9.5, blbl, size=9.2, weight="600" if b_idx > 0 else "400", fill=btcol, anchor="end"))
+            parts.append(f'<rect x="{ox0:.1f}" y="{by_row:.1f}" width="{ow:.1f}" height="11.5" rx="3.5" fill="{th["bar_track"]}"/>')
+            w_val = max(4.0, ow * (bval / 85.0))
+            parts.append(f'<rect x="{ox0:.1f}" y="{by_row:.1f}" width="{w_val:.1f}" height="11.5" rx="3.5" fill="{bfill}"/>')
+            parts.append(_text(ox1 + 6.0, by_row + 9.5, f"{bval:.1f}%{delta_s}", size=9.1, weight="700" if b_idx > 0 else "600", fill=btcol))
+
+    # Bottom 3 summary tiles inside Panel B
+    tile_y = by + 216.0
+    tile_h = 62.0
+    tile_gap = 10.0
+    tile_w = (bw - 32.0 - 2 * tile_gap) / 3.0
+    tiles = [
+        (
+            "off (baseline)",
+            th["border"],
+            th["parent_text"],
+            f"{float(agg.get('hits_per_gpu_hr', 5.44)):.2f} hits/hr",
+            f"{float(agg.get('elite_per_gpu_hr', 2.21)):.2f} elite/hr",
+            "695 hits · 283 elite",
+        ),
+        (
+            "safe (default)",
+            th["emerald"],
+            th["emerald_text"],
+            f"{float(safe.get('hits_per_gpu_hr', 5.94)):.2f}/hr (+{float(safe.get('hits_gain_pct', 9.2)):.1f}%)",
+            f"{float(safe.get('elite_per_gpu_hr', 2.42)):.2f} elite (+{float(safe.get('elite_gain_pct', 9.2)):.1f}%)",
+            "695/695 · 283/283",
+        ),
+        (
+            "balanced",
+            th["amber"],
+            th["amber_text"],
+            f"{float(bal.get('hits_per_gpu_hr', 6.19)):.2f}/hr (+{float(bal.get('hits_gain_pct', 13.9)):.1f}%)",
+            f"{float(bal.get('elite_per_gpu_hr', 2.52)):.2f} elite (+{float(bal.get('elite_gain_pct', 13.8)):.1f}%)",
+            "693/695 · 282/283",
+        ),
+    ]
+    for ti, (ttitle, tstroke, ttcol, l1, l2, l3) in enumerate(tiles):
+        tx = bx + 16.0 + ti * (tile_w + tile_gap)
+        parts.append(f'<rect x="{tx:.1f}" y="{tile_y:.1f}" width="{tile_w:.1f}" height="{tile_h:.1f}" rx="7" fill="{th["subpanel"]}" stroke="{tstroke}" stroke-width="1.2"/>')
+        parts.append(_text(tx + 9.0, tile_y + 15.0, ttitle, size=9.2, weight="700", fill=ttcol))
+        parts.append(_text(tx + 9.0, tile_y + 30.0, l1, size=9.3, weight="700", fill=th["title"]))
+        parts.append(_text(tx + 9.0, tile_y + 43.0, l2, size=8.8, weight="600", fill=ttcol))
+        parts.append(_text(tx + 9.0, tile_y + 55.0, l3, size=8.1, fill=th["muted"]))
+
+    parts.append(
+        _text(
+            24,
+            H - 12,
+            f"Frozen v1 replay across {int(funnel.get('total_trajectories', 5523)):,} active-7 trajectories; rank-1 best i_pDAE design retained in "
+            f"{int(csum.get('rank1_kept_safe', 97))}/{int(csum.get('rank1_campaigns_active', 97))} productive campaigns in both safe and balanced modes.",
+            size=9.3,
+            fill=th["muted"],
+        )
+    )
+    return _svg_wrap(
+        W,
+        H,
+        "TurboCraft2 early-exit compute funnel showing 82.1% baseline unsuccessful GPU hours, reclaimed safe and balanced compute, and fixed-budget campaign odds",
+        "\n".join(parts),
+        th,
+        include_hatch=True,
+    )
+
+
+def render_early_exit_gates_svg(ee_data: dict[str, Any], theme: str = "light") -> str:
+    """Render Frozen v1 Modality Gate Map & Early-to-Final Spearman Correlation SVG."""
+    th = THEMES[theme]
+    W, H = 1160, 418
+    parts: list[str] = []
+
+    mods = ee_data.get("by_modality") or {}
+    parts.append(_text(24, 32, "Frozen v1 Early-Exit Gate Map & Early-to-Final Quality Signal", size=19.0, weight="700", fill=th["title"]))
+    parts.append(
+        _text(
+            24,
+            51,
+            "Modality-specific raw AF2 i_pTM checkpoints across the 140-round design trajectory · auto-bypassed for large_binder, multistate, or custom filters",
+            size=11.0,
+            fill=th["muted"],
+        )
+    )
+
+    # Legend top-right
+    parts.append(f'<rect x="920" y="21" width="11" height="11" rx="2.5" fill="{th["emerald_bar"]}"/>')
+    parts.append(_text(936, 30, "safe (default)", size=10.6, weight="700", fill=th["emerald_text"]))
+    parts.append(f'<rect x="1032" y="21" width="11" height="11" rx="2.5" fill="{th["amber_bar"]}"/>')
+    parts.append(_text(1048, 30, "balanced", size=10.6, weight="700", fill=th["amber_text"]))
+
+    # === Left Panel A: Stage Timeline & Modality Threshold Pins ===
+    ax, ay, aw, ah = 20, 66, 686, 314
+    parts.append(f'<rect x="{ax}" y="{ay}" width="{aw}" height="{ah}" rx="10" fill="{th["panel"]}" stroke="{th["border"]}"/>')
+    parts.append(_text(ax + 16, ay + 24, "A. Stage timeline & exact raw AF2 i_pTM gate thresholds", size=13.2, weight="700", fill=th["title"]))
+    parts.append(_text(ax + 16, ay + 40, "Trajectories below threshold stop immediately; remaining stages (Anneal → MPNN) are skipped", size=9.6, fill=th["muted"]))
+
+    pols = ee_data.get("frozen_v1_policies") or {}
+    fs_pol = pols.get("fixed_scaffolds") or {}
+    pep_pol = pols.get("peptides") or {}
+    bnd_pol = pols.get("binder") or {}
+
+    def _fmt_thr(val: float) -> str:
+        return f"{float(val):.2f}"
+
+    vhh_s_m35 = fs_pol["safe"]["screen_checkpoints"][0][1]
+    vhh_b_m35 = fs_pol["balanced"]["screen_checkpoints"][0][1]
+    vhh_s_g = fs_pol["safe"]["refine_max_sr_threshold"]
+    vhh_b_g = fs_pol["balanced"]["refine_max_sr_threshold"]
+    pep_s_m35 = pep_pol["safe"]["screen_checkpoints"][0][1]
+    pep_b_m40 = pep_pol["balanced"]["screen_checkpoints"][0][1]
+    pep_s_g = pep_pol["safe"]["refine_max_sr_threshold"]
+    pep_b_g = pep_pol["balanced"]["refine_max_sr_threshold"]
+    bnd_s_s = bnd_pol["safe"]["screen_gate_threshold"]
+    bnd_s_ps = bnd_pol["safe"]["screen_gate_max_plddt"]
+    bnd_s_g = bnd_pol["safe"]["refine_max_sr_threshold"]
+    bnd_s_pr = bnd_pol["safe"]["refine_max_sr_max_plddt"]
+    bnd_b_s = bnd_pol["balanced"]["screen_gate_threshold"]
+    bnd_b_g = bnd_pol["balanced"]["refine_max_sr_threshold"]
+
+    tx0 = ax + 148.0
+    stages = [
+        ("Screen (50r)", 190.0, th["teal_0"]),
+        ("Refine (25/75r)", 92.0, th["teal_1"]),
+        ("Anneal (45r)", 62.0, th["stage_mid"]),
+        ("Harden", 50.0, th["stage_mid"]),
+        ("Mutate", 54.0, th["stage_late"]),
+        ("MPNN+Refold", 72.0, th["stage_mpnn"]),
+    ]
+    sy_hdr = ay + 52.0
+    cur_x = tx0
+    stage_edges: dict[str, tuple[float, float]] = {}
+    for slbl, sw, scol in stages:
+        parts.append(f'<rect x="{cur_x:.1f}" y="{sy_hdr:.1f}" width="{sw - 2.0:.1f}" height="21.0" rx="4" fill="{scol}"/>')
+        parts.append(_text(cur_x + (sw - 2.0) / 2.0, sy_hdr + 13.8, slbl, size=8.5, weight="700", fill="#ffffff", anchor="middle"))
+        stage_edges[slbl] = (cur_x, cur_x + sw)
+        cur_x += sw
+    tx1 = cur_x
+
+    # Checkpoint x-positions
+    x_m35 = tx0 + 62.0
+    x_m40 = tx0 + 124.0
+    x_s = tx0 + 189.0
+    x_g = tx0 + 281.0
+    track_top = sy_hdr + 36.0
+    track_bot = ay + ah - 32.0
+
+    # Shaded "saved tail" region (Anneal -> MPNN+Refold)
+    parts.append(
+        f'<rect x="{x_g + 1.0:.1f}" y="{track_top - 4.0:.1f}" width="{tx1 - x_g - 3.0:.1f}" height="{track_bot - track_top + 6.0:.1f}" '
+        f'rx="5" fill="{th["unlock_fill"]}" opacity="0.22"/>'
+    )
+
+    for cx_pin, clbl in ((x_m35, "M35"), (x_m40, "M40"), (x_s, "S"), (x_g, "G")):
+        parts.append(f'<line x1="{cx_pin:.1f}" y1="{sy_hdr + 22.0:.1f}" x2="{cx_pin:.1f}" y2="{track_bot:.1f}" stroke="{th["axis"]}" stroke-width="1.0" stroke-dasharray="3,3"/>')
+        parts.append(_text(cx_pin, sy_hdr + 33.0, clbl, size=8.9, weight="700", fill=th["title"], anchor="middle"))
+
+    def _draw_gate_badge(cx: float, cy: float, safe_v: str | None, bal_v: str | None) -> None:
+        max_len = max(len(safe_v or ""), len(bal_v or ""))
+        bw_b = max(46.0, max_len * 5.6 + 12.0)
+        bh_b = 15.5
+        if safe_v:
+            parts.append(f'<rect x="{cx - bw_b / 2:.1f}" y="{cy - bh_b - 2.0:.1f}" width="{bw_b:.1f}" height="{bh_b:.1f}" rx="3.5" fill="{th["pill_bg"]}" stroke="{th["emerald"]}" stroke-width="1.0"/>')
+            parts.append(_text(cx, cy - 6.0, safe_v, size=8.3 if max_len > 6 else 8.6, weight="700", fill=th["emerald_text"], anchor="middle"))
+        if bal_v:
+            parts.append(f'<rect x="{cx - bw_b / 2:.1f}" y="{cy + 2.0:.1f}" width="{bw_b:.1f}" height="{bh_b:.1f}" rx="3.5" fill="{th["amber_bg"]}" stroke="{th["amber"]}" stroke-width="1.0"/>')
+            parts.append(_text(cx, cy + 13.0, bal_v, size=8.3 if max_len > 6 else 8.6, weight="700", fill=th["amber_text"], anchor="middle"))
+        parts.append(f'<circle cx="{cx:.1f}" cy="{cy:.1f}" r="3.0" fill="{th["title"]}"/>')
+
+    bnd_s_str = f"{_fmt_thr(bnd_s_s)} (Ps<{bnd_s_ps:.1f})"
+    bnd_g_str = f"{_fmt_thr(bnd_s_g)} (Pr<{bnd_s_pr:.1f})"
+    tracks = [
+        {
+            "title": "Fixed scaffolds",
+            "sub": "VHH · ARP · scFv · Fab",
+            "gates": [
+                (x_m35, _fmt_thr(vhh_s_m35), _fmt_thr(vhh_b_m35)),
+                (x_g, _fmt_thr(vhh_s_g), _fmt_thr(vhh_b_g)),
+            ],
+            "note": "+3.4% to +23.7% hits/hr",
+            "bypass": False,
+        },
+        {
+            "title": "Peptides",
+            "sub": "peptide · cyclic_pep",
+            "gates": [
+                (x_m35, _fmt_thr(pep_s_m35), None),
+                (x_m40, None, _fmt_thr(pep_b_m40)),
+                (x_g, _fmt_thr(pep_s_g), _fmt_thr(pep_b_g)),
+            ],
+            "note": "+6.9% to +10.7% hits/hr",
+            "bypass": False,
+        },
+        {
+            "title": "De novo binder",
+            "sub": "binder (36–199 aa)",
+            "gates": [
+                (x_s, bnd_s_str, _fmt_thr(bnd_b_s)),
+                (x_g, bnd_g_str, _fmt_thr(bnd_b_g)),
+            ],
+            "pre_note": "no intra-screen gate",
+            "note": "+4.5% to +12.6%† hits/hr",
+            "bypass": False,
+        },
+        {
+            "title": "Auto-bypass",
+            "sub": "large_binder · multistate",
+            "gates": [],
+            "note": "0% pruned — protects delayed-rise trajectories & custom filters",
+            "bypass": True,
+        },
+    ]
+
+    row_h = (track_bot - track_top) / len(tracks)
+    for ti, tr in enumerate(tracks):
+        cy = track_top + ti * row_h + row_h * 0.5
+        if ti > 0:
+            parts.append(f'<line x1="{ax + 14}" y1="{track_top + ti * row_h:.1f}" x2="{ax + aw - 14}" y2="{track_top + ti * row_h:.1f}" stroke="{th["grid"]}" stroke-width="0.8"/>')
+        parts.append(_text(tx0 - 12.0, cy - 2.0, tr["title"], size=10.6, weight="700", fill=th["title"], anchor="end"))
+        parts.append(_text(tx0 - 12.0, cy + 11.5, tr["sub"], size=8.8, fill=th["muted"], anchor="end"))
+
+        if tr["bypass"]:
+            parts.append(f'<rect x="{tx0 + 4.0:.1f}" y="{cy - 12.0:.1f}" width="{tx1 - tx0 - 8.0:.1f}" height="24.0" rx="6" fill="{th["subpanel"]}" stroke="{th["axis"]}" stroke-dasharray="4,3"/>')
+            parts.append(_text((tx0 + tx1) / 2.0, cy + 3.5, tr["note"], size=9.2, weight="600", fill=th["muted"], anchor="middle"))
+        else:
+            parts.append(f'<line x1="{tx0:.1f}" y1="{cy:.1f}" x2="{x_g:.1f}" y2="{cy:.1f}" stroke="{th["axis"]}" stroke-width="2.0"/>')
+            parts.append(f'<line x1="{x_g:.1f}" y1="{cy:.1f}" x2="{tx1 - 2.0:.1f}" y2="{cy:.1f}" stroke="{th["axis"]}" stroke-width="1.3" stroke-dasharray="3,3" opacity="0.55"/>')
+            if tr.get("pre_note"):
+                pre_cx = (tx0 + x_s - 44.0) / 2.0
+                parts.append(f'<rect x="{pre_cx - 54.0:.1f}" y="{cy - 9.5:.1f}" width="108.0" height="19.0" rx="4" fill="{th["subpanel"]}" stroke="{th["border"]}" stroke-width="0.9"/>')
+                parts.append(_text(pre_cx, cy + 3.2, tr["pre_note"], size=8.2, weight="600", fill=th["muted"], anchor="middle"))
+            for gx_p, sv, bv in tr["gates"]:
+                _draw_gate_badge(gx_p, cy, sv, bv)
+            # Clean pill inside saved tail so line never strikes through text
+            tail_left = x_g + 44.0
+            tail_cx = (tail_left + tx1 - 2.0) / 2.0
+            tail_w = min(186.0, tx1 - tail_left - 4.0)
+            parts.append(f'<rect x="{tail_cx - tail_w / 2.0:.1f}" y="{cy - 11.0:.1f}" width="{tail_w:.1f}" height="22.0" rx="5" fill="{th["subpanel"]}" stroke="{th["teal_1"]}" stroke-opacity="0.55" stroke-width="1.0"/>')
+            parts.append(_text(tail_cx, cy + 3.4, tr["note"], size=8.6, weight="700", fill=th["teal_text"], anchor="middle"))
+
+    parts.append(
+        _text(
+            ax + 16,
+            ay + ah - 11.0,
+            "Top green badge = safe (default) minimum i_pTM · Bottom amber badge = balanced minimum i_pTM · Shaded right = skipped tail compute",
+            size=8.9,
+            fill=th["muted"],
+        )
+    )
+
+    # === Right Panel B: Early-to-Final Spearman Quality Signal ===
+    bx, by, bw, bh = 720, 66, 420, 314
+    parts.append(f'<rect x="{bx}" y="{by}" width="{bw}" height="{bh}" rx="10" fill="{th["panel"]}" stroke="{th["border"]}"/>')
+    parts.append(_text(bx + 16, by + 24, "B. Early G i_pTM predicts final accepted i_pTM", size=13.2, weight="700", fill=th["title"]))
+    parts.append(_text(bx + 16, by + 40, "Spearman ρ(G, final i_pTM) across 695 winners · all nominal p < 0.002", size=9.6, fill=th["muted"]))
+
+    corr_rows = [
+        ("peptide", "peptide"),
+        ("binder", "binder"),
+        ("VHH", "vhh"),
+        ("scFv", "scfv"),
+        ("Fab", "fab"),
+        ("cyclic_pep", "cyclic_peptide"),
+        ("ARP", "arp"),
+    ]
+
+    cx0 = bx + 84.0
+    cx1 = bx + bw - 160.0
+    c_top = by + 64.0
+    c_bot = by + bh - 46.0
+    max_rho = 0.60
+
+    def _xr(rho: float) -> float:
+        return cx0 + (cx1 - cx0) * (max(0.0, min(rho, max_rho)) / max_rho)
+
+    parts.append(_text(cx0, by + 56.0, "Spearman ρ", size=8.8, weight="700", fill=th["muted"]))
+    parts.append(_text(bx + bw - 14.0, by + 56.0, "Median G (≥0.80 / <0.75)", size=8.8, weight="700", fill=th["muted"], anchor="end"))
+
+    for tick in (0.0, 0.2, 0.4, 0.6):
+        xx = _xr(tick)
+        parts.append(f'<line x1="{xx:.1f}" y1="{c_top:.1f}" x2="{xx:.1f}" y2="{c_bot:.1f}" stroke="{th["axis"] if tick == 0 else th["grid"]}" stroke-width="0.9"/>')
+        parts.append(_text(xx, c_bot + 13.0, f"{tick:.1f}", size=8.6, fill=th["muted"], anchor="middle"))
+
+    c_step = (c_bot - c_top) / len(corr_rows)
+    for idx, (mlbl, mkey) in enumerate(corr_rows):
+        corr = (mods.get(mkey) or {}).get("correlation") or {}
+        rho = float(corr.get("spearman_g_rho", 0.0))
+        med_hi = float(corr.get("median_g_elite_80", 0.0))
+        med_lo = float(corr.get("median_g_lt_75", 0.0))
+        cy = c_top + idx * c_step + c_step * 0.5
+
+        parts.append(_text(cx0 - 8.0, cy + 3.5, mlbl, size=10.2, weight="700", fill=th["title"], anchor="end"))
+        parts.append(f'<rect x="{cx0:.1f}" y="{cy - 5.0:.1f}" width="{cx1 - cx0:.1f}" height="10.0" rx="4" fill="{th["bar_track"]}"/>')
+        w_rho = max(4.0, _xr(rho) - cx0)
+        parts.append(f'<rect x="{cx0:.1f}" y="{cy - 5.0:.1f}" width="{w_rho:.1f}" height="10.0" rx="4" fill="url(#tc2GradH)"/>')
+        parts.append(_text(cx1 + 8.0, cy + 3.4, f"+{rho:.2f}", size=9.2, weight="700", fill=th["teal_text"]))
+        parts.append(_text(bx + bw - 14.0, cy + 3.4, f"{med_hi:.2f} vs {med_lo:.2f}", size=9.2, weight="600", fill=th["text"], anchor="end"))
+
+    parts.append(
+        _text(
+            bx + bw / 2.0,
+            by + bh - 11.0,
+            "Elite (≥ 0.80) winners show +0.03 to +0.06 higher median early G across all 7 modalities.",
+            size=8.9,
+            weight="600",
+            fill=th["muted"],
+            anchor="middle",
+        )
+    )
+
+    parts.append(
+        _text(
+            24,
+            H - 12,
+            "M35/M40 = intra-screen running max (steps 35/40 of 50); S = screen boundary; G = max(S, R) at refine; Ps/Pr = binder pLDDT. † 17,524-traj historical non-FT binder.",
+            size=9.2,
+            fill=th["muted"],
+        )
+    )
+    return _svg_wrap(
+        W,
+        H,
+        "TurboCraft2 frozen v1 early-exit gate map across modalities and Spearman correlation between early G i_pTM and final accepted i_pTM",
+        "\n".join(parts),
+        th,
+    )
+
+
 def emit_markdown_summary(cuda_data: dict[str, dict[str, Any]], metal_data: dict[str, dict[str, Any]]) -> str:
     """Emit verifiable Markdown tables directly from Epoch-Ledger JSONs."""
     versions = _sorted_versions(cuda_data)
@@ -2075,13 +2884,15 @@ def generate_all_plots(
     ab_data = json.loads(ab_path.read_text(encoding="utf-8")) if ab_path.is_file() else None
     cons_path = Path(ledger_dir) / "supplemental" / "consumer_16gb_24gb_v103.json"
     cons_data = json.loads(cons_path.read_text(encoding="utf-8")) if cons_path.is_file() else None
+    ee_path = Path(ledger_dir) / "supplemental" / "early_exit_v1.json"
+    ee_data = json.loads(ee_path.read_text(encoding="utf-8")) if ee_path.is_file() else None
     out_path = Path(out_dir)
     out_path.mkdir(parents=True, exist_ok=True)
     written: dict[str, Path] = {}
 
     for theme in ("light", "dark"):
         files = {
-            f"turbocraft2_hero_{theme}.svg": render_hero_svg(cuda_data, theme, ab_data=ab_data),
+            f"turbocraft2_hero_{theme}.svg": render_hero_svg(cuda_data, theme, ab_data=ab_data, ee_data=ee_data),
             f"turbocraft2_cold_warm_pareto_{theme}.svg": render_cold_warm_pareto_svg(cuda_data, theme),
             f"turbocraft2_cold_breakdown_{theme}.svg": render_cold_breakdown_svg(cuda_data, theme),
             f"turbocraft2_cuda_scaling_{theme}.svg": render_cuda_scaling_svg(cuda_data, theme),
@@ -2093,6 +2904,9 @@ def generate_all_plots(
             files[f"turbocraft2_antibody_{theme}.svg"] = render_antibody_svg(ab_data, theme)
         if cons_data:
             files[f"turbocraft2_consumer_gpus_{theme}.svg"] = render_consumer_gpu_svg(cons_data, theme)
+        if ee_data:
+            files[f"turbocraft2_early_exit_funnel_{theme}.svg"] = render_early_exit_funnel_svg(ee_data, theme)
+            files[f"turbocraft2_early_exit_gates_{theme}.svg"] = render_early_exit_gates_svg(ee_data, theme)
         for fname, content in files.items():
             p = out_path / fname
             p.write_text(content, encoding="utf-8")

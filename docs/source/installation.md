@@ -386,4 +386,4 @@ Settings are cleaned before use, so stray whitespace in a name, path or residue 
 
 ### Reporting a problem
 
-`campaign_metadata.json` records the resolved settings, the model choices, the source revision (`-dirty` when the tree was modified) and SHA-256 hashes of every checkpoint loaded. Include it, the `campaign refused:` or worker log text, and the output of `python -m bindcraft.selfcheck <accelerator>`.
+`campaign_metadata.json` records the resolved settings, the model choices, the source revision (`-dirty` when the tree was modified) and checkpoint file sizes for every checkpoint loaded. Include it, the `campaign refused:` or worker log text, and the output of `python -m bindcraft.selfcheck <accelerator>`.

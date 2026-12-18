@@ -179,6 +179,10 @@ def campaign_header(campaign: str, settings: dict, chain_residues: dict[str, dic
     features = campaign_feature_notes(settings)
     if features:
         lines.append('features ' + ', '.join(features))
+    from bindcraft.early_exit import DEFAULT_EARLY_EXIT_MODE, resolve_early_exit_plan
+    if settings.get('early_exit', DEFAULT_EARLY_EXIT_MODE) not in (None, False, 'off'):
+        ee_plan = resolve_early_exit_plan(settings, tuple(targets))
+        lines.append(f'early_exit {ee_plan.describe()}')
     filters = acceptance_filters(settings)
     if filters:
         lines.append('filters ' + ', '.join(filters))

@@ -109,11 +109,8 @@ def design_column(rows: list[dict]) -> str:
     return next((name for name in DESIGN_COLUMNS if rows and name in rows[0]), '')
 
 def campaign_settings(project_folder: str) -> dict:
-    for filename in METADATA_FILENAMES:
-        path = os.path.join(project_folder, filename)
-        if os.path.exists(path):
-            return json.loads(Path(path).read_text()).get('settings', {})
-    return {}
+    from bindcraft.campaign_output import read_campaign_metadata_settings
+    return read_campaign_metadata_settings(project_folder)
 
 def detarget_target_names(settings: dict) -> set[str]:
     detargets = set()

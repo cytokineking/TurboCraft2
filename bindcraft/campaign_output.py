@@ -6,6 +6,7 @@ import functools
 import hashlib
 import io
 import json
+import atexit
 import csv
 import math
 import os
@@ -15,6 +16,7 @@ import statistics
 import subprocess
 import sys
 import threading
+import uuid
 import zipfile
 from contextlib import contextmanager
 from datetime import datetime, timezone
@@ -144,13 +146,158 @@ def append_campaign_metrics(csv_path: str, row: dict) -> None:
         append_metric_row(csv_path, {**row, 'bindcraft_version': VERSION})
 
 COMPLETED_TRAJECTORY = 'completed'
+CLAIMS_DIRNAME = '.claims'
+REDESIGNED_PENDING_FILENAME = '.redesigned_pending.json'
+_PROCESS_SEQ_LOCKS: dict[str, tuple[str, int]] = {}
+_PROCESS_SEQ_LOCKS_GUARD = threading.Lock()
 
-def recorded_rejections(project_folder: str) -> dict:
-    trajectory_rows = read_metric_rows(stage_table(project_folder, TRAJECTORY_STAGE))
-    candidate_rows = read_metric_rows(stage_table(project_folder, REFOLD_STAGE))
-    return {'terminated': dict(Counter(row.get('terminated') or COMPLETED_TRAJECTORY for row in trajectory_rows)),
-            'failed_filters': dict(Counter(name for row in candidate_rows for name in (row.get('failed_filters') or '').split(',') if name)),
-            'candidates_scored': len(candidate_rows), 'candidates_rejected': sum(1 for row in candidate_rows if row.get('failed_filters'))}
+def _pid_alive(pid: int) -> bool:
+    if not isinstance(pid, int) or pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+    proc_stat = f'/proc/{pid}/stat'
+    if os.path.exists(proc_stat):
+        try:
+            text = Path(proc_stat).read_text()
+            rparen = text.rfind(')')
+            if rparen != -1 and text[rparen + 2:rparen + 3] == 'Z':
+                return False
+        except OSError:
+            pass
+    return True
+
+def _claim_lock_alive(project_folder: str, lock_name: str, host: str) -> bool:
+    """Return True if a process-lifetime advisory flock file is actively held (or owned by a remote host)."""
+    if host and host != platform.node():
+        return True
+    if not lock_name or os.path.basename(lock_name) != lock_name:
+        return False
+    lock_path = os.path.join(project_folder, CLAIMS_DIRNAME, lock_name)
+    if not os.path.isfile(lock_path):
+        return False
+    try:
+        fd = os.open(lock_path, os.O_RDWR)
+    except OSError:
+        return False
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return True
+        except OSError:
+            return True
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        except OSError:
+            pass
+        return False
+    finally:
+        os.close(fd)
+
+def _open_claim_lock(project_folder: str, lock_name: str, payload: dict) -> int:
+    claims_dir = os.path.join(project_folder, CLAIMS_DIRNAME)
+    os.makedirs(claims_dir, exist_ok=True)
+    lock_path = os.path.join(claims_dir, lock_name)
+    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o644)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        os.ftruncate(fd, 0)
+        os.write(fd, json.dumps(payload, sort_keys=True).encode('utf-8'))
+        os.fsync(fd)
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+def _update_claim_lock(fd: int, payload: dict) -> None:
+    try:
+        os.lseek(fd, 0, os.SEEK_SET)
+        os.ftruncate(fd, 0)
+        os.write(fd, json.dumps(payload, sort_keys=True).encode('utf-8'))
+    except OSError:
+        pass
+
+def _close_and_unlink_claim_lock(project_folder: str, lock_name: str, fd: int | None) -> None:
+    if lock_name and os.path.basename(lock_name) == lock_name:
+        try:
+            os.unlink(os.path.join(project_folder, CLAIMS_DIRNAME, lock_name))
+        except OSError:
+            pass
+    if fd is not None:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        except OSError:
+            pass
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+def _safe_remove_orphan_trajectory_dir(project_folder: str, design: str) -> None:
+    design = str(design or '').strip()
+    if not design or os.path.basename(design) != design or design in ('.', '..'):
+        return
+    if os.sep in design or (os.altsep and os.altsep in design):
+        return
+    trajectories_dir = stage_folder(project_folder, TRAJECTORY_STAGE)
+    if not os.path.isdir(trajectories_dir):
+        return
+    orphan_dir = os.path.join(trajectories_dir, design)
+    if os.path.islink(orphan_dir) or not os.path.isdir(orphan_dir):
+        return
+    if os.path.exists(f'{orphan_dir}{TRAJECTORY_ARCHIVE_SUFFIX}'):
+        return
+    try:
+        base_real = os.path.realpath(trajectories_dir)
+        orphan_real = os.path.realpath(orphan_dir)
+    except OSError:
+        return
+    if os.path.dirname(orphan_real) != base_real:
+        return
+    shutil.rmtree(orphan_dir, ignore_errors=True)
+
+def _cleanup_process_sequence_locks() -> None:
+    with _PROCESS_SEQ_LOCKS_GUARD:
+        entries = list(_PROCESS_SEQ_LOCKS.items())
+        _PROCESS_SEQ_LOCKS.clear()
+    for root_real, (lock_name, fd) in entries:
+        _close_and_unlink_claim_lock(root_real, lock_name, fd)
+
+atexit.register(_cleanup_process_sequence_locks)
+
+def _release_process_sequence_lock_if_idle(project_folder: str, pending: dict[str, dict]) -> None:
+    root_real = os.path.realpath(project_folder)
+    to_close: tuple[str, int] | None = None
+    with _PROCESS_SEQ_LOCKS_GUARD:
+        existing = _PROCESS_SEQ_LOCKS.get(root_real)
+        if existing is not None:
+            lock_name, fd = existing
+            if not any(isinstance(info, dict) and info.get('lock_file') == lock_name for info in pending.values()):
+                _PROCESS_SEQ_LOCKS.pop(root_real, None)
+                to_close = (lock_name, fd)
+    if to_close is not None:
+        _close_and_unlink_claim_lock(root_real, to_close[0], to_close[1])
+
+def _process_sequence_lock_name(project_folder: str) -> str:
+    root_real = os.path.realpath(project_folder)
+    with _PROCESS_SEQ_LOCKS_GUARD:
+        existing = _PROCESS_SEQ_LOCKS.get(root_real)
+        if existing is not None:
+            lock_name, fd = existing
+            if os.path.isfile(os.path.join(project_folder, CLAIMS_DIRNAME, lock_name)):
+                return lock_name
+            _close_and_unlink_claim_lock(project_folder, '', fd)
+        lock_name = f'seq_{os.getpid()}_{uuid.uuid4().hex[:10]}.lock'
+        fd = _open_claim_lock(project_folder, lock_name, {'host': platform.node(), 'pid': os.getpid()})
+        _PROCESS_SEQ_LOCKS[root_real] = (lock_name, fd)
+        return lock_name
 
 class CampaignProgress:
     def __init__(self, project_folder: str, requested_designs: int, max_trajectories: int | None=None):
@@ -158,33 +305,300 @@ class CampaignProgress:
         self.requested_designs = int(requested_designs)
         self.max_trajectories = max_trajectories
         self.state_path = os.path.join(project_folder, '.campaign_state.json')
+        self._last_completed = 0
+        self._last_in_flight = 0
+        self._active_tokens: dict[int, tuple[str, str, int]] = {}  # traj_num -> (token, lock_name, fd)
+        self.last_commit_reject_reason: str = ''
         os.makedirs(project_folder, exist_ok=True)
 
+    def _durable_table_counts(self) -> tuple[list[dict], int, int, int]:
+        traj_rows = read_metric_rows(stage_table(self.project_folder, TRAJECTORY_STAGE))
+        max_traj_id = 0
+        for row in traj_rows:
+            raw = str(row.get('trajectory') or '').strip()
+            if raw.isdigit():
+                max_traj_id = max(max_traj_id, int(raw))
+        completed = len(traj_rows)
+        accepted = csv_row_count(accepted_table(self.project_folder))
+        return traj_rows, completed, max_traj_id, accepted
+
+    def _scan_claim_locks(self, committed_ids: set[str], committed_designs: set[str]) -> tuple[dict[str, dict], int]:
+        """Reconstruct live claims from kernel-held `.claims/claim_*.lock` files and clean dead ones."""
+        claims_dir = os.path.join(self.project_folder, CLAIMS_DIRNAME)
+        live_active: dict[str, dict] = {}
+        max_claim_id = 0
+        if not os.path.isdir(claims_dir):
+            return live_active, max_claim_id
+        for entry in sorted(os.listdir(claims_dir)):
+            if not (entry.startswith('claim_') and entry.endswith('.lock')):
+                continue
+            lock_path = os.path.join(claims_dir, entry)
+            try:
+                claim = json.loads(Path(lock_path).read_text())
+            except (OSError, ValueError):
+                claim = {}
+            host = str(claim.get('host') or '')
+            if _claim_lock_alive(self.project_folder, entry, host):
+                traj_raw = claim.get('trajectory')
+                if isinstance(traj_raw, int) and traj_raw > 0:
+                    max_claim_id = max(max_claim_id, traj_raw)
+                    design = str(claim.get('design') or '').strip()
+                    already_counted = (str(traj_raw) in committed_ids) or bool(design and design in committed_designs)
+                    live_active[str(traj_raw)] = {
+                        'host': host,
+                        'pid': claim.get('pid', -1),
+                        'token': str(claim.get('token') or ''),
+                        'lock_file': entry,
+                        **({'design': design} if design else {}),
+                        **({'already_counted': True} if already_counted else {}),
+                    }
+            else:
+                design = str(claim.get('design') or '').strip()
+                traj_key = str(claim.get('trajectory') or '').strip()
+                if design and traj_key not in committed_ids and design not in committed_designs:
+                    _safe_remove_orphan_trajectory_dir(self.project_folder, design)
+                try:
+                    os.unlink(lock_path)
+                except OSError:
+                    pass
+        return live_active, max_claim_id
+
     def recovered_state(self) -> dict:
-        return {'trajectories': csv_row_count(stage_table(self.project_folder, TRAJECTORY_STAGE)), 'accepted': csv_row_count(accepted_table(self.project_folder)), 'rejections': recorded_rejections(self.project_folder)}
+        traj_rows, completed, max_traj_id, accepted = self._durable_table_counts()
+        committed_ids = {str(row.get('trajectory') or '').strip() for row in traj_rows if str(row.get('trajectory') or '').strip()}
+        committed_designs = {str(row.get('design') or '').strip() for row in traj_rows if str(row.get('design') or '').strip()}
+        live_active, max_claim_id = self._scan_claim_locks(committed_ids, committed_designs)
+        return {
+            'next_trajectory': max(completed, max_traj_id, max_claim_id),
+            'completed': completed,
+            'accepted': accepted,
+            'active': live_active,
+        }
+
+    def _normalize_state(self, state) -> dict:
+        if not isinstance(state, dict):
+            return self.recovered_state()
+        if 'completed' not in state:
+            # Legacy v1.1.1 state counters could advance before durable publication; reconcile against durable tables.
+            legacy_traj = max(0, int(state.get('trajectories', 0) or 0))
+            _rows, dur_completed, max_traj_id, dur_accepted = self._durable_table_counts()
+            state['completed'] = dur_completed
+            state['next_trajectory'] = max(int(state.get('next_trajectory', 0) or 0), legacy_traj, dur_completed, max_traj_id)
+            state['accepted'] = dur_accepted
+        state.pop('trajectories', None)
+        state['completed'] = max(0, int(state.get('completed', 0) or 0))
+        state['next_trajectory'] = max(int(state.get('next_trajectory', 0) or 0), state['completed'])
+        state['accepted'] = max(0, int(state.get('accepted', 0) or 0))
+        raw_active = state.get('active')
+        state['active'] = dict(raw_active) if isinstance(raw_active, dict) else {}
+        return state
+
+    def _is_claim_alive(self, traj_key: str, claim: dict) -> bool:
+        host = str(claim.get('host') or '')
+        if host and host != platform.node():
+            return True
+        lock_file = str(claim.get('lock_file') or '')
+        if lock_file:
+            return _claim_lock_alive(self.project_folder, lock_file, host)
+        # Legacy active entry without a process-lifetime flock file: a same-PID entry not owned by
+        # this CampaignProgress instance is stale (PID reuse), never live.
+        pid = claim.get('pid', -1)
+        if pid == os.getpid():
+            return int(traj_key) in self._active_tokens if str(traj_key).isdigit() else False
+        return _pid_alive(pid)
+
+    def _reap_dead_claims(self, state: dict) -> bool:
+        active = state.get('active')
+        if not active:
+            return False
+        dead_keys = [
+            traj_key
+            for traj_key, claim in active.items()
+            if not isinstance(claim, dict) or not self._is_claim_alive(traj_key, claim)
+        ]
+        if not dead_keys:
+            return False
+        traj_rows = read_metric_rows(stage_table(self.project_folder, TRAJECTORY_STAGE))
+        committed_ids = {str(row.get('trajectory') or '').strip() for row in traj_rows if str(row.get('trajectory') or '').strip()}
+        committed_designs = {str(row.get('design') or '').strip() for row in traj_rows if str(row.get('design') or '').strip()}
+        reaped_committed = 0
+        for traj_key in dead_keys:
+            claim = active.pop(traj_key, {})
+            if not isinstance(claim, dict):
+                continue
+            design = str(claim.get('design') or '').strip()
+            was_committed = (str(traj_key) in committed_ids) or bool(design and design in committed_designs)
+            if was_committed:
+                if not claim.get('already_counted'):
+                    reaped_committed += 1
+            elif design:
+                _safe_remove_orphan_trajectory_dir(self.project_folder, design)
+            lock_file = str(claim.get('lock_file') or '')
+            if lock_file and os.path.basename(lock_file) == lock_file:
+                try:
+                    os.unlink(os.path.join(self.project_folder, CLAIMS_DIRNAME, lock_file))
+                except OSError:
+                    pass
+        if reaped_committed or len(traj_rows) > state['completed']:
+            for live_key, live_claim in active.items():
+                if not isinstance(live_claim, dict):
+                    continue
+                live_design = str(live_claim.get('design') or '').strip()
+                if (str(live_key) in committed_ids) or bool(live_design and live_design in committed_designs):
+                    live_claim['already_counted'] = True
+            state['completed'] = max(state['completed'] + reaped_committed, len(traj_rows))
+        table_path = accepted_table(self.project_folder)
+        if os.path.exists(table_path):
+            state['accepted'] = csv_row_count(table_path)
+        ledger_path = os.path.join(self.project_folder, REDESIGNED_FILENAME)
+        if os.path.exists(ledger_path):
+            _resync_redesigned_ledger_locked(self.project_folder, ledger_path)
+        return True
 
     @contextmanager
     def locked_progress(self):
         with locked_campaign_folder(self.state_path):
             try:
-                state = json.loads(Path(self.state_path).read_text())
+                loaded = json.loads(Path(self.state_path).read_text())
+                state = self._normalize_state(loaded)
             except (OSError, ValueError) as unreadable:
                 if os.path.exists(self.state_path):
                     print(f'campaign state rebuilt from the recorded tables: {self.state_path} was not readable ({unreadable})', flush=True)
                 state = self.recovered_state()
+            self._reap_dead_claims(state)
             yield state
             partial_path = f'{self.state_path}.{platform.node()}.{os.getpid()}.{threading.get_ident()}.partial'
             Path(partial_path).write_text(json.dumps(state, sort_keys=True))
             os.replace(partial_path, self.state_path)
 
-    def claim_trajectory(self) -> tuple[int, int] | None:
+    def is_complete(self) -> bool:
+        if not os.path.exists(self.state_path) and not os.path.exists(stage_table(self.project_folder, TRAJECTORY_STAGE)) and not os.path.exists(accepted_table(self.project_folder)):
+            return False
         with self.locked_progress() as state:
             if state['accepted'] >= self.requested_designs:
+                return True
+            return bool(self.max_trajectories and (state['completed'] + len(state['active'])) >= self.max_trajectories)
+
+    def has_remaining_budget(self) -> bool:
+        if not self.max_trajectories:
+            return True
+        return (self._last_completed + self._last_in_flight) < self.max_trajectories
+
+    def claim_trajectory(self) -> tuple[int, int] | None:
+        opened: tuple[int, str, int] | None = None
+        try:
+            with self.locked_progress() as state:
+                if state['accepted'] >= self.requested_designs:
+                    return None
+                in_flight = len(state['active'])
+                if self.max_trajectories and (state['completed'] + in_flight) >= self.max_trajectories:
+                    return None
+                state['next_trajectory'] += 1
+                trajectory_number = state['next_trajectory']
+                token = uuid.uuid4().hex[:12]
+                lock_name = f'claim_{trajectory_number}_{token}.lock'
+                claim_payload = {
+                    'trajectory': trajectory_number,
+                    'token': token,
+                    'host': platform.node(),
+                    'pid': os.getpid(),
+                    'lock_file': lock_name,
+                }
+                fd = _open_claim_lock(self.project_folder, lock_name, claim_payload)
+                opened = (trajectory_number, lock_name, fd)
+                self._active_tokens[trajectory_number] = (token, lock_name, fd)
+                state['active'][str(trajectory_number)] = claim_payload
+                self._last_completed = state['completed']
+                self._last_in_flight = len(state['active'])
+                accepted = state['accepted']
+            return trajectory_number, accepted
+        except BaseException:
+            if opened is not None:
+                traj_num, lock_name, fd = opened
+                self._active_tokens.pop(traj_num, None)
+                _close_and_unlink_claim_lock(self.project_folder, lock_name, fd)
+            raise
+
+    def register_claim_design(self, trajectory_number: int, design: str) -> None:
+        owned = self._active_tokens.get(trajectory_number)
+        with self.locked_progress() as state:
+            claim = state['active'].get(str(trajectory_number))
+            if not isinstance(claim, dict):
+                return
+            claim_token = str(claim.get('token') or '')
+            if claim_token and (owned is None or claim_token != owned[0]):
+                return
+            claim['design'] = design
+            if owned is not None:
+                _update_claim_lock(owned[2], claim)
+
+    def finish_trajectory(self, trajectory_number: int, committed: bool=True) -> None:
+        owned = self._active_tokens.pop(trajectory_number, None)
+        try:
+            with self.locked_progress() as state:
+                claim = state['active'].get(str(trajectory_number))
+                if isinstance(claim, dict):
+                    claim_token = str(claim.get('token') or '')
+                    if claim_token and (owned is None or claim_token != owned[0]):
+                        return
+                    state['active'].pop(str(trajectory_number), None)
+                    if committed and not claim.get('already_counted'):
+                        state['completed'] += 1
+                elif committed and owned is not None:
+                    # State file was recreated without our entry; sync idempotently against durable rows.
+                    traj_rows = read_metric_rows(stage_table(self.project_folder, TRAJECTORY_STAGE))
+                    if traj_rows:
+                        committed_ids = {str(row.get('trajectory') or '').strip() for row in traj_rows if str(row.get('trajectory') or '').strip()}
+                        committed_designs = {str(row.get('design') or '').strip() for row in traj_rows if str(row.get('design') or '').strip()}
+                        for live_key, live_claim in state['active'].items():
+                            if not isinstance(live_claim, dict):
+                                continue
+                            live_design = str(live_claim.get('design') or '').strip()
+                            if (str(live_key) in committed_ids) or bool(live_design and live_design in committed_designs):
+                                live_claim['already_counted'] = True
+                        state['completed'] = max(state['completed'], len(traj_rows))
+                    else:
+                        state['completed'] += 1
+        finally:
+            if owned is not None:
+                _close_and_unlink_claim_lock(self.project_folder, owned[1], owned[2])
+
+    def commit_accepted_design(self, row: dict, metric: str=RANKING_METRIC) -> int | None:
+        """Atomically enforce requested_designs & sequence uniqueness against durable rows, append+rank, and update accepted count.
+
+        Returns the new accepted count, or None if rejected (see `self.last_commit_reject_reason`).
+        """
+        self.last_commit_reject_reason = ''
+        table_path = accepted_table(self.project_folder)
+        state_dir = os.path.realpath(os.path.dirname(self.state_path) or '.')
+        table_dir = os.path.realpath(os.path.dirname(table_path) or '.')
+        same_dir = (state_dir == table_dir)
+
+        def _commit_under_rank_lock(state: dict) -> int | None:
+            existing_rows = read_metric_rows(table_path)
+            if len(existing_rows) >= self.requested_designs:
+                state['accepted'] = len(existing_rows)
+                self.last_commit_reject_reason = 'quota'
                 return None
-            if self.max_trajectories and state['trajectories'] >= self.max_trajectories:
+            design_id = str(row.get('design') or '').strip()
+            if design_id and any(str(r.get('design') or '').strip() == design_id for r in existing_rows):
+                state['accepted'] = len(existing_rows)
+                self.last_commit_reject_reason = 'duplicate_design'
                 return None
-            state['trajectories'] += 1
-            return state['trajectories'], state['accepted']
+            norm_seq = str(row.get('Binder_Sequence') or '').replace('/', '').strip()
+            if norm_seq and any(str(r.get('Binder_Sequence') or '').replace('/', '').strip() == norm_seq for r in existing_rows):
+                state['accepted'] = len(existing_rows)
+                self.last_commit_reject_reason = 'duplicate_sequence'
+                return None
+            _, total_rows = _append_and_rank_accepted_locked(self.project_folder, row, metric)
+            state['accepted'] = total_rows
+            return state['accepted']
+
+        with self.locked_progress() as state:
+            if same_dir:
+                return _commit_under_rank_lock(state)
+            with locked_campaign_folder(table_path):
+                return _commit_under_rank_lock(state)
 
     def record_accepted_design(self) -> int:
         with self.locked_progress() as state:
@@ -193,35 +607,152 @@ class CampaignProgress:
 
     def campaign_status(self) -> tuple[int, int]:
         with self.locked_progress() as state:
-            return state['accepted'], state['trajectories']
-
-    def rejection_counts(self, state: dict) -> dict:
-        return state.setdefault('rejections', recorded_rejections(self.project_folder))
-
-    def record_trajectory_outcome(self, terminated_stage: str | None) -> None:
-        with self.locked_progress() as state:
-            terminated = self.rejection_counts(state)['terminated']
-            stage = terminated_stage or COMPLETED_TRAJECTORY
-            terminated[stage] = terminated.get(stage, 0) + 1
-
-    def record_candidate_outcome(self, failed_filters) -> None:
-        with self.locked_progress() as state:
-            rejections = self.rejection_counts(state)
-            rejections['candidates_scored'] += 1
-            rejections['candidates_rejected'] += 1 if failed_filters else 0
-            for name in failed_filters:
-                rejections['failed_filters'][name] = rejections['failed_filters'].get(name, 0) + 1
+            return state['accepted'], state['completed']
 
 def redesigned_binder_sequences(project_folder: str) -> set[str]:
     return {row['Binder_Sequence'].replace('/', '') for path in (stage_table(project_folder, REFOLD_STAGE), accepted_table(project_folder))
             for row in read_metric_rows(path) if row.get('Binder_Sequence')}
 
+def _ensure_redesigned_ledger_locked(project_folder: str, path: str) -> set[str]:
+    if not os.path.exists(path):
+        seeds = sorted(redesigned_binder_sequences(project_folder))
+        partial_path = f'{path}.{platform.node()}.{os.getpid()}.{threading.get_ident()}.partial'
+        Path(partial_path).write_text(''.join(f'{drawn}\n' for drawn in seeds))
+        os.replace(partial_path, path)
+        return set(seeds)
+    return set(Path(path).read_text().split())
+
+def _resync_redesigned_ledger_locked(project_folder: str, path: str) -> set[str]:
+    existing = _ensure_redesigned_ledger_locked(project_folder, path)
+    durable = redesigned_binder_sequences(project_folder)
+    missing = sorted(durable - existing)
+    if missing:
+        with open(path, 'a') as redesigned_file:
+            redesigned_file.write(''.join(f'{seq}\n' for seq in missing))
+        existing.update(missing)
+    return existing
+
+def _load_pending_sequences_locked(project_folder: str, pending_path: str) -> tuple[dict[str, dict], bool]:
+    try:
+        raw = json.loads(Path(pending_path).read_text()) if os.path.isfile(pending_path) else {}
+    except (OSError, ValueError):
+        raw = {}
+    if not isinstance(raw, dict):
+        raw = {}
+    live: dict[str, dict] = {}
+    live_locks: set[str] = set()
+    reaped = False
+    for seq, info in raw.items():
+        if not isinstance(info, dict):
+            reaped = True
+            continue
+        lock_name = str(info.get('lock_file') or '')
+        host = str(info.get('host') or '')
+        if _claim_lock_alive(project_folder, lock_name, host):
+            live[seq] = info
+            if lock_name:
+                live_locks.add(lock_name)
+        else:
+            reaped = True
+            if lock_name and os.path.basename(lock_name) == lock_name:
+                try:
+                    os.unlink(os.path.join(project_folder, CLAIMS_DIRNAME, lock_name))
+                except OSError:
+                    pass
+    # Sweep any dead unreferenced `seq_*.lock` files left behind by crashed processes.
+    claims_dir = os.path.join(project_folder, CLAIMS_DIRNAME)
+    if os.path.isdir(claims_dir):
+        for entry in os.listdir(claims_dir):
+            if not (entry.startswith('seq_') and entry.endswith('.lock')) or entry in live_locks:
+                continue
+            if not _claim_lock_alive(project_folder, entry, ''):
+                try:
+                    os.unlink(os.path.join(claims_dir, entry))
+                except OSError:
+                    pass
+    return live, reaped
+
+def _write_pending_sequences_locked(pending_path: str, pending: dict[str, dict]) -> None:
+    partial_path = f'{pending_path}.{platform.node()}.{os.getpid()}.{threading.get_ident()}.partial'
+    Path(partial_path).write_text(json.dumps(pending, sort_keys=True))
+    os.replace(partial_path, pending_path)
+
+def claim_redesigned_sequence(project_folder: str, sequence: str) -> bool:
+    """Atomically reserve `sequence` across concurrent workers; returns True if already seen/claimed."""
+    path = os.path.join(project_folder, REDESIGNED_FILENAME)
+    pending_path = os.path.join(project_folder, REDESIGNED_PENDING_FILENAME)
+    with locked_campaign_folder(path):
+        pending, reaped = _load_pending_sequences_locked(project_folder, pending_path)
+        seen = _resync_redesigned_ledger_locked(project_folder, path) if reaped else _ensure_redesigned_ledger_locked(project_folder, path)
+        if sequence in seen or sequence in pending:
+            if reaped:
+                _write_pending_sequences_locked(pending_path, pending)
+            _release_process_sequence_lock_if_idle(project_folder, pending)
+            return True
+        lock_name = _process_sequence_lock_name(project_folder)
+        pending[sequence] = {'host': platform.node(), 'lock_file': lock_name}
+        try:
+            _write_pending_sequences_locked(pending_path, pending)
+        except BaseException:
+            pending.pop(sequence, None)
+            _release_process_sequence_lock_if_idle(project_folder, pending)
+            raise
+        return False
+
+def release_redesigned_sequence(project_folder: str, sequence: str) -> None:
+    """Release an uncommitted provisional sequence reservation owned by this process."""
+    path = os.path.join(project_folder, REDESIGNED_FILENAME)
+    pending_path = os.path.join(project_folder, REDESIGNED_PENDING_FILENAME)
+    if not os.path.isfile(pending_path):
+        _release_process_sequence_lock_if_idle(project_folder, {})
+        return
+    root_real = os.path.realpath(project_folder)
+    with _PROCESS_SEQ_LOCKS_GUARD:
+        owned = _PROCESS_SEQ_LOCKS.get(root_real)
+        owned_lock = owned[0] if owned is not None else ''
+    with locked_campaign_folder(path):
+        pending, reaped = _load_pending_sequences_locked(project_folder, pending_path)
+        if reaped:
+            _resync_redesigned_ledger_locked(project_folder, path)
+        entry = pending.get(sequence)
+        removed = False
+        if isinstance(entry, dict) and ((not entry.get('lock_file')) or (owned_lock and entry.get('lock_file') == owned_lock)):
+            pending.pop(sequence, None)
+            removed = True
+        if removed or reaped:
+            _write_pending_sequences_locked(pending_path, pending)
+        _release_process_sequence_lock_if_idle(project_folder, pending)
+
+def is_redesigned_sequence(project_folder: str, sequence: str) -> bool:
+    """Read-only check whether a redesigned sequence has already been durably recorded."""
+    path = os.path.join(project_folder, REDESIGNED_FILENAME)
+    with locked_campaign_folder(path):
+        return sequence in _ensure_redesigned_ledger_locked(project_folder, path)
+
+def record_redesigned_sequence(project_folder: str, sequence: str) -> None:
+    """Promote a redesigned sequence into the durable ledger after its refolded outputs are committed."""
+    path = os.path.join(project_folder, REDESIGNED_FILENAME)
+    pending_path = os.path.join(project_folder, REDESIGNED_PENDING_FILENAME)
+    with locked_campaign_folder(path):
+        pending: dict[str, dict] = {}
+        reaped = False
+        if os.path.isfile(pending_path):
+            pending, reaped = _load_pending_sequences_locked(project_folder, pending_path)
+        seen = _resync_redesigned_ledger_locked(project_folder, path) if reaped else _ensure_redesigned_ledger_locked(project_folder, path)
+        if sequence not in seen:
+            with open(path, 'a') as redesigned_file:
+                redesigned_file.write(f'{sequence}\n')
+        if os.path.isfile(pending_path):
+            removed = pending.pop(sequence, None) is not None
+            if removed or reaped:
+                _write_pending_sequences_locked(pending_path, pending)
+        _release_process_sequence_lock_if_idle(project_folder, pending)
+
 def redesigned_sequence(project_folder: str, sequence: str) -> bool:
     path = os.path.join(project_folder, REDESIGNED_FILENAME)
     with locked_campaign_folder(path):
-        if not os.path.exists(path):
-            Path(path).write_text(''.join(f'{drawn}\n' for drawn in sorted(redesigned_binder_sequences(project_folder))))
-        if sequence in set(Path(path).read_text().split()):
+        seen = _ensure_redesigned_ledger_locked(project_folder, path)
+        if sequence in seen:
             return True
         with open(path, 'a') as redesigned_file:
             redesigned_file.write(f'{sequence}\n')
@@ -380,7 +911,10 @@ def archived_metric_rows(archive_path: str, filename: str) -> list[dict]:
         return list(csv.DictReader(io.TextIOWrapper(archive.open(member), newline=''))) if member else []
 
 def trajectory_metric_rows(project_folder: str, filename: str='losses.csv') -> list[list[dict]]:
-    return [read_metric_rows(trajectory_output_path(directory, filename)) for directory in trajectory_directories(project_folder)] + [archived_metric_rows(path, filename) for path in trajectory_archives(project_folder)]
+    archives = trajectory_archives(project_folder)
+    archived_names = {os.path.basename(path)[:-len(TRAJECTORY_ARCHIVE_SUFFIX)] for path in archives}
+    unarchived_dirs = [directory for directory in trajectory_directories(project_folder) if os.path.basename(directory) not in archived_names]
+    return [read_metric_rows(trajectory_output_path(directory, filename)) for directory in unarchived_dirs] + [archived_metric_rows(path, filename) for path in archives]
 
 def recorded_trajectory_rows(project_folder: str, design: str, filename: str='losses.csv') -> list[dict]:
     trajectory_directory = os.path.join(stage_folder(project_folder, TRAJECTORY_STAGE), design)
@@ -510,23 +1044,87 @@ def _write_ranked_rows(project_folder: str, accepted_rows: list[dict], metric: s
     all_columns = list(dict.fromkeys(name for row in ranked_rows for name in row))
     return write_csv_rows(ranked_rows, stage_table(project_folder, RANK_STAGE), ordered_csv_columns(all_columns))
 
+def _merge_legacy_mol1_enrichments(project_folder: str, rows: list[dict]) -> list[dict]:
+    """In legacy flat layouts (`accepted.csv` != `ranked.csv`), preserve prior Mol-1 enrichments from `ranked.csv`."""
+    acc_path = accepted_table(project_folder)
+    rank_path = stage_table(project_folder, RANK_STAGE)
+    if acc_path == rank_path or not os.path.exists(rank_path):
+        return rows
+    ranked_by_design = {
+        str(r.get('design') or ''): r
+        for r in read_metric_rows(rank_path)
+        if str(r.get('design') or '')
+    }
+    if not ranked_by_design:
+        return rows
+    merged = []
+    for row in rows:
+        prior = ranked_by_design.get(str(row.get('design') or ''))
+        if prior:
+            carried = {
+                k: v for k, v in prior.items()
+                if (k.startswith('Mol1_') or k == 'BC2_Rank') and v not in ('', None) and not row.get(k)
+            }
+            merged.append({**row, **carried} if carried else row)
+        else:
+            merged.append(row)
+    return merged
+
 def write_ranked_designs(project_folder: str, metric: str, reconcile: bool=False) -> str | None:
-    accepted_rows = read_metric_rows(accepted_table(project_folder))
+    acc_path = accepted_table(project_folder)
+    rank_path = stage_table(project_folder, RANK_STAGE)
+    original_rows = read_metric_rows(acc_path)
+    accepted_rows = _merge_legacy_mol1_enrichments(project_folder, original_rows)
     if reconcile:
         rank_folder = stage_folder(project_folder, RANK_STAGE)
         accepted_rows = [row for row in accepted_rows if accepted_structure_present(rank_folder, row.get('design', ''))]
+        if acc_path != rank_path and len(accepted_rows) != len(original_rows):
+            acc_cols = ordered_csv_columns(name for row in (original_rows or accepted_rows) for name in row)
+            if acc_cols:
+                surviving_designs = {str(r.get('design') or '') for r in accepted_rows}
+                surviving_acc = [r for r in original_rows if str(r.get('design') or '') in surviving_designs]
+                write_csv_rows(surviving_acc, acc_path, acc_cols)
+        if not accepted_rows and original_rows:
+            cols = ordered_csv_columns(name for row in original_rows for name in row)
+            return write_csv_rows([], rank_path, cols)
     return _write_ranked_rows(project_folder, accepted_rows, metric)
 
 def rank_accepted_designs(project_folder: str, metric: str=RANKING_METRIC) -> str | None:
-    if not os.path.exists(accepted_table(project_folder)):
+    acc_path = accepted_table(project_folder)
+    if not os.path.exists(acc_path):
         return None
-    with locked_campaign_folder(accepted_table(project_folder)):
-        return write_ranked_designs(project_folder, metric, reconcile=True)
+    with locked_campaign_folder(acc_path):
+        written = write_ranked_designs(project_folder, metric, reconcile=True)
+        remaining = csv_row_count(stage_table(project_folder, RANK_STAGE))
+    state_path = os.path.join(project_folder, '.campaign_state.json')
+    if os.path.exists(state_path):
+        prog = CampaignProgress(project_folder, 0)
+        with prog.locked_progress() as state:
+            state['accepted'] = remaining
+    return written
+
+def _append_and_rank_accepted_locked(project_folder: str, row: dict, metric: str=RANKING_METRIC) -> tuple[str | None, int]:
+    """Append one accepted row and rank in a single atomic write when accepted and ranked share one CSV."""
+    acc_path = accepted_table(project_folder)
+    rank_path = stage_table(project_folder, RANK_STAGE)
+    existing_rows = read_metric_rows(acc_path)
+    design_id = str(row.get('design') or '').strip()
+    if design_id and any(str(r.get('design') or '').strip() == design_id for r in existing_rows):
+        written = _write_ranked_rows(project_folder, _merge_legacy_mol1_enrichments(project_folder, existing_rows), metric)
+        return written, len(existing_rows)
+    updated_rows = existing_rows + [recorded_row(row)]
+    if acc_path == rank_path:
+        written = _write_ranked_rows(project_folder, updated_rows, metric)
+        return written, len(updated_rows)
+    # Legacy flat layout keeps accepted.csv separate from ranked.csv.
+    append_metric_row(acc_path, row)
+    written = _write_ranked_rows(project_folder, _merge_legacy_mol1_enrichments(project_folder, updated_rows), metric)
+    return written, len(updated_rows)
 
 def append_accepted_design(project_folder: str, row: dict, metric: str=RANKING_METRIC) -> str | None:
     with locked_campaign_folder(accepted_table(project_folder)):
-        append_metric_row(accepted_table(project_folder), row)
-        return write_ranked_designs(project_folder, metric)
+        written, _ = _append_and_rank_accepted_locked(project_folder, row, metric)
+        return written
 
 def update_accepted_design_metrics(project_folder: str, updates_by_design: dict[str, dict], metric: str=RANKING_METRIC) -> str | None:
     if not updates_by_design:
@@ -535,7 +1133,7 @@ def update_accepted_design_metrics(project_folder: str, updates_by_design: dict[
     if not os.path.exists(table_path):
         return None
     with locked_campaign_folder(table_path):
-        rows = read_metric_rows(table_path)
+        rows = _merge_legacy_mol1_enrichments(project_folder, read_metric_rows(table_path))
         if not rows:
             return None
         merged = [{**row, **updates_by_design[row.get('design', '')]} if row.get('design', '') in updates_by_design else row for row in rows]
@@ -630,25 +1228,77 @@ def design_model_scores(structure: str) -> dict[str, dict[str, float]]:
         scores.setdefault(model_name, {})[name[:-len(model_name) - 1]] = float(value)
     return scores
 
-def checkpoint_digest(path: str) -> str:
-    with open(path, 'rb') as checkpoint_file:
-        return hashlib.file_digest(checkpoint_file, 'sha256').hexdigest()
+CAMPAIGN_METADATA_FORMAT = 2
+
+def _checkpoint_summary(path: str) -> dict[str, int]:
+    try:
+        return {'size_bytes': os.path.getsize(path)}
+    except OSError:
+        return {}
+
+def read_campaign_metadata_record(project_folder: str) -> dict | None:
+    """Read authoritative campaign metadata, preferring canonical format >= 2 over legacy hashed siblings."""
+    root = Path(project_folder)
+    if not root.is_dir():
+        return None
+    base_path = root / f'{CAMPAIGN_METADATA_NAME}.json'
+    base_payload: dict | None = None
+    if base_path.is_file():
+        try:
+            loaded = json.loads(base_path.read_text())
+            if isinstance(loaded, dict) and isinstance(loaded.get('settings'), dict):
+                base_payload = loaded
+        except (OSError, ValueError):
+            base_payload = None
+    if base_payload is not None and int(base_payload.get('metadata_format') or 1) >= CAMPAIGN_METADATA_FORMAT:
+        return base_payload
+    siblings = sorted(
+        root.glob(f'{CAMPAIGN_METADATA_NAME}_*.json'),
+        key=lambda p: p.stat().st_mtime,
+        reverse=True,
+    )
+    for path in siblings:
+        try:
+            loaded = json.loads(path.read_text())
+            if isinstance(loaded, dict) and isinstance(loaded.get('settings'), dict):
+                return loaded
+        except (OSError, ValueError):
+            continue
+    return base_payload
+
+def read_campaign_metadata_settings(project_folder: str) -> dict:
+    record = read_campaign_metadata_record(project_folder)
+    return dict(record['settings']) if record and isinstance(record.get('settings'), dict) else {}
 
 def write_campaign_metadata(project_folder: str, settings: dict, settings_path: str, checkpoint_paths: tuple[str, ...], metadata: dict[str, str] | None=None) -> str:
-    from bindcraft.af import accel
-    from bindcraft.settings import resolve_fast_kernels, resolved_campaign_facts
+    from bindcraft.settings import resolved_campaign_facts
     lengths = sampled_binder_lengths(settings)
-    runtime_info = accel.runtime_kernel_summary(
-        fast_kernels=resolve_fast_kernels(settings),
-        attention_backend=settings.get('attention_backend'),
-    )
-    record = {'version': VERSION, 'revision': source_revision(), 'settings_path': str(Path(settings_path).resolve()), 'settings': settings, 'resolved': resolved_campaign_facts(settings), 'runtime': runtime_info, **({'sampled_binder_lengths': length_choices(lengths)} if lengths else {}), 'settings_digest': settings_digest(settings), 'checkpoints': {path: checkpoint_digest(path) for path in checkpoint_paths}, **({'metadata': metadata} if metadata else {})}
-    record_text = json.dumps(json_compatible(record), indent=2, sort_keys=True)
     os.makedirs(project_folder, exist_ok=True)
     metadata_path = os.path.join(project_folder, f'{CAMPAIGN_METADATA_NAME}.json')
-    if os.path.exists(metadata_path) and Path(metadata_path).read_text() != record_text:
-        metadata_path = os.path.join(project_folder, f'{CAMPAIGN_METADATA_NAME}_{hashlib.sha256(record_text.encode()).hexdigest()[:12]}.json')
-    Path(metadata_path).write_text(record_text)
+    existing = read_campaign_metadata_record(project_folder)
+    original_settings = None
+    if existing is not None:
+        prev_orig = existing.get('original_settings')
+        prev_settings = prev_orig if isinstance(prev_orig, dict) else existing.get('settings')
+        if isinstance(prev_settings, dict) and json_compatible(prev_settings) != json_compatible(settings):
+            original_settings = prev_settings
+    record = {
+        'metadata_format': CAMPAIGN_METADATA_FORMAT,
+        'version': VERSION,
+        'revision': source_revision(),
+        'settings_path': str(Path(settings_path).resolve()),
+        'settings': settings,
+        **({'original_settings': original_settings} if original_settings is not None else {}),
+        'resolved': resolved_campaign_facts(settings),
+        **({'sampled_binder_lengths': length_choices(lengths)} if lengths else {}),
+        'settings_digest': settings_digest(settings),
+        'checkpoints': {path: _checkpoint_summary(path) for path in checkpoint_paths},
+        **({'metadata': metadata} if metadata else {}),
+    }
+    record_text = json.dumps(json_compatible(record), indent=2, sort_keys=True)
+    partial_path = f'{metadata_path}.{platform.node()}.{os.getpid()}.{threading.get_ident()}.partial'
+    Path(partial_path).write_text(record_text)
+    os.replace(partial_path, metadata_path)
     print(campaign_metadata_written(record['version'], record['settings_path'], metadata_path), flush=True)
     return metadata_path
 

@@ -10,19 +10,19 @@ import time
 from dataclasses import dataclass
 import jax
 from bindcraft import _apple, protein_preparation as _protein_preparation
-from bindcraft.af2 import AlphaFoldDesignModel, MONOMER_POOL, MULTIMER_POOL, campaign_length_bucket, pad_design_chains, padded_prediction_complex, padded_prediction_length
-from bindcraft.campaign_output import trajectory_output_path, CampaignProgress, DEFAULT_PROJECT_FOLDER, RANKING_METRIC, RANK_STAGE, REFOLD_STAGE, TRAJECTORY_STAGE, accepted_state_suffixes, accepted_table, append_accepted_design, append_campaign_metrics, archive_trajectory_folder, campaign_folders, claimed_trajectory_directory, designed_span_stamp, discard_trajectory_structures, drawn_weight_stamp, model_score_stamp, rank_accepted_designs, read_metric_rows, reprediction_facts, structure_metadata, stage_folder, stage_table, target_ordered_row, timing_stamp, update_accepted_design_metrics, weighted_target_order, write_campaign_metadata, write_campaign_summary
+from bindcraft.af2 import AlphaFoldDesignModel, MONOMER_POOL, MULTIMER_POOL, campaign_length_bucket, pad_design_chains, padded_prediction_length
+from bindcraft.campaign_output import CAMPAIGN_METADATA_NAME, SUMMARY_FILENAME, trajectory_output_path, CampaignProgress, DEFAULT_PROJECT_FOLDER, RANKING_METRIC, RANK_STAGE, REFOLD_STAGE, TRAJECTORY_STAGE, accepted_state_suffixes, accepted_table, append_accepted_design, append_campaign_metrics, archive_trajectory_folder, campaign_folders, claimed_trajectory_directory, designed_span_stamp, discard_trajectory_structures, drawn_weight_stamp, model_score_stamp, rank_accepted_designs, read_metric_rows, reprediction_facts, structure_metadata, stage_folder, stage_table, target_ordered_row, timing_stamp, update_accepted_design_metrics, weighted_target_order, write_campaign_metadata, write_campaign_summary
 from bindcraft.campaign_log import binder_optimization, campaign_budget_exhausted, campaign_closed, campaign_header, campaign_label, design_worker_index, speaks_for_the_campaign, trajectory_already_designed, trajectory_design_label, trajectory_header
 from bindcraft.design_identity import design_hash, design_name
 from bindcraft.parameter_sweep import arm_trajectory_budget, autotuned_settings, autotuned_stamp, parameter_sweep_arms, parameter_sweep_options, sweep_block_budgets, write_sweep_record
 from bindcraft.MPNN_stage import redesign_and_validate_binders
-from bindcraft.filters import INTERFACE_PDAE_METRICS, _filter_pass_cache, all_atom_clashes_metric, backbone_clashes_metric, binder_chain_sequences, design_sequence_report, design_stage_filters, evaluate_design_filters, residue_confidence_tracks, validates_unbound_binder
+from bindcraft.filters import INTERFACE_PDAE_METRICS, all_atom_clashes_metric, backbone_clashes_metric, binder_chain_sequences, design_sequence_report, design_stage_filters, evaluate_design_filters, residue_confidence_tracks, validates_unbound_binder
 from bindcraft.design_workers import dispatch_design_workers, report_campaign_close, running_as_design_worker, selected_design_gpus
-from bindcraft.desperation import desperate_settings
+from bindcraft.desperation import desperate_settings_with_rung
 from bindcraft.loss import DISTOGRAM_DEPENDENT_LOSSES
 from bindcraft.model_weights import model_weights
 from bindcraft.preflight import cleaned_campaign_settings, preflight_campaign
-from bindcraft.protein import BINDER_ALONE, StructurePrediction, relax_protein_complex, superposed_on_binder, write_structure
+from bindcraft.protein import BINDER_ALONE, ResidueFlags, StructurePrediction, has_residue_flag, relax_protein_complex, superposed_on_binder, write_structure
 from bindcraft.proteinmpnn import ProteinMPNNSequenceModel
 from bindcraft.settings import DEFAULT_SETTINGS, PRESET_TIERS, build_design_settings, design_seeds_from_given_coordinates, parse_setting_overrides, read_campaign_metadata, read_settings, requested_core_profiles, requested_preset_names, resolve_cyclic_offset_mode, resolve_fast_kernels, resolve_validation_crop_flank, resolve_validation_model, select_design_and_validation_models, target_state_names, validation_seeds_from_given_coordinates
 from bindcraft.protein_preparation import crops_a_disordered_target, receptor_chain_layouts, design_residue_count, frame_holding_target, initialize_design_trajectory, prepare_targets, states_holding_the_frame, target_frame_report, sampled_trajectory_values, validation_target_states
@@ -139,6 +139,7 @@ def _grad_length_bucket_key(
     target_pad_length: int = 0,
     binder_copies: int = 1,
     binder_chain_lengths: tuple[int, ...] | None = None,
+    binder_chain_designed: tuple[bool, ...] | None = None,
 ) -> tuple:
     """Complex-aligned gradient bucket key matching pad_design_chains for variable-length campaigns."""
     copies = max(1, int(binder_copies))
@@ -147,8 +148,39 @@ def _grad_length_bucket_key(
         (name, max(len(p), target_pad_length) if target_pad_length else len(p))
         for name, p in sorted(trajectory_targets.items())
     )
+    has_held = (
+        binder_chain_lengths is not None
+        and binder_chain_designed is not None
+        and len(binder_chain_designed) == len(binder_chain_lengths)
+        and not all(binder_chain_designed)
+    )
     if bucket_size <= 1:
+        if has_held:
+            assert binder_chain_lengths is not None and binder_chain_designed is not None
+            effective_binder = sum(
+                int(cl) if is_des else (max(int(cl), target_pad_length) if target_pad_length else int(cl))
+                for cl, is_des in zip(binder_chain_lengths, binder_chain_designed)
+            )
+            return (effective_binder, n_binder_chains, target_lens)
         return (int(drawn_binder_length), n_binder_chains, target_lens)
+    if has_held:
+        assert binder_chain_lengths is not None and binder_chain_designed is not None
+        designed_lens = [int(cl) for cl, is_des in zip(binder_chain_lengths, binder_chain_designed) if is_des]
+        held_total = sum(
+            (max(int(cl), target_pad_length) if target_pad_length else int(cl))
+            for cl, is_des in zip(binder_chain_lengths, binder_chain_designed)
+            if not is_des
+        )
+        if len(designed_lens) == 1 and len(target_lens) == 1:
+            t_name, t_len = target_lens[0]
+            aligned_total = padded_prediction_length(designed_lens[0] + held_total + t_len, bucket_size)
+            return ((t_name, t_len, aligned_total),)
+        binder_bucket = sum(padded_prediction_length(cl, bucket_size) for cl in designed_lens) + held_total
+        return (
+            binder_bucket,
+            n_binder_chains,
+            tuple((t_name, t_len, padded_prediction_length(binder_bucket + t_len, bucket_size)) for t_name, t_len in target_lens),
+        )
     if n_binder_chains <= 1 and len(target_lens) == 1:
         t_name, t_len = target_lens[0]
         aligned_total = padded_prediction_length(int(drawn_binder_length) + t_len, bucket_size)
@@ -199,6 +231,7 @@ def trajectory_length_bucket(design_settings, key: jax.Array, trajectory_number:
     binder_init_key, conf_key = jax.random.split(jax.random.split(traj_key)[0])
     binder_chains = _protein_preparation.prepare_binder_chains(design_settings, binder_init_key)
     chain_lens = tuple(len(p) for p in binder_chains.values())
+    chain_designed = tuple(bool(has_residue_flag(p.flags, ResidueFlags.DESIGN).any()) for p in binder_chains.values())
     if known_targets is not None and not crops_a_disordered_target(design_settings):
         targets = known_targets
     else:
@@ -211,6 +244,7 @@ def trajectory_length_bucket(design_settings, key: jax.Array, trajectory_number:
         target_pad_length=target_pad_length,
         binder_copies=max(1, int(getattr(design_settings.binder, 'copies', 1))),
         binder_chain_lengths=chain_lens,
+        binder_chain_designed=chain_designed,
     )
 
 def resolved_attention_route(design_settings, alphafold_model, key: jax.Array) -> str:
@@ -223,45 +257,12 @@ def _bg_compile_forced() -> bool:
     return os.environ.get('BC2_BG_COMPILE', '').strip().lower() == 'force'
 
 
-def _mpnn_warmup_signature(decode_states: dict, bucket_size: int, target_pad_length: int, tied: bool, seq_candidates: int) -> tuple:
-    """Exact ProteinMPNN compile signature: padded chain lengths per state, tie mode, and candidate batch counts."""
-    if tied:
-        state_names = tuple(sorted(decode_states))
-        separated = {
-            f'{chain_name}.{state_name}': protein
-            for state_name in state_names
-            for chain_name, protein in decode_states[state_name].items()
-        }
-        padded = padded_prediction_complex(separated, bucket_size, target_pad_length)
-        chain_lens = tuple(len(padded[name]) for name in sorted(padded))
-        return ('tied', seq_candidates, chain_lens)
-    rotation = tuple(decode_states)
-    assigned = [rotation[i % len(rotation)] for i in range(seq_candidates)]
-    per_state = []
-    for state_name in sorted(decode_states):
-        cnt = assigned.count(state_name)
-        if cnt > 0:
-            padded = padded_prediction_complex(decode_states[state_name], bucket_size, target_pad_length)
-            per_state.append((state_name, cnt, tuple(len(padded[name]) for name in sorted(padded))))
-    return ('untied', tuple(per_state))
-
-
 def _model_compile_config(model) -> tuple:
     lock = getattr(model, '_state_lock', None)
     if lock is not None:
         with lock:
             return (model.num_recycle, model.target_flexibility, model.large_complex_initialization)
     return (getattr(model, 'num_recycle', 0), getattr(model, 'target_flexibility', 0.0), getattr(model, 'large_complex_initialization', False))
-
-
-def _predict_state_lengths(protein_states: dict, bucket_size: int, target_pad_length: int) -> tuple[int, ...]:
-    lengths = []
-    for state_name in sorted(protein_states):
-        comp = protein_states[state_name]
-        if target_pad_length:
-            comp = padded_prediction_complex(comp, bucket_size, target_pad_length)
-        lengths.append(padded_prediction_length(sum(len(p) for p in comp.values()), bucket_size))
-    return tuple(lengths)
 
 
 def _single_state_gradient_slices(protein_states: dict, losses: dict) -> list[tuple[dict, dict]]:
@@ -326,31 +327,6 @@ def _representative_models_by_family(model, model_names: tuple[str, ...]) -> tup
     return tuple(reps)
 
 
-def compile_next_length_bucket(design_settings, alphafold_model, key: jax.Array, trajectory_number: int) -> threading.Thread:
-    ctx = contextvars.copy_context()
-    from bindcraft.af import accel
-    fast_override = accel._FAST_KERNELS_CTX.get()
-    def compile_gradient_graph() -> None:
-        def _run() -> None:
-            protein_states, _multi_chain_binders, losses = initialize_design_trajectory(design_settings, jax.random.split(jax.random.fold_in(key, trajectory_number))[0])
-            for active_states, active_losses in _single_state_gradient_slices(protein_states, losses):
-                alphafold_model.sequence_gradients(active_states, active_losses, model=alphafold_model.models[0], compile_only=True, compile_blocking=False)
-            alphafold_model.predict(protein_states, model=alphafold_model.models[0], compile_only=True, compile_blocking=False)
-        try:
-            def _in_ctx() -> None:
-                if fast_override is not None:
-                    with accel.fast_kernels_context(fast_override):
-                        _run()
-                else:
-                    _run()
-            ctx.run(_in_ctx)
-        except Exception as compile_failure:
-            print(f'compiling the next length bucket failed, leaving it to the trajectory that folds there ({compile_failure})', flush=True)
-    compile_thread = threading.Thread(target=compile_gradient_graph, daemon=True)
-    compile_thread.start()
-    return compile_thread
-
-
 class _CampaignBackgroundCompiler:
     """Single-worker background XLA precompiler serialized strictly after foreground compiles.
 
@@ -371,21 +347,19 @@ class _CampaignBackgroundCompiler:
         from bindcraft.af import accel
         fast_override = accel._FAST_KERNELS_CTX.get()
         def _wrapped() -> None:
-            completed = False
             try:
                 def _run():
                     if fast_override is not None:
                         with accel.fast_kernels_context(fast_override):
                             return fn()
                     return fn()
-                result = ctx.run(_run)
-                completed = (result is not False)
+                ctx.run(_run)
             except Exception as compile_failure:
                 print(f'background compile ({task_key[0]}) skipped, leaving it to execution ({compile_failure})', flush=True)
             finally:
-                if not completed or task_key[0] == 'mpnn_predict':
-                    with self._lock:
-                        self._queued.discard(task_key)
+                # Deduplicate in-flight tasks only; the models own compile-cache residency.
+                with self._lock:
+                    self._queued.discard(task_key)
         with self._lock:
             if self._closed or task_key in self._queued:
                 return
@@ -418,15 +392,23 @@ class _CampaignBackgroundCompiler:
         self._executor.shutdown(wait=wait, cancel_futures=True)
 
 
-def _trajectory_binder_chain_lengths(design_settings, trajectory_random_key: jax.Array, drawn_binder_length: int) -> tuple[int, ...]:
-    """Return per-chain binder residue lengths matching initialize_design_trajectory / trajectory_length_bucket."""
+def _trajectory_binder_chain_specs(design_settings, trajectory_random_key: jax.Array, drawn_binder_length: int) -> tuple[tuple[int, ...], tuple[bool, ...]]:
+    """Return (chain_lengths, chain_has_design_flags) matching initialize_design_trajectory."""
     if getattr(design_settings.binder, 'scaffold', None):
         binder_init_key, _ = jax.random.split(jax.random.split(trajectory_random_key)[0])
         binder_chains = _protein_preparation.prepare_binder_chains(design_settings, binder_init_key)
-        return tuple(len(p) for p in binder_chains.values())
+        lens = tuple(len(p) for p in binder_chains.values())
+        designed = tuple(bool(has_residue_flag(p.flags, ResidueFlags.DESIGN).any()) for p in binder_chains.values())
+        return lens, designed
     copies = max(1, int(getattr(design_settings.binder, 'copies', 1)))
     base_len, rem = divmod(int(drawn_binder_length), copies)
-    return tuple(base_len + (1 if idx < rem else 0) for idx in range(copies))
+    lens = tuple(base_len + (1 if idx < rem else 0) for idx in range(copies))
+    return lens, (True,) * len(lens)
+
+
+def _trajectory_binder_chain_lengths(design_settings, trajectory_random_key: jax.Array, drawn_binder_length: int) -> tuple[int, ...]:
+    """Return per-chain binder residue lengths matching initialize_design_trajectory / trajectory_length_bucket."""
+    return _trajectory_binder_chain_specs(design_settings, trajectory_random_key, drawn_binder_length)[0]
 
 
 def _make_bg_scheduler(
@@ -450,29 +432,28 @@ def _make_bg_scheduler(
     compiled_length_buckets: set,
     compiled_buckets_lock: threading.Lock,
     binder_chain_lengths: tuple[int, ...] | None = None,
+    binder_chain_designed: tuple[bool, ...] | None = None,
     mpnn_model=None,
 ):
     """Build a snapshot-bound background compile scheduler with zero loop-variable capture."""
     bucket_size = getattr(alphafold_model, 'length_bucket_size', 32)
     target_pad_len = getattr(alphafold_model, 'target_pad_length', 0)
     copies = max(1, int(getattr(design_settings.binder, 'copies', 1)))
-    n_binder_chains = len(binder_chain_lengths) if binder_chain_lengths is not None else copies
-    binder_base = (
-        _padded_binder_total_length(
-            drawn_binder_length, bucket_size, binder_copies=copies, binder_chain_lengths=binder_chain_lengths
+    if binder_chain_lengths is not None:
+        eff_binder_lens = tuple(int(cl) for cl in binder_chain_lengths)
+        eff_binder_designed = (
+            tuple(bool(flag) for flag in binder_chain_designed)
+            if binder_chain_designed is not None and len(binder_chain_designed) == len(eff_binder_lens)
+            else None
         )
-        if (bucket_size > 1 and n_binder_chains > 1)
-        else int(drawn_binder_length)
-    )
-    # Exact padded predict complex length key matching af2.padded_prediction_complex!
+    else:
+        base_len, rem = divmod(int(drawn_binder_length), copies)
+        eff_binder_lens = tuple(base_len + (1 if idx < rem else 0) for idx in range(copies))
+        eff_binder_designed = None
+    # Exact padded predict complex length key owned by AlphaFoldDesignModel!
     predict_complex_lens = tuple(
-        (
-            padded_prediction_length(
-                binder_base + (max(len(p), target_pad_len) if target_pad_len else len(p)),
-                bucket_size,
-            )
-            if bucket_size > 1
-            else int(drawn_binder_length) + (max(len(p), target_pad_len) if target_pad_len else len(p))
+        AlphaFoldDesignModel.predicted_length_for_chains(
+            eff_binder_lens, len(p), bucket_size=bucket_size, target_pad_length=target_pad_len, binder_chain_designed=eff_binder_designed
         )
         for _, p in sorted(trajectory_targets.items())
     )
@@ -487,27 +468,19 @@ def _make_bg_scheduler(
         for st in getattr(design_settings, 'prepared_states', ())
         if getattr(st, 'crop_length_bounds', None) is not None and getattr(st, 'name', None) is not None
     }
-    # drawn_binder_length is already summed across all binder chains; pad per-chain when multi-chain.
-    unbound_val_len = _padded_binder_total_length(
-        drawn_binder_length, bucket_size, binder_copies=copies, binder_chain_lengths=binder_chain_lengths
+    val_bucket = getattr(validation_model, 'length_bucket_size', bucket_size) if validation_model is not None else bucket_size
+    val_tpad = getattr(validation_model, 'target_pad_length', target_pad_len) if validation_model is not None else target_pad_len
+    unbound_val_len = AlphaFoldDesignModel.predicted_length_for_chains(
+        eff_binder_lens, 0, bucket_size=val_bucket, target_pad_length=val_tpad, binder_chain_designed=eff_binder_designed
     )
     # Add validation crop flanks BEFORE bucket rounding ONLY on cropped targets (matching validation_target_states).
     val_complex_lens = tuple(
-        (
-            padded_prediction_length(
-                binder_base + (
-                    max(len(p) + (2 * val_crop_flank if (not cropped_state_names or t_name in cropped_state_names) else 0), target_pad_len)
-                    if target_pad_len
-                    else (len(p) + (2 * val_crop_flank if (not cropped_state_names or t_name in cropped_state_names) else 0))
-                ),
-                bucket_size,
-            )
-            if bucket_size > 1
-            else int(drawn_binder_length) + (
-                max(len(p) + (2 * val_crop_flank if (not cropped_state_names or t_name in cropped_state_names) else 0), target_pad_len)
-                if target_pad_len
-                else (len(p) + (2 * val_crop_flank if (not cropped_state_names or t_name in cropped_state_names) else 0))
-            )
+        AlphaFoldDesignModel.predicted_length_for_chains(
+            eff_binder_lens,
+            len(p) + (2 * val_crop_flank if (not cropped_state_names or t_name in cropped_state_names) else 0),
+            bucket_size=val_bucket,
+            target_pad_length=val_tpad,
+            binder_chain_designed=eff_binder_designed,
         )
         for t_name, p in sorted(trajectory_targets.items())
     )
@@ -561,38 +534,14 @@ def _make_bg_scheduler(
                     mpnn_tied = bool(len(positive_targets) > 1 and design_settings.settings.get('multitarget_tied_redesign', True))
                     mpnn_bucket = int(getattr(mpnn_model, 'length_bucket_size', bucket_size))
                     mpnn_tpad = int(getattr(mpnn_model, 'target_pad_length', target_pad_len))
-                    eff_binder_lens = (
-                        binder_chain_lengths
-                        if binder_chain_lengths is not None
-                        else _trajectory_binder_chain_lengths(design_settings, trajectory_random_key, int(drawn_binder_length))
+                    mpnn_state_shapes, mpnn_max_res = ProteinMPNNSequenceModel.plan_candidate_shapes(
+                        eff_binder_lens,
+                        tuple((t_name, len(p)) for t_name, p in positive_targets),
+                        bucket_size=mpnn_bucket,
+                        target_pad_length=mpnn_tpad,
+                        tied=mpnn_tied,
+                        binder_chain_designed=eff_binder_designed,
                     )
-                    if mpnn_bucket > 1 and len(eff_binder_lens) == 1 and not mpnn_tied:
-                        mpnn_state_shapes = tuple(
-                            (
-                                t_name,
-                                padded_prediction_length(
-                                    int(drawn_binder_length) + (max(len(p), mpnn_tpad) if mpnn_tpad else len(p)),
-                                    mpnn_bucket,
-                                ) - (max(len(p), mpnn_tpad) if mpnn_tpad else len(p)),
-                                max(len(p), mpnn_tpad) if mpnn_tpad else len(p),
-                            )
-                            for t_name, p in positive_targets
-                        )
-                        mpnn_max_res = max((b_pad + t_pad for _, b_pad, t_pad in mpnn_state_shapes), default=design_max_res)
-                    else:
-                        padded_b_lens = tuple(
-                            padded_prediction_length(int(cl), mpnn_bucket) if mpnn_bucket > 1 else int(cl)
-                            for cl in eff_binder_lens
-                        )
-                        eff_t_lens = tuple(
-                            (t_name, max(len(p), mpnn_tpad) if mpnn_tpad else len(p))
-                            for t_name, p in positive_targets
-                        )
-                        mpnn_state_shapes = (padded_b_lens, eff_t_lens)
-                        raw_total = sum(padded_b_lens) * (len(eff_t_lens) if mpnn_tied else 1) + (
-                            sum(tl for _, tl in eff_t_lens) if mpnn_tied else max((tl for _, tl in eff_t_lens), default=0)
-                        )
-                        mpnn_max_res = padded_prediction_length(raw_total, mpnn_bucket) if mpnn_bucket > 1 else raw_total
                     if _background_compile_allowed(mpnn_max_res):
                         mpnn_skip_key = (
                             'mpnn_predict',
@@ -747,6 +696,15 @@ def _score_newly_accepted_mol1(project_folder: str, accepted_names: list[str], s
     """Run optional inline Mol-1 validation on newly committed accepted designs without blocking BC2 acceptance."""
     if not accepted_names or not settings.get('mol1'):
         return
+    from bindcraft._mol1 import inline_mol1_memory_cap_gb, live_cuda_free_gib, resolve_mol1_inline_mode, should_run_inline_mol1
+    from bindcraft._mol1_inputs import DEFAULT_MSA_INLINE_TIMEOUT_SECONDS
+    inline_mode = resolve_mol1_inline_mode(settings)
+    gpu_shared = os.environ.get('BINDCRAFT_GPU_SHARED') == '1'
+    if inline_mode == 'never' or (inline_mode == 'auto' and gpu_shared):
+        reason = 'deferred by mol1_inline=never' if inline_mode == 'never' else 'GPU shared across multiple design workers'
+        print(f'mol1 inline deferred for {len(accepted_names)} accepted design(s) ({reason})', flush=True)
+        update_accepted_design_metrics(project_folder, {d: {'Mol1_Status': 'deferred'} for d in accepted_names})
+        return
     if bg_compiler is not None:
         bg_compiler.wait_idle()
     is_metal = _apple.is_metal_backend()
@@ -757,9 +715,6 @@ def _score_newly_accepted_mol1(project_folder: str, accepted_names: list[str], s
         from bindcraft import _accel_cuda
         if _accel_cuda.is_cuda_backend():
             _accel_cuda.trim_cuda_async_mempool()
-    from bindcraft._mol1 import inline_mol1_memory_cap_gb, live_cuda_free_gib, should_run_inline_mol1
-    from bindcraft._mol1_inputs import DEFAULT_MSA_INLINE_TIMEOUT_SECONDS
-    gpu_shared = os.environ.get('BINDCRAFT_GPU_SHARED') == '1'
     free_gib = None if is_metal else live_cuda_free_gib()
     allow_inline, reason = should_run_inline_mol1(
         settings, gpu_shared=gpu_shared, is_metal=is_metal, free_cuda_gib=free_gib
@@ -769,10 +724,10 @@ def _score_newly_accepted_mol1(project_folder: str, accepted_names: list[str], s
         update_accepted_design_metrics(project_folder, {d: {'Mol1_Status': 'deferred'} for d in accepted_names})
         return
     mem_cap = inline_mol1_memory_cap_gb(free_gib, is_metal=is_metal)
+    from bindcraft._gpu_env import visible_cuda_device_tokens
     from bindcraft.mol1_rank import score_campaign_mol1
-    raw_cvd = os.environ.get('CUDA_VISIBLE_DEVICES', '').strip()
-    first_gpu = raw_cvd.split(',')[0].strip() if raw_cvd else ''
-    gpu_devices = [first_gpu] if (first_gpu and first_gpu.lower() not in ('-1', 'none', 'nodevfiles') and not is_metal) else [None]
+    cvd_tokens = visible_cuda_device_tokens()
+    gpu_devices = [cvd_tokens[0]] if (cvd_tokens and not is_metal) else [None]
     try:
         score_campaign_mol1(
             project_folder,
@@ -815,23 +770,30 @@ def _finalize_campaign_mol1(project_folder: str, settings: dict, *, workers_exit
             allowed_gpus = list(selected) if selected else [None]
         except ValueError:
             allowed_gpus = [None]
+    from bindcraft._mol1_inputs import load_campaign_settings
+    arm_overrides = dict(parameter_sweep_arms(settings))
     for folder in campaign_folders(project_folder):
         rows = read_metric_rows(accepted_table(folder))
         if not rows:
             continue
+        arm_settings = {**settings, **arm_overrides.get(os.path.basename(folder), {})}
+        # Persisted campaign metadata takes precedence over catch-up launch settings so resumed runs preserve scientific provenance.
+        persisted = load_campaign_settings(folder)
+        effective_arm_settings = {**arm_settings, **persisted} if persisted else arm_settings
         deferred = [r for r in rows if str(r.get('Mol1_Status') or '').strip().lower() in ('', 'deferred')]
         if deferred:
             print(f'mol1 catch-up: validating {len(deferred)} deferred design(s) in {folder}', flush=True)
             try:
-                _out, rows, counts = score_campaign_mol1(
+                _out, rows, _scored = score_campaign_mol1(
                     folder,
                     table='accepted',
                     only_deferred=True,
-                    settings_override=settings,
+                    settings_override=effective_arm_settings,
                     gpu_devices=allowed_gpus,
                     quiet=False,
                 )
                 write_campaign_summary(folder)
+                counts = _count_row_statuses(rows)
             except Exception as exc:
                 print(f'mol1 catch-up skipped ({exc})', flush=True)
                 counts = _count_row_statuses(rows)
@@ -888,7 +850,6 @@ def run_campaign_arm(settings: dict, project_folder: str, alphafold_model, valid
     campaign_progress = CampaignProgress(project_folder, requested_designs, max_trajectories)
     compiled_length_buckets: set = set()
     compiled_buckets_lock = threading.Lock()
-    compiling_next_length: threading.Thread | None = None
     fast_kernels_on = bool(getattr(alphafold_model, 'fast_kernels', False))
     bg_compiler = _CampaignBackgroundCompiler() if (fast_kernels_on and not _apple.is_metal_backend()) else None
     worker_label = f" | worker {os.environ['BINDCRAFT_WORKER_ID']}" if 'BINDCRAFT_WORKER_ID' in os.environ else ''
@@ -902,171 +863,253 @@ def run_campaign_arm(settings: dict, project_folder: str, alphafold_model, valid
             if claimed is None:
                 break
             trajectory_number, accepted_design_count = claimed
-            tuned_settings = autotuned_settings(campaign_progress, settings, project_folder) if autotune else settings
-            tuned_settings, desperation = desperate_settings(tuned_settings, project_folder)
-            if desperation:
-                print(desperation, flush=True)
-            design_settings = build_design_settings(tuned_settings) if tuned_settings != design_settings.settings else design_settings
-            trajectory_random_key = jax.random.fold_in(key, trajectory_number)
-            if bg_compiler is not None:
-                # Drain any still-in-flight background compile from the previous trajectory BEFORE
-                # mutating model pools/keys/desperation settings so prior BG tasks never observe
-                # trajectory k+1's mutated config or overlap trajectory k+1's first gradient.
-                bg_compiler.wait_idle()
-            validation_model, validation_models = desperate_prediction_pools(alphafold_model, validation_model, tuned_settings, build_validation_model)
-            for prediction_model in (alphafold_model, validation_model, mpnn_model):
-                if prediction_model is not None:
-                    prediction_model.key = trajectory_random_key
-            apply_desperation_settings(alphafold_model, validation_model, tuned_settings)
-            autotuned = autotuned_stamp(settings, tuned_settings)
-            drawn, trajectory_targets = sampled_trajectory_values(design_settings, trajectory_random_key)
-            attention_route = resolved_attention_route(design_settings, alphafold_model, trajectory_random_key)
-            identity, _hashed_values = design_hash(tuned_settings, {**drawn, 'design_models': list(alphafold_model.models), 'attention_backend': attention_route}, trajectory_targets)
-            name = design_name(trajectory_design_label(settings, tuple(state.objective for state in design_settings.prepared_states)), drawn['binder_length'], identity, settings.get('hash_design_names', True), trajectory_number)
-            print(trajectory_header(trajectory_number, name, accepted_design_count, requested_designs, worker_label, autotuned), flush=True)
-            trajectory_directory = os.path.join(trajectories_dir, name)
-            if not claimed_trajectory_directory(trajectory_directory):
-                print(trajectory_already_designed(name), flush=True)
-                continue
-            bucket_size = campaign_length_bucket(settings)
-            target_pad_len = getattr(alphafold_model, 'target_pad_length', 0)
-            trajectory_length = padded_prediction_length(drawn['binder_length'], bucket_size)
-            binder_chain_lengths = _trajectory_binder_chain_lengths(design_settings, trajectory_random_key, int(drawn['binder_length']))
-            grad_bucket_key = _grad_length_bucket_key(
-                int(drawn['binder_length']),
-                trajectory_targets,
-                bucket_size,
-                target_pad_length=target_pad_len,
-                binder_copies=max(1, int(getattr(design_settings.binder, 'copies', 1))),
-                binder_chain_lengths=binder_chain_lengths,
-            )
-            with compiled_buckets_lock:
-                compiled_fresh = grad_bucket_key not in compiled_length_buckets
-                compiled_length_buckets.add(grad_bucket_key)
-            has_multiple_lengths = bool(design_settings.binder.scaffold) or len(set(design_settings.binder.lengths)) > 1
-            more_trajectories_expected = max_trajectories is None or trajectory_number < max_trajectories
-            allow_lookahead = (
-                tuned_settings.get('compile_next_length', True)
-                and not _apple.is_metal_backend()
-                and design_worker_index() is None
-                and has_multiple_lengths
-                and more_trajectories_expected
-            )
-            next_length_bucket = None
-            next_lookahead_trajectory = trajectory_number + 1
-            if allow_lookahead:
-                cand_bucket = trajectory_length_bucket(
-                    design_settings,
-                    key,
-                    next_lookahead_trajectory,
+            trajectory_committed = False
+            try:
+                autotuned_only_settings = autotuned_settings(campaign_progress, settings, project_folder) if autotune else settings
+                active_autotune = bool(autotuned_stamp(settings, autotuned_only_settings))
+                tuned_settings, desperation, desperation_rung = desperate_settings_with_rung(autotuned_only_settings, project_folder)
+                if desperation:
+                    print(desperation, flush=True)
+                design_settings = build_design_settings(tuned_settings) if tuned_settings != design_settings.settings else design_settings
+                trajectory_random_key = jax.random.fold_in(key, trajectory_number)
+                if bg_compiler is not None:
+                    # Drain any still-in-flight background compile from the previous trajectory BEFORE
+                    # mutating model pools/keys/desperation settings so prior BG tasks never observe
+                    # trajectory k+1's mutated config or overlap trajectory k+1's first gradient.
+                    bg_compiler.wait_idle()
+                validation_model, validation_models = desperate_prediction_pools(alphafold_model, validation_model, tuned_settings, build_validation_model)
+                for prediction_model in (alphafold_model, validation_model, mpnn_model):
+                    if prediction_model is not None:
+                        prediction_model.key = trajectory_random_key
+                apply_desperation_settings(alphafold_model, validation_model, tuned_settings)
+                autotuned = autotuned_stamp(settings, tuned_settings)
+                drawn, trajectory_targets = sampled_trajectory_values(design_settings, trajectory_random_key)
+                attention_route = resolved_attention_route(design_settings, alphafold_model, trajectory_random_key)
+                identity, _hashed_values = design_hash(tuned_settings, {**drawn, 'design_models': list(alphafold_model.models), 'attention_backend': attention_route}, trajectory_targets)
+                name = design_name(trajectory_design_label(settings, tuple(state.objective for state in design_settings.prepared_states)), drawn['binder_length'], identity, settings.get('hash_design_names', True), trajectory_number)
+                print(trajectory_header(trajectory_number, name, accepted_design_count, requested_designs, worker_label, autotuned), flush=True)
+                trajectory_directory = os.path.join(trajectories_dir, name)
+                if not claimed_trajectory_directory(trajectory_directory):
+                    print(trajectory_already_designed(name), flush=True)
+                    continue
+                campaign_progress.register_claim_design(trajectory_number, name)
+                bucket_size = campaign_length_bucket(settings)
+                target_pad_len = getattr(alphafold_model, 'target_pad_length', 0)
+                trajectory_length = padded_prediction_length(drawn['binder_length'], bucket_size)
+                binder_chain_lengths, binder_chain_designed = _trajectory_binder_chain_specs(design_settings, trajectory_random_key, int(drawn['binder_length']))
+                grad_bucket_key = _grad_length_bucket_key(
+                    int(drawn['binder_length']),
+                    trajectory_targets,
+                    bucket_size,
                     target_pad_length=target_pad_len,
-                    known_targets=trajectory_targets,
+                    binder_copies=max(1, int(getattr(design_settings.binder, 'copies', 1))),
+                    binder_chain_lengths=binder_chain_lengths,
+                    binder_chain_designed=binder_chain_designed,
                 )
                 with compiled_buckets_lock:
-                    if cand_bucket not in compiled_length_buckets:
-                        next_length_bucket = cand_bucket
-            if bg_compiler is not None:
-                schedule_bg = _make_bg_scheduler(
-                    bg_compiler=bg_compiler,
-                    alphafold_model=alphafold_model,
-                    validation_model=validation_model,
-                    validation_models=tuple(validation_models),
-                    design_settings=design_settings,
-                    key=key,
-                    trajectory_random_key=trajectory_random_key,
-                    trajectory_seed=drawn['trajectory_seed'],
-                    trajectory_targets=trajectory_targets,
-                    drawn_binder_length=int(drawn['binder_length']),
-                    trajectory_length=trajectory_length,
-                    next_length_bucket=next_length_bucket,
-                    next_trajectory_number=next_lookahead_trajectory,
-                    design_reps=_representative_models_by_family(alphafold_model, tuple(alphafold_model.models)),
-                    design_cfg=_model_compile_config(alphafold_model),
-                    val_cfg=_model_compile_config(validation_model) if validation_model is not None else None,
-                    compiled_length_buckets=compiled_length_buckets,
-                    compiled_buckets_lock=compiled_buckets_lock,
-                    binder_chain_lengths=binder_chain_lengths,
-                    mpnn_model=mpnn_model,
+                    compiled_fresh = grad_bucket_key not in compiled_length_buckets
+                    compiled_length_buckets.add(grad_bucket_key)
+                has_multiple_lengths = bool(design_settings.binder.scaffold) or len(set(design_settings.binder.lengths)) > 1
+                more_trajectories_expected = campaign_progress.has_remaining_budget()
+                allow_lookahead = (
+                    tuned_settings.get('compile_next_length', True)
+                    and not _apple.is_metal_backend()
+                    and design_worker_index() is None
+                    and has_multiple_lengths
+                    and more_trajectories_expected
                 )
-                if hasattr(alphafold_model, 'set_post_first_gradient_hook'):
-                    # Always defer background compiles until step 1's execution fence completes:
-                    # prevents GIL/XLA contention on cold compile AND cuDNN graph.deserialize races
-                    # on the first execution of a lookahead-precompiled bucket.
-                    alphafold_model.set_post_first_gradient_hook(schedule_bg)
-                else:
-                    schedule_bg()
-            elif next_length_bucket is not None and next_length_bucket not in compiled_length_buckets and (compiling_next_length is None or not compiling_next_length.is_alive()):
-                compiling_next_length = compile_next_length_bucket(design_settings, alphafold_model, key, next_lookahead_trajectory)
-                compiled_length_buckets.add(next_length_bucket)
-            design_started = time.time()
-            try:
-                protein_states, predictions, failed_stage = run_trajectory(design_settings, alphafold_model, trajectory_random_key, trajectory_directory=trajectory_directory, targets=trajectory_targets)
-            finally:
-                if hasattr(alphafold_model, 'set_post_first_gradient_hook'):
-                    alphafold_model.set_post_first_gradient_hook(None)
-            target_order = weighted_target_order(design_settings.prepared_states)
-            metrics = scored_trajectory_metrics(design_settings, protein_states, predictions) if failed_stage is None else {}
-            if settings.get('save_design_trajectory') and predictions:
-                write_trajectory_design(design_settings, protein_states, predictions, trajectory_directory, receptor_chains)
-            append_campaign_metrics(trajectories_csv, target_ordered_row({'design': name, 'trajectory': trajectory_number, 'length': drawn['binder_length'], 'hash': identity, 'terminated': failed_stage or '', 'autotuned': autotuned, **drawn_weight_stamp(drawn), **metrics, 'Timing': timing_stamp(worker=os.environ.get('BINDCRAFT_WORKER_ID', '0'), start=design_started, design=time.time() - design_started, compiled=int(compiled_fresh)), **(metadata or {})}, target_order))
-            campaign_progress.record_trajectory_outcome(failed_stage)
-            accepted_from_trajectory = 0
-            if failed_stage is None and mpnn_model is not None:
-                if _apple.is_metal_backend():
-                    from bindcraft import _accel_metal
-                    _accel_metal.clear_metal_cache()
-                print(binder_optimization(settings.get('sequence_candidates', DEFAULT_SETTINGS['sequence_candidates'])), flush=True)
-                primary_target = next((name for name in target_state_names(design_settings) if name in predictions), primary_target_state(protein_states))
-                binder_chains = design_settings.binder_chains
-                binder_chain = design_settings.designed_binder_chain
-                binder_alone_complex = predictions[BINDER_ALONE].protein_complex if BINDER_ALONE in predictions else None
-                framed_states = states_holding_the_frame({name: complex for name, complex in protein_states.items() if name != BINDER_ALONE}, frame_holding_target(design_settings), target_chain_prefix)
-                validated_binders = redesign_and_validate_binders(predictions[primary_target].protein_complex, validation_model, mpnn_model, design_settings, validation_models, binder=binder_chain, target=f'{target_chain_prefix}_{primary_target}', prediction_state=primary_target, target_states=validation_target_states(design_settings, {name: protein_complex for name, protein_complex in protein_states.items() if name != BINDER_ALONE}, drawn['trajectory_seed']), predicted_states={name: prediction.protein_complex for name, prediction in predictions.items() if name != BINDER_ALONE}, multi_chain_binder=binder_chains if design_settings.binder.copies > 1 and design_settings.oligomer_tie == 'symmetric' else (), binder_alone_complex=binder_alone_complex, design_pae=predictions[primary_target].metrics.get('pae'), trajectory_seed=drawn['trajectory_seed'], design=name, design_hash=identity, candidates_csv=candidates_csv, project_folder=project_folder)
-                if _apple.is_metal_backend():
-                    from bindcraft import _accel_metal
-                    _accel_metal.clear_metal_cache()
+                next_length_bucket = None
+                next_lookahead_trajectory = trajectory_number + 1
+                if allow_lookahead:
+                    cand_bucket = trajectory_length_bucket(
+                        design_settings,
+                        key,
+                        next_lookahead_trajectory,
+                        target_pad_length=target_pad_len,
+                        known_targets=trajectory_targets,
+                    )
+                    with compiled_buckets_lock:
+                        if cand_bucket not in compiled_length_buckets:
+                            next_length_bucket = cand_bucket
+                if bg_compiler is not None:
+                    schedule_bg = _make_bg_scheduler(
+                        bg_compiler=bg_compiler,
+                        alphafold_model=alphafold_model,
+                        validation_model=validation_model,
+                        validation_models=tuple(validation_models),
+                        design_settings=design_settings,
+                        key=key,
+                        trajectory_random_key=trajectory_random_key,
+                        trajectory_seed=drawn['trajectory_seed'],
+                        trajectory_targets=trajectory_targets,
+                        drawn_binder_length=int(drawn['binder_length']),
+                        trajectory_length=trajectory_length,
+                        next_length_bucket=next_length_bucket,
+                        next_trajectory_number=next_lookahead_trajectory,
+                        design_reps=_representative_models_by_family(alphafold_model, tuple(alphafold_model.models)),
+                        design_cfg=_model_compile_config(alphafold_model),
+                        val_cfg=_model_compile_config(validation_model) if validation_model is not None else None,
+                        compiled_length_buckets=compiled_length_buckets,
+                        compiled_buckets_lock=compiled_buckets_lock,
+                        binder_chain_lengths=binder_chain_lengths,
+                        binder_chain_designed=binder_chain_designed,
+                        mpnn_model=mpnn_model,
+                    )
+                    if hasattr(alphafold_model, 'set_post_first_gradient_hook'):
+                        # Always defer background compiles until step 1's execution fence completes:
+                        # prevents GIL/XLA contention on cold compile AND cuDNN graph.deserialize races
+                        # on the first execution of a lookahead-precompiled bucket.
+                        alphafold_model.set_post_first_gradient_hook(schedule_bg)
+                    else:
+                        schedule_bg()
+                design_started = time.time()
+                ee_info: dict = {}
+                try:
+                    protein_states, predictions, failed_stage = run_trajectory(design_settings, alphafold_model, trajectory_random_key, trajectory_directory=trajectory_directory, targets=trajectory_targets, desperation_rung=desperation_rung, active_autotune=active_autotune, early_exit_info=ee_info)
+                finally:
+                    if hasattr(alphafold_model, 'set_post_first_gradient_hook'):
+                        alphafold_model.set_post_first_gradient_hook(None)
+                target_order = weighted_target_order(design_settings.prepared_states)
+                metrics = scored_trajectory_metrics(design_settings, protein_states, predictions) if failed_stage is None else {}
+                if settings.get('save_design_trajectory') and predictions:
+                    write_trajectory_design(design_settings, protein_states, predictions, trajectory_directory, receptor_chains)
+                design_elapsed_s = time.time() - design_started
+                ee_requested = ee_info.get('requested_mode', 'off')
+                ee_row_fields = {}
+                if ee_requested != 'off':
+                    ee_val = ee_info.get('value')
+                    ee_thr = ee_info.get('threshold')
+                    ee_row_fields = {
+                        'early_exit_requested': ee_requested,
+                        'early_exit_effective': ee_info.get('effective_mode', ''),
+                        'early_exit_bypass_reason': ee_info.get('bypass_reason', ''),
+                        'early_exit_gate': ee_info.get('gate', ''),
+                        'early_exit_value': '' if ee_val is None else f'{ee_val:.6f}',
+                        'early_exit_threshold': '' if ee_thr is None else f'{ee_thr:g}',
+                    }
+                trajectory_row = target_ordered_row({'design': name, 'trajectory': trajectory_number, 'length': drawn['binder_length'], 'hash': identity, 'terminated': failed_stage or '', 'autotuned': autotuned, **ee_row_fields, **drawn_weight_stamp(drawn), **metrics, 'Timing': timing_stamp(worker=os.environ.get('BINDCRAFT_WORKER_ID', '0'), start=design_started, design=design_elapsed_s, compiled=int(compiled_fresh)), **(metadata or {})}, target_order)
+                accepted_from_trajectory = 0
+                refold_elapsed_s = 0.0
+                accepted_raw_iptms: list[float] = []
                 accepted_names: list[str] = []
-                for candidate_index, validated_binder in enumerate(validated_binders):
-                    accepted_design_count, accepted_from_trajectory = campaign_progress.record_accepted_design(), accepted_from_trajectory + 1
-                    candidate_name = f'{name}_seq{candidate_index}'
-                    relaxed_complex = relaxed_accepted_design(validated_binder, primary_target, candidate_name, settings) if settings.get('relax_accepted_designs') else None
-                    primary_complex = validated_binder.predictions[primary_target].protein_complex
-                    candidate_metadata = structure_metadata(campaign_label(settings), {**validated_binder.metrics, **model_score_stamp(validated_binder.model_metrics)}, design_settings, **{**designed_span_stamp(primary_complex, receptor_chains), **(metadata or {}), 'design': candidate_name, 'design_hash': identity, 'validation_models': ' '.join(validation_models), **reprediction_facts(mpnn_model, validation_model), **drawn_weight_stamp(drawn)})
-                    state_suffixes = accepted_state_suffixes(design_settings.prepared_states, validated_binder.predictions)
-                    write_structure(primary_complex, os.path.join(accepted_dir, f'{candidate_name}{state_suffixes[primary_target]}.cif'), plddt=validated_binder.predictions[primary_target].metrics.get('plddt'), metadata={**candidate_metadata, 'state': primary_target}, residue_metrics=residue_confidence_tracks(validated_binder.predictions, primary_target, binder_chain, f'{target_chain_prefix}_{primary_target}'), receptor_chains=receptor_chains)
-                    #for multitargeting and detargeting
-                    for target_state in validated_binder.predictions:
-                        if target_state in (primary_target, BINDER_ALONE):
+                if failed_stage is None and mpnn_model is not None:
+                    if _apple.is_metal_backend():
+                        from bindcraft import _accel_metal
+                        _accel_metal.clear_metal_cache()
+                    refold_started = time.time()
+                    print(binder_optimization(settings.get('sequence_candidates', DEFAULT_SETTINGS['sequence_candidates'])), flush=True)
+                    primary_target = next((name for name in target_state_names(design_settings) if name in predictions), primary_target_state(protein_states))
+                    binder_chains = design_settings.binder_chains
+                    binder_chain = design_settings.designed_binder_chain
+                    binder_alone_complex = predictions[BINDER_ALONE].protein_complex if BINDER_ALONE in predictions else None
+                    framed_states = states_holding_the_frame({name: complex for name, complex in protein_states.items() if name != BINDER_ALONE}, frame_holding_target(design_settings), target_chain_prefix)
+                    validated_binders = redesign_and_validate_binders(predictions[primary_target].protein_complex, validation_model, mpnn_model, design_settings, validation_models, binder=binder_chain, target=f'{target_chain_prefix}_{primary_target}', prediction_state=primary_target, target_states=validation_target_states(design_settings, {name: protein_complex for name, protein_complex in protein_states.items() if name != BINDER_ALONE}, drawn['trajectory_seed']), predicted_states={name: prediction.protein_complex for name, prediction in predictions.items() if name != BINDER_ALONE}, multi_chain_binder=binder_chains if design_settings.binder.copies > 1 and design_settings.oligomer_tie == 'symmetric' else (), binder_alone_complex=binder_alone_complex, design_pae=predictions[primary_target].metrics.get('pae'), trajectory_seed=drawn['trajectory_seed'], design=name, design_hash=identity, candidates_csv=candidates_csv, project_folder=project_folder)
+                    refold_elapsed_s = time.time() - refold_started
+                    if _apple.is_metal_backend():
+                        from bindcraft import _accel_metal
+                        _accel_metal.clear_metal_cache()
+                    extract_shadow_iptm = None
+                    if ee_requested == 'shadow':
+                        from bindcraft.early_exit import extract_single_target_iptm as extract_shadow_iptm
+                    for candidate_index, validated_binder in enumerate(validated_binders):
+                        candidate_name = f'{name}_seq{candidate_index}'
+                        relaxed_complex = relaxed_accepted_design(validated_binder, primary_target, candidate_name, settings) if settings.get('relax_accepted_designs') else None
+                        primary_complex = validated_binder.predictions[primary_target].protein_complex
+                        candidate_metadata = structure_metadata(campaign_label(settings), {**validated_binder.metrics, **model_score_stamp(validated_binder.model_metrics)}, design_settings, **{**designed_span_stamp(primary_complex, receptor_chains), **(metadata or {}), 'design': candidate_name, 'design_hash': identity, 'validation_models': ' '.join(validation_models), **reprediction_facts(mpnn_model, validation_model), **drawn_weight_stamp(drawn)})
+                        state_suffixes = accepted_state_suffixes(design_settings.prepared_states, validated_binder.predictions)
+                        written_files: list[str] = []
+                        primary_cif = os.path.join(accepted_dir, f'{candidate_name}{state_suffixes[primary_target]}.cif')
+                        write_structure(primary_complex, primary_cif, plddt=validated_binder.predictions[primary_target].metrics.get('plddt'), metadata={**candidate_metadata, 'state': primary_target}, residue_metrics=residue_confidence_tracks(validated_binder.predictions, primary_target, binder_chain, f'{target_chain_prefix}_{primary_target}'), receptor_chains=receptor_chains)
+                        written_files.append(primary_cif)
+                        #for multitargeting and detargeting
+                        for target_state in validated_binder.predictions:
+                            if target_state in (primary_target, BINDER_ALONE):
+                                continue
+                            state_complex = validated_binder.predictions[target_state].protein_complex
+                            state_cif = os.path.join(accepted_dir, f'{candidate_name}{state_suffixes[target_state]}.cif')
+                            write_structure(state_complex if target_state in framed_states else superposed_on_binder(state_complex, primary_complex), state_cif, plddt=validated_binder.predictions[target_state].metrics.get('plddt'), metadata={**candidate_metadata, 'state': target_state}, residue_metrics=residue_confidence_tracks(validated_binder.predictions, target_state, binder_chain, f'{target_chain_prefix}_{target_state}'), receptor_chains=receptor_chains)
+                            written_files.append(state_cif)
+                        #conformational switching case
+                        if binder_alone_complex is not None and settings.get('save_binder_monomers', True):
+                            monomer_cif = os.path.join(accepted_dir, f'{candidate_name}_monomer.cif')
+                            write_structure(superposed_on_binder(validated_binder.predictions[BINDER_ALONE].protein_complex, primary_complex), monomer_cif, plddt=validated_binder.predictions[BINDER_ALONE].metrics.get('plddt'), metadata=candidate_metadata, residue_metrics=residue_confidence_tracks(validated_binder.predictions, BINDER_ALONE, binder_chain), receptor_chains=receptor_chains)
+                            written_files.append(monomer_cif)
+                        #relaxation case
+                        if relaxed_complex is not None:
+                            relaxed_cif = os.path.join(relaxed_dir, f'{candidate_name}{state_suffixes[primary_target]}.cif')
+                            write_structure(relaxed_complex, relaxed_cif, plddt=validated_binder.predictions[primary_target].metrics.get('plddt'), metadata={**candidate_metadata, 'state': primary_target}, residue_metrics=residue_confidence_tracks(validated_binder.predictions, primary_target, binder_chain, f'{target_chain_prefix}_{primary_target}'), receptor_chains=receptor_chains)
+                            written_files.append(relaxed_cif)
+                        copied_anim = copy_trajectory_animation(trajectory_directory, os.path.join(accepted_dir, f'{candidate_name}.html'))
+                        if copied_anim:
+                            written_files.append(copied_anim)
+                        accepted_row = target_ordered_row({'design': candidate_name, 'length': binder_protomer_length(primary_complex, binder_chain), 'hash': identity, **validated_binder.metrics, **design_sequence_report(validated_binder.predictions, prediction_state=primary_target, binder=binder_chain, target=f'{target_chain_prefix}_{primary_target}', receptor_chains=receptor_chains), **(metadata or {})}, weighted_target_order(design_settings.prepared_states))
+                        new_accepted_count = campaign_progress.commit_accepted_design(accepted_row)
+                        if new_accepted_count is None:
+                            for extra_path in written_files:
+                                try:
+                                    os.unlink(extra_path)
+                                except OSError:
+                                    pass
+                            if campaign_progress.last_commit_reject_reason == 'quota':
+                                break
                             continue
-                        state_complex = validated_binder.predictions[target_state].protein_complex
-                        write_structure(state_complex if target_state in framed_states else superposed_on_binder(state_complex, primary_complex), os.path.join(accepted_dir, f'{candidate_name}{state_suffixes[target_state]}.cif'), plddt=validated_binder.predictions[target_state].metrics.get('plddt'), metadata={**candidate_metadata, 'state': target_state}, residue_metrics=residue_confidence_tracks(validated_binder.predictions, target_state, binder_chain, f'{target_chain_prefix}_{target_state}'), receptor_chains=receptor_chains)
-                    #conformational switching case
-                    if binder_alone_complex is not None and settings.get('save_binder_monomers', True):
-                        write_structure(superposed_on_binder(validated_binder.predictions[BINDER_ALONE].protein_complex, primary_complex), os.path.join(accepted_dir, f'{candidate_name}_monomer.cif'), plddt=validated_binder.predictions[BINDER_ALONE].metrics.get('plddt'), metadata=candidate_metadata, residue_metrics=residue_confidence_tracks(validated_binder.predictions, BINDER_ALONE, binder_chain), receptor_chains=receptor_chains)
-                    #relaxation case
-                    if relaxed_complex is not None:
-                        write_structure(relaxed_complex, os.path.join(relaxed_dir, f'{candidate_name}{state_suffixes[primary_target]}.cif'), plddt=validated_binder.predictions[primary_target].metrics.get('plddt'), metadata={**candidate_metadata, 'state': primary_target}, residue_metrics=residue_confidence_tracks(validated_binder.predictions, primary_target, binder_chain, f'{target_chain_prefix}_{primary_target}'), receptor_chains=receptor_chains)
-                    copy_trajectory_animation(trajectory_directory, os.path.join(accepted_dir, f'{candidate_name}.html'))
-                    append_accepted_design(project_folder, target_ordered_row({'design': candidate_name, 'length': binder_protomer_length(primary_complex, binder_chain), 'hash': identity, **validated_binder.metrics, **design_sequence_report(validated_binder.predictions, prediction_state=primary_target, binder=binder_chain, target=f'{target_chain_prefix}_{primary_target}', receptor_chains=receptor_chains), **(metadata or {})}, weighted_target_order(design_settings.prepared_states)))
-                    accepted_names.append(candidate_name)
-                    if accepted_design_count >= requested_designs:
-                        break
+                        accepted_design_count = new_accepted_count
+                        accepted_from_trajectory += 1
+                        if extract_shadow_iptm is not None:
+                            raw_ip = extract_shadow_iptm(validated_binder.metrics)
+                            if raw_ip is not None:
+                                accepted_raw_iptms.append(raw_ip)
+                        accepted_names.append(candidate_name)
+                        if accepted_design_count >= requested_designs:
+                            break
+                # Commit the trajectory row AFTER redesign & accepted promotion finish so a crash during
+                # redesign reclaims the trajectory budget instead of falsely marking the trajectory complete.
+                append_campaign_metrics(trajectories_csv, trajectory_row)
+                trajectory_committed = True
                 if accepted_names and settings.get('mol1'):
                     _score_newly_accepted_mol1(project_folder, accepted_names, settings, bg_compiler)
-            if not accepted_from_trajectory and not settings.get('save_failed_trajectories', True):
-                discard_trajectory_structures(trajectory_directory)
-            if settings.get('archive_trajectories'):
-                archive_trajectory_folder(trajectory_directory)
+                if ee_requested == 'shadow':
+                    from bindcraft.early_exit import EARLY_EXIT_POLICY_VERSION, append_shadow_record, extract_single_target_iptm as _extract_iptm
+                    append_shadow_record(project_folder, {
+                        'policy_version': EARLY_EXIT_POLICY_VERSION,
+                        'design': name,
+                        'hash': identity,
+                        'trajectory': trajectory_number,
+                        'length': int(drawn['binder_length']),
+                        'modality_family': ee_info.get('modality_family', ''),
+                        'early_exit_requested': ee_requested,
+                        'early_exit_effective': ee_info.get('effective_mode', ''),
+                        'early_exit_bypass_reason': ee_info.get('bypass_reason', ''),
+                        'desperation_rung': desperation_rung,
+                        'active_autotune': active_autotune,
+                        'terminated': failed_stage or '',
+                        'trajectory_iptm': _extract_iptm(metrics),
+                        'accepted_count': accepted_from_trajectory,
+                        'accepted_iptms': accepted_raw_iptms,
+                        'best_accepted_iptm': max(accepted_raw_iptms) if accepted_raw_iptms else None,
+                        'design_s': design_elapsed_s,
+                        'refold_s': refold_elapsed_s,
+                        'compiled': bool(compiled_fresh),
+                        'stage_durations_s': ee_info.get('stage_durations_s', {}),
+                        'shadow': ee_info.get('shadow'),
+                    })
+                if not accepted_from_trajectory and not settings.get('save_failed_trajectories', True):
+                    discard_trajectory_structures(trajectory_directory)
+                if settings.get('archive_trajectories'):
+                    archive_trajectory_folder(trajectory_directory)
+            finally:
+                campaign_progress.finish_trajectory(trajectory_number, committed=trajectory_committed)
     finally:
         if bg_compiler is not None:
             bg_compiler.close()
     accepted_design_count, trajectory_count = campaign_progress.campaign_status()
-    if closing and print_close and design_worker_index() is None and accepted_design_count < requested_designs and max_trajectories and trajectory_count >= max_trajectories:
-        print('\n' + campaign_budget_exhausted(max_trajectories, trajectory_count, accepted_design_count, requested_designs), flush=True)
-    write_campaign_summary(project_folder)
-    rank_accepted_designs(project_folder)
-    if design_worker_index() is None and closing and print_close:
-        print(campaign_closed(accepted_design_count, trajectory_count, 'Mol1_i_pTM' if settings.get('mol1') else RANKING_METRIC), flush=True)
+    if design_worker_index() is None:
+        if closing and print_close and accepted_design_count < requested_designs and max_trajectories and trajectory_count >= max_trajectories:
+            print('\n' + campaign_budget_exhausted(max_trajectories, trajectory_count, accepted_design_count, requested_designs), flush=True)
+        rank_accepted_designs(project_folder)
+        write_campaign_summary(project_folder)
+        if closing and print_close:
+            print(campaign_closed(accepted_design_count, trajectory_count, 'Mol1_i_pTM' if settings.get('mol1') else RANKING_METRIC), flush=True)
     return trajectory_count
 
 def print_campaign_header(settings: dict, project_folder: str, design_settings) -> None:
@@ -1077,36 +1120,47 @@ def print_campaign_header(settings: dict, project_folder: str, design_settings) 
         print(line, flush=True)
 
 def run_campaign(settings: dict, project_folder: str, af2_weights: str | None=None, mpnn_weights: str | None=None, key: jax.Array | None=None, max_trajectories: int | None=None, metadata: dict[str, str] | None=None, print_close: bool=True) -> int:
+    if max_trajectories is None:
+        max_trajectories = settings.get('max_trajectories')
+    if (not mpnn_weights or settings.get('trajectory_only')) and max_trajectories is None:
+        max_trajectories = DEFAULT_TRAJECTORY_ONLY_BUDGET
+    arms = parameter_sweep_arms(settings)
+    if not arms:
+        progress = CampaignProgress(project_folder, int(settings.get('number_of_final_designs', 1)), max_trajectories)
+        if progress.is_complete():
+            if design_worker_index() is None:
+                summary_path = os.path.join(project_folder, SUMMARY_FILENAME)
+                table_mtimes = [
+                    os.path.getmtime(p)
+                    for p in (stage_table(project_folder, TRAJECTORY_STAGE), accepted_table(project_folder))
+                    if os.path.exists(p)
+                ]
+                if not os.path.exists(summary_path) or (table_mtimes and os.path.getmtime(summary_path) < max(table_mtimes)):
+                    rank_accepted_designs(project_folder)
+                    write_campaign_summary(project_folder)
+            accepted_design_count, trajectory_count = progress.campaign_status()
+            if design_worker_index() is None and print_close:
+                print(campaign_closed(accepted_design_count, trajectory_count, 'Mol1_i_pTM' if settings.get('mol1') else RANKING_METRIC), flush=True)
+            return trajectory_count
     from bindcraft.af import accel
     fast_kernels = resolve_fast_kernels(settings)
     if _apple.is_metal_backend():
         from bindcraft import _accel_metal
         _accel_metal.enable_metal_threefry(fast_kernels)
     with accel.fast_kernels_context(fast_kernels):
-        if max_trajectories is None:
-            max_trajectories = settings.get('max_trajectories')
         key = jax.random.PRNGKey(settings.get('campaign_seed') or 0) if key is None else key
         selected_models = select_design_and_validation_models(settings, MULTIMER_POOL, MONOMER_POOL)
         if selected_models.validation_pool_exhausted:
             print(f'validation held out on the monomer pool {selected_models.validation_models}: the {len(selected_models.design_models)} design models leave nothing of the multimer pool for a held-out validation set', flush=True)
-        subbatch_size = settings.get('subbatch_size', 'auto')
-        attention_backend = settings.get('attention_backend', 'auto')
-        use_cueq = bool(settings.get('use_cueq', False))
-        use_remat = bool(settings.get('use_remat', True))
-        length_bucket_size = campaign_length_bucket(settings)
-        design_settings = build_design_settings(settings)
+        design_plan = campaign_design_plan(settings)
+        design_settings = design_plan.design_settings
         if speaks_for_the_campaign():
             print_campaign_header(settings, project_folder, design_settings)
-        design_plan = campaign_design_plan(settings)
-        multi_chain_binders, target_pad_length = design_plan.multi_chain_binders, design_plan.target_pad_length
-        alphafold_model = campaign_design_model(design_plan, selected_models.design_models, af2_weights, settings)
+        alphafold_model = design_plan.design_model(selected_models.design_models, af2_weights, settings)
         refuse_predictor_without_distogram(settings, alphafold_model)
-        mpnn_model = ProteinMPNNSequenceModel(data_dir=mpnn_weights, max_cache_size=16, model_name=settings.get('mpnn_model', 'v_48_020'), variant=settings.get('mpnn_variant', 'negative'), omitted_amino_acids=design_settings.binder.omitted_amino_acids, amino_acid_bias=design_settings.binder.amino_acid_bias, multi_chain_binders=multi_chain_binders, length_bucket_size=length_bucket_size, target_pad_length=target_pad_length) if mpnn_weights and (not settings.get('trajectory_only')) else None
-        build_validation_model = lambda validation_models: AlphaFoldDesignModel(presets=validation_models, data_dir=af2_weights, max_cache_size=16, num_recycle=settings.get('validation_recycles', 3), cyclic_offset_mode=resolve_cyclic_offset_mode(settings), subbatch_size=subbatch_size, attention_backend=attention_backend, use_cueq=use_cueq, use_remat=use_remat, length_bucket_size=length_bucket_size, dropout=False, multi_chain_binders=multi_chain_binders, target_pad_length=target_pad_length, fast_kernels=fast_kernels, is_validation=True)
+        mpnn_model = design_plan.mpnn_model(mpnn_weights, settings)
+        build_validation_model = lambda validation_models: design_plan.validation_model(validation_models, af2_weights, settings)
         validation_model = build_validation_model(selected_models.validation_models) if mpnn_model else None
-        if mpnn_model is None and max_trajectories is None:
-            max_trajectories = DEFAULT_TRAJECTORY_ONLY_BUDGET
-        arms = parameter_sweep_arms(settings)
         if not arms:
             return run_campaign_arm(settings, project_folder, alphafold_model, validation_model, mpnn_model, key, max_trajectories, build_validation_model, autotune=settings.get('autotune', True), metadata=metadata, print_close=print_close)
         arm_trajectories = arm_trajectory_budget(max_trajectories, len(arms))
@@ -1135,8 +1189,14 @@ def launch_campaign(settings_path: str, setting_overrides: list[str] | tuple[str
             af2_weights = resolved_af2_weights if af2_weights is None else af2_weights
             mpnn_weights = resolved_mpnn_weights if mpnn_weights is None else mpnn_weights
         loaded_checkpoints = preflight_campaign(settings, project_folder, af2_weights, mpnn_weights)
+        already_complete = (
+            not parameter_sweep_arms(settings)
+            and os.path.isfile(os.path.join(project_folder, f'{CAMPAIGN_METADATA_NAME}.json'))
+            and CampaignProgress(project_folder, int(settings.get('number_of_final_designs', 1)), campaign_trajectory_budget(settings)).is_complete()
+        )
         if not running_as_design_worker():
-            write_campaign_metadata(project_folder, settings, settings_path, loaded_checkpoints, metadata)
+            if not already_complete:
+                write_campaign_metadata(project_folder, settings, settings_path, loaded_checkpoints, metadata)
             if settings.get('mol1'):
                 _prefetch_campaign_mol1_msas(project_folder, settings)
         worker_status = dispatch_design_workers(settings, os.path.join(project_folder, 'workers'), design_residue_count(settings), worker_arguments=('--metadata', str(metadata_path)) if metadata_path else (), trajectory_budget=campaign_trajectory_budget(settings), report_close=not bool(settings.get('mol1')))
@@ -1152,103 +1212,6 @@ def launch_campaign(settings_path: str, setting_overrides: list[str] | tuple[str
             _finalize_campaign_mol1(project_folder, settings, workers_exited=False)
             report_campaign_close(tuple(campaign_folders(project_folder)) or (project_folder,), int(settings.get('number_of_final_designs', 1)), settings.get('max_trajectories'), ranking_metric='Mol1_i_pTM')
         return 0
-
-
-def _prime_warmup_microkernels(design_settings, p_states: dict, losses: dict, multi_chain_binders: tuple, key: jax.Array) -> None:
-    """Prime small JAX kernels (Optax SGD update, JIT mutate loss & sampler, stage filters) during `warmup`."""
-    import jax.numpy as jnp
-    import numpy as np
-    from bindcraft.filters import design_stage_filters, evaluate_design_filters
-    from bindcraft.loss import compiled_weighted_design_loss
-    from bindcraft.prediction import collect_shared_chains
-    from bindcraft.protein import ATOM_INDEX, StructurePrediction, is_binder_chain
-    from bindcraft.sequence_optimization import LogitSequenceOptimizer, SemigreedySequenceSampler
-
-    # 1. Shared Optax SGD sequence optimizer update kernel (reused across screen/refine/anneal/harden)
-    try:
-        opt = LogitSequenceOptimizer(iterations=10, multi_chain_binders=multi_chain_binders)
-        chain_names, shared = collect_shared_chains(p_states)
-        fake_grads = {n: [jnp.zeros_like(shared[n].sequence)] for n in chain_names}
-        opt.update_sequence(p_states, fake_grads)
-    except Exception as exc:
-        print(f'warmup microkernel (optimizer) skipped: {exc}', flush=True)
-
-    # 2. Synthetic resolved StructurePredictions matching exact chain shapes & AF2 metric dtypes
-    #    (atom_mask=True + non-degenerate coordinates near target so i_pDAE / RMSD / contact kernels trace!)
-    try:
-        needs_dgram = any(name.partition('.')[0] in DISTOGRAM_DEPENDENT_LOSSES for name in losses)
-        resolved_states = {}
-        dummy_preds = {}
-        for sname, comp in p_states.items():
-            # Anchor synthetic binder coordinates within contact cutoff (~5 A) of the target centroid
-            anchor = np.zeros((3,), dtype=np.float32)
-            for cname, prot in comp.items():
-                if not is_binder_chain(cname):
-                    ca_mask = np.asarray(prot.atom_mask[:, ATOM_INDEX['CA']], dtype=bool)
-                    if ca_mask.any():
-                        anchor = np.asarray(prot.atoms[:, ATOM_INDEX['CA']], dtype=np.float32)[ca_mask].mean(axis=0) + np.array([5.0, 0.0, 0.0], dtype=np.float32)
-                        break
-            resolved_comp = {}
-            for cname, prot in comp.items():
-                if is_binder_chain(cname) and not bool(jnp.any(prot.atom_mask)):
-                    n_res = len(prot)
-                    idx = np.arange(n_res, dtype=np.float32)
-                    atoms_np = np.zeros(prot.atoms.shape, dtype=np.float32)
-                    atoms_np[:, ATOM_INDEX['N']] = anchor + np.stack([idx * 3.8, np.sin(idx), np.cos(idx)], axis=-1)
-                    atoms_np[:, ATOM_INDEX['CA']] = anchor + np.stack([idx * 3.8 + 1.4, np.sin(idx) + 0.4, np.cos(idx) + 0.2], axis=-1)
-                    atoms_np[:, ATOM_INDEX['C']] = anchor + np.stack([idx * 3.8 + 2.8, np.sin(idx) - 0.2, np.cos(idx) + 0.1], axis=-1)
-                    atoms_np[:, ATOM_INDEX['O']] = anchor + np.stack([idx * 3.8 + 3.0, np.sin(idx) - 1.2, np.cos(idx) + 0.4], axis=-1)
-                    atoms_np[:, ATOM_INDEX['CB']] = anchor + np.stack([idx * 3.8 + 1.4, np.sin(idx) + 1.5, np.cos(idx) - 0.5], axis=-1)
-                    mask_np = np.zeros(prot.atom_mask.shape, dtype=bool)
-                    for aname in ('N', 'CA', 'C', 'O', 'CB'):
-                        mask_np[:, ATOM_INDEX[aname]] = True
-                    resolved_comp[cname] = prot.replace(
-                        atoms=jnp.asarray(atoms_np, dtype=prot.atoms.dtype),
-                        atom_mask=jnp.asarray(mask_np, dtype=bool),
-                    )
-                else:
-                    resolved_comp[cname] = prot
-            resolved_states[sname] = resolved_comp
-            total_res = sum(len(p) for p in resolved_comp.values())
-            metrics = {
-                'plddt': jnp.full((total_res,), 0.8, dtype=jnp.float32),
-                'ptm': jnp.asarray(0.7, dtype=jnp.float32),
-                'iptm': jnp.asarray(0.7, dtype=jnp.float32),
-                'iptm_per_residue': jnp.full((total_res,), 0.7, dtype=jnp.float32),
-                'pae': jnp.full((total_res, total_res), 5.0, dtype=jnp.float32),
-                'experimentally_resolved_ca': jnp.ones((total_res,), dtype=jnp.float32),
-            }
-            if needs_dgram and total_res <= 768:
-                metrics['distogram'] = jnp.zeros((total_res, total_res, 64), dtype=jnp.float32)
-            dummy_preds[sname] = StructurePrediction(protein_complex=resolved_comp, metrics=metrics)
-        loss_val = compiled_weighted_design_loss(losses, resolved_states, dummy_preds)
-        sampler = SemigreedySequenceSampler(
-            key=key,
-            multi_chain_binders=multi_chain_binders,
-            mutation_weighting='plddt' if len(design_settings.prepared_states) > 1 else 'interface_iptm',
-        )
-        sampler.select_best_sequence(loss_val, dummy_preds)
-        proposed = sampler.propose_sequence_mutation(resolved_states)
-        compiled_weighted_design_loss(losses, proposed, dummy_preds)
-        with _filter_pass_cache():
-            scored_trajectory_metrics(design_settings, resolved_states, dummy_preds)
-            if validates_unbound_binder(design_settings.filters) and BINDER_ALONE not in dummy_preds:
-                first_comp = next(iter(resolved_states.values()))
-                b_only = {c: p for c, p in first_comp.items() if c in design_settings.binder_chains}
-                if b_only:
-                    b_len = sum(len(p) for p in b_only.values())
-                    eval_states = {**resolved_states, BINDER_ALONE: b_only}
-                    eval_preds = {
-                        **dummy_preds,
-                        BINDER_ALONE: StructurePrediction(
-                            protein_complex=b_only,
-                            metrics={'plddt': jnp.full((b_len,), 0.8, dtype=jnp.float32)},
-                        ),
-                    }
-                    final_filters = design_stage_filters(design_settings, eval_states, 'final', campaign_filters=design_settings.filters)
-                    evaluate_design_filters(final_filters, eval_states, eval_preds)
-    except Exception as exc:
-        print(f'warmup microkernel (mutate/filters) skipped: {exc}', flush=True)
 
 
 def warmup_campaign(settings_path: str, setting_overrides: list[str] | tuple[str, ...]=(), af2_weights: str | None=None, mpnn_weights: str | None=None) -> int:
@@ -1267,43 +1230,12 @@ def warmup_campaign(settings_path: str, setting_overrides: list[str] | tuple[str
         selected_models = select_design_and_validation_models(settings, MULTIMER_POOL, MONOMER_POOL)
         design_plan = campaign_design_plan(settings)
         design_settings = design_plan.design_settings
-        alphafold_model = campaign_design_model(design_plan, selected_models.design_models, af2_weights, settings)
+        alphafold_model = design_plan.design_model(selected_models.design_models, af2_weights, settings)
         refuse_predictor_without_distogram(settings, alphafold_model)
-        mpnn_model = None
-        validation_model = None
-        if not settings.get('trajectory_only'):
-            if mpnn_weights:
-                mpnn_model = ProteinMPNNSequenceModel(
-                    data_dir=mpnn_weights,
-                    max_cache_size=16,
-                    model_name=settings.get('mpnn_model', 'v_48_020'),
-                    variant=settings.get('mpnn_variant', 'negative'),
-                    omitted_amino_acids=design_settings.binder.omitted_amino_acids,
-                    amino_acid_bias=design_settings.binder.amino_acid_bias,
-                    multi_chain_binders=design_plan.multi_chain_binders,
-                    length_bucket_size=design_plan.length_bucket_size,
-                    target_pad_length=design_plan.target_pad_length,
-                )
-            validation_model = AlphaFoldDesignModel(
-                presets=selected_models.validation_models,
-                data_dir=af2_weights,
-                max_cache_size=16,
-                num_recycle=settings.get('validation_recycles', 3),
-                cyclic_offset_mode=resolve_cyclic_offset_mode(settings),
-                subbatch_size=design_plan.subbatch_size,
-                attention_backend=design_plan.attention_backend,
-                use_cueq=design_plan.use_cueq,
-                use_remat=design_plan.use_remat,
-                length_bucket_size=design_plan.length_bucket_size,
-                dropout=False,
-                multi_chain_binders=design_plan.multi_chain_binders,
-                target_pad_length=design_plan.target_pad_length,
-                fast_kernels=fast_kernels,
-                is_validation=True,
-            )
+        mpnn_model = design_plan.mpnn_model(mpnn_weights, settings)
+        validation_model = design_plan.validation_model(selected_models.validation_models, af2_weights, settings) if not settings.get('trajectory_only') else None
+        apply_desperation_settings(alphafold_model, validation_model, settings)
         # Enumerate every reachable (grad_bucket, predict_complex_buckets) combination across binder_lengths.
-        # Necessary because _predict_complex pads (binder + target) together when target_pad_length == 0,
-        # so one binder bucket can straddle two distinct complex predict buckets (e.g. 192 and 224 on PD-L1).
         bucket_size = design_plan.length_bucket_size
         target_lens = tuple(len(p) for _, p in sorted(prepare_targets(design_settings, longest_crop=True).items()))
         binder_copies = max(1, int(design_settings.binder.copies))
@@ -1317,11 +1249,19 @@ def warmup_campaign(settings_path: str, setting_overrides: list[str] | tuple[str
             for length in lengths:
                 length_i = int(length)
                 grad_b = padded_prediction_length(length_i, bucket_size)
-                if design_plan.target_pad_length:
-                    pred_bs = tuple(padded_prediction_length(binder_copies * grad_b + padded_prediction_length(tl, bucket_size), bucket_size) for tl in target_lens)
-                else:
-                    pred_bs = tuple(padded_prediction_length(binder_copies * length_i + tl, bucket_size) for tl in target_lens)
-                unbound_b = padded_prediction_length(binder_copies * length_i, bucket_size) if needs_unbound_val else 0
+                binder_lens = (length_i,) * binder_copies
+                pred_bs = tuple(
+                    AlphaFoldDesignModel.predicted_length_for_chains(
+                        binder_lens, tl, bucket_size=bucket_size, target_pad_length=design_plan.target_pad_length
+                    )
+                    for tl in target_lens
+                )
+                unbound_b = (
+                    AlphaFoldDesignModel.predicted_length_for_chains(
+                        binder_lens, 0, bucket_size=bucket_size, target_pad_length=design_plan.target_pad_length
+                    )
+                    if needs_unbound_val else 0
+                )
                 by_shape.setdefault((grad_b, pred_bs, unbound_b), length_i)
             rep_lengths = tuple(by_shape[k] for k in sorted(by_shape))
         else:
@@ -1332,7 +1272,6 @@ def warmup_campaign(settings_path: str, setting_overrides: list[str] | tuple[str
         warmed_grad_buckets: set = set()
         warmed_pred_shapes: set = set()
         warmed_val_shapes: set = set()
-        warmed_mpnn_shapes: set = set()
         detarget_states = {state.name for state in design_settings.prepared_states if state.objective == 'detarget'}
         t_start = time.perf_counter()
         key = jax.random.PRNGKey(settings.get('campaign_seed') or 0)
@@ -1347,7 +1286,7 @@ def warmup_campaign(settings_path: str, setting_overrides: list[str] | tuple[str
                         alphafold_model.sequence_gradients(active_states, active_losses, model=d_rep, compile_only=True, compile_blocking=True)
                 warmed_grad_buckets.add(grad_bucket)
             t1 = time.perf_counter()
-            pred_key = _predict_state_lengths(p_states, bucket_size, design_plan.target_pad_length)
+            pred_key = alphafold_model.prediction_state_lengths(p_states)
             if pred_key not in warmed_pred_shapes:
                 for d_rep in design_reps:
                     alphafold_model.predict(p_states, model=d_rep, compile_only=True, compile_blocking=True)
@@ -1356,7 +1295,7 @@ def warmup_campaign(settings_path: str, setting_overrides: list[str] | tuple[str
             val_s = 0.0
             if validation_model is not None:
                 v_states = _validation_warmup_states(ds_override, key, 0)
-                val_key = _predict_state_lengths(v_states, bucket_size, design_plan.target_pad_length)
+                val_key = validation_model.prediction_state_lengths(v_states)
                 if val_key not in warmed_val_shapes:
                     for val_rep in val_reps:
                         validation_model.predict(v_states, model=val_rep, compile_only=True, compile_blocking=True)
@@ -1367,26 +1306,19 @@ def warmup_campaign(settings_path: str, setting_overrides: list[str] | tuple[str
                 decode_states = {n: c for n, c in p_states.items() if n != BINDER_ALONE and n not in detarget_states}
                 if decode_states:
                     tied_mode = bool(len(decode_states) > 1 and settings.get('multitarget_tied_redesign', True))
-                    mpnn_key = _mpnn_warmup_signature(decode_states, bucket_size, design_plan.target_pad_length, tied_mode, seq_candidates)
-                    if mpnn_key not in warmed_mpnn_shapes:
-                        t3 = time.perf_counter()
-                        if tied_mode:
-                            mpnn_model.predict_tied_candidates(decode_states, candidate_count=seq_candidates)
-                        else:
-                            rotation = tuple(decode_states)
-                            assigned = [rotation[i % len(rotation)] for i in range(seq_candidates)]
-                            for state_name in rotation:
-                                cnt = assigned.count(state_name)
-                                if cnt > 0:
-                                    mpnn_model.predict_candidates({state_name: decode_states[state_name]}, candidate_count=cnt)
-                        warmed_mpnn_shapes.add(mpnn_key)
-                        mpnn_s = time.perf_counter() - t3
-            t4 = time.perf_counter()
-            if fast_kernels:
-                _prime_warmup_microkernels(ds_override, p_states, losses, _mcb, key)
-            micro_s = time.perf_counter() - t4
+                    t3 = time.perf_counter()
+                    if tied_mode:
+                        mpnn_model.compile_tied_candidates(decode_states, candidate_count=seq_candidates, compile_blocking=True)
+                    else:
+                        rotation = tuple(decode_states)
+                        assigned = [rotation[i % len(rotation)] for i in range(seq_candidates)]
+                        for state_name in rotation:
+                            cnt = assigned.count(state_name)
+                            if cnt > 0:
+                                mpnn_model.compile_candidates({state_name: decode_states[state_name]}, candidate_count=cnt, compile_blocking=True)
+                    mpnn_s = time.perf_counter() - t3
             label = f'binder_len={rep_len}' if rep_len is not None else 'scaffold'
-            print(f'warmup [{label}]: design_grad={t1 - t0:.1f}s design_pred={t2 - t1:.1f}s val_pred={val_s:.1f}s mpnn={mpnn_s:.1f}s micro={micro_s:.1f}s', flush=True)
+            print(f'warmup [{label}]: design_grad={t1 - t0:.1f}s design_pred={t2 - t1:.1f}s val_pred={val_s:.1f}s mpnn={mpnn_s:.1f}s', flush=True)
         print(f'warmup complete in {time.perf_counter() - t_start:.1f}s', flush=True)
         return 0
 
@@ -1401,6 +1333,59 @@ class CampaignDesignPlan:
     multi_chain_binders: tuple
     target_pad_length: int
     fast_kernels: bool = True
+
+    def design_model(self, design_models, af2_weights: str | None, settings: dict) -> AlphaFoldDesignModel:
+        return AlphaFoldDesignModel(
+            presets=design_models,
+            data_dir=af2_weights,
+            max_cache_size=16,
+            num_recycle=settings.get('design_recycles', DEFAULT_SETTINGS['design_recycles']),
+            models=design_models,
+            cyclic_offset_mode=resolve_cyclic_offset_mode(settings),
+            subbatch_size=self.subbatch_size,
+            attention_backend=self.attention_backend,
+            use_cueq=self.use_cueq,
+            use_remat=self.use_remat,
+            length_bucket_size=self.length_bucket_size,
+            multi_chain_binders=self.multi_chain_binders,
+            target_pad_length=self.target_pad_length,
+            amino_acid_bias=self.design_settings.binder.amino_acid_bias,
+            fast_kernels=self.fast_kernels,
+        )
+
+    def validation_model(self, validation_models, af2_weights: str | None, settings: dict) -> AlphaFoldDesignModel:
+        return AlphaFoldDesignModel(
+            presets=validation_models,
+            data_dir=af2_weights,
+            max_cache_size=16,
+            num_recycle=settings.get('validation_recycles', 3),
+            cyclic_offset_mode=resolve_cyclic_offset_mode(settings),
+            subbatch_size=self.subbatch_size,
+            attention_backend=self.attention_backend,
+            use_cueq=self.use_cueq,
+            use_remat=self.use_remat,
+            length_bucket_size=self.length_bucket_size,
+            dropout=False,
+            multi_chain_binders=self.multi_chain_binders,
+            target_pad_length=self.target_pad_length,
+            fast_kernels=self.fast_kernels,
+            is_validation=True,
+        )
+
+    def mpnn_model(self, mpnn_weights: str | None, settings: dict) -> ProteinMPNNSequenceModel | None:
+        if not mpnn_weights or settings.get('trajectory_only'):
+            return None
+        return ProteinMPNNSequenceModel(
+            data_dir=mpnn_weights,
+            max_cache_size=16,
+            model_name=settings.get('mpnn_model', 'v_48_020'),
+            variant=settings.get('mpnn_variant', 'negative'),
+            omitted_amino_acids=self.design_settings.binder.omitted_amino_acids,
+            amino_acid_bias=self.design_settings.binder.amino_acid_bias,
+            multi_chain_binders=self.multi_chain_binders,
+            length_bucket_size=self.length_bucket_size,
+            target_pad_length=self.target_pad_length,
+        )
 
 def campaign_design_plan(settings: dict) -> CampaignDesignPlan:
     length_bucket_size = campaign_length_bucket(settings)
@@ -1417,12 +1402,4 @@ def campaign_design_plan(settings: dict) -> CampaignDesignPlan:
                               fast_kernels=resolve_fast_kernels(settings))
 
 def campaign_design_model(design_plan: CampaignDesignPlan, design_models, af2_weights: str | None, settings: dict) -> AlphaFoldDesignModel:
-    return AlphaFoldDesignModel(presets=design_models, data_dir=af2_weights, max_cache_size=16,
-                                num_recycle=settings.get('design_recycles', DEFAULT_SETTINGS['design_recycles']),
-                                models=design_models, cyclic_offset_mode=resolve_cyclic_offset_mode(settings),
-                                subbatch_size=design_plan.subbatch_size, attention_backend=design_plan.attention_backend,
-                                use_cueq=design_plan.use_cueq, use_remat=design_plan.use_remat, length_bucket_size=design_plan.length_bucket_size,
-                                multi_chain_binders=design_plan.multi_chain_binders,
-                                target_pad_length=design_plan.target_pad_length,
-                                amino_acid_bias=design_plan.design_settings.binder.amino_acid_bias,
-                                fast_kernels=design_plan.fast_kernels)
+    return design_plan.design_model(design_models, af2_weights, settings)

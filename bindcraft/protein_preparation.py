@@ -6,7 +6,7 @@ import jax.numpy as jnp
 from dataclasses import replace
 from jax import Array
 from bindcraft.protein import AMINO_ACIDS, Protein, ProteinStates, ResidueFlags, has_residue_flag, parse_residue_length_choices, selected_chain_names, structure_chain_labels, structure_chain_names, structure_source_description, superposed_on_reference_target, target_chain_name, target_fit_quality
-from bindcraft.af2 import campaign_length_bucket, padded_prediction_length
+from bindcraft.af2 import campaign_length_bucket, padded_prediction_complex, padded_prediction_length
 from bindcraft.design_identity import target_conformation_fingerprint
 from bindcraft.loss import DesignLoss, build_design_losses, induced_fit_binder_alone_losses, induced_fit_hinge_names, sampled_loss_weights
 from bindcraft.sequence_optimization import OMITTED_AMINO_ACID_LOGIT
@@ -161,7 +161,16 @@ def design_residue_count(settings: dict) -> int:
     if design_settings.binder.scaffold:
         longest_edits = re.sub(r'\(([^)]+)\)', lambda match: f'({max(parse_residue_length_choices(match.group(1)))})', design_settings.binder.scaffold_edits)
         design_settings = replace(design_settings, binder=replace(design_settings.binder, scaffold_edits=longest_edits))
-        binder_length = sum(padded_prediction_length(len(protein), bucket_size) for protein in prepare_binder_chains(design_settings, jax.random.PRNGKey(design_settings.seed)).values())
+        binder_chains = prepare_binder_chains(design_settings, jax.random.PRNGKey(design_settings.seed))
+        target_lengths = {len(target) for target in targets.values()}
+        target_pad_length = padded_prediction_length(max(target_lengths), bucket_size) if len(target_lengths) > 1 else 0
+        if targets:
+            target_chain = design_settings.settings.get('target_chain', 'target')
+            return max(
+                sum(len(p) for p in padded_prediction_complex({**binder_chains, target_chain_name(target_chain, name): target}, bucket_size, target_pad_length).values())
+                for name, target in targets.items()
+            )
+        return sum(len(p) for p in padded_prediction_complex(binder_chains, bucket_size, 0).values())
     else:
         binder_length = padded_prediction_length(max(design_settings.binder.lengths), bucket_size) * design_settings.binder.copies
     return padded_prediction_length(max((len(target) for target in targets.values()), default=0) + binder_length, bucket_size)

@@ -129,6 +129,76 @@ class ProteinMPNNSequenceModel(ProteinPredictor):
                 self._compile_locks[compile_sig] = lock
             return lock
 
+    @staticmethod
+    def plan_candidate_shapes(
+        binder_chain_lengths: tuple[int, ...],
+        target_lengths: tuple[tuple[str, int], ...],
+        *,
+        bucket_size: int = DEFAULT_LENGTH_BUCKET,
+        target_pad_length: int = 0,
+        tied: bool = False,
+        binder_chain_designed: tuple[bool, ...] | None = None,
+    ) -> tuple[tuple, int]:
+        """Return (shape_key, max_padded_residues) matching _pad_mpnn_complex for BG admission & dedup."""
+        bucket = int(bucket_size)
+        tpad = int(target_pad_length)
+        designed_flags = (
+            tuple(bool(flag) for flag in binder_chain_designed)
+            if binder_chain_designed is not None and len(binder_chain_designed) == len(binder_chain_lengths)
+            else (True,) * len(binder_chain_lengths)
+        )
+        designed_lens = [int(cl) for cl, is_des in zip(binder_chain_lengths, designed_flags) if is_des]
+        held_lens = [int(cl) for cl, is_des in zip(binder_chain_lengths, designed_flags) if not is_des]
+        eff_held_total = sum((max(cl, tpad) if tpad else cl) for cl in held_lens)
+        if bucket > 1 and len(designed_lens) == 1 and not tied:
+            b_len = designed_lens[0]
+            shapes = tuple(
+                (
+                    t_name,
+                    padded_prediction_length(b_len + eff_held_total + (max(tl, tpad) if tpad else tl), bucket)
+                    - (eff_held_total + (max(tl, tpad) if tpad else tl)),
+                    eff_held_total + (max(tl, tpad) if tpad else tl),
+                )
+                for t_name, tl in target_lengths
+            )
+            max_res = max((b_pad + non_des for _, b_pad, non_des in shapes), default=padded_prediction_length(b_len + eff_held_total, bucket))
+            return shapes, max_res
+        padded_b_lens = tuple(
+            (padded_prediction_length(int(cl), bucket) if bucket > 1 else int(cl))
+            if is_des
+            else (max(int(cl), tpad) if tpad else int(cl))
+            for cl, is_des in zip(binder_chain_lengths, designed_flags)
+        )
+        eff_t_lens = tuple((t_name, max(tl, tpad) if tpad else tl) for t_name, tl in target_lengths)
+        raw_total = sum(padded_b_lens) * (len(eff_t_lens) if tied else 1) + (
+            sum(tl for _, tl in eff_t_lens) if tied else max((tl for _, tl in eff_t_lens), default=0)
+        )
+        max_res = padded_prediction_length(raw_total, bucket) if bucket > 1 else raw_total
+        return (padded_b_lens, eff_t_lens), max_res
+
+    @staticmethod
+    def shape_signature(decode_states: ProteinStates, *, bucket_size: int = DEFAULT_LENGTH_BUCKET, target_pad_length: int = 0, tied: bool = False, candidate_count: int = 1) -> tuple:
+        """Exact ProteinMPNN padded chain-length signature per state, tie mode, and candidate batch count."""
+        if tied:
+            state_names = tuple(sorted(decode_states))
+            separated = {
+                f'{chain_name}.{state_name}': protein
+                for state_name in state_names
+                for chain_name, protein in decode_states[state_name].items()
+            }
+            padded = padded_prediction_complex(separated, bucket_size, target_pad_length)
+            chain_lens = tuple(len(padded[name]) for name in sorted(padded))
+            return ('tied', candidate_count, chain_lens)
+        rotation = tuple(decode_states)
+        assigned = [rotation[i % len(rotation)] for i in range(candidate_count)]
+        per_state = []
+        for state_name in sorted(decode_states):
+            cnt = assigned.count(state_name)
+            if cnt > 0:
+                padded = padded_prediction_complex(decode_states[state_name], bucket_size, target_pad_length)
+                per_state.append((state_name, cnt, tuple(len(padded[name]) for name in sorted(padded))))
+        return ('untied', tuple(per_state))
+
     def _pad_mpnn_complex(self, protein_complex: dict[str, Protein], chain_groups: tuple[tuple[str, ...], ...]=()) -> dict[str, Protein]:
         padded = padded_prediction_complex(protein_complex, self.length_bucket_size, self.target_pad_length)
         if (

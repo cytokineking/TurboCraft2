@@ -115,7 +115,7 @@ def test_invalid_override_keeps_automatic_policy_for_grad_and_inference(monkeypa
 
 def test_live_limit_is_per_worker_and_not_discounted_twice(monkeypatch, allocator):
     monkeypatch.setenv("XLA_PYTHON_CLIENT_MEM_FRACTION", "0.25")
-    monkeypatch.setattr(cuda.subprocess, "check_output", lambda *a, **kw: pytest.fail("unexpected fallback"))
+    monkeypatch.setattr(cuda.subprocess, "run", lambda *a, **kw: pytest.fail("unexpected fallback"))
     for gib, cap in ((18, 640), (15.0, 576), (11.6, 480), (10.5, 448), (9.5, 416), (8.5, 384), (18, 640)):
         allocator["bytes_limit"] = int(gib * GIB)
         assert cuda.effective_cuda_vram_gib() == pytest.approx(gib, rel=1e-6)
@@ -134,9 +134,9 @@ def test_board_estimate_uses_visible_device_and_fraction(monkeypatch, primary, s
 
     def board_query(cmd, **kwargs):
         commands.append(cmd)
-        return "24576\n"
+        return SimpleNamespace(stdout="24576\n", returncode=0)
 
-    monkeypatch.setattr(cuda.subprocess, "check_output", board_query)
+    monkeypatch.setattr(cuda.subprocess, "run", board_query)
     assert cuda.effective_cuda_vram_gib() == expected
     assert commands[0][-2:] == ["-i", "3"]
 
@@ -147,11 +147,11 @@ def test_board_estimate_under_cuda_async_respects_cotenant_without_double_counti
     allocator["bytes_in_use"] = int(2.6 * GIB)
 
     # Dedicated 16 GB GPU: free=12.9 GiB (16.0 - 0.5 ctx - 2.6 weights) -> avail=15.5, avail-1.5=14.0 >= 12.0 -> 12.0 GiB
-    monkeypatch.setattr(cuda.subprocess, "check_output", lambda *a, **kw: "13210, 16384\n")
+    monkeypatch.setattr(cuda.subprocess, "run", lambda *a, **kw: SimpleNamespace(stdout="13210, 16384\n", returncode=0))
     assert cuda.effective_cuda_vram_gib() == pytest.approx(12.0, abs=0.05)
 
     # Shared 16 GB GPU with 6 GiB co-tenant: free=6.9 GiB -> avail=9.5 GiB -> avail-1.5=8.0 GiB (steps down tier!)
-    monkeypatch.setattr(cuda.subprocess, "check_output", lambda *a, **kw: "7066, 16384\n")
+    monkeypatch.setattr(cuda.subprocess, "run", lambda *a, **kw: SimpleNamespace(stdout="7066, 16384\n", returncode=0))
     assert cuda.effective_cuda_vram_gib() == pytest.approx(8.0, abs=0.05)
 
 
@@ -159,7 +159,7 @@ def test_board_estimate_under_cuda_async_respects_cotenant_without_double_counti
 def test_effective_cuda_vram_disabled_visible_devices_skips_probe(monkeypatch, cvd):
     monkeypatch.setattr(cuda, "is_cuda_backend", lambda: False)
     monkeypatch.setenv("CUDA_VISIBLE_DEVICES", cvd)
-    monkeypatch.setattr(cuda.subprocess, "check_output", lambda *a, **kw: pytest.fail("unexpected nvidia-smi"))
+    monkeypatch.setattr(cuda.subprocess, "run", lambda *a, **kw: pytest.fail("unexpected nvidia-smi"))
     assert cuda.effective_cuda_vram_gib() == 0.0
 
 
@@ -167,7 +167,7 @@ def test_missing_allocator_and_board_stats(monkeypatch, allocator):
     def missing(*args, **kwargs):
         raise FileNotFoundError
 
-    monkeypatch.setattr(cuda.subprocess, "check_output", missing)
+    monkeypatch.setattr(cuda.subprocess, "run", missing)
     assert cuda.effective_cuda_vram_gib() == 0
     assert cuda.recommended_cuda_unchunked_max_len() == 384
 
@@ -462,7 +462,7 @@ def test_budget_invariant_to_cached_cuda_async_mempool_reserved_bytes(monkeypatc
     allocator["bytes_limit"] = 0
     allocator["bytes_in_use"] = int(2.4 * GIB)
     monkeypatch.setattr(cuda, "cuda_default_mempool_reserved_bytes", lambda: int(9.0 * GIB))
-    monkeypatch.setattr(cuda.subprocess, "check_output", lambda *a, **kw: "6656, 16384\n")
+    monkeypatch.setattr(cuda.subprocess, "run", lambda *a, **kw: SimpleNamespace(stdout="6656, 16384\n", returncode=0))
     monkeypatch.setattr(design_workers, "design_gpu_memory_gb", lambda: {"GPU-0": (6.5, 16.0)})
 
     # Both helpers must stay invariant at 12.0 GiB (NOT collapse to 6.5 + 2.4 = 8.9 GiB!).
@@ -471,7 +471,7 @@ def test_budget_invariant_to_cached_cuda_async_mempool_reserved_bytes(monkeypatc
 
     # With a 6 GiB co-tenant + 5 GiB own cached async pool -> free = 4.5 GiB -> avail = 4.5 + 5.0 = 9.5 GiB!
     monkeypatch.setattr(cuda, "cuda_default_mempool_reserved_bytes", lambda: int(5.0 * GIB))
-    monkeypatch.setattr(cuda.subprocess, "check_output", lambda *a, **kw: "4608, 16384\n")
+    monkeypatch.setattr(cuda.subprocess, "run", lambda *a, **kw: SimpleNamespace(stdout="4608, 16384\n", returncode=0))
     monkeypatch.setattr(design_workers, "design_gpu_memory_gb", lambda: {"GPU-0": (4.5, 16.0)})
     assert cuda.effective_cuda_vram_gib() == pytest.approx(8.0, abs=0.05)
     assert af2.worker_memory_budget_bytes() / GIB == pytest.approx(9.5, abs=0.05)
@@ -515,8 +515,9 @@ def test_integration_polish_budget_and_visibility_edge_cases(monkeypatch, alloca
     assert cuda.effective_cuda_vram_gib() == pytest.approx(16.0, rel=1e-6)
 
 
-def test_predict_oom_eviction_clears_executed_prediction_shapes_fence(monkeypatch):
-    """Gate 2 P1-1: OOM eviction in predict() discards exec_key from executed_prediction_shapes so rebuilt executable re-fences."""
+def test_predict_oom_eviction_lru_refence_and_base_shape_concurrency(monkeypatch):
+    """Unified _CompiledPredictionEntry LRU + per-base-shape locking handles OOM step-down, LRU re-fence, zero hit probes, and FG/BG races."""
+    import threading
     from bindcraft import af2
     from bindcraft.protein import Protein, ResidueFlags
 
@@ -527,6 +528,33 @@ def test_predict_oom_eviction_clears_executed_prediction_shapes_fence(monkeypatc
     monkeypatch.setattr(af2.af_data, "get_model_haiku_params", lambda **kw: {"p": jnp.zeros((1,))})
     monkeypatch.setattr(af2.af_model, "RunModel", lambda cfg, params=None, use_multimer=False: SimpleNamespace(config=cfg))
 
+    def _mk_prot(n):
+        return Protein(
+            sequence=jnp.eye(20, dtype=jnp.float32)[np.zeros(n, dtype=int)],
+            atoms=jnp.zeros((n, 37, 3), dtype=jnp.float32),
+            atom_mask=jnp.ones((n, 37), dtype=bool),
+            flags=jnp.full((n,), int(ResidueFlags.DESIGN), dtype=jnp.int32),
+            residue_index=jnp.arange(n, dtype=jnp.int32),
+        )
+
+    def _ok_result(*args):
+        n = int(args[2].shape[0])
+        return (
+            jnp.zeros((n, 37, 3), dtype=jnp.float16),
+            jnp.ones((n, 37), dtype=bool),
+            {"plddt": jnp.full((n,), 0.9, dtype=jnp.float32)},
+        )
+
+    fence_calls = []
+    orig_block = af2.jax.block_until_ready
+
+    def spy_block(x):
+        fence_calls.append(True)
+        return orig_block(x)
+
+    monkeypatch.setattr(af2.jax, "block_until_ready", spy_block)
+
+    # 1. OOM eviction clears entry (and fenced flag) -> step-down fences; rebuilding None re-fences; zero probe on hit!
     model = af2.AlphaFoldDesignModel(
         "model_1_multimer_v3",
         data_dir="fixture-only",
@@ -537,60 +565,49 @@ def test_predict_oom_eviction_clears_executed_prediction_shapes_fence(monkeypatc
         subbatch_size="auto",
         is_validation=True,
     )
-
     state = {"fail_none_once": False}
-    fence_calls = []
-    orig_block = af2.jax.block_until_ready
-
-    def spy_block(x):
-        fence_calls.append(True)
-        return orig_block(x)
-
-    monkeypatch.setattr(af2.jax, "block_until_ready", spy_block)
 
     def fake_compiled_pred(m, padded_len, *, subbatch_size="auto", **kw):
         def run(*args):
             if subbatch_size is None and state["fail_none_once"]:
                 state["fail_none_once"] = False
                 raise RuntimeError("RESOURCE_EXHAUSTED: transient OOM after prior success")
-            n = int(args[2].shape[0])
-            pos = jnp.zeros((n, 37, 3), dtype=jnp.float16)
-            mask = jnp.ones((n, 37), dtype=bool)
-            metrics = {"plddt": jnp.full((n,), 0.9, dtype=jnp.float32)}
-            return pos, mask, metrics
+            return _ok_result(*args)
 
         return SimpleNamespace(lower=lambda *a: SimpleNamespace(compile=lambda: run), __call__=lambda self, *a: run(*a))
 
     monkeypatch.setattr(model, "_compiled_complex_prediction", fake_compiled_pred)
+    p32, p64, p96 = _mk_prot(32), _mk_prot(64), _mk_prot(96)
 
-    n_res = 32
-    prot = Protein(
-        sequence=jnp.eye(20, dtype=jnp.float32)[np.zeros(n_res, dtype=int)],
-        atoms=jnp.zeros((n_res, 37, 3), dtype=jnp.float32),
-        atom_mask=jnp.ones((n_res, 37), dtype=bool),
-        flags=jnp.full((n_res,), int(ResidueFlags.DESIGN), dtype=jnp.int32),
-        residue_index=jnp.arange(n_res, dtype=jnp.int32),
-    )
-
-    # First call succeeds at subbatch=None and records fence in executed_prediction_shapes.
-    model.predict({"complex": {"B": prot}}, model="model_1_multimer_v3")
+    model.predict({"complex": {"B": p32}}, model="model_1_multimer_v3")
     assert len(fence_calls) == 1
-    key_none = next(iter(model.executed_prediction_shapes))
+    entry_none = next(iter(model.prediction_executables.compiled_functions.values()))
+    assert entry_none.subbatch is None and entry_none.fenced is True
 
-    # Subsequent transient OOM on subbatch=None must evict key_none from executed_prediction_shapes.
+    # Cache hit and has_in_memory_prediction_shape MUST NOT call resolve_subbatch_size / nvidia-smi!
+    real_resolve = af2.resolve_subbatch_size
+    monkeypatch.setattr(af2, "resolve_subbatch_size", lambda *a, **kw: pytest.fail("unexpected resolve_subbatch_size on cache hit"))
+    assert model.has_in_memory_prediction_shape("model_1_multimer_v3", 32) is True
+    model.predict({"complex": {"B": p32}}, model="model_1_multimer_v3")
+    assert len(fence_calls) == 1  # already fenced!
+    monkeypatch.setattr(af2, "resolve_subbatch_size", real_resolve)
+
+    # Transient OOM on cached None evicts it, steps down to 256, fences, and learns 256.
     state["fail_none_once"] = True
-    model.predict({"complex": {"B": prot}}, model="model_1_multimer_v3")
-    assert key_none not in model.executed_prediction_shapes
-    assert len(fence_calls) == 2  # stepped down to 256 -> fenced
+    model.predict({"complex": {"B": p32}}, model="model_1_multimer_v3")
+    entry_256 = next(iter(model.prediction_executables.compiled_functions.values()))
+    assert entry_256.subbatch == 256 and entry_256.fenced is True
+    assert len(fence_calls) == 2
 
-    # If subbatch=None is later rebuilt and executed again, it MUST re-run block_until_ready!
+    # Clearing cache + learned subbatch rebuilds None and re-fences!
+    model.prediction_executables.compiled_functions.clear()
     model.prediction_shape_subbatch.clear()
-    model.predict({"complex": {"B": prot}}, model="model_1_multimer_v3")
-    assert key_none in model.executed_prediction_shapes
+    model.predict({"complex": {"B": p32}}, model="model_1_multimer_v3")
+    entry_rebuilt = next(iter(model.prediction_executables.compiled_functions.values()))
+    assert entry_rebuilt.subbatch is None and entry_rebuilt.fenced is True
     assert len(fence_calls) == 3
 
-    # Gate 2 R3/R4 P1-1: Natural LRU eviction (max_cache_size=2, 3 distinct lengths) stays synced,
-    # bounds executed_prediction_shapes, and ALWAYS re-fences on re-entry after LRU eviction!
+    # 2. Natural LRU eviction + recency ordering (32, 64, 32, 96, 64 -> 64 evicted & re-fences!)
     model_lru = af2.AlphaFoldDesignModel(
         "model_1_multimer_v3",
         data_dir="fixture-only",
@@ -604,90 +621,171 @@ def test_predict_oom_eviction_clears_executed_prediction_shapes_fence(monkeypatc
     )
     monkeypatch.setattr(model_lru, "_compiled_complex_prediction", fake_compiled_pred)
     fence_calls.clear()
-
-    def _mk_prot(n):
-        return Protein(
-            sequence=jnp.eye(20, dtype=jnp.float32)[np.zeros(n, dtype=int)],
-            atoms=jnp.zeros((n, 37, 3), dtype=jnp.float32),
-            atom_mask=jnp.ones((n, 37), dtype=bool),
-            flags=jnp.full((n,), int(ResidueFlags.DESIGN), dtype=jnp.int32),
-            residue_index=jnp.arange(n, dtype=jnp.int32),
-        )
-
-    p32, p64, p96 = _mk_prot(32), _mk_prot(64), _mk_prot(96)
     model_lru.predict({"complex": {"B": p32}}, model="model_1_multimer_v3")  # fence 1
     model_lru.predict({"complex": {"B": p64}}, model="model_1_multimer_v3")  # fence 2
-    model_lru.predict({"complex": {"B": p64}}, model="model_1_multimer_v3")  # cache hit -> no fence
+    model_lru.predict({"complex": {"B": p32}}, model="model_1_multimer_v3")  # hit -> promotes p32 to MRU!
     assert len(fence_calls) == 2
-    assert len(model_lru.executed_prediction_shapes) == 2
-    model_lru.predict({"complex": {"B": p96}}, model="model_1_multimer_v3")  # evicts p32 -> fence 3
+    model_lru.predict({"complex": {"B": p96}}, model="model_1_multimer_v3")  # evicts p64 -> fence 3
     assert len(fence_calls) == 3
-    assert len(model_lru.executed_prediction_shapes) <= 2
-    model_lru.predict({"complex": {"B": p32}}, model="model_1_multimer_v3")  # evicted p32 MUST re-fence -> fence 4!
+    assert len(model_lru.prediction_executables.compiled_functions) == 2
+    assert model_lru.has_in_memory_prediction_shape("model_1_multimer_v3", 64) is False
+    model_lru.predict({"complex": {"B": p64}}, model="model_1_multimer_v3")  # evicted p64 MUST re-fence -> fence 4!
     assert len(fence_calls) == 4
-    assert len(model_lru.executed_prediction_shapes) <= 2
 
-    # Gate 2 R5 P1-1: Recency-changing sequence 32, 64, 32, 96, 64 (32 becomes MRU so 96 evicts 64 -> 64 re-fences!)
-    model_lru2 = af2.AlphaFoldDesignModel(
+    # 3. Real FG/BG barrier concurrency test at max_cache_size=1:
+    #    - BG nonblocking compile yields busy immediately while FG holds per-base-shape lock
+    #    - FG OOM on None steps down to 256 without poisoning cache, learns 256, and fences
+    #    - Concurrent FG thread waiting on the same base shape reuses healthy 256 with ZERO extra compile
+    #    - Eviction by p64 preserves learned 256 on p32 re-entry!
+    model_conc = af2.AlphaFoldDesignModel(
         "model_1_multimer_v3",
         data_dir="fixture-only",
         num_recycle=0,
         dropout=False,
         length_bucket_size=32,
-        max_cache_size=2,
+        max_cache_size=1,
         attention_backend="cudnn",
         subbatch_size="auto",
         is_validation=True,
     )
-    monkeypatch.setattr(model_lru2, "_compiled_complex_prediction", fake_compiled_pred)
-    fence_calls.clear()
-    model_lru2.predict({"complex": {"B": p32}}, model="model_1_multimer_v3")  # fence 1
-    model_lru2.predict({"complex": {"B": p64}}, model="model_1_multimer_v3")  # fence 2
-    model_lru2.predict({"complex": {"B": p32}}, model="model_1_multimer_v3")  # hit -> promotes p32 to MRU!
-    assert len(fence_calls) == 2
-    model_lru2.predict({"complex": {"B": p96}}, model="model_1_multimer_v3")  # evicts p64 -> fence 3
-    assert len(fence_calls) == 3
-    model_lru2.predict({"complex": {"B": p64}}, model="model_1_multimer_v3")  # evicted p64 MUST re-fence -> fence 4!
-    assert len(fence_calls) == 4
+    in_compile = threading.Event()
+    release_compile = threading.Event()
+    compiled_subbatches: list[tuple[int, int | None]] = []
 
-    # Gate 2 R5 P1-1: Stale OOM on replaced executable must NOT evict the healthy replacement!
-    model_oom = af2.AlphaFoldDesignModel(
+    def barrier_pred(m, padded_len, *, subbatch_size="auto", **kw):
+        def _compile():
+            compiled_subbatches.append((padded_len, subbatch_size))
+            if padded_len == 32 and subbatch_size is None:
+                in_compile.set()
+                assert release_compile.wait(timeout=5.0)
+                raise RuntimeError("RESOURCE_EXHAUSTED: simulated None OOM")
+            return _ok_result
+
+        return SimpleNamespace(lower=lambda *a: SimpleNamespace(compile=_compile), __call__=lambda self, *a: _ok_result(*a))
+
+    monkeypatch.setattr(model_conc, "_compiled_complex_prediction", barrier_pred)
+    fence_calls.clear()
+    fg1_out: list = []
+    fg2_out: list = []
+    bg_ready: list = []
+
+    def _fg1():
+        fg1_out.append(model_conc.predict({"complex": {"B": p32}}, model="model_1_multimer_v3"))
+
+    def _fg2():
+        fg2_out.append(model_conc.predict({"complex": {"B": p32}}, model="model_1_multimer_v3"))
+
+    def _bg():
+        model_conc.predict({"complex": {"B": p32}}, model="model_1_multimer_v3", compile_only=True, compile_blocking=False)
+        bg_ready.append(getattr(model_conc._tls, "predict_compile_ready", None))
+
+    t_fg1 = threading.Thread(target=_fg1)
+    t_fg1.start()
+    assert in_compile.wait(timeout=5.0)
+
+    # Nonblocking BG compile for the same base shape returns immediately with predict_compile_ready=False!
+    t_bg = threading.Thread(target=_bg)
+    t_bg.start()
+    t_bg.join(timeout=2.0)
+    assert not t_bg.is_alive()
+    assert bg_ready == [False]
+
+    # Concurrent FG2 blocks on the base-shape lock, then reuses FG1's healthy 256 entry!
+    t_fg2 = threading.Thread(target=_fg2)
+    t_fg2.start()
+    release_compile.set()
+    t_fg1.join(timeout=5.0)
+    t_fg2.join(timeout=5.0)
+    assert len(fg1_out) == 1 and len(fg2_out) == 1
+    assert compiled_subbatches == [(32, None), (32, 256)]
+    assert len(fence_calls) == 1
+    assert model_conc.last_subbatch_size == 256
+
+    # Evicting p32 with p64 at max_cache_size=1 and re-entering p32 starts directly at learned 256 (never re-OOMs None)!
+    model_conc.predict({"complex": {"B": p64}}, model="model_1_multimer_v3")
+    assert model_conc.has_in_memory_prediction_shape("model_1_multimer_v3", 32) is False
+    model_conc.predict({"complex": {"B": p32}}, model="model_1_multimer_v3")
+    assert compiled_subbatches == [(32, None), (32, 256), (64, None), (32, 256)]
+    assert len(fence_calls) == 3
+
+    # 4. BG compile_only installs unfenced entry; first FG run fences it (or evicts & downgrades on first-exec OOM)!
+    model_bg = af2.AlphaFoldDesignModel(
         "model_1_multimer_v3",
         data_dir="fixture-only",
         num_recycle=0,
         dropout=False,
         length_bucket_size=32,
-        max_cache_size=2,
+        max_cache_size=1,
         attention_backend="cudnn",
-        subbatch_size=None,
+        subbatch_size="auto",
         is_validation=True,
     )
-    healthy_exec = lambda *a: (
-        jnp.zeros((int(a[2].shape[0]), 37, 3), dtype=jnp.float16),
-        jnp.ones((int(a[2].shape[0]), 37), dtype=bool),
-        {"plddt": jnp.full((int(a[2].shape[0]),), 0.9, dtype=jnp.float32)},
-    )
+    bg_exec_attempts: list[int | None] = []
 
-    def stale_oom_pred(m, padded_len, *, subbatch_size="auto", **kw):
+    def bg_first_exec_oom(m, padded_len, *, subbatch_size="auto", **kw):
         def run(*args):
-            # Simulate concurrent replacement installing healthy_exec before this stale call raises OOM
-            k = next(iter(model_oom.prediction_executables.compiled_functions))
-            model_oom.prediction_executables.compiled_functions[k] = healthy_exec
-            raise RuntimeError("RESOURCE_EXHAUSTED: stale OOM")
+            bg_exec_attempts.append(subbatch_size)
+            if subbatch_size is None:
+                raise RuntimeError("RESOURCE_EXHAUSTED: first-exec OOM on BG-compiled None")
+            return _ok_result(*args)
 
         return SimpleNamespace(lower=lambda *a: SimpleNamespace(compile=lambda: run), __call__=lambda self, *a: run(*a))
 
-    monkeypatch.setattr(model_oom, "_compiled_complex_prediction", stale_oom_pred)
-    # R7 P1-1: Stale execution OOM retries once on the healthy replacement at subbatch=None without evicting it!
-    out_oom = model_oom.predict({"complex": {"B": p32}}, model="model_1_multimer_v3")
-    assert float(jnp.mean(out_oom["complex"].metrics["plddt"])) == pytest.approx(0.9)
-    assert list(model_oom.prediction_executables.compiled_functions.values()) == [healthy_exec]
-    assert model_oom.last_subbatch_size is None
-    assert model_oom.prediction_shape_subbatch == {}
+    monkeypatch.setattr(model_bg, "_compiled_complex_prediction", bg_first_exec_oom)
+    fence_calls.clear()
+    model_bg.predict({"complex": {"B": p32}}, model="model_1_multimer_v3", compile_only=True, compile_blocking=False)
+    assert getattr(model_bg._tls, "predict_compile_ready") is True
+    assert next(iter(model_bg.prediction_executables.compiled_functions.values())).fenced is False
+    assert len(fence_calls) == 0
 
-    # Gate 2 R6/R7 P1-1: Stale COMPILE-stage OOM at subbatch_size="auto" & max_cache_size=1 must NOT evict
-    # the concurrently installed wider (None) healthy executable OR downgrade prediction_shape_subbatch to 256!
-    model_coom = af2.AlphaFoldDesignModel(
+    model_bg.predict({"complex": {"B": p32}}, model="model_1_multimer_v3")
+    assert bg_exec_attempts == [None, 256]
+    entry_after = next(iter(model_bg.prediction_executables.compiled_functions.values()))
+    assert entry_after.subbatch == 256 and entry_after.fenced is True
+    assert len(fence_calls) == 1
+
+    # 5. Astra P1 #6: compile_only=False, compile_blocking=False when cross-process lock is busy MUST still run real inference!
+    from contextlib import contextmanager
+    model_nb = af2.AlphaFoldDesignModel(
+        "model_1_multimer_v3",
+        data_dir="fixture-only",
+        num_recycle=0,
+        dropout=False,
+        length_bucket_size=32,
+        attention_backend="cudnn",
+        subbatch_size="auto",
+        is_validation=True,
+    )
+    nb_executed = []
+
+    def nb_pred(m, padded_len, *, subbatch_size="auto", **kw):
+        def run(*args):
+            nb_executed.append(subbatch_size)
+            return _ok_result(*args)
+        class _CallableJit:
+            def lower(self, *a):
+                return SimpleNamespace(compile=lambda: run)
+            def __call__(self, *a):
+                return run(*a)
+        return _CallableJit()
+
+    @contextmanager
+    def _busy_lock(_key, blocking=True):
+        yield False
+
+    monkeypatch.setattr(model_nb, "_compiled_complex_prediction", nb_pred)
+    monkeypatch.setattr(af2, "one_worker_compiles", _busy_lock)
+    out_nb = model_nb.predict({"complex": {"B": p32}}, model="model_1_multimer_v3", compile_only=False, compile_blocking=False)
+    assert nb_executed == [None]
+    assert float(jnp.mean(out_nb["complex"].metrics["plddt"])) == pytest.approx(0.9)
+
+    # 6. Astra P1 #7: Late OOM on stale cached None after narrower 128 was learned & LRU-evicted MUST NOT widen 128 -> 256!
+    @contextmanager
+    def _free_lock(_key, blocking=True):
+        yield True
+
+    monkeypatch.setattr(af2, "one_worker_compiles", _free_lock)
+    model_mono = af2.AlphaFoldDesignModel(
         "model_1_multimer_v3",
         data_dir="fixture-only",
         num_recycle=0,
@@ -698,208 +796,82 @@ def test_predict_oom_eviction_clears_executed_prediction_shapes_fence(monkeypatc
         subbatch_size="auto",
         is_validation=True,
     )
-    # Use production predict() compile path once to exercise _predict_exec_gen and obtain exact exec_key
-    monkeypatch.setattr(model_coom, "_compiled_complex_prediction", fake_compiled_pred)
-    model_coom.predict({"complex": {"B": p32}}, model="model_1_multimer_v3")
-    real_key = next(iter(model_coom.prediction_executables.compiled_functions))
-    assert model_coom._predict_exec_gen[real_key] == 1
-    model_coom.prediction_executables.compiled_functions.clear()
-    model_coom._compiled_predict_exec_keys.compiled_functions.clear()
-    model_coom.executed_prediction_shapes.clear()
+    a_entered = threading.Event()
+    release_a = threading.Event()
+    mono_compiled: list[tuple[int, int | None]] = []
+    phase = {"step": "init"}
 
-    seen_subbatches = []
-
-    def stale_compile_oom_pred_seeded(m, padded_len, *, subbatch_size="auto", **kw):
-        seen_subbatches.append(subbatch_size)
-
-        def _compile_fail():
-            # Simulate concurrent thread compiling and installing healthy_exec (incrementing _predict_exec_gen)
-            model_coom.prediction_executables.set(real_key, healthy_exec)
-            model_coom._compiled_predict_exec_keys.set(real_key, True)
-            model_coom._predict_exec_gen[real_key] = model_coom._predict_exec_gen.get(real_key, 0) + 1
-            model_coom.executed_prediction_shapes.add(real_key)
-            raise RuntimeError("RESOURCE_EXHAUSTED: stale compile OOM")
-
-        return SimpleNamespace(lower=lambda *a: SimpleNamespace(compile=_compile_fail), __call__=lambda self, *a: healthy_exec(*a))
-
-    monkeypatch.setattr(model_coom, "_compiled_complex_prediction", stale_compile_oom_pred_seeded)
-    out_coom = model_coom.predict({"complex": {"B": p32}}, model="model_1_multimer_v3")
-    assert float(jnp.mean(out_coom["complex"].metrics["plddt"])) == pytest.approx(0.9)
-    assert model_coom.prediction_executables.compiled_functions.get(real_key) is healthy_exec
-    assert model_coom._compiled_predict_exec_keys.compiled_functions.get(real_key) is True
-    assert real_key in model_coom.executed_prediction_shapes
-    assert model_coom.last_subbatch_size is None
-    assert model_coom.prediction_shape_subbatch == {}
-    assert seen_subbatches == [None, None], f"Expected retry at None only (never stepping down to 256), got {seen_subbatches}"
-
-    # Gate 2 R8 P1-1: At max_cache_size=1, a late fallback compile (256) when wider healthy (None) is
-    # ALREADY cached must NOT evict None from prediction_executables OR downgrade prediction_shape_subbatch to 256!
-    model_late = af2.AlphaFoldDesignModel(
-        "model_1_multimer_v3",
-        data_dir="fixture-only",
-        num_recycle=0,
-        dropout=False,
-        length_bucket_size=32,
-        max_cache_size=1,
-        attention_backend="cudnn",
-        subbatch_size="auto",
-        is_validation=True,
-    )
-    monkeypatch.setattr(model_late, "_compiled_complex_prediction", fake_compiled_pred)
-    model_late.predict({"complex": {"B": p32}}, model="model_1_multimer_v3")
-    key_wide = next(iter(model_late.prediction_executables.compiled_functions))
-    model_late.prediction_executables.compiled_functions.clear()
-    model_late._compiled_predict_exec_keys.compiled_functions.clear()
-    model_late.executed_prediction_shapes.clear()
-
-    def late_fallback_pred(m, padded_len, *, subbatch_size="auto", **kw):
+    def mono_pred(m, padded_len, *, subbatch_size="auto", **kw):
         def _compile():
-            if subbatch_size is None:
-                # Thread A fails at None cleanly while cache is empty -> advances to idx=1 (256)
-                raise RuntimeError("RESOURCE_EXHAUSTED: transient None OOM")
-            # While Thread A compiles 256 (idx=1), Thread B installs healthy wider None in cache!
-            model_late.prediction_executables.set(key_wide, healthy_exec)
-            model_late._compiled_predict_exec_keys.set(key_wide, True)
-            model_late._predict_exec_gen[key_wide] = model_late._predict_exec_gen.get(key_wide, 0) + 1
-            model_late.executed_prediction_shapes.add(key_wide)
-            return healthy_exec
+            mono_compiled.append((padded_len, subbatch_size))
+            def _run(*args):
+                if padded_len == 32 and subbatch_size is None:
+                    if phase["step"] == "init":
+                        return _ok_result(*args)
+                    if phase["step"] == "a_hold":
+                        phase["step"] = "b_oom"
+                        a_entered.set()
+                        assert release_a.wait(timeout=5.0)
+                        raise RuntimeError("RESOURCE_EXHAUSTED: A late OOM on None")
+                    raise RuntimeError("RESOURCE_EXHAUSTED: B OOM on None")
+                if padded_len == 32 and subbatch_size == 256 and phase["step"] == "b_oom":
+                    raise RuntimeError("RESOURCE_EXHAUSTED: B OOM on 256")
+                return _ok_result(*args)
+            return _run
+        return SimpleNamespace(lower=lambda *a: SimpleNamespace(compile=_compile), __call__=lambda *a: _ok_result(*a))
 
-        return SimpleNamespace(lower=lambda *a: SimpleNamespace(compile=_compile), __call__=lambda self, *a: healthy_exec(*a))
+    monkeypatch.setattr(model_mono, "_compiled_complex_prediction", mono_pred)
+    # Seed cached None entry
+    model_mono.predict({"complex": {"B": p32}}, model="model_1_multimer_v3")
+    phase["step"] = "a_hold"
+    a_out: list = []
+    t_a = threading.Thread(target=lambda: a_out.append(model_mono.predict({"complex": {"B": p32}}, model="model_1_multimer_v3")))
+    t_a.start()
+    assert a_entered.wait(timeout=5.0)
+    # Thread B hits OOM on None and 256 -> learns 128!
+    model_mono.predict({"complex": {"B": p32}}, model="model_1_multimer_v3")
+    assert model_mono.last_subbatch_size == 128
+    # Another shape (p64) evicts p32's 128 entry from the 1-slot LRU!
+    phase["step"] = "after_evict"
+    model_mono.predict({"complex": {"B": p64}}, model="model_1_multimer_v3")
+    # Release A: A's late OOM on None MUST NOT try 256 or widen learned 128 -> 256!
+    release_a.set()
+    t_a.join(timeout=5.0)
+    assert len(a_out) == 1
+    assert model_mono.last_subbatch_size == 128
+    assert list(model_mono.prediction_shape_subbatch.values()) == [128]
 
-    monkeypatch.setattr(model_late, "_compiled_complex_prediction", late_fallback_pred)
-    out_late = model_late.predict({"complex": {"B": p32}}, model="model_1_multimer_v3")
-    assert float(jnp.mean(out_late["complex"].metrics["plddt"])) == pytest.approx(0.9)
-    # Wider healthy None executable MUST remain cached (never evicted by late 256!) and policy MUST stay undowngraded!
-    assert list(model_late.prediction_executables.compiled_functions.keys()) == [key_wide]
-    assert model_late.prediction_executables.compiled_functions[key_wide] is healthy_exec
-    assert model_late.prediction_shape_subbatch == {}
-
-    # Gate 2 R9 P1-1: Reverse concurrent completion order — Thread A learns 256 FIRST, then Thread B finishes
-    # compiling & executing healthy wider None; B MUST clear the stale 256 downgrade so the next call reuses None
-    # without compiling 256 or evicting None at max_cache_size=1!
-    model_rev = af2.AlphaFoldDesignModel(
-        "model_1_multimer_v3",
+    # Astra re-check: Busy-lock nonblocking inference OOM step-down MUST ALSO record learned monotonic downgrade!
+    model_busy_oom = af2.AlphaFoldDesignModel(
+        presets=("model_1_multimer_v3",),
         data_dir="fixture-only",
         num_recycle=0,
         dropout=False,
         length_bucket_size=32,
-        max_cache_size=1,
+        max_cache_size=4,
         attention_backend="cudnn",
         subbatch_size="auto",
         is_validation=True,
     )
-    monkeypatch.setattr(model_rev, "_compiled_complex_prediction", fake_compiled_pred)
-    model_rev.predict({"complex": {"B": p32}}, model="model_1_multimer_v3")
-    key_rev_wide = next(iter(model_rev.prediction_executables.compiled_functions))
-    pred_base_key_rev = model_rev._prediction_base_shape_key(
-        "model_1_multimer_v3", 32, num_recycle=0, target_flexibility=False, large_complex_initialization=False, static_no_dropout=True,
-    )
-    model_rev.prediction_executables.compiled_functions.clear()
-    model_rev._compiled_predict_exec_keys.compiled_functions.clear()
-    model_rev.executed_prediction_shapes.clear()
+    busy_attempts: list[int | None] = []
 
-    rev_compile_log = []
+    class _BusyOomJit:
+        def __init__(self, sb):
+            self.sb = sb
+        def lower(self, *a):
+            raise AssertionError("compile lock busy; should not lower")
+        def __call__(self, *args):
+            busy_attempts.append(self.sb)
+            if self.sb in (None, 256):
+                raise RuntimeError("RESOURCE_EXHAUSTED: busy-lock OOM")
+            return _ok_result(*args)
 
-    def rev_order_pred(m, padded_len, *, subbatch_size="auto", **kw):
-        def _compile():
-            rev_compile_log.append(subbatch_size)
-            if subbatch_size is None:
-                # Simulate Thread A having finished 256 and learned downgrade BEFORE Thread B finishes compiling None!
-                model_rev.prediction_shape_subbatch[pred_base_key_rev] = 256
-            return healthy_exec
-
-        return SimpleNamespace(lower=lambda *a: SimpleNamespace(compile=_compile), __call__=lambda self, *a: healthy_exec(*a))
-
-    monkeypatch.setattr(model_rev, "_compiled_complex_prediction", rev_order_pred)
-    out_rev1 = model_rev.predict({"complex": {"B": p32}}, model="model_1_multimer_v3")
-    assert float(jnp.mean(out_rev1["complex"].metrics["plddt"])) == pytest.approx(0.9)
-    assert list(model_rev.prediction_executables.compiled_functions.keys()) == [key_rev_wide]
-    assert model_rev.prediction_shape_subbatch == {}
-    # Next call must hit cached None cleanly with zero extra compiles!
-    out_rev2 = model_rev.predict({"complex": {"B": p32}}, model="model_1_multimer_v3")
-    assert float(jnp.mean(out_rev2["complex"].metrics["plddt"])) == pytest.approx(0.9)
-    assert rev_compile_log == [None]
-    assert list(model_rev.prediction_executables.compiled_functions.keys()) == [key_rev_wide]
-    assert model_rev.prediction_shape_subbatch == {}
-
-    # Gate 2 R10 P1-1: Stale cached None finishing AFTER another thread OOM-evicted None and learned 256
-    # MUST NOT wipe prediction_shape_subbatch[pred_base_key] = 256!
-    model_stale = af2.AlphaFoldDesignModel(
-        "model_1_multimer_v3",
-        data_dir="fixture-only",
-        num_recycle=0,
-        dropout=False,
-        length_bucket_size=32,
-        max_cache_size=1,
-        attention_backend="cudnn",
-        subbatch_size="auto",
-        is_validation=True,
-    )
-    monkeypatch.setattr(model_stale, "_compiled_complex_prediction", fake_compiled_pred)
-    model_stale.predict({"complex": {"B": p32}}, model="model_1_multimer_v3")
-    key_stale_wide = next(iter(model_stale.prediction_executables.compiled_functions))
-    pred_base_key_stale = model_stale._prediction_base_shape_key(
-        "model_1_multimer_v3", 32, num_recycle=0, target_flexibility=False, large_complex_initialization=False, static_no_dropout=True,
-    )
-    shape_256 = model_stale._prediction_shape_key(
-        "model_1_multimer_v3", 32, num_recycle=0, target_flexibility=False, large_complex_initialization=False, static_no_dropout=True, subbatch_size=256,
-    )
-    key_stale_256 = (shape_256, key_stale_wide[1])
-
-    def stale_exec_that_gets_evicted(*args):
-        # While Thread A runs cached None, Thread B OOM-evicts None, installs 256, and learns 256!
-        model_stale.prediction_executables.compiled_functions.pop(key_stale_wide, None)
-        model_stale._compiled_predict_exec_keys.compiled_functions.pop(key_stale_wide, None)
-        model_stale._predict_exec_gen[key_stale_wide] = model_stale._predict_exec_gen.get(key_stale_wide, 0) + 1
-        model_stale.prediction_executables.set(key_stale_256, healthy_exec)
-        model_stale._compiled_predict_exec_keys.set(key_stale_256, True)
-        model_stale._predict_exec_gen[key_stale_256] = 1
-        model_stale.executed_prediction_shapes.add(key_stale_256)
-        model_stale.prediction_shape_subbatch[pred_base_key_stale] = 256
-        return healthy_exec(*args)
-
-    model_stale.prediction_executables.set(key_stale_wide, stale_exec_that_gets_evicted)
-    model_stale._predict_exec_gen[key_stale_wide] = 1
-    model_stale.executed_prediction_shapes.add(key_stale_wide)
-    out_stale = model_stale.predict({"complex": {"B": p32}}, model="model_1_multimer_v3")
-    assert float(jnp.mean(out_stale["complex"].metrics["plddt"])) == pytest.approx(0.9)
-    # Learned downgrade 256 & cached 256 MUST survive stale None completion!
-    assert list(model_stale.prediction_executables.compiled_functions.keys()) == [key_stale_256]
-    assert model_stale.prediction_shape_subbatch == {pred_base_key_stale: 256}
-    # And a compile_only=True call for None MUST NOT wipe runtime-learned 256 either!
-    model_stale.predict({"complex": {"B": p32}}, model="model_1_multimer_v3", compile_only=True)
-    assert model_stale.prediction_shape_subbatch == {pred_base_key_stale: 256}
-
-    # Gate 2 R10 P1-1 residual: stale fallback 256 finishing AFTER a narrower 128 was learned MUST NOT overwrite 128 -> 256!
-    shape_128 = model_stale._prediction_shape_key(
-        "model_1_multimer_v3", 32, num_recycle=0, target_flexibility=False, large_complex_initialization=False, static_no_dropout=True, subbatch_size=128,
-    )
-    key_stale_128 = (shape_128, key_stale_wide[1])
-    model_stale.prediction_executables.compiled_functions.clear()
-    model_stale._compiled_predict_exec_keys.compiled_functions.clear()
-    model_stale.executed_prediction_shapes.clear()
-    model_stale.prediction_shape_subbatch.clear()
-
-    def stale_256_pred(m, padded_len, *, subbatch_size="auto", **kw):
-        def _compile():
-            if subbatch_size is None:
-                raise RuntimeError("RESOURCE_EXHAUSTED: None OOM")
-            def _exec_256(*args):
-                # While Thread A executes 256, Thread B OOMs 256, installs & learns 128!
-                model_stale.prediction_executables.compiled_functions.pop(key_stale_256, None)
-                model_stale._compiled_predict_exec_keys.compiled_functions.pop(key_stale_256, None)
-                model_stale._predict_exec_gen[key_stale_256] = model_stale._predict_exec_gen.get(key_stale_256, 0) + 1
-                model_stale.prediction_executables.set(key_stale_128, healthy_exec)
-                model_stale._compiled_predict_exec_keys.set(key_stale_128, True)
-                model_stale._predict_exec_gen[key_stale_128] = 1
-                model_stale.executed_prediction_shapes.add(key_stale_128)
-                model_stale.prediction_shape_subbatch[pred_base_key_stale] = 128
-                return healthy_exec(*args)
-            return _exec_256
-
-        return SimpleNamespace(lower=lambda *a: SimpleNamespace(compile=_compile), __call__=lambda self, *a: healthy_exec(*a))
-
-    monkeypatch.setattr(model_stale, "_compiled_complex_prediction", stale_256_pred)
-    out_256 = model_stale.predict({"complex": {"B": p32}}, model="model_1_multimer_v3")
-    assert float(jnp.mean(out_256["complex"].metrics["plddt"])) == pytest.approx(0.9)
-    assert model_stale.prediction_shape_subbatch == {pred_base_key_stale: 128}
+    from contextlib import nullcontext
+    monkeypatch.setattr(af2, "one_worker_compiles", lambda shape, blocking=True: nullcontext(False))
+    monkeypatch.setattr(model_busy_oom, "_compiled_complex_prediction", lambda m, n, *, subbatch_size="auto", **kw: _BusyOomJit(subbatch_size))
+    model_busy_oom.predict({"complex": {"B": p32}}, model="model_1_multimer_v3", compile_only=False, compile_blocking=False)
+    assert busy_attempts == [None, 256, 128]
+    assert list(model_busy_oom.prediction_shape_subbatch.values()) == [128]
+    busy_attempts.clear()
+    model_busy_oom.predict({"complex": {"B": p32}}, model="model_1_multimer_v3", compile_only=False, compile_blocking=False)
+    assert busy_attempts == [128]  # Second call starts directly at learned 128!

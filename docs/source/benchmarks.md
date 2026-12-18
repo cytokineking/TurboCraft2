@@ -1,8 +1,8 @@
 # Benchmarks, Methodology & Technical Notes
 
-We timed complete binder-design runs from launch to exit on NVIDIA CUDA 13 GPUs (four server SKUs plus physical 16 GB and 24 GB consumer cards) and Apple Silicon (Metal). In the variable-length `PD-L1` comparison, each version designed the same four binder lengths (`74`, `63`, `70`, and `94` residues drawn from `[60, 100]`), completed all **140 optimization rounds** per trajectory, and refolded eight candidates. Across four server NVIDIA GPUs, **TurboCraft2 `v1.1.1`** finishes the campaign **2.43×–3.05× as fast as upstream BindCraft2 (`b972681`)** (another **5.8%–10.3%** faster than `v1.0.3`), accelerates `PD-L1 + VHH` warm rate to **`3.30×`** (`62.3 /hr`), cuts `IL-2R` peak GPU memory **67.9%–71.3%**, and expands default `subbatch_size="auto"` unchunked ceilings to **`896–960 aa`** on 48 GB GPUs (`L40/L40S`) and **`1,280 aa`** on 96 GB GPUs (`RTX PRO 6000`). The tables below report time to complete the first trajectory, total wall time, later-trajectory throughput (`traj/hr`, averaged over trajectories after the first), and sampled process peak GPU memory separately.
+We timed complete binder-design runs from launch to exit on NVIDIA CUDA 13 GPUs (four server SKUs plus physical 16 GB and 24 GB consumer cards) and Apple Silicon (Metal). In the variable-length `PD-L1` comparison, each version designed the same four binder lengths (`74`, `63`, `70`, and `94` residues drawn from `[60, 100]`), completed all **140 optimization rounds** per trajectory, and refolded eight candidates. Across four server NVIDIA GPUs, **TurboCraft2** (`v1.1.1` / `v1.2.0` — AF2 kernels are unchanged in `v1.2.0`, and `--core benchmark` sets `early_exit: "off"` for lossless parity) finishes the campaign **2.43×–3.05× as fast as upstream BindCraft2 (`b972681`)**, accelerates `PD-L1 + VHH` warm rate to **`3.30×`** (`62.3 /hr`), cuts `IL-2R` peak GPU memory **67.9%–71.3%**, and expands default `subbatch_size="auto"` unchunked ceilings to **`896–960 aa`** on 48 GB GPUs (`L40/L40S`) and **`1,280 aa`** on 96 GB GPUs (`RTX PRO 6000`). Stacking `v1.2.0` default `--early-exit safe` (or `balanced`) projects up to **`3.85×–4.08×`** on `VHH` and **`3.18×–3.43×`** on `PD-L1` campaigns (see Section 10). The tables below report time to complete the first trajectory, total wall time, later-trajectory throughput (`traj/hr`, averaged over trajectories after the first), and sampled process peak GPU memory separately.
 
-![TurboCraft2 v1.1.1 vs. upstream BindCraft2 (b972681): paired campaign matrix on RTX PRO 6000, longest tested unchunked complexes reaching 1,280 aa across 4 NVIDIA GPUs, and memory and step-speed scaling](../.assets/turbocraft2_hero_light.svg)
+![TurboCraft2 v1.2.0 vs. upstream BindCraft2 (b972681): up to 4.08x projected VHH throughput (3.30x lossless engine + early exit), early-exit accepted and elite i_pTM >= 0.80 gains across 7 modalities, and unchunked memory and step-speed scaling to 1,280 aa](../.assets/turbocraft2_hero_light.svg)
 
 ---
 
@@ -280,10 +280,10 @@ All official benchmarks are executed by [`benchmarks/suite.py`](https://github.c
 - **`v1.0.0`:** Core NVIDIA CUDA fused-kernel acceleration (`cuEquivariance` Flash Triangle Attention, PG4 Triangle Multiplication, compiled inner loops) and `workers_per_gpu="auto"` defaulting to `1` when `fast_kernels=true`.
 - **`v1.0.1`:** Rolled-recycle `jax.lax.scan` on CUDA validation (`num_recycle >= 2`; design gradient path keeps `scan_recycles=False`), background validation precompilation, fixed-batch `jax.vmap` ProteinMPNN sampling, asynchronous gradient steps, and `turbocraft2 warmup`.
 - **`v1.0.2` (NVIDIA CUDA):**
-  - **Fused Pallas Triton BF16 LayerNorm (`bindcraft/_pallas_cuda.py`):** Single-pass FP32 centered-variance forward kernel for power-of-2 channel widths (`64 / 128 / 256 / 512`), saving `(mean, rstd)` on differentiable calls, paired with a Pallas Triton `dx` backward kernel and split pure-JAX FP32 parameter reductions (`dscale`/`doffset`) that XLA dead-code-eliminates when differentiating sequence inputs only. Controlled via **`BC2_CUDA_LN_IMPL=pallas|stock`** (default `pallas`; `BC2_CUDA_FUSED_LN=0` also falls back to stock).
+  - **Fused Pallas Triton BF16 LayerNorm (`bindcraft/_pallas_cuda.py`):** Single-pass FP32 centered-variance forward kernel for power-of-2 channel widths (`64 / 128 / 256 / 512`), saving `(mean, rstd)` on differentiable calls, paired with a Pallas Triton `dx` backward kernel and split pure-JAX FP32 parameter reductions (`dscale`/`doffset`) that XLA dead-code-eliminates when differentiating sequence inputs only. Controlled via **`BC2_CUDA_LN_IMPL=pallas|stock`** (default `pallas`).
   - **Complex-Aligned Padding & Layout (`bindcraft/af2.py`, `bindcraft/_accel_cuda.py`):** `pad_design_chains` aligns total complex length to `length_bucket_size` (`32`), improving `N % 8` alignment for `cuEquivariance` Flash Triangle Attention and sharing buckets across variable binder lengths.
   - **No-Remat Intermediate Recycles (`bindcraft/af2.py`):** Disables checkpoint rematerialization (`effective_remat = False`) on no-grad intermediate recycle passes (`intermediate_recycle=True`) while keeping outer Evoformer checkpointing on the final gradient pass.
-  - **Dead-Dropout Bypass & Post-Transpose TriMul Bias:** Statically skips inactive `ThreeFry` dropout RNG when dropout is disabled (`BC2_SKIP_DEAD_DROPOUT`, default on), and folds PG4 TriMul bias after transpose (`BC2_CUDA_TRIMUL_POST_BIAS`, default on).
+  - **Dead-Dropout Bypass & Post-Transpose TriMul Bias:** Statically skips inactive `ThreeFry` dropout RNG when dropout is disabled, and folds PG4 TriMul bias after transpose.
   - **State-Cascaded Early-Exit Validation (`bindcraft/MPNN_stage.py`):** Under multi-state production filters, evaluates the primary state first and exits early when mandatory filters or provable ensemble bounds fail before folding secondary states (inactive under relaxed benchmark filters).
   - **TriMul & GEMM defaults kept from prior engineering ablations:** `--xla_gpu_enable_triton_gemm=false` remains default; PG4 TriMul remains default (`BC2_CUDA_TRI_MUL_IMPL=pg4`, with `cueq` and validation-only `val_cueq` available as opt-ins).
 - **`v1.0.3` (NVIDIA CUDA — Memory Policy, `cuda_async` Pooling & Consumer GPU Unlocks):**
@@ -389,5 +389,42 @@ BC2_CUDA_LN_IMPL=stock turbocraft2 design examples/pdl1.json
 ```
 
 - On Apple Silicon Macs, Metal backend compatibility helpers remain active when `fast_kernels=false`.
-- `design_hash` stays canonical across `fast_kernels=true|false` so `--core benchmark` A/B runs and `resume: true` campaigns pair 1:1, while startup kernel/device provenance is recorded in `campaign_metadata.json`.
+- `design_hash` stays canonical across `fast_kernels=true|false` so `--core benchmark` A/B runs and `resume: true` campaigns pair 1:1, while settings and checkpoint sizes are recorded in `campaign_metadata.json`.
 - For additional GPU worker and memory settings, see [GPU and memory controls](installation.md#gpu-and-memory-controls).
+
+---
+
+## 10. Campaign Throughput: Empirical Trajectory Early Exit (`v1.2.0`, Default `safe`)
+
+All kernel and pipeline benchmarks in Sections 1–9 run under `--core benchmark`, which explicitly sets `early_exit: "off"` so every trajectory executes all 140 rounds losslessly. On top of those measured `2.34×–3.30×` lossless engine gains, `v1.2.0` enables empirical trajectory early exit (**`--early-exit safe`**) by default (full specification in [early_exit.md](early_exit.md)).
+
+![TurboCraft2 v1.2.0 early-exit compute funnel showing 82.1% baseline unsuccessful GPU hours, reclaimed safe and balanced compute, and fixed-budget campaign odds](../.assets/turbocraft2_early_exit_funnel_light.svg)
+
+### Stacked Projected Throughput (RTX PRO 6000 Engine × Frozen `v1` Early Exit)
+
+| Workload (RTX PRO 6000) | Lossless Engine (`off`) | `+ safe` *(default)* | `+ balanced` | Early-Exit Basis |
+| --- | ---: | ---: | ---: | --- |
+| **`PD-L1 + VHH`** *(warm rate)* | `3.30×` (`62.3 /hr`) | **`3.85×`** (`72.7 /hr`) | **`4.08×`** (`76.9 /hr`) | `1,843`-traj full-trace `VHH` (`164/164` safe & balanced) |
+| **`PD-L1` varlen** (`[60–100 aa]`) | `3.05×` | **`3.18×`** | **`3.43×`** | `17,524`-traj historical non-FT `binder` (`598/598` safe, `0` elite lost) |
+| **`PD-L1 + scFv`** (`338–342 aa`) | `2.34×` | **`2.54×`** | **`2.63×`** | `608`-traj full-trace `scFv` (`101/101` safe, `100/101` balanced) |
+| **`IL-2R` receptor** (`457 aa`) | `2.58×` | **`2.70×`** | **`2.90×`** | `17,524`-traj historical non-FT `binder` (`598/598` safe, `0` elite lost) |
+
+### Active-Corpus Modeled Compute Replay (`v1` Frozen Policy)
+
+Replaying the frozen `v1` policy (with all `v1` eligibility bypasses active) over the common active 7-modality full-trace corpus (`114` campaigns, `5,523` trajectories, `695` winners, `283` elite `i_pTM ≥ 0.80`, `21` targets):
+
+| Metric (Active 7-modality corpus, `5,523` trajectories) | `off` | `safe` *(default)* | `balanced` |
+| --- | ---: | ---: | ---: |
+| Trajectories pruned early | `0.0%` | **`21.3%`** | **`28.3%`** |
+| Modeled GPU-hours (stage + refold sum) | `127.85 h` | **`117.04 h`** | **`111.91 h`** |
+| Modeled compute saved | — | **`8.46%`** | **`12.47%`** |
+| Accepted designs retained | `695 / 695` | **`695 / 695`** (`0.00%` loss) | **`693 / 695`** (`0.29%` loss) |
+| Elite `i_pTM ≥ 0.80` designs retained | `283 / 283` | **`283 / 283`** (`100%`) | **`282 / 283`** (`99.6%`) |
+| Actual `rank == 1` (`i_pDAE`) campaigns retained | `97 / 97` | **`97 / 97`** | **`97 / 97`** |
+| Projected accepted designs / GPU-hour | `5.44 /hr` | **`5.94 /hr` (`+9.2%`)** | **`6.19 /hr` (`+13.9%`)** |
+| Projected elite (`≥ 0.80`) designs / GPU-hour | `2.21 /hr` | **`2.42 /hr` (`+9.2%`)** | **`2.52 /hr` (`+13.8%`)** |
+
+- **Model scope:** Modeled GPU-hours sum recorded stage durations and candidate reprediction times, prorate `screen` duration at intra-screen checkpoints (`M35`/`M40`), and charge one speculative asynchronous gradient step (`k+1`). Full-process launch and XLA compilation are amortized across long campaigns and not part of per-trajectory stage sums.
+- **Sensitivity checks:** Restricting to the `109` strictly `v1`-eligible campaigns (`5,299` trajectories, `650` winners) yields `8.77%` safe (`650/650`, `+9.6%` hits/hr) and `12.93%` balanced (`648/650`, `+14.5%` hits/hr). Excluding the single Wave 1 L4 campaign (`113` RTX 5090 campaigns, `5,475` trajectories) yields `8.41%` safe and `12.23%` balanced.
+- **Fixed-budget resampling (`2,000` paired draws, seed `42`, `20` average baseline attempts/campaign across `114` active campaigns):** Reinvesting pruned compute lifts mean `P(≥ 1 accepted design)` from **`68.3%` (`off`) → `70.5%` (`safe`) → `71.4%` (`balanced`)**, and `P(≥ 1 elite i_pTM ≥ 0.80)` from **`38.4%` (`off`) → `39.6%` (`safe`) → `40.4%` (`balanced`)**.
+- Full per-modality tables, early-to-final `Spearman ρ` correlation, target-grouped cross-validation (`400/401` safe / `394/401` balanced across `21` targets), and the `30,566`-trajectory historical boundary-gate cross-check live in **[early_exit.md](early_exit.md)**.

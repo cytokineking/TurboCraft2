@@ -12,6 +12,7 @@ import json
 import math
 import os
 import platform
+import re
 import shutil
 import signal
 import statistics
@@ -19,12 +20,18 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
 import numpy as np
 from scipy.optimize import linear_sum_assignment
 
+from bindcraft._gpu_env import (
+    CUDA_DISABLED_TOKENS as _CUDA_DISABLED_TOKENS,
+    query_nvidia_smi_rows as _query_nvidia_smi_rows,
+    visible_cuda_device_tokens as _visible_cuda_device_tokens,
+)
 from bindcraft._mol1_inputs import (
     ChainStructure,
     Mol1JobSpec,
@@ -53,17 +60,21 @@ _MEMORY_REFUSAL_MARKERS = (
     "would not fit",
     "not fit on",
     "too large for",
-    "exceeds",
+    "exceeds memory",
+    "exceeds available memory",
+    "exceeds device memory",
+    "exceeds vram",
     "insufficient memory",
     "cudaerrormemoryallocation",
     "recommendedmaxworkingsetsize",
     "cannot allocate",
     "memory budget",
-    "oom",
 )
+_OOM_WORD_RE = re.compile(r"\boom\b")
+_VERIFIED_MOL1_BINARIES: set[tuple[str, int, int]] = set()
+_VERIFIED_MOL1_BINARIES_LOCK = threading.Lock()
 
 _TERMINAL_CACHEABLE_STATUSES = frozenset(("ok", "unverified_pose", "pose_mismatch", "clash"))
-_CUDA_DISABLED_TOKENS = frozenset(("-1", "none", "nodevfiles"))
 
 
 @dataclass(frozen=True)
@@ -264,24 +275,40 @@ def preflight_mol1(settings: dict) -> str:
             raise ValueError(f"Mol-1 binary not found or not executable at {cfg.binary!r}. {hint}")
         raise ValueError(f"Mol-1 validation requested (`--mol1`), but `cf-af3` was not found. {hint}")
 
+    binary_sig: tuple[str, int, int] | None = None
     try:
-        probe = subprocess.run(
-            [binary, "--help"],
-            capture_output=True,
-            text=True,
-            timeout=15,
-            check=False,
-        )
-    except (OSError, subprocess.SubprocessError) as exc:
-        raise ValueError(f"Mol-1 binary at {binary!r} failed to execute `--help`: {exc}") from exc
+        st = os.stat(binary)
+        binary_sig = (binary, int(st.st_mtime_ns), int(st.st_size))
+    except OSError:
+        binary_sig = None
 
-    combined = f"{probe.stdout or ''}\n{probe.stderr or ''}".strip()
-    if probe.returncode != 0 or "--model" not in combined:
-        detail = combined.splitlines()
-        summary = detail[0] if detail else f"exit code {probe.returncode}"
-        raise ValueError(
-            f"Mol-1 binary at {binary!r} failed `--help` check (expected exit 0 and `--model` flag): {summary}"
-        )
+    already_verified = False
+    if binary_sig is not None:
+        with _VERIFIED_MOL1_BINARIES_LOCK:
+            already_verified = binary_sig in _VERIFIED_MOL1_BINARIES
+
+    if not already_verified:
+        try:
+            probe = subprocess.run(
+                [binary, "--help"],
+                capture_output=True,
+                text=True,
+                timeout=15,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise ValueError(f"Mol-1 binary at {binary!r} failed to execute `--help`: {exc}") from exc
+
+        combined = f"{probe.stdout or ''}\n{probe.stderr or ''}".strip()
+        if probe.returncode != 0 or "--model" not in combined:
+            detail = combined.splitlines()
+            summary = detail[0] if detail else f"exit code {probe.returncode}"
+            raise ValueError(
+                f"Mol-1 binary at {binary!r} failed `--help` check (expected exit 0 and `--model` flag): {summary}"
+            )
+        if binary_sig is not None:
+            with _VERIFIED_MOL1_BINARIES_LOCK:
+                _VERIFIED_MOL1_BINARIES.add(binary_sig)
 
     weights_dir = resolve_mol1_weights_dir(cfg.weights_dir)
     if weights_dir and not os.path.isdir(weights_dir):
@@ -292,10 +319,9 @@ def preflight_mol1(settings: dict) -> str:
 def live_cuda_free_gib(gpu_id: str | None = None) -> float | None:
     """Query live free VRAM (GiB) for the active CUDA GPU via nvidia-smi without importing JAX."""
     if gpu_id is None:
-        raw_cvd = os.environ.get("CUDA_VISIBLE_DEVICES")
-        if raw_cvd is not None:
-            tokens = [tok.strip() for tok in raw_cvd.split(",") if tok.strip()]
-            if not tokens or tokens[0].lower() in _CUDA_DISABLED_TOKENS:
+        tokens = _visible_cuda_device_tokens()
+        if tokens is not None:
+            if not tokens:
                 return None
             target = tokens[0]
         else:
@@ -305,20 +331,8 @@ def live_cuda_free_gib(gpu_id: str | None = None) -> float | None:
         if target.lower() in _CUDA_DISABLED_TOKENS:
             return None
 
-    try:
-        listing = subprocess.run(
-            ["nvidia-smi", "--query-gpu=index,uuid,memory.free", "--format=csv,noheader,nounits"],
-            capture_output=True,
-            text=True,
-            timeout=10,
-            check=True,
-        ).stdout
-    except (OSError, subprocess.SubprocessError):
-        return None
-
     rows: list[tuple[str, str, float]] = []
-    for line in listing.splitlines():
-        parts = [p.strip() for p in line.split(",")]
+    for parts in _query_nvidia_smi_rows("index,uuid,memory.free", timeout=10.0):
         if len(parts) != 3:
             continue
         try:
@@ -423,7 +437,7 @@ def inline_mol1_memory_cap_gb(
 
 def is_memory_refusal(stderr: str, stdout: str = "") -> bool:
     combined = f"{stderr}\n{stdout}".lower()
-    return any(marker in combined for marker in _MEMORY_REFUSAL_MARKERS)
+    return any(marker in combined for marker in _MEMORY_REFUSAL_MARKERS) or bool(_OOM_WORD_RE.search(combined))
 
 
 def build_cf_af3_command(
@@ -817,6 +831,8 @@ def _load_cached_result(
     result_json_path: str,
     spec: Mol1JobSpec,
     max_rmsd: float,
+    *,
+    min_samples: int = 1,
 ) -> Mol1StateResult | None:
     if not os.path.isfile(result_json_path):
         return None
@@ -829,6 +845,9 @@ def _load_cached_result(
     if cached.get("job_digest") != spec.job_digest:
         return None
     if cached.get("status") not in _TERMINAL_CACHEABLE_STATUSES:
+        return None
+    samples_parsed = int(cached.get("samples_parsed") or 0)
+    if samples_parsed < max(1, int(min_samples)):
         return None
     pred_cif = str(cached.get("prediction_cif") or "")
     if not pred_cif or not os.path.isfile(pred_cif):
@@ -871,17 +890,34 @@ def _load_cached_result(
         ranking_score=_finite_float(cached.get("ranking_score")),
         pose_rmsd=pose_rmsd,
         pose_pass=pose_pass,
-        samples_parsed=int(cached.get("samples_parsed") or 0),
+        samples_parsed=samples_parsed,
         prediction_cif=pred_cif,
         warnings=tuple(cached.get("warnings") or ()),
     )
 
 
-def load_cached_mol1_job(spec: Mol1JobSpec, out_dir: str, max_rmsd: float) -> Mol1StateResult | None:
-    """Return a valid cached `Mol1StateResult` (re-gated at `max_rmsd`) without invoking `cf-af3`."""
+def load_cached_mol1_job(
+    spec: Mol1JobSpec,
+    out_dir: str,
+    max_rmsd: float,
+    *,
+    min_samples: int = 1,
+) -> Mol1StateResult | None:
+    """Return a valid cached `Mol1StateResult` (re-gated at `max_rmsd`) under per-stem lock without invoking `cf-af3`."""
     stem_name = f"{spec.design}_{spec.state_name}" if spec.state_name else spec.design
     result_json_path = os.path.join(out_dir, f"{stem_name}_mol1_result.json")
-    return _load_cached_result(result_json_path, spec, max_rmsd)
+    if not os.path.isfile(result_json_path):
+        return None
+    lock_path = os.path.join(out_dir, f".{stem_name}.lock")
+    lock_fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o644)
+    try:
+        fcntl.flock(lock_fd, fcntl.LOCK_EX)
+        return _load_cached_result(result_json_path, spec, max_rmsd, min_samples=min_samples)
+    finally:
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_UN)
+        finally:
+            os.close(lock_fd)
 
 
 def _terminate_process_group(proc: subprocess.Popen) -> None:
@@ -933,24 +969,73 @@ def _run_subprocess_pgrp(
         raise
 
 
-def _publish_work_outputs(work_dir: str, out_dir: str, stem_name: str) -> None:
-    """Atomically replace previous outputs for `stem_name` with verified outputs from `work_dir`."""
-    esc_dir = glob.escape(out_dir)
-    esc_stem = glob.escape(stem_name)
-    for stale_pattern in (
-        f"{esc_stem}_sample*.json",
-        f"{esc_stem}_sample*.cif",
-        f"{esc_stem}_seed*_sample*.json",
-        f"{esc_stem}_seed*_sample*.cif",
-    ):
-        for stale in glob.glob(os.path.join(esc_dir, stale_pattern)):
+def _is_stem_owned_cif(stem_name: str, filename: str) -> bool:
+    if filename == f"{stem_name}.cif":
+        return True
+    return bool(re.match(rf"^{re.escape(stem_name)}\.[0-9a-f]{{12}}_\d+_\d{{9}}\.cif$", filename))
+
+
+def _publish_work_outputs(work_dir: str, out_dir: str, stem_name: str, target_cif_path: str) -> set[str]:
+    """Publish verified outputs from `work_dir` into `out_dir` without clobbering any prior published CIF."""
+    work_cif_name = f"{stem_name}.cif"
+    published_names: set[str] = {os.path.basename(target_cif_path)}
+    for entry in os.scandir(work_dir):
+        if not entry.is_file():
+            continue
+        if entry.name == work_cif_name:
+            os.replace(entry.path, target_cif_path)
+        else:
+            os.replace(entry.path, os.path.join(out_dir, entry.name))
+            published_names.add(entry.name)
+    return published_names
+
+
+def _cleanup_superseded_outputs(
+    out_dir: str,
+    stem_name: str,
+    keep_cif_path: str,
+    prev_cif_path: str = "",
+    keep_names: set[str] | None = None,
+    prev_published_names: tuple[str, ...] | list[str] | set[str] | None = None,
+) -> None:
+    """Remove superseded CIFs and previously published manifest files strictly owned by `stem_name` AFTER JSON commit."""
+    keep_real = os.path.realpath(keep_cif_path)
+    out_real = os.path.realpath(out_dir)
+    kept = set(keep_names or {os.path.basename(keep_cif_path)})
+    if prev_cif_path:
+        prev_real = os.path.realpath(prev_cif_path)
+        if (
+            prev_real != keep_real
+            and os.path.dirname(prev_real) == out_real
+            and _is_stem_owned_cif(stem_name, os.path.basename(prev_real))
+        ):
             try:
-                os.unlink(stale)
+                os.unlink(prev_cif_path)
             except OSError:
                 pass
-    for entry in os.scandir(work_dir):
-        if entry.is_file():
-            os.replace(entry.path, os.path.join(out_dir, entry.name))
+    for fname in (prev_published_names or ()):
+        name = str(fname or "").strip()
+        if not name or os.path.basename(name) != name or name in kept or name.endswith("_mol1_result.json"):
+            continue
+        candidate = os.path.join(out_dir, name)
+        cand_real = os.path.realpath(candidate)
+        if cand_real != keep_real and os.path.dirname(cand_real) == out_real and os.path.isfile(candidate):
+            try:
+                os.unlink(candidate)
+            except OSError:
+                pass
+    try:
+        entries = list(os.scandir(out_dir))
+    except OSError:
+        return
+    for entry in entries:
+        if not entry.is_file() or entry.name in kept:
+            continue
+        if _is_stem_owned_cif(stem_name, entry.name) and os.path.realpath(entry.path) != keep_real:
+            try:
+                os.unlink(entry.path)
+            except OSError:
+                pass
 
 
 def run_mol1_job(
@@ -973,7 +1058,6 @@ def run_mol1_job(
     """Execute one isolated `cf-af3 --model=mol1` prediction, validate sample completeness, and gate pose RMSD."""
     os.makedirs(out_dir, exist_ok=True)
     stem_name = f"{spec.design}_{spec.state_name}" if spec.state_name else spec.design
-    out_cif = os.path.join(out_dir, f"{stem_name}.cif")
     result_json_path = os.path.join(out_dir, f"{stem_name}_mol1_result.json")
 
     lock_path = os.path.join(out_dir, f".{stem_name}.lock")
@@ -981,7 +1065,7 @@ def run_mol1_job(
     try:
         fcntl.flock(lock_fd, fcntl.LOCK_EX)
         if not rescore:
-            cached = _load_cached_result(result_json_path, spec, max_rmsd)
+            cached = _load_cached_result(result_json_path, spec, max_rmsd, min_samples=samples)
             if cached is not None:
                 return cached
 
@@ -1010,14 +1094,20 @@ def run_mol1_job(
             if gpu_device is not None:
                 env["CUDA_VISIBLE_DEVICES"] = str(gpu_device)
 
-            def _has_existing_valid_result() -> bool:
-                if not (os.path.isfile(out_cif) and os.path.isfile(result_json_path)):
-                    return False
+            def _read_existing_valid_manifest() -> tuple[str, tuple[str, ...]]:
+                if not os.path.isfile(result_json_path):
+                    return "", ()
                 try:
                     prev = json.loads(Path(result_json_path).read_text())
-                    return isinstance(prev, dict) and prev.get("status") in _TERMINAL_CACHEABLE_STATUSES
+                    if isinstance(prev, dict) and prev.get("status") in _TERMINAL_CACHEABLE_STATUSES:
+                        prev_cif = str(prev.get("prediction_cif") or "")
+                        raw_pub = prev.get("published_files")
+                        prev_pub = tuple(str(x) for x in raw_pub) if isinstance(raw_pub, list) else ()
+                        if prev_cif and os.path.isfile(prev_cif):
+                            return prev_cif, prev_pub
                 except (OSError, ValueError):
-                    return False
+                    pass
+                return "", ()
 
             def _fail(status: str, error: str) -> Mol1StateResult:
                 res = Mol1StateResult(
@@ -1028,7 +1118,7 @@ def run_mol1_job(
                     error=error,
                     warnings=spec.warnings,
                 )
-                if not _has_existing_valid_result():
+                if not _read_existing_valid_manifest()[0]:
                     _write_json_atomic(result_json_path, asdict(res))
                 return res
 
@@ -1124,7 +1214,10 @@ def run_mol1_job(
             if status == "failed":
                 return _fail("failed", "unable to compute target-aligned binder CA RMSD against reference CIF")
 
-            _publish_work_outputs(work_dir, out_dir, stem_name)
+            prev_cif, prev_published = _read_existing_valid_manifest()
+            pub_tag = f"{spec.job_digest[:12]}_{os.getpid()}_{time.time_ns() % 1_000_000_000:09d}"
+            out_cif = os.path.join(out_dir, f"{stem_name}.{pub_tag}.cif")
+            published_names = _publish_work_outputs(work_dir, out_dir, stem_name, out_cif)
             res = Mol1StateResult(
                 design=spec.design,
                 state_name=spec.state_name,
@@ -1143,7 +1236,16 @@ def run_mol1_job(
                 prediction_cif=out_cif,
                 warnings=spec.warnings,
             )
-            _write_json_atomic(result_json_path, asdict(res))
+            payload = {**asdict(res), "published_files": sorted(published_names)}
+            _write_json_atomic(result_json_path, payload)
+            _cleanup_superseded_outputs(
+                out_dir,
+                stem_name,
+                out_cif,
+                prev_cif,
+                keep_names=published_names,
+                prev_published_names=prev_published,
+            )
             return res
         finally:
             shutil.rmtree(work_dir, ignore_errors=True)

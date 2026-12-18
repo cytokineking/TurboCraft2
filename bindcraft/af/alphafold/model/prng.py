@@ -14,27 +14,17 @@
 
 """A collection of utilities surrounding PRNG usage in protein folding."""
 
-import os
 import haiku as hk
 import jax
 import numpy as np
 
-_FALSE_VALUES = frozenset({'0', 'false', 'f', 'no', 'n', 'off'})
-
-
-def skip_dead_dropout_enabled() -> bool:
-  """Return False only when BC2_SKIP_DEAD_DROPOUT explicitly disables dead-dropout bypass."""
-  return os.environ.get('BC2_SKIP_DEAD_DROPOUT', '1').strip().lower() not in _FALSE_VALUES
-
 
 def should_skip_dropout(rate, global_config, use_dropout) -> bool:
-  """Return True when dropout is provably a no-op and dead-dropout bypass is enabled.
+  """Return True when dropout is provably a compile-time no-op.
 
   Never calls ``bool()`` or ``float()`` on a JAX array/tracer; only known static
   scalar zeros and static Python/NumPy booleans trigger the compile-time bypass.
   """
-  if not skip_dead_dropout_enabled():
-    return False
   if (
       isinstance(rate, (int, float, np.integer, np.floating))
       and not isinstance(rate, bool)

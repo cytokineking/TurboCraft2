@@ -32,9 +32,16 @@ def desperation_overrides(settings: dict, fruitless_trajectories: int) -> dict:
         return {}
     return {name: max(int(settings.get(name) or 0), value) if name == 'design_recycles' else value for name, value in DESPERATION_LADDER[rungs - 1].items()}
 
-def desperate_settings(settings: dict, project_folder: str) -> tuple[dict, str]:
+def desperate_settings_with_rung(settings: dict, project_folder: str) -> tuple[dict, str, int]:
+    if not settings.get('desperation', DEFAULT_SETTINGS['desperation']) or settings.get('trajectory_only'):
+        return settings, '', 0
     fruitless_trajectories = trajectories_since_accepted(project_folder)
-    overrides = desperation_overrides(settings, fruitless_trajectories)
-    if not overrides:
-        return settings, ''
-    return {**settings, **overrides}, desperation_warning(desperation_rungs(settings, fruitless_trajectories), len(DESPERATION_LADDER), fruitless_trajectories, ', '.join(f'{name} {value}' for name, value in overrides.items()))
+    rung = desperation_rungs(settings, fruitless_trajectories)
+    if not rung:
+        return settings, '', 0
+    overrides = {name: max(int(settings.get(name) or 0), value) if name == 'design_recycles' else value for name, value in DESPERATION_LADDER[rung - 1].items()}
+    return {**settings, **overrides}, desperation_warning(rung, len(DESPERATION_LADDER), fruitless_trajectories, ', '.join(f'{name} {value}' for name, value in overrides.items())), rung
+
+def desperate_settings(settings: dict, project_folder: str) -> tuple[dict, str]:
+    updated, warning, _rung = desperate_settings_with_rung(settings, project_folder)
+    return updated, warning

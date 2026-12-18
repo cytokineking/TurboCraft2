@@ -463,10 +463,16 @@ def test_gate2_p1_2_asymmetric_multichain_scaffold_bucket_and_bg_vram(monkeypatc
     traj_bucket_key = campaign.trajectory_length_bucket(
         fake_ds, key, 1, target_pad_length=0, known_targets={"complex": t192}
     )
-    # 65 -> 96, 33 -> 64 => binder_base = 160; 160 + 192 = 352!
+    # Gradient pads per-chain: 65 -> 96, 33 -> 64 => binder_base = 160; 160 + 192 = 352!
     assert t1_key == traj_bucket_key == (160, 2, (("complex", 192, 352),))
 
-    # At 11.99 GiB (16 GB nominal), 352 aa exceeds the 320 aa cap so BG design_predict MUST be rejected!
+    # Forward predict with target_pad_length=0 pads whole complex (65 + 33 + 192 = 290 -> 320),
+    # matching AlphaFoldDesignModel._predict_complex! With target_pad_length=192, it pads per-chain (352).
+    from bindcraft.af2 import AlphaFoldDesignModel
+    assert AlphaFoldDesignModel.predicted_length_for_chains(chain_lens, 192, bucket_size=32, target_pad_length=0) == 320
+    assert AlphaFoldDesignModel.predicted_length_for_chains(chain_lens, 192, bucket_size=32, target_pad_length=192) == 352
+
+    # When target_pad_length=192 (352 aa predict), 11.99 GiB blocks BG design_predict while 17.6 GiB admits it.
     monkeypatch.setenv("BC2_BG_COMPILE", "1")
     monkeypatch.setattr(campaign._apple, "is_metal_backend", lambda: False)
     monkeypatch.setattr(_accel_cuda, "is_cuda_backend", lambda: True)
@@ -477,15 +483,15 @@ def test_gate2_p1_2_asymmetric_multichain_scaffold_bucket_and_bg_vram(monkeypatc
         def submit_once(self, task_key, fn):
             submitted.append(task_key)
 
-    fake_af = SimpleNamespace(
+    fake_af_tpad = SimpleNamespace(
         length_bucket_size=32,
-        target_pad_length=0,
+        target_pad_length=192,
         model_families={"model_1_multimer_v3": ("multimer",)},
         has_in_memory_prediction_shape=lambda *a, **kw: False,
     )
     sched = campaign._make_bg_scheduler(
         bg_compiler=_SpyBG(),
-        alphafold_model=fake_af,
+        alphafold_model=fake_af_tpad,
         validation_model=None,
         validation_models=(),
         design_settings=fake_ds,
@@ -511,3 +517,35 @@ def test_gate2_p1_2_asymmetric_multichain_scaffold_bucket_and_bg_vram(monkeypatc
     monkeypatch.setattr(_accel_cuda, "effective_cuda_vram_gib", lambda: 17.6)
     sched()
     assert len(submitted) == 1 and submitted[0][0] == "design_predict" and submitted[0][1] == (352,)
+
+    # And with target_pad_length=0, predict_complex_lens is exact whole-complex 320 (allowed even at 11.99 GiB)!
+    submitted.clear()
+    monkeypatch.setattr(_accel_cuda, "effective_cuda_vram_gib", lambda: 11.99)
+    fake_af_nopad = SimpleNamespace(
+        length_bucket_size=32,
+        target_pad_length=0,
+        model_families={"model_1_multimer_v3": ("multimer",)},
+        has_in_memory_prediction_shape=lambda *a, **kw: False,
+    )
+    campaign._make_bg_scheduler(
+        bg_compiler=_SpyBG(),
+        alphafold_model=fake_af_nopad,
+        validation_model=None,
+        validation_models=(),
+        design_settings=fake_ds,
+        key=key,
+        trajectory_random_key=traj_key,
+        trajectory_seed=0,
+        trajectory_targets={"complex": t192},
+        drawn_binder_length=98,
+        trajectory_length=128,
+        next_length_bucket=None,
+        next_trajectory_number=2,
+        design_reps=("model_1_multimer_v3",),
+        design_cfg=(1, 0.0, False),
+        val_cfg=None,
+        compiled_length_buckets=set(),
+        compiled_buckets_lock=threading.Lock(),
+        binder_chain_lengths=chain_lens,
+    )()
+    assert len(submitted) == 1 and submitted[0][0] == "design_predict" and submitted[0][1] == (320,)

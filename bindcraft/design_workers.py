@@ -338,8 +338,16 @@ def launch_design_workers(plan: list[dict], log_directory: str, worker_command: 
         lost = sum(1 for exit_code in exit_codes if exit_code)
         if lost:
             console.aside(f'campaign closed {lost} of {len(exit_codes)} design worker(s) short: their trajectories are abandoned, and each is named above with its log')
+        if project_folders:
+            from bindcraft.campaign_output import campaign_folders, rank_accepted_designs, write_campaign_summary
+            expanded_folders = tuple(folder for root_folder in project_folders for folder in campaign_folders(root_folder))
+            for folder in expanded_folders:
+                rank_accepted_designs(folder)
+                write_campaign_summary(folder)
+        else:
+            expanded_folders = ()
         if report_close:
-            report_campaign_close(project_folders, requested_designs, max_trajectories)
+            report_campaign_close(expanded_folders or project_folders, requested_designs, max_trajectories)
         return campaign_exit_status(exit_codes)
     finally:
         for process in processes:
@@ -363,10 +371,11 @@ def dispatch_design_workers(settings: dict, log_directory: str, residue_count: i
     # 100% of GPU VRAM before end-of-campaign Mol-1 catch-up runs in the 0-VRAM parent.
     if len(plan) == 1 and not settings.get('mol1') and (not visible or plan[0]['gpu'] == visible[0]):
         return None
+    worker_settings_path: str | None = None
     if worker_command is None:
         from bindcraft.campaign_output import json_compatible
         os.makedirs(log_directory, exist_ok=True)
-        worker_settings_path = os.path.join(log_directory, 'campaign_settings.json')
+        worker_settings_path = os.path.join(log_directory, f'campaign_settings.{os.getpid()}.json')
         handle, partial_path = tempfile.mkstemp(dir=log_directory, prefix='campaign_settings.', suffix='.partial')
         with os.fdopen(handle, 'w') as settings_file:
             settings_file.write(json.dumps(json_compatible(settings), sort_keys=True))
@@ -379,4 +388,11 @@ def dispatch_design_workers(settings: dict, log_directory: str, residue_count: i
     for worker_index, worker in enumerate(plan):
         if worker.get('lengths'):
             print(f"worker={worker_index} gpu={worker['card']} draws {len(worker['lengths'])} binder lengths from {min(worker['lengths'])} to {max(worker['lengths'])}, folded at {worker['residue_count']} padded residues at {estimate_design_memory_gb(worker['residue_count'], fast_kernels=fast_kernels):.1f} GB", flush=True)
-    return launch_design_workers(plan, log_directory, worker_command, design_worker_launch_stagger(settings), project_folders or tuple(folder for folder in (settings.get('project_folder'),) if folder), int(settings.get('number_of_final_designs', 1)), trajectory_budget, report_close=report_close)
+    try:
+        return launch_design_workers(plan, log_directory, worker_command, design_worker_launch_stagger(settings), project_folders or tuple(folder for folder in (settings.get('project_folder'),) if folder), int(settings.get('number_of_final_designs', 1)), trajectory_budget, report_close=report_close)
+    finally:
+        if worker_settings_path is not None:
+            try:
+                os.unlink(worker_settings_path)
+            except OSError:
+                pass

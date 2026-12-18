@@ -17,6 +17,7 @@ EXCLUDED_SETTING_NAMES = (
     '*autotune',
     'attention_backend', 'fast_kernels', 'subbatch_size', 'use_cueq', 'gpu_ids', 'auto_multi_gpu', 'design_workers',
     'workers_per_gpu', 'max_workers_per_gpu', 'worker_launch_stagger', 'max_trajectories', 'resume',
+    'early_exit',
     'mol1', 'mol1_')
 EXCLUDED_TARGET_SETTING_NAMES = ('target_path',)
 

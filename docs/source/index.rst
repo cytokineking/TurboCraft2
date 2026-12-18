@@ -13,6 +13,7 @@ Explore the documentation below to learn how TurboCraft2 works, choose the right
      <a class="bc2-cta-button" href="design-guide.html" title="Learn how BC2 works, choose a design modality, and understand the workflow end to end">Design Guide</a>
      <a class="bc2-cta-button" href="installation.html" title="Install TurboCraft2, check the install, and run campaigns locally, on clusters, or in containers">Installation and Troubleshooting</a>
      <a class="bc2-cta-button" href="benchmarks.html" title="View multi-GPU CUDA and Apple Silicon Metal benchmarks, parity checks, and methodology">Benchmarks</a>
+     <a class="bc2-cta-button" href="early_exit.html" title="Learn how TurboCraft2 empirical early exit (default safe) accelerates accepted and elite i_pTM >= 0.80 design yield across modalities">Early Exit</a>
      <a class="bc2-cta-button" href="reference.html" title="Look up every BC2 setting, its default, and what it controls">Reference Documentation</a>
      <a class="bc2-cta-button" href="outputs.html" title="Understand BC2's output files, measurements, and how to rank and filter designs">Outputs and Measurements</a>
      <a class="bc2-cta-button" href="examples.html" title="Browse worked example campaigns you can run or copy as a starting point">Examples</a>
@@ -45,6 +46,7 @@ Explore the documentation below to learn how TurboCraft2 works, choose the right
    design-guide
    installation
    benchmarks
+   early_exit
    reference
    outputs
    examples

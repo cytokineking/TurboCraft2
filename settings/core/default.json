@@ -118,6 +118,7 @@
   "min_iptm_mutate": 0.5,
   "min_iptm_final": 0.7,
   "min_plddt_mutate": 0.6,
+  "early_exit": "safe",
   "mol1": false,
   "mol1_recycles": 19,
   "mol1_samples": 5,

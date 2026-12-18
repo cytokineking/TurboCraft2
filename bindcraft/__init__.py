@@ -10,20 +10,15 @@ import warnings
 import pkgutil
 
 from ._apple import configure_before_jax as _configure_before_jax, metal_requested as _metal_requested
+from ._gpu_env import (
+    cuda_visible_devices_disabled as _cuda_visible_devices_disabled,
+    private_tmp_cache_dir as _private_tmp_cache_dir,
+)
 
 _configure_before_jax()
 
 def append_xla_flags(flags: str) -> None:
     os.environ['XLA_FLAGS'] = f"{os.environ.get('XLA_FLAGS', '')} {flags}".strip()
-
-def _cuda_visible_devices_disabled(mapping: dict[str, str]) -> bool:
-    if 'CUDA_VISIBLE_DEVICES' not in mapping:
-        return False
-    raw = mapping['CUDA_VISIBLE_DEVICES'].strip()
-    if not raw:
-        return True
-    tokens = [tok.strip().lower() for tok in raw.split(',') if tok.strip()]
-    return not tokens or tokens[0] in ('-1', 'none', 'nodevfiles') or all(tok in ('-1', 'none', 'nodevfiles') for tok in tokens)
 
 
 def _jax_platform_excludes_cuda(mapping: dict[str, str]) -> bool:
@@ -80,23 +75,6 @@ for _k, _v in resolve_cuda_allocator_env().items():
     os.environ.setdefault(_k, _v)
 if os.environ.get('BINDCRAFT_WORKER_CPUS') and hasattr(os, 'sched_setaffinity'):
     os.sched_setaffinity(0, {int(cpu) for cpu in os.environ['BINDCRAFT_WORKER_CPUS'].split(',') if cpu.strip()})
-def _private_tmp_cache_dir(prefix: str) -> str:
-    import stat
-    import tempfile
-    tmp_root = os.environ.get('TMPDIR') or tempfile.gettempdir()
-    uid = os.getuid() if hasattr(os, 'getuid') else None
-    cand = os.path.join(tmp_root, f'{prefix}_{uid}' if uid is not None else prefix)
-    try:
-        os.makedirs(cand, mode=0o700, exist_ok=True)
-        st = os.lstat(cand)
-        if stat.S_ISDIR(st.st_mode) and (uid is None or st.st_uid == uid):
-            if uid is not None and (st.st_mode & 0o077):
-                os.chmod(cand, 0o700)
-            if os.access(cand, os.W_OK):
-                return cand
-    except OSError:
-        pass
-    return tempfile.mkdtemp(prefix=f'{prefix}_', dir=tmp_root)
 
 OPERATOR_COMPILATION_CACHE = os.environ.get('JAX_COMPILATION_CACHE_DIR')
 OPERATOR_TRITON_CACHE = os.environ.get('TRITON_CACHE_DIR')
@@ -108,33 +86,8 @@ os.environ.setdefault('JAX_PERSISTENT_CACHE_ENABLE_XLA_CACHES', 'none')
 if not _metal_requested():
     os.environ.setdefault('JAX_PERSISTENT_CACHE_MIN_COMPILE_TIME_SECS', '0')
     os.environ.setdefault('JAX_PERSISTENT_CACHE_MIN_ENTRY_SIZE_BYTES', '-1')
-_TRITON_GEMM_AUTO_DEFAULT = False
-
-def resolve_triton_gemm_enabled(env: dict[str, str] | None = None) -> bool:
-    """Resolve BC2_TRITON_GEMM={auto,1,0} before PJRT init, honoring BC2_FAST_KERNELS=0."""
-    mapping = os.environ if env is None else env
-    fast_raw = mapping.get('BC2_FAST_KERNELS', '').strip().lower()
-    if fast_raw in ('0', 'false', 'no', 'off'):
-        return False
-    raw = mapping.get('BC2_TRITON_GEMM', '').strip().lower()
-    if raw in ('1', 'true', 'yes', 'on'):
-        return True
-    if raw in ('0', 'false', 'no', 'off'):
-        return False
-    return _TRITON_GEMM_AUTO_DEFAULT
-
-def _configure_triton_gemm_before_jax() -> None:
-    if _metal_requested():
-        return
-    enabled = resolve_triton_gemm_enabled()
     if 'triton_gemm' not in os.environ.get('XLA_FLAGS', ''):
-        append_xla_flags(f"--xla_gpu_enable_triton_gemm={'true' if enabled else 'false'}")
-    if enabled and not os.environ.get('TRITON_CACHE_DIR', '').strip():
-        home_dir = os.path.expanduser('~')
-        if not home_dir or not os.path.isdir(home_dir) or not os.access(home_dir, os.W_OK):
-            os.environ['TRITON_CACHE_DIR'] = _private_tmp_cache_dir('bindcraft_triton_cache')
-
-_configure_triton_gemm_before_jax()
+        append_xla_flags('--xla_gpu_enable_triton_gemm=false')
 if os.environ.get('BC2_XLA_EXTRA', '').strip():
     append_xla_flags(os.environ['BC2_XLA_EXTRA'].strip())
 warnings.filterwarnings('ignore', message=r"Error reading persistent compilation cache entry for 'jit_(_where|dot_product_attention)", category=UserWarning)

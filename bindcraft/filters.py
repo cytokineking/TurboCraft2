@@ -25,13 +25,57 @@ SURFACE_RELATIVE_SASA = 0.2
 HYDROPHOBIC_AMINO_ACIDS = frozenset('ACVILMPFWY')
 MAX_RESIDUE_SASA = {'A': 121.0, 'R': 265.0, 'N': 187.0, 'D': 187.0, 'C': 148.0, 'Q': 214.0, 'E': 214.0, 'G': 97.0, 'H': 216.0, 'I': 195.0, 'L': 191.0, 'K': 230.0, 'M': 203.0, 'F': 228.0, 'P': 154.0, 'S': 143.0, 'T': 163.0, 'W': 264.0, 'Y': 255.0, 'V': 165.0}
 
+ANY_COMPLEX_STATE = '*'
+
 class DesignFilter(NamedTuple):
     function: Callable[[ProteinStates, StructurePredictions], float | None]
     threshold: float | None
     higher: bool
     required_states: frozenset[str]
     mandatory: bool = True
+    state_dependencies: frozenset[str] | None = None
 REGISTERED_FILTER_METRICS: dict[str, Callable] = {}
+
+def _state_names_from_value(value) -> set[str]:
+    if isinstance(value, str):
+        return {value} if value else set()
+    if isinstance(value, (tuple, list, set, frozenset)):
+        names: set[str] = set()
+        for item in value:
+            names.update(_state_names_from_value(item))
+        return names
+    return set()
+
+def _filter_state_dependencies(function: Callable, bound_params: dict, required_states: frozenset[str]) -> frozenset[str] | None:
+    """Resolve explicit state dependencies once at filter-binding time."""
+    deps: set[str] = set(required_states)
+    has_spec = bool(required_states)
+    try:
+        parameters = inspect.signature(function).parameters
+    except (TypeError, ValueError):
+        parameters = {}
+    if 'prediction_state' in bound_params:
+        pred_state = bound_params['prediction_state']
+    elif 'prediction_state' in parameters:
+        pred_state = parameters['prediction_state'].default
+    else:
+        pred_state = inspect.Parameter.empty
+    if pred_state is not inspect.Parameter.empty and pred_state is not None:
+        has_spec = True
+        if pred_state == 'complex' and not required_states:
+            deps.add(ANY_COMPLEX_STATE)
+        else:
+            deps.update(_state_names_from_value(pred_state))
+    for state_param in ('reference_state', 'binder_shapes'):
+        if state_param in bound_params:
+            deps.update(_state_names_from_value(bound_params[state_param]))
+            has_spec = True
+        elif state_param in parameters:
+            default_val = parameters[state_param].default
+            if default_val is not inspect.Parameter.empty and default_val:
+                deps.update(_state_names_from_value(default_val))
+                has_spec = True
+    return frozenset(deps) if has_spec else None
 
 def filter_metric(name: str):
     def register(function: Callable) -> Callable:
@@ -45,13 +89,18 @@ def build_filters(settings: dict, binder_chain: str='binder') -> dict[str, Desig
         entry = settings.get(name)
         if not entry or entry.get('threshold') is None:
             continue
-        bound_metric, required_states = bind_state_metric(function, {**entry, 'params': resolve_binder_role(function, entry.get('params', {}), binder_chain)})
-        design_filters[name] = DesignFilter(function=bound_metric, threshold=float(entry['threshold']), higher=entry.get('higher', True), required_states=required_states, mandatory=entry.get('mandatory', True) is not False)
+        params = resolve_binder_role(function, entry.get('params', {}), binder_chain)
+        bound_metric, required_states = bind_state_metric(function, {**entry, 'params': params})
+        bound_params = {**params, **({'prediction_state': entry['prediction_state']} if 'prediction_state' in entry else {})}
+        state_deps = _filter_state_dependencies(function, bound_params, required_states)
+        design_filters[name] = DesignFilter(function=bound_metric, threshold=float(entry['threshold']), higher=entry.get('higher', True), required_states=required_states, mandatory=entry.get('mandatory', True) is not False, state_dependencies=state_deps)
     return design_filters
 
 def reads_unbound_binder(name: str, design_filter: DesignFilter) -> bool:
-    reference_state = inspect.signature(REGISTERED_FILTER_METRICS[name]).parameters.get('reference_state')
-    return BINDER_ALONE in design_filter.required_states or (reference_state is not None and reference_state.default == BINDER_ALONE)
+    metric_fn = REGISTERED_FILTER_METRICS.get(name)
+    reference_state = inspect.signature(metric_fn).parameters.get('reference_state') if metric_fn is not None else None
+    deps = getattr(design_filter, 'state_dependencies', None) or ()
+    return BINDER_ALONE in design_filter.required_states or BINDER_ALONE in deps or (reference_state is not None and reference_state.default == BINDER_ALONE)
 
 def validates_unbound_binder(design_filters: dict[str, DesignFilter]) -> bool:
     return any(reads_unbound_binder(name, design_filter) for name, design_filter in design_filters.items())
@@ -1085,12 +1134,12 @@ def design_stage_filters(design_settings: 'BinderDesignSettings', protein_states
             threshold = settings.get(f'max_detarget_iptm_{stage}' if is_detarget else f'min_iptm_{stage}')
             entry = settings.get('losses', {}).get('iptm_loss', {})
             bound_metric, required_states = bind_state_metric(iptm_metric, {**entry, 'prediction_state': state_name})
-            stage_filters[state_filter_name('i_pTM', state_name, complex_states)] = DesignFilter(bound_metric, None if threshold is None else float(threshold), not is_detarget, required_states, threshold is not None)
+            stage_filters[state_filter_name('i_pTM', state_name, complex_states)] = DesignFilter(bound_metric, None if threshold is None else float(threshold), not is_detarget, required_states, threshold is not None, state_dependencies=required_states)
     if plddt and settings.get(f'min_plddt_{stage}') is not None:
         for target_name in target_states:
             entry = settings.get('losses', {}).get('plddt_loss', {})
             bound_metric, required_states = bind_state_metric(plddt_metric, {**entry, 'params': resolve_binder_role(plddt_metric, entry.get('params', {}), design_settings.designed_binder_chain), 'prediction_state': target_name})
-            stage_filters[state_filter_name('pLDDT', target_name, complex_states)] = DesignFilter(bound_metric, float(settings[f'min_plddt_{stage}']), True, required_states)
+            stage_filters[state_filter_name('pLDDT', target_name, complex_states)] = DesignFilter(bound_metric, float(settings[f'min_plddt_{stage}']), True, required_states, state_dependencies=required_states)
     for name, design_filter in (campaign_filters or {}).items():
         if design_filter.required_states:
             stage_filters[name] = design_filter
@@ -1098,5 +1147,10 @@ def design_stage_filters(design_settings: 'BinderDesignSettings', protein_states
         #a check named for the off-target reads the states the campaign avoids, which is the only place its threshold means anything
         for target_name in sorted(detarget_states) if name.endswith('_detarget') else target_states:
             bound_metric, required_states = bind_state_metric(design_filter.function, {'prediction_state': target_name})
-            stage_filters.setdefault(state_filter_name(name, target_name, complex_states, bool(required_states)), design_filter._replace(function=bound_metric, required_states=required_states))
+            if design_filter.state_dependencies is not None:
+                resolved_deps: frozenset[str] | None = (design_filter.state_dependencies - {ANY_COMPLEX_STATE}) | required_states
+            else:
+                # Preserve conservative None (requires all states) for manually constructed unattributed custom filters.
+                resolved_deps = None
+            stage_filters.setdefault(state_filter_name(name, target_name, complex_states, bool(required_states)), design_filter._replace(function=bound_metric, required_states=required_states, state_dependencies=resolved_deps))
     return stage_filters

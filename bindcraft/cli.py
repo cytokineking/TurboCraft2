@@ -15,7 +15,7 @@ from bindcraft.model_weights import missing_model_weights, model_weights
 COMMANDS = ('design', 'warmup', 'archive', 'unarchive', 'fetch-weights')
 COMMAND_MODULES = {'filter': 'campaign_filter', 'mol1-rank': 'mol1_rank'}
 CAMPAIGN_PRESETS = Path(__file__).parent.parent / 'settings'
-USAGE = '\n'.join(('usage: bindcraft design <settings.json> [--core NAME] [--modality NAME[,NAME]] [--humanize ...] [--metadata <metadata.json>] [--set KEY=VALUE]...',
+USAGE = '\n'.join(('usage: bindcraft design <settings.json> [--core NAME] [--modality NAME[,NAME]] [--early-exit safe|balanced|shadow|off] [--humanize ...] [--metadata <metadata.json>] [--set KEY=VALUE]...',
                    '       bindcraft design --list-targets | --list-modalities | --list-properties | --list-core | --list-settings',
                    '       bindcraft warmup <settings.json> [--core NAME] [--modality NAME[,NAME]] [--set KEY=VALUE]...',
                    '       bindcraft score <design.cif> [--binder CHAINS] [--target CHAINS] [--hotspots SPANS]',
@@ -66,7 +66,7 @@ def shipped_preset_names(tier: str) -> tuple[str, ...]:
 def design_property_flags() -> dict[str, str]:
     return {'--' + name.replace('_', '-'): name for name in shipped_preset_names('property')}
 
-DESIGN_HELP = '\n'.join(('usage: bindcraft design <settings.json> [--modality NAME[,NAME]] [--<property>]...',
+DESIGN_HELP = '\n'.join(('usage: bindcraft design <settings.json> [--modality NAME[,NAME]] [--early-exit safe|balanced|shadow|off] [--<property>]...',
                          '                        [--metadata <metadata.json>] [--set KEY=VALUE]...',
                          '',
                          'Design binders against the target a settings file names, on the best practice asked for by name.',
@@ -74,6 +74,7 @@ DESIGN_HELP = '\n'.join(('usage: bindcraft design <settings.json> [--modality NA
                          '  <settings.json>     the campaign: the target it designs against, and anything set by hand',
                          '  --core NAME         a core profile applied under every preset, such as benchmark for a reproducible run',
                          '  --modality NAME     the binder format to design, comma separated to combine (default: binder)',
+                         '  --early-exit MODE   empirical trajectory pruning: safe (default), balanced, shadow, or off',
                          '  --set KEY=VALUE     set one setting, over whatever the presets carry; repeat for more',
                          '  --metadata FILE     fields to record with the campaign, which are not settings',
                          '  --list-targets      print the shipped target names alone, one a line',
@@ -133,11 +134,20 @@ def design_help_text() -> str:
 def split_campaign_presets(arguments: list[str]) -> tuple[list[str], list[str]]:
     property_flags = design_property_flags()
     named_flags = {'--modality': 'modality', '--core': 'core'}
-    paths, named_values, assignments, pending = [], {'modality': [], 'core': []}, [], None
+    scalar_flags = {'--early-exit': 'early_exit'}
+    paths, named_values, assignments, pending, pending_scalar = [], {'modality': [], 'core': []}, [], None, None
     for argument in arguments:
-        if pending:
+        if pending_scalar:
+            assignments.append(f'{pending_scalar}={json.dumps(argument)}')
+            pending_scalar = None
+        elif pending:
             named_values[pending] += [name for name in argument.split(',') if name]
             pending = None
+        elif argument in scalar_flags:
+            pending_scalar = scalar_flags[argument]
+        elif any(argument.startswith(f'{flag}=') for flag in scalar_flags):
+            flag, _, value = argument.partition('=')
+            assignments.append(f'{scalar_flags[flag]}={json.dumps(value)}')
         elif argument in named_flags:
             pending = named_flags[argument]
         elif argument in property_flags:
@@ -145,7 +155,7 @@ def split_campaign_presets(arguments: list[str]) -> tuple[list[str], list[str]]:
         else:
             paths.append(argument)
     assignments += [f'{setting}={json.dumps(names)}' for setting, names in named_values.items() if names]
-    return paths, assignments + [''] if pending else assignments
+    return paths, assignments + [''] if (pending or pending_scalar) else assignments
 
 def split_metadata_file(arguments: list[str]) -> tuple[list[str], str | None]:
     paths, metadata_path, named = [], None, False
@@ -244,8 +254,8 @@ def _apply_jax_compile_cache(compile_cache: str, *, set_thresholds: bool=False) 
                 jax_mod.config.update('jax_persistent_cache_min_compile_time_secs', 0)
             if os.environ.get('JAX_PERSISTENT_CACHE_MIN_ENTRY_SIZE_BYTES', '-1') == '-1':
                 jax_mod.config.update('jax_persistent_cache_min_entry_size_bytes', -1)
-    except Exception:
-        pass
+    except Exception as exc:
+        print(f'warning: unable to switch JAX compilation cache to {compile_cache}: {exc}', file=sys.stderr)
 
 def use_campaign_compile_cache(settings_path: str, assignments: list[str]=()) -> str | None:
     if OPERATOR_COMPILATION_CACHE:

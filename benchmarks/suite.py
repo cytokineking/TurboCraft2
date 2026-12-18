@@ -1515,9 +1515,6 @@ def run_tier2_campaigns(
                         "warmup_wall_s": wu_run["wall_s"],
                         "nvml_peak_vram_gib": wu_run["gpu_telemetry"].get("effective_peak_gib"),
                         "jax_cache_stats_after_warmup": cache_dir_stats(wu_caches["jax_cache"]),
-                        "microkernel_skips": sum(
-                            1 for ln in wu_run["stdout"].splitlines() if "warmup microkernel" in ln and "skipped" in ln
-                        ),
                     }
                     if wu_alloc_vals and wu_alloc_vals[-1]:
                         wu_info["effective_allocator"] = wu_alloc_vals[-1]

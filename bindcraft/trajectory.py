@@ -2,6 +2,7 @@
 # Modifications and additions Copyright (c) 2026 Ariax Bio, LLC (see LICENSE).
 # SPDX-License-Identifier: LicenseRef-BindCraft2-SAL AND LicenseRef-AriaxBio-SAL-1.0
 import math
+import time
 import jax
 from typing import Callable, NamedTuple
 from jax import Array
@@ -119,12 +120,79 @@ def rotating_stage_filter_round(design_settings: BinderDesignSettings, target_sc
         return passes_design_filters(stage_filters, round_states, rotating_round_predictions(target_schedule, predictions)) is True
     return round_passes_stage_filter if stage_filters else None
 
-def run_gradient_design_stage(protein_states: ProteinStates, design_model: DifferentiableProteinPredictor, losses: dict[str, DesignLoss], sequence_optimizer: SequenceOptimizer, design_schedule: DesignSchedule, record_sequence_update: Callable[[int, StructurePredictions], None] | None=None, select_best_round: bool=True, select_filtered_round: Callable[[ProteinStates, StructurePredictions], bool] | None=None, reference_predictions: StructurePredictions | None=None, first_sequence_update: int=0, refresh_reference_predictions: Callable[[ProteinStates, int, SequenceOptimizer], StructurePredictions | None] | None=None) -> tuple[ProteinStates, StructurePredictions | None]:
+def _first_iptm_scalar(predictions: StructurePredictions):
+    for state_name, pred in predictions.items():
+        if state_name == BINDER_ALONE:
+            continue
+        metrics = getattr(pred, 'metrics', None)
+        if metrics is not None and 'iptm' in metrics:
+            return metrics['iptm']
+    return None
+
+def run_gradient_design_stage(protein_states: ProteinStates, design_model: DifferentiableProteinPredictor, losses: dict[str, DesignLoss], sequence_optimizer: SequenceOptimizer, design_schedule: DesignSchedule, record_sequence_update: Callable[[int, StructurePredictions], None] | None=None, select_best_round: bool=True, select_filtered_round: Callable[[ProteinStates, StructurePredictions], bool] | None=None, reference_predictions: StructurePredictions | None=None, first_sequence_update: int=0, refresh_reference_predictions: Callable[[ProteinStates, int, SequenceOptimizer], StructurePredictions | None] | None=None, early_exit_checkpoints: tuple[tuple[int, float], ...]=(), early_exit_outcome: dict | None=None, shadow_checkpoint_steps: tuple[int, ...]=(), shadow_checkpoint_values: dict[int, float | None] | None=None) -> tuple[ProteinStates, StructurePredictions | None]:
     from bindcraft.af import accel
     accumulated_gradients: dict[str, list[Array]] = {}
     predictions = None
     sequence_updates = first_sequence_update
     best_design_loss, best_protein_states, best_predictions, measured_predictions = (None, protein_states, None, None)
+    pending_iptm_scalars: list = []
+    running_max_iptm: float | None = None
+    incomplete_iptm_history = False
+    cp_idx = 0
+    pending_shadow_scalars: list[tuple[int, object]] = []
+    max_shadow_step = max(shadow_checkpoint_steps) if shadow_checkpoint_steps else 0
+
+    def _record_shadow_scalar(update_num: int, preds: StructurePredictions) -> None:
+        if max_shadow_step and update_num <= max_shadow_step:
+            pending_shadow_scalars.append((update_num, _first_iptm_scalar(preds)))
+
+    def _check_early_exit(update_num: int, preds: StructurePredictions) -> bool:
+        nonlocal running_max_iptm, incomplete_iptm_history, cp_idx
+        _record_shadow_scalar(update_num, preds)
+        if not early_exit_checkpoints or cp_idx >= len(early_exit_checkpoints):
+            return False
+        iptm_ref = _first_iptm_scalar(preds)
+        if iptm_ref is None:
+            incomplete_iptm_history = True
+        else:
+            pending_iptm_scalars.append(iptm_ref)
+        if update_num < early_exit_checkpoints[cp_idx][0]:
+            return False
+        if pending_iptm_scalars:
+            host_vals = jax.device_get(pending_iptm_scalars)
+            pending_iptm_scalars.clear()
+            for raw in host_vals:
+                try:
+                    val = float(raw)
+                except (TypeError, ValueError):
+                    incomplete_iptm_history = True
+                    continue
+                if not math.isfinite(val):
+                    incomplete_iptm_history = True
+                    continue
+                if running_max_iptm is None or val > running_max_iptm:
+                    running_max_iptm = val
+        while cp_idx < len(early_exit_checkpoints) and update_num >= early_exit_checkpoints[cp_idx][0]:
+            cp_step, cp_thr = early_exit_checkpoints[cp_idx]
+            cp_idx += 1
+            if incomplete_iptm_history or running_max_iptm is None:
+                continue
+            if running_max_iptm < cp_thr:
+                if early_exit_outcome is not None:
+                    early_exit_outcome.update({
+                        'triggered': True,
+                        'stage': 'screen',
+                        'gate': f'screen@{cp_step}',
+                        'update': update_num,
+                        'checkpoint': cp_step,
+                        'max_iptm': running_max_iptm,
+                        'value': running_max_iptm,
+                        'threshold': cp_thr,
+                        'reason': f'early_exit(screen@{cp_step} max_iptm={running_max_iptm:.3f}<{cp_thr:g})',
+                    })
+                return True
+        return False
+
     async_pipeline = (
         accel.fast_kernels_enabled()
         and select_filtered_round is None
@@ -151,7 +219,7 @@ def run_gradient_design_stage(protein_states: ProteinStates, design_model: Diffe
             design_schedule.completed_sequence_updates = rb_sched_updates
         sequence_updates = rb_seq_updates
 
-    def _consume_pending(item) -> bool:
+    def _consume_pending(item) -> str:
         nonlocal best_design_loss, best_protein_states, best_predictions, measured_predictions
         p_states_before, p_active_states, p_active_losses, p_preds, p_graph_loss, p_update_num, _rb = item
         loss_val = float(p_graph_loss)
@@ -162,13 +230,15 @@ def run_gradient_design_stage(protein_states: ProteinStates, design_model: Diffe
                 if missing_metric.args != ('distogram',):
                     raise
         if not math.isfinite(loss_val):
-            return False
+            return 'nan'
         measured_predictions = p_preds
         if select_best_round and (best_design_loss is None or loss_val < best_design_loss):
             best_design_loss, best_protein_states, best_predictions = (loss_val, p_states_before, p_preds)
         if p_update_num is not None and record_sequence_update is not None:
             record_sequence_update(p_update_num, p_preds)
-        return True
+        if p_update_num is not None and _check_early_exit(p_update_num, p_preds):
+            return 'early_exit'
+        return 'ok'
 
     while not design_schedule.is_complete(predictions):
         active_protein_states = design_schedule.select_protein_states(protein_states, predictions)
@@ -197,11 +267,14 @@ def run_gradient_design_stage(protein_states: ProteinStates, design_model: Diffe
                 sequence_updates += 1
                 step_update_num = sequence_updates
             if pending is not None:
-                prev_ok = _consume_pending(pending)
-                if not prev_ok:
+                prev_status = _consume_pending(pending)
+                if prev_status == 'nan':
                     # Step k-1 was non-finite: roll back speculative step k & step k-1's update identically to sync break.
                     protein_states = pending[0]
                     _restore_rollback(pending[6])
+                    pending = None
+                    break
+                if prev_status == 'early_exit':
                     pending = None
                     break
             pending = (step_protein_states, active_protein_states, active_losses, predictions, graph_design_loss, step_update_num, step_rollback)
@@ -229,12 +302,34 @@ def run_gradient_design_stage(protein_states: ProteinStates, design_model: Diffe
             sequence_updates += 1
             if record_sequence_update is not None:
                 record_sequence_update(sequence_updates, predictions)
+            if _check_early_exit(sequence_updates, predictions):
+                break
             if refresh_reference_predictions is not None:
                 reference_predictions = refresh_reference_predictions(protein_states, sequence_updates, sequence_optimizer) or reference_predictions
     if pending is not None:
-        if not _consume_pending(pending):
+        if _consume_pending(pending) == 'nan':
             protein_states = pending[0]
             _restore_rollback(pending[6])
+    if shadow_checkpoint_steps and shadow_checkpoint_values is not None:
+        # Single end-of-stage batched device transfer: zero per-step GPU synchronization.
+        device_refs = [ref for _, ref in pending_shadow_scalars if ref is not None]
+        host_iter = iter(jax.device_get(device_refs)) if device_refs else iter(())
+        seen_updates: dict[int, float | None] = {}
+        for upd_num, ref in pending_shadow_scalars:
+            if ref is None:
+                seen_updates[upd_num] = None
+            else:
+                try:
+                    val = float(next(host_iter))
+                except (TypeError, ValueError, StopIteration):
+                    val = None
+                seen_updates[upd_num] = val if (val is not None and math.isfinite(val)) else None
+        for cp_step in sorted(shadow_checkpoint_steps):
+            vals = [seen_updates.get(step) for step in range(first_sequence_update + 1, cp_step + 1)]
+            if not vals or any(v is None for v in vals):
+                shadow_checkpoint_values[cp_step] = None
+            else:
+                shadow_checkpoint_values[cp_step] = max(vals)
     winning_states, winning_predictions = (best_protein_states, best_predictions) if best_predictions is not None else (protein_states, measured_predictions)
     if winning_predictions is not None:
         winning_predictions = {name: pred.materialize() if hasattr(pred, 'materialize') else pred for name, pred in winning_predictions.items()}
@@ -387,8 +482,19 @@ def run_mutation_polish(design_settings: BinderDesignSettings, design_model: Dif
     print(stage_outcome('mutate', filter_result is True, () if filter_result is True else tuple(filter_result), target_names, measured), flush=True)
     return protein_states, predictions, None if filter_result is True else 'mutate'
 
-def run_trajectory(design_settings: BinderDesignSettings, design_model: DifferentiableProteinPredictor, key: Array, trajectory_directory: str | None=None, targets: dict[str, Protein] | None=None) -> tuple[ProteinStates, StructurePredictions, str | None]:
+def run_trajectory(design_settings: BinderDesignSettings, design_model: DifferentiableProteinPredictor, key: Array, trajectory_directory: str | None=None, targets: dict[str, Protein] | None=None, *, desperation_rung: int=0, active_autotune: bool=False, early_exit_info: dict | None=None) -> tuple[ProteinStates, StructurePredictions, str | None]:
+    from bindcraft.early_exit import evaluate_policy_shadow, extract_single_target_iptm, extract_single_target_plddt, resolve_early_exit_plan
     settings = design_settings.settings
+    ee_plan = resolve_early_exit_plan(settings, tuple(design_settings.prepared_states), desperation_rung=desperation_rung, active_autotune=active_autotune)
+    early_exit_policy = ee_plan.active_policy
+    shadow_mode = ee_plan.effective_mode == 'shadow'
+    stage_durations_s: dict[str, float] = {}
+    shadow_screen_checkpoints: dict[int, float | None] = {}
+    screen_stage_metrics: dict[str, float] = {}
+    refine_stage_metrics: dict[str, float] | None = None
+    stock_screen_passed = False
+    stock_refine_passed = False
+    ee_trigger: dict | None = None
     binder_initialization_key, mutation_random_key = jax.random.split(key)
     conformation_random_key = jax.random.split(binder_initialization_key)[1]
     protein_states, multi_chain_binders, losses = initialize_design_trajectory(design_settings, binder_initialization_key, targets)
@@ -405,14 +511,26 @@ def run_trajectory(design_settings: BinderDesignSettings, design_model: Differen
     stage_plan = build_stage_plan(design_settings, losses, multi_chain_binders, design_model, wild_type_states, recorder)
     target_schedule = build_target_schedule(design_settings, protein_states, stage_plan[0].sequence_optimizer.iterations, stage_plan[0].name)
     trajectory, failed_stage = TrajectoryState(protein_states, {}, protein_states, losses), None
+    screen_gate_iptm: float | None = None
     for stage in stage_plan:
+        stage_t0 = time.perf_counter()
         if recorder is not None:
             recorder.design_stage = stage.name
             recorder.sequence_parameters = stage.sequence_optimizer.sequence_parameters
         trajectory = run_stage_operations(stage.prepare, trajectory)
         design_model.dropout = stage.dropout and settings.get('design_dropout', DEFAULT_SETTINGS['design_dropout'])
         design_schedule = build_design_schedule(design_settings, trajectory.design_target_states, trajectory.losses, stage.sequence_optimizer.iterations, conformation_random_key, target_schedule, stage.name)
-        protein_states, predictions = run_gradient_design_stage(trajectory.protein_states, design_model, sequence_optimizer=stage.sequence_optimizer, design_schedule=design_schedule, record_sequence_update=recorder, select_best_round=len(design_settings.prepared_states) < 2, select_filtered_round=rotating_stage_filter_round(design_settings, target_schedule, trajectory.protein_states, stage.name), **induced_fit_reference_arguments(trajectory.losses, trajectory.binder_alone_reference, design_model, design_settings))
+        stage_ee: dict = {}
+        stage_checkpoints = early_exit_policy.screen_checkpoints if (early_exit_policy is not None and stage.name == 'screen') else ()
+        stage_shadow_steps = ee_plan.shadow_checkpoint_steps() if (shadow_mode and stage.name == 'screen') else ()
+        protein_states, predictions = run_gradient_design_stage(trajectory.protein_states, design_model, sequence_optimizer=stage.sequence_optimizer, design_schedule=design_schedule, record_sequence_update=recorder, select_best_round=len(design_settings.prepared_states) < 2, select_filtered_round=rotating_stage_filter_round(design_settings, target_schedule, trajectory.protein_states, stage.name), early_exit_checkpoints=stage_checkpoints, early_exit_outcome=stage_ee, shadow_checkpoint_steps=stage_shadow_steps, shadow_checkpoint_values=shadow_screen_checkpoints if stage_shadow_steps else None, **induced_fit_reference_arguments(trajectory.losses, trajectory.binder_alone_reference, design_model, design_settings))
+        if stage_ee.get('triggered'):
+            stage_durations_s[stage.name] = time.perf_counter() - stage_t0
+            ee_trigger = stage_ee
+            trajectory = trajectory._replace(protein_states=protein_states, predictions=predictions or {}, failed=(stage_ee['reason'],))
+            print(stage_outcome(stage.name, False, trajectory.failed, target_names, {'i_pTM': stage_ee['max_iptm']}), flush=True)
+            failed_stage = stage.name
+            break
         if predictions is None:
             trajectory = trajectory._replace(predictions={}, failed=('no finite round',))
         else:
@@ -420,15 +538,36 @@ def run_trajectory(design_settings: BinderDesignSettings, design_model: Differen
         stage_metrics: dict[str, float] = {}
         if not trajectory.failed:
             trajectory, stage_metrics = judge_stage(trajectory, design_settings, target_schedule, stage.name)
+        if stage.name == 'screen':
+            screen_stage_metrics = dict(stage_metrics)
+            stock_screen_passed = not trajectory.failed
+            screen_gate_iptm = extract_single_target_iptm(stage_metrics)
+        elif stage.name == 'refine':
+            refine_stage_metrics = dict(stage_metrics)
+            stock_refine_passed = not trajectory.failed
+        if not trajectory.failed and early_exit_policy is not None:
+            if stage.name == 'screen':
+                screen_hit = early_exit_policy.evaluate_screen_gate(stage_metrics)
+                if screen_hit is not None:
+                    ee_trigger = screen_hit
+                    trajectory = trajectory._replace(failed=(screen_hit['reason'],))
+            elif stage.name == 'refine':
+                refine_hit = early_exit_policy.evaluate_refine_gate(screen_gate_iptm, stage_metrics)
+                if refine_hit is not None:
+                    ee_trigger = refine_hit
+                    trajectory = trajectory._replace(failed=(refine_hit['reason'],))
         if not trajectory.failed:
             trajectory = run_stage_operations(stage.advance, trajectory)
+        stage_durations_s[stage.name] = time.perf_counter() - stage_t0
         print(stage_outcome(stage.name, not trajectory.failed, trajectory.failed, target_names, stage_metrics), flush=True)
         if trajectory.failed:
             failed_stage = stage.name
             break
     protein_states, predictions, losses = trajectory.protein_states, trajectory.predictions, trajectory.losses
     if failed_stage is None and design_stage_rounds(settings)['mutate']:
+        mut_t0 = time.perf_counter()
         protein_states, predictions, failed_stage = run_mutation_polish(design_settings, design_model, protein_states, wild_type_states, losses, trajectory.binder_alone_reference, multi_chain_binders, mutation_random_key, conformation_random_key, target_names, recorder)
+        stage_durations_s['mutate'] = time.perf_counter() - mut_t0
     if failed_stage is None:
         stage_filters = design_stage_filters(design_settings, protein_states, 'final')
         filter_result, measured = evaluate_design_filters(stage_filters, protein_states, predictions) if stage_filters else (True, {})
@@ -438,4 +577,43 @@ def run_trajectory(design_settings: BinderDesignSettings, design_model: Differen
         predictions = {**predictions, **design_model.predict(binder_alone_state(protein_states, primary_target_state(protein_states), design_settings.target_chain_prefix))}
     if recorder is not None:
         recorder.write_trajectory_outputs(settings)
+    if early_exit_info is not None:
+        early_exit_info.update({
+            'requested_mode': ee_plan.requested_mode,
+            'effective_mode': ee_plan.effective_mode,
+            'bypass_reason': ee_plan.bypass_reason,
+            'modality_family': ee_plan.modality_family,
+            'gate': ee_trigger['gate'] if ee_trigger else '',
+            'value': ee_trigger['value'] if ee_trigger else None,
+            'threshold': ee_trigger['threshold'] if ee_trigger else None,
+            'reason': ee_trigger['reason'] if ee_trigger else '',
+            'stage_durations_s': stage_durations_s,
+        })
+        if shadow_mode:
+            s_ip = extract_single_target_iptm(screen_stage_metrics)
+            s_pl = extract_single_target_plddt(screen_stage_metrics)
+            r_ip = extract_single_target_iptm(refine_stage_metrics) if refine_stage_metrics else None
+            r_pl = extract_single_target_plddt(refine_stage_metrics) if refine_stage_metrics else None
+            max_sr = max(s_ip, r_ip) if (s_ip is not None and r_ip is not None) else None
+            early_exit_info['shadow'] = {
+                'screen_checkpoints': {str(k): v for k, v in sorted(shadow_screen_checkpoints.items())},
+                'stock_screen_passed': stock_screen_passed,
+                'stock_refine_passed': stock_refine_passed,
+                'screen_iptm': s_ip,
+                'screen_plddt': s_pl,
+                'refine_iptm': r_ip,
+                'refine_plddt': r_pl,
+                'max_sr_iptm': max_sr,
+                'decisions': {
+                    mode_name: evaluate_policy_shadow(
+                        pol,
+                        shadow_screen_checkpoints,
+                        screen_stage_metrics,
+                        refine_stage_metrics,
+                        stock_screen_passed=stock_screen_passed,
+                        stock_refine_passed=stock_refine_passed,
+                    )
+                    for mode_name, pol in ee_plan.shadow_policies
+                },
+            }
     return protein_states, predictions, failed_stage

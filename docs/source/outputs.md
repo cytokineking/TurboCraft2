@@ -12,7 +12,7 @@ Paths below are inside `project_folder`. A stage folder appears when its first r
 
 | File or folder | What it contains / when to use it |
 | --- | --- |
-| `1_Trajectories/!_Trajectories.csv` | One row per completed or terminated gradient-design attempt. See its final metrics and termination stage. |
+| `1_Trajectories/!_Trajectories.csv` | One row per completed or terminated gradient-design attempt. See its final metrics, termination stage, and (when early exit is active or bypassed) `early_exit_*` provenance columns. |
 | `1_Trajectories/<design>/<design>_losses.csv` | One row per recorded sequence update: stage, update number and prediction/objective readings. |
 | `1_Trajectories/<design>/<design>_sequences.npz` | Compressed amino-acid probability arrays for the designed chains over the recorded updates; written only when `save_design_sequences` is set (off by default). |
 | `1_Trajectories/<design>/<design>_<stage>_<update>_<state>.cif` | Optional intermediate structures; enabled by `save_design_frames`, animations or loss plots. |
@@ -32,10 +32,11 @@ Paths below are inside `project_folder`. A stage folder appears when its first r
 | `3_Ranked/relaxed/` | Additional restrained, clash-minimised complexes when relaxation is enabled. Original predictions remain alongside them in `3_Ranked/`. |
 | `3_Ranked/ranked_by_<metric>.csv` | A new ranking written by `bindcraft rank`; the standard ranking is retained. |
 | `summary.csv` | Long-form counts and metric summaries across attempts, stages, candidates and accepted designs. |
-| `campaign_metadata.json` | Input provenance, complete resolved settings and derived choices. Different metadata on a resumed run gets a content-addressed filename. |
-| `.campaign_state.json` | Shared counters, autotuning state and the recipe hashes claimed before design (including interrupted attempts, so a recipe is never repeated); used to resume and coordinate workers. Keep with the campaign. |
-| `.redesigned_sequences.txt` | Sequences claimed before validation; prevents duplicate ProteinMPNN sequences across workers and resumed runs. |
-| `workers/campaign_settings.json` | Resolved settings supplied to parallel workers. |
+| `early_exit_shadow.jsonl` | Full-precision counterfactual `safe` and `balanced` early-exit audit log written one JSON line per trajectory when `--early-exit shadow` is enabled. |
+| `campaign_metadata.json` | Input provenance, complete resolved settings, and derived choices. Resumed runs with updated settings atomically update this single file while preserving `original_settings`. |
+| `.campaign_state.json` | Shared counters, autotuning state, and active trajectory claims (backed by process-lifetime lock files in `.claims/` so dead workers are reaped cleanly on resume). Keep with the campaign. |
+| `.redesigned_sequences.txt` | Durably recorded ProteinMPNN sequences (paired with transient `.redesigned_pending.json` reservations while workers validate) so duplicate sequences are not repeated across workers or resumed runs. |
+| `workers/campaign_settings.<pid>.json` | Temporary per-launch resolved settings supplied to parallel workers (cleaned up automatically on exit). |
 | `workers/worker_<NN>_gpu_<id>.log` | Each worker's complete console record; useful when one worker fails. |
 | `<arm>/`, `sweep.csv`, `best_settings.json` | Per-arm campaigns and comparison records from a parameter sweep. |
 | `scored.csv` | Cached coordinate-derived measurements when ranking an external structure folder. |
@@ -70,7 +71,7 @@ Confidence metrics are averaged over the validation models used; geometric metri
 
 Names begin with optional `campaign_name` and `binder_name`, followed by modality, binder length and recipe hash (or a campaign-local counter when `hash_design_names` is false). Identical campaign and binder labels are not repeated. Multiple target files add their target name; cropped sequence targets add the sampled residue span. A crop span in the name identifies the design window, while `Target_Crop_Length` during validation can include restored flanks.
 
-The mmCIF `bindcraft` metadata records design identity, source/model provenance, candidate outcome, filter readings, per-model scores and redesign settings. Sampled objective weights are stored with the design. Residue annotations record designed/paratope positions so later scoring can recover their roles. `campaign_metadata.json` additionally records absolute input paths, resolved settings, binder length choices, source revision (`-dirty` when modified), SHA-256 checkpoint hashes and a `resolved` block for model choices, stage budgets and binder chain configuration. Keep this file when moving results.
+The mmCIF `bindcraft` metadata records design identity, source/model provenance, candidate outcome, filter readings, per-model scores and redesign settings. Sampled objective weights are stored with the design. Residue annotations record designed/paratope positions so later scoring can recover their roles. `campaign_metadata.json` additionally records absolute input paths, resolved settings, binder length choices, source revision (`-dirty` when modified), checkpoint file sizes and a `resolved` block for model choices, stage budgets and binder chain configuration. Keep this file when moving results.
 
 The structure's B-factor column stores per-residue pLDDT on a **0–100** scale. Local quality annotations include `pLDDT`, `PAE_mean` and per-residue `i_pDAE` where available. This B-factor convention applies to BC2 predictions; experimental B-factors mean something else.
 

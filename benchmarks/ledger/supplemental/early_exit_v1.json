@@ -1,0 +1,632 @@
+{
+  "schema_version": "tc2_early_exit_v1",
+  "policy_version": "v1",
+  "default_mode": "safe",
+  "frozen_v1_policies": {
+    "fixed_scaffolds": {
+      "families": ["vhh", "scfv", "fab", "arp"],
+      "expected_all_rounds": [50, 25, 45, 5, 15],
+      "safe": {"screen_checkpoints": [[35, 0.3]], "refine_max_sr_threshold": 0.5},
+      "balanced": {"screen_checkpoints": [[35, 0.4]], "refine_max_sr_threshold": 0.55}
+    },
+    "peptides": {
+      "families": ["peptide", "cyclic_peptide"],
+      "expected_all_rounds": [50, 75, 45, 5, 15],
+      "safe": {"screen_checkpoints": [[35, 0.3]], "refine_max_sr_threshold": 0.55},
+      "balanced": {"screen_checkpoints": [[40, 0.42]], "refine_max_sr_threshold": 0.6}
+    },
+    "binder": {
+      "families": ["binder"],
+      "expected_all_rounds": [50, 25, 45, 5, 15],
+      "safe": {
+        "screen_gate_threshold": 0.2,
+        "screen_gate_max_plddt": 0.7,
+        "refine_max_sr_threshold": 0.35,
+        "refine_max_sr_max_plddt": 0.7
+      },
+      "balanced": {
+        "screen_gate_threshold": 0.2,
+        "refine_max_sr_threshold": 0.4
+      }
+    }
+  },
+  "corpus_summary": {
+    "total_trajectories_analyzed": 36313,
+    "full_trace_trajectories": 5747,
+    "full_trace_campaigns": 121,
+    "full_trace_targets": 21,
+    "full_trace_productive_targets": 19,
+    "full_trace_modalities": 8,
+    "full_trace_winners": 757,
+    "historical_boundary_trajectories": 30566,
+    "historical_boundary_campaigns": 201,
+    "historical_boundary_winners": 796,
+    "rank1_campaigns_active": 97,
+    "rank1_kept_safe": 97,
+    "rank1_kept_balanced": 97
+  },
+  "funnel_active_7": {
+    "total_trajectories": 5523,
+    "total_gpu_hours": 127.854,
+    "accepted_gpu_hours": 22.9175,
+    "unsuccessful_gpu_hours": 104.9365,
+    "stock_early_stop_pct": 2.3043,
+    "buckets": {
+      "accepted": {
+        "trajectories": 695,
+        "traj_pct": 12.5837,
+        "gpu_hours": 22.9175,
+        "gpu_hours_pct": 17.9247
+      },
+      "fail_mpnn_refold": {
+        "trajectories": 1031,
+        "traj_pct": 18.6674,
+        "gpu_hours": 28.9087,
+        "gpu_hours_pct": 22.6107
+      },
+      "fail_final": {
+        "trajectories": 833,
+        "traj_pct": 15.0824,
+        "gpu_hours": 22.3585,
+        "gpu_hours_pct": 17.4875
+      },
+      "fail_anneal": {
+        "trajectories": 944,
+        "traj_pct": 17.0922,
+        "gpu_hours": 19.7078,
+        "gpu_hours_pct": 15.4143
+      },
+      "fail_mutate": {
+        "trajectories": 647,
+        "traj_pct": 11.7146,
+        "gpu_hours": 16.9694,
+        "gpu_hours_pct": 13.2725
+      },
+      "fail_harden": {
+        "trajectories": 658,
+        "traj_pct": 11.9138,
+        "gpu_hours": 14.046,
+        "gpu_hours_pct": 10.986
+      },
+      "fail_screen": {
+        "trajectories": 624,
+        "traj_pct": 11.2982,
+        "gpu_hours": 2.2411,
+        "gpu_hours_pct": 1.7529
+      },
+      "fail_refine": {
+        "trajectories": 91,
+        "traj_pct": 1.6477,
+        "gpu_hours": 0.7051,
+        "gpu_hours_pct": 0.5515
+      }
+    }
+  },
+  "active_7_aggregate": {
+    "campaigns": 114,
+    "trajectories": 5523,
+    "winners": 695,
+    "elite_80": 283,
+    "elite_fraction_pct": 40.7194,
+    "base_gpu_hours": 127.854,
+    "hits_per_gpu_hr": 5.4359,
+    "elite_per_gpu_hr": 2.2135,
+    "safe": {
+      "stopped": 1177,
+      "stopped_pct": 21.3109,
+      "gpu_hours": 117.0403,
+      "saved_pct": 8.4579,
+      "winners_kept": 695,
+      "elite_80_kept": 283,
+      "elite_fraction_pct": 40.7194,
+      "hits_per_gpu_hr": 5.9381,
+      "elite_per_gpu_hr": 2.418,
+      "hits_gain_pct": 9.2393,
+      "elite_gain_pct": 9.2393
+    },
+    "balanced": {
+      "stopped": 1564,
+      "stopped_pct": 28.3179,
+      "gpu_hours": 111.91,
+      "saved_pct": 12.4705,
+      "winners_kept": 693,
+      "elite_80_kept": 282,
+      "elite_fraction_pct": 40.6926,
+      "hits_per_gpu_hr": 6.1925,
+      "elite_per_gpu_hr": 2.5199,
+      "hits_gain_pct": 13.9184,
+      "elite_gain_pct": 13.8435
+    }
+  },
+  "strict_eligible_aggregate": {
+    "campaigns": 109,
+    "trajectories": 5299,
+    "winners": 650,
+    "elite_80": 253,
+    "elite_fraction_pct": 38.9231,
+    "base_gpu_hours": 123.3437,
+    "hits_per_gpu_hr": 5.2698,
+    "elite_per_gpu_hr": 2.0512,
+    "safe": {
+      "stopped": 1177,
+      "stopped_pct": 22.2117,
+      "gpu_hours": 112.53,
+      "saved_pct": 8.7671,
+      "winners_kept": 650,
+      "elite_80_kept": 253,
+      "elite_fraction_pct": 38.9231,
+      "hits_per_gpu_hr": 5.7762,
+      "elite_per_gpu_hr": 2.2483,
+      "hits_gain_pct": 9.6096,
+      "elite_gain_pct": 9.6096
+    },
+    "balanced": {
+      "stopped": 1564,
+      "stopped_pct": 29.515,
+      "gpu_hours": 107.3997,
+      "saved_pct": 12.9265,
+      "winners_kept": 648,
+      "elite_80_kept": 252,
+      "elite_fraction_pct": 38.8889,
+      "hits_per_gpu_hr": 6.0335,
+      "elite_per_gpu_hr": 2.3464,
+      "hits_gain_pct": 14.4921,
+      "elite_gain_pct": 14.3916
+    }
+  },
+  "all_8_aggregate": {
+    "campaigns": 121,
+    "trajectories": 5747,
+    "winners": 757,
+    "elite_80": 331,
+    "elite_fraction_pct": 43.7252,
+    "base_gpu_hours": 153.3935,
+    "hits_per_gpu_hr": 4.935,
+    "elite_per_gpu_hr": 2.1578,
+    "safe": {
+      "stopped": 1177,
+      "stopped_pct": 20.4803,
+      "gpu_hours": 142.5798,
+      "saved_pct": 7.0497,
+      "winners_kept": 757,
+      "elite_80_kept": 331,
+      "elite_fraction_pct": 43.7252,
+      "hits_per_gpu_hr": 5.3093,
+      "elite_per_gpu_hr": 2.3215,
+      "hits_gain_pct": 7.5843,
+      "elite_gain_pct": 7.5843
+    },
+    "balanced": {
+      "stopped": 1564,
+      "stopped_pct": 27.2142,
+      "gpu_hours": 137.4495,
+      "saved_pct": 10.3942,
+      "winners_kept": 755,
+      "elite_80_kept": 330,
+      "elite_fraction_pct": 43.7086,
+      "hits_per_gpu_hr": 5.4929,
+      "elite_per_gpu_hr": 2.4009,
+      "hits_gain_pct": 11.3051,
+      "elite_gain_pct": 11.2628
+    }
+  },
+  "by_modality": {
+    "vhh": {
+      "campaigns": 34,
+      "trajectories": 1843,
+      "winners": 164,
+      "elite_80": 33,
+      "elite_fraction_pct": 20.122,
+      "base_gpu_hours": 36.5127,
+      "hits_per_gpu_hr": 4.4916,
+      "elite_per_gpu_hr": 0.9038,
+      "safe": {
+        "stopped": 491,
+        "stopped_pct": 26.6413,
+        "gpu_hours": 31.3132,
+        "saved_pct": 14.2403,
+        "winners_kept": 164,
+        "elite_80_kept": 33,
+        "elite_fraction_pct": 20.122,
+        "hits_per_gpu_hr": 5.2374,
+        "elite_per_gpu_hr": 1.0539,
+        "hits_gain_pct": 16.6049,
+        "elite_gain_pct": 16.6049
+      },
+      "balanced": {
+        "stopped": 594,
+        "stopped_pct": 32.2301,
+        "gpu_hours": 29.6025,
+        "saved_pct": 18.9255,
+        "winners_kept": 164,
+        "elite_80_kept": 33,
+        "elite_fraction_pct": 20.122,
+        "hits_per_gpu_hr": 5.5401,
+        "elite_per_gpu_hr": 1.1148,
+        "hits_gain_pct": 23.3434,
+        "elite_gain_pct": 23.3434
+      },
+      "correlation": {
+        "spearman_g_rho": 0.5234,
+        "spearman_g_p": 6.46e-13,
+        "spearman_m35_rho": 0.38,
+        "spearman_m35_p": 5.207e-07,
+        "median_g_elite_80": 0.8259,
+        "median_g_lt_75": 0.7808
+      }
+    },
+    "arp": {
+      "campaigns": 11,
+      "trajectories": 544,
+      "winners": 53,
+      "elite_80": 12,
+      "elite_fraction_pct": 22.6415,
+      "base_gpu_hours": 12.3138,
+      "hits_per_gpu_hr": 4.3041,
+      "elite_per_gpu_hr": 0.9745,
+      "safe": {
+        "stopped": 143,
+        "stopped_pct": 26.2868,
+        "gpu_hours": 10.5479,
+        "saved_pct": 14.3409,
+        "winners_kept": 53,
+        "elite_80_kept": 12,
+        "elite_fraction_pct": 22.6415,
+        "hits_per_gpu_hr": 5.0247,
+        "elite_per_gpu_hr": 1.1377,
+        "hits_gain_pct": 16.7419,
+        "elite_gain_pct": 16.7419
+      },
+      "balanced": {
+        "stopped": 182,
+        "stopped_pct": 33.4559,
+        "gpu_hours": 9.7652,
+        "saved_pct": 20.6969,
+        "winners_kept": 52,
+        "elite_80_kept": 12,
+        "elite_fraction_pct": 23.0769,
+        "hits_per_gpu_hr": 5.325,
+        "elite_per_gpu_hr": 1.2289,
+        "hits_gain_pct": 23.7193,
+        "elite_gain_pct": 26.0985
+      },
+      "correlation": {
+        "spearman_g_rho": 0.4281,
+        "spearman_g_p": 0.001387,
+        "spearman_m35_rho": 0.4197,
+        "spearman_m35_p": 0.001756,
+        "median_g_elite_80": 0.8454,
+        "median_g_lt_75": 0.8014
+      }
+    },
+    "scfv": {
+      "campaigns": 19,
+      "trajectories": 608,
+      "winners": 101,
+      "elite_80": 37,
+      "elite_fraction_pct": 36.6337,
+      "base_gpu_hours": 26.0852,
+      "hits_per_gpu_hr": 3.8719,
+      "elite_per_gpu_hr": 1.4184,
+      "safe": {
+        "stopped": 107,
+        "stopped_pct": 17.5987,
+        "gpu_hours": 24.0952,
+        "saved_pct": 7.629,
+        "winners_kept": 101,
+        "elite_80_kept": 37,
+        "elite_fraction_pct": 36.6337,
+        "hits_per_gpu_hr": 4.1917,
+        "elite_per_gpu_hr": 1.5356,
+        "hits_gain_pct": 8.2591,
+        "elite_gain_pct": 8.2591
+      },
+      "balanced": {
+        "stopped": 141,
+        "stopped_pct": 23.1908,
+        "gpu_hours": 22.9956,
+        "saved_pct": 11.8442,
+        "winners_kept": 100,
+        "elite_80_kept": 36,
+        "elite_fraction_pct": 36.0,
+        "hits_per_gpu_hr": 4.3487,
+        "elite_per_gpu_hr": 1.5655,
+        "hits_gain_pct": 12.3124,
+        "elite_gain_pct": 10.3697
+      },
+      "correlation": {
+        "spearman_g_rho": 0.5184,
+        "spearman_g_p": 2.811e-08,
+        "spearman_m35_rho": 0.3698,
+        "spearman_m35_p": 0.0001414,
+        "median_g_elite_80": 0.8513,
+        "median_g_lt_75": 0.7988
+      }
+    },
+    "fab": {
+      "campaigns": 9,
+      "trajectories": 288,
+      "winners": 83,
+      "elite_80": 35,
+      "elite_fraction_pct": 42.1687,
+      "base_gpu_hours": 32.0497,
+      "hits_per_gpu_hr": 2.5897,
+      "elite_per_gpu_hr": 1.0921,
+      "safe": {
+        "stopped": 28,
+        "stopped_pct": 9.7222,
+        "gpu_hours": 30.9982,
+        "saved_pct": 3.2808,
+        "winners_kept": 83,
+        "elite_80_kept": 35,
+        "elite_fraction_pct": 42.1687,
+        "hits_per_gpu_hr": 2.6776,
+        "elite_per_gpu_hr": 1.1291,
+        "hits_gain_pct": 3.3921,
+        "elite_gain_pct": 3.3921
+      },
+      "balanced": {
+        "stopped": 40,
+        "stopped_pct": 13.8889,
+        "gpu_hours": 29.9848,
+        "saved_pct": 6.4427,
+        "winners_kept": 83,
+        "elite_80_kept": 35,
+        "elite_fraction_pct": 42.1687,
+        "hits_per_gpu_hr": 2.7681,
+        "elite_per_gpu_hr": 1.1673,
+        "hits_gain_pct": 6.8863,
+        "elite_gain_pct": 6.8863
+      },
+      "correlation": {
+        "spearman_g_rho": 0.5051,
+        "spearman_g_p": 1.116e-06,
+        "spearman_m35_rho": 0.4194,
+        "spearman_m35_p": 7.916e-05,
+        "median_g_elite_80": 0.8489,
+        "median_g_lt_75": 0.7904
+      }
+    },
+    "peptide": {
+      "campaigns": 13,
+      "trajectories": 672,
+      "winners": 94,
+      "elite_80": 45,
+      "elite_fraction_pct": 47.8723,
+      "base_gpu_hours": 4.1566,
+      "hits_per_gpu_hr": 22.6148,
+      "elite_per_gpu_hr": 10.8262,
+      "safe": {
+        "stopped": 185,
+        "stopped_pct": 27.5298,
+        "gpu_hours": 3.8899,
+        "saved_pct": 6.4147,
+        "winners_kept": 94,
+        "elite_80_kept": 45,
+        "elite_fraction_pct": 47.8723,
+        "hits_per_gpu_hr": 24.1649,
+        "elite_per_gpu_hr": 11.5683,
+        "hits_gain_pct": 6.8544,
+        "elite_gain_pct": 6.8544
+      },
+      "balanced": {
+        "stopped": 248,
+        "stopped_pct": 36.9048,
+        "gpu_hours": 3.7883,
+        "saved_pct": 8.8593,
+        "winners_kept": 94,
+        "elite_80_kept": 45,
+        "elite_fraction_pct": 47.8723,
+        "hits_per_gpu_hr": 24.813,
+        "elite_per_gpu_hr": 11.8786,
+        "hits_gain_pct": 9.7204,
+        "elite_gain_pct": 9.7204
+      },
+      "correlation": {
+        "spearman_g_rho": 0.5523,
+        "spearman_g_p": 7.901e-09,
+        "spearman_m35_rho": 0.4551,
+        "spearman_m35_p": 4.064e-06,
+        "median_g_elite_80": 0.8418,
+        "median_g_lt_75": 0.7797
+      }
+    },
+    "cyclic_peptide": {
+      "campaigns": 10,
+      "trajectories": 528,
+      "winners": 74,
+      "elite_80": 49,
+      "elite_fraction_pct": 66.2162,
+      "base_gpu_hours": 2.7124,
+      "hits_per_gpu_hr": 27.2818,
+      "elite_per_gpu_hr": 18.065,
+      "safe": {
+        "stopped": 174,
+        "stopped_pct": 32.9545,
+        "gpu_hours": 2.5174,
+        "saved_pct": 7.1907,
+        "winners_kept": 74,
+        "elite_80_kept": 49,
+        "elite_fraction_pct": 66.2162,
+        "hits_per_gpu_hr": 29.3955,
+        "elite_per_gpu_hr": 19.4646,
+        "hits_gain_pct": 7.7478,
+        "elite_gain_pct": 7.7478
+      },
+      "balanced": {
+        "stopped": 251,
+        "stopped_pct": 47.5379,
+        "gpu_hours": 2.4494,
+        "saved_pct": 9.6965,
+        "winners_kept": 74,
+        "elite_80_kept": 49,
+        "elite_fraction_pct": 66.2162,
+        "hits_per_gpu_hr": 30.2113,
+        "elite_per_gpu_hr": 20.0047,
+        "hits_gain_pct": 10.7377,
+        "elite_gain_pct": 10.7377
+      },
+      "correlation": {
+        "spearman_g_rho": 0.4345,
+        "spearman_g_p": 0.0001099,
+        "spearman_m35_rho": 0.4643,
+        "spearman_m35_p": 3.09e-05,
+        "median_g_elite_80": 0.8601,
+        "median_g_lt_75": 0.8351
+      }
+    },
+    "binder": {
+      "campaigns": 18,
+      "trajectories": 1040,
+      "winners": 126,
+      "elite_80": 72,
+      "elite_fraction_pct": 57.1429,
+      "base_gpu_hours": 14.0236,
+      "hits_per_gpu_hr": 8.9849,
+      "elite_per_gpu_hr": 5.1342,
+      "safe": {
+        "stopped": 49,
+        "stopped_pct": 4.7115,
+        "gpu_hours": 13.6785,
+        "saved_pct": 2.4607,
+        "winners_kept": 126,
+        "elite_80_kept": 72,
+        "elite_fraction_pct": 57.1429,
+        "hits_per_gpu_hr": 9.2115,
+        "elite_per_gpu_hr": 5.2637,
+        "hits_gain_pct": 2.5228,
+        "elite_gain_pct": 2.5228
+      },
+      "balanced": {
+        "stopped": 108,
+        "stopped_pct": 10.3846,
+        "gpu_hours": 13.3241,
+        "saved_pct": 4.9882,
+        "winners_kept": 126,
+        "elite_80_kept": 72,
+        "elite_fraction_pct": 57.1429,
+        "hits_per_gpu_hr": 9.4566,
+        "elite_per_gpu_hr": 5.4038,
+        "hits_gain_pct": 5.2501,
+        "elite_gain_pct": 5.2501
+      },
+      "correlation": {
+        "spearman_g_rho": 0.5289,
+        "spearman_g_p": 1.942e-10,
+        "spearman_m35_rho": 0.3534,
+        "spearman_m35_p": 4.937e-05,
+        "median_g_elite_80": 0.8474,
+        "median_g_lt_75": 0.8113
+      }
+    },
+    "large_binder": {
+      "campaigns": 7,
+      "trajectories": 224,
+      "winners": 62,
+      "elite_80": 48,
+      "elite_fraction_pct": 77.4194,
+      "base_gpu_hours": 25.5395,
+      "hits_per_gpu_hr": 2.4276,
+      "elite_per_gpu_hr": 1.8794,
+      "safe": {
+        "stopped": 0,
+        "stopped_pct": 0.0,
+        "gpu_hours": 25.5395,
+        "saved_pct": 0.0,
+        "winners_kept": 62,
+        "elite_80_kept": 48,
+        "elite_fraction_pct": 77.4194,
+        "hits_per_gpu_hr": 2.4276,
+        "elite_per_gpu_hr": 1.8794,
+        "hits_gain_pct": 0.0,
+        "elite_gain_pct": 0.0
+      },
+      "balanced": {
+        "stopped": 0,
+        "stopped_pct": 0.0,
+        "gpu_hours": 25.5395,
+        "saved_pct": 0.0,
+        "winners_kept": 62,
+        "elite_80_kept": 48,
+        "elite_fraction_pct": 77.4194,
+        "hits_per_gpu_hr": 2.4276,
+        "elite_per_gpu_hr": 1.8794,
+        "hits_gain_pct": 0.0,
+        "elite_gain_pct": 0.0
+      }
+    }
+  },
+  "historical_boundary_crosscheck": {
+    "all_matched": {
+      "trajectories": 30566,
+      "campaigns": 201,
+      "winners": 796,
+      "safe_kept": 796,
+      "balanced_kept": 793
+    },
+    "binder_all": {
+      "trajectories": 24594,
+      "winners": 683,
+      "safe_kept": 683,
+      "balanced_kept": 680,
+      "safe_saved_pct": 3.57,
+      "balanced_saved_pct": 9.58,
+      "safe_hits_gain_pct": 3.7022,
+      "balanced_hits_gain_pct": 10.1079,
+      "balanced_elite_losses": 0
+    },
+    "binder_non_ft": {
+      "trajectories": 17524,
+      "winners": 598,
+      "safe_kept": 598,
+      "balanced_kept": 595,
+      "safe_saved_pct": 4.33,
+      "balanced_saved_pct": 11.63,
+      "safe_hits_gain_pct": 4.526,
+      "balanced_hits_gain_pct": 12.5924,
+      "balanced_elite_gain_pct": 13.1606,
+      "balanced_elite_losses": 0
+    },
+    "binder_ft": {
+      "trajectories": 7070,
+      "winners": 85,
+      "safe_kept": 85,
+      "balanced_kept": 85,
+      "safe_saved_pct": 1.75,
+      "balanced_saved_pct": 4.65
+    },
+    "other_modalities": {
+      "trajectories": 5972,
+      "winners": 113,
+      "safe_kept": 113,
+      "balanced_kept": 113
+    }
+  },
+  "target_grouped_cv_fixed_scaffolds": {
+    "targets": 21,
+    "trajectories": 3283,
+    "winners": 401,
+    "safe_kept": 400,
+    "safe_saved_pct": 10.02,
+    "balanced_kept": 394,
+    "balanced_saved_pct": 15.81
+  },
+  "fixed_budget_simulation": {
+    "campaigns": 114,
+    "avg_baseline_attempts": 20,
+    "draws": 2000,
+    "seed": 42,
+    "off": {
+      "p_ge_1_accepted_pct": 68.2873,
+      "p_ge_1_elite_80_pct": 38.3601
+    },
+    "safe": {
+      "p_ge_1_accepted_pct": 70.4996,
+      "p_ge_1_elite_80_pct": 39.6377
+    },
+    "balanced": {
+      "p_ge_1_accepted_pct": 71.4132,
+      "p_ge_1_elite_80_pct": 40.3575
+    }
+  }
+}

@@ -13,6 +13,10 @@ import subprocess
 import sys
 import threading
 
+from bindcraft._gpu_env import (
+    query_nvidia_smi_rows as _query_nvidia_smi_rows,
+    visible_cuda_device_tokens as _visible_cuda_device_tokens,
+)
 from bindcraft._mol1 import (
     DEFAULT_MOL1_MAX_RMSD,
     DEFAULT_MOL1_RECYCLES,
@@ -68,7 +72,6 @@ __all__ = (
     "score_designs_mol1",
 )
 
-_CUDA_DISABLED_TOKENS = frozenset(("-1", "none", "nodevfiles"))
 _STATUS_KEYS = ("ok", "unverified_pose", "pose_mismatch", "clash", "deferred", "failed")
 
 
@@ -87,47 +90,37 @@ def _count_row_statuses(rows: list[dict]) -> dict[str, int]:
 
 def _parse_gpu_devices(gpus_arg: str = "") -> list[str | None]:
     raw = (gpus_arg or "").strip()
+    cvd_tokens = _visible_cuda_device_tokens()
+    if cvd_tokens is not None and not cvd_tokens:
+        if raw:
+            raise ValueError(
+                f"requested GPUs {raw!r} are not visible because CUDA_VISIBLE_DEVICES disables CUDA"
+            )
+        return [None]
     visible = visible_design_gpus()
     if raw:
         if visible:
             return list(selected_design_gpus(raw)) or [None]
-        if "CUDA_VISIBLE_DEVICES" in os.environ:
-            cvd = os.environ["CUDA_VISIBLE_DEVICES"].strip()
-            cvd_parts = [p.strip() for p in cvd.split(",") if p.strip()]
-            if cvd_parts and cvd_parts[0].lower() not in _CUDA_DISABLED_TOKENS:
-                aliases = {str(idx): dev for idx, dev in enumerate(cvd_parts)} | {dev: dev for dev in cvd_parts}
-                requested = [tok.strip() for tok in raw.split(",") if tok.strip()]
-                missing = [tok for tok in requested if tok not in aliases]
-                if missing:
-                    raise ValueError(f"requested GPUs {missing} are not visible under CUDA_VISIBLE_DEVICES={cvd!r}")
-                return list(dict.fromkeys(aliases[tok] for tok in requested)) or [None]
+        if cvd_tokens:
+            # Logical ordinals (0..N-1) take precedence over raw physical tokens when CUDA_VISIBLE_DEVICES reorders GPUs.
+            aliases = {dev: dev for dev in cvd_tokens} | {str(idx): dev for idx, dev in enumerate(cvd_tokens)}
+            requested = [tok.strip() for tok in raw.split(",") if tok.strip()]
+            missing = [tok for tok in requested if tok not in aliases]
+            if missing:
+                raise ValueError(
+                    f"requested GPUs {missing} are not visible under CUDA_VISIBLE_DEVICES={os.environ.get('CUDA_VISIBLE_DEVICES', '')!r}"
+                )
+            return list(dict.fromkeys(aliases[tok] for tok in requested)) or [None]
         devices = list(dict.fromkeys(tok.strip() for tok in raw.split(",") if tok.strip()))
         return devices or [None]
-    # Respect explicit CUDA_VISIBLE_DEVICES (including empty / -1 / none -> never hijack hidden GPUs).
-    if "CUDA_VISIBLE_DEVICES" in os.environ:
-        cvd = os.environ["CUDA_VISIBLE_DEVICES"].strip()
-        if not cvd:
-            return [None]
-        parts = list(dict.fromkeys(p.strip() for p in cvd.split(",") if p.strip()))
-        if not parts or parts[0].lower() in _CUDA_DISABLED_TOKENS:
-            return [None]
-        return parts
     if sys.platform == "darwin":
         return [None]
     if visible:
         return list(dict.fromkeys(visible))
-    try:
-        out = subprocess.run(
-            ["nvidia-smi", "--query-gpu=uuid", "--format=csv,noheader"],
-            capture_output=True,
-            text=True,
-            timeout=5,
-            check=True,
-        ).stdout
-        uuids = list(dict.fromkeys(line.strip() for line in out.splitlines() if line.strip()))
-        return uuids or [None]
-    except (OSError, subprocess.SubprocessError):
-        return [None]
+    if cvd_tokens:
+        return list(cvd_tokens)
+    uuids = list(dict.fromkeys(row[0] for row in _query_nvidia_smi_rows("uuid", timeout=5.0) if row and row[0]))
+    return uuids or [None]
 
 
 def _ordered_targets_for_row(row: dict, target_entries: list[dict]) -> tuple[list[str], dict[str, dict], set[str]]:
@@ -365,7 +358,7 @@ def score_designs_mol1(
                     print(f"  mol1: note: {w}", flush=True)
 
         if not rescore:
-            cached_res = load_cached_mol1_job(spec, mol1_dir, cfg.max_rmsd)
+            cached_res = load_cached_mol1_job(spec, mol1_dir, cfg.max_rmsd, min_samples=cfg.samples)
             if cached_res is not None:
                 state_results_by_design[design][state_name] = cached_res
                 _log_result(label, cached_res, cached=True)
@@ -479,7 +472,8 @@ def score_campaign_mol1(
     stage_dir = stage_folder(project_folder, stage)
     read_path = accepted_table(project_folder) if table == "accepted" else stage_table(project_folder, REFOLD_STAGE)
     write_path = stage_table(project_folder, stage)
-    rows = read_metric_rows(read_path)
+    from bindcraft.campaign_output import _merge_legacy_mol1_enrichments
+    rows = _merge_legacy_mol1_enrichments(project_folder, read_metric_rows(read_path)) if table == "accepted" else read_metric_rows(read_path)
     if not rows:
         return None, [], _empty_counts()
 
@@ -543,7 +537,7 @@ def score_campaign_mol1(
         return write_path, normalized_rows, scored_counts
 
     with locked_campaign_folder(write_path):
-        latest_rows = read_metric_rows(read_path)
+        latest_rows = _merge_legacy_mol1_enrichments(project_folder, read_metric_rows(read_path)) if table == "accepted" else read_metric_rows(read_path)
         merged = [
             {**r, **updates_by_design[str(r.get("design") or "")]}
             if str(r.get("design") or "") in updates_by_design

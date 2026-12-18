@@ -4,7 +4,9 @@
 import functools
 import io
 import os
+import platform
 import re
+import threading
 import warnings
 import biotite.structure as _struc
 import biotite.structure.io.pdb as _pdb
@@ -622,24 +624,33 @@ def write_structure(protein_complex: dict[str, Protein], path: str, plddt: Array
     if atom_array is None:
         return
     os.makedirs(os.path.dirname(path) or '.', exist_ok=True)
-    if path.lower().endswith('.pdb'):
-        pdb_file = _pdb.PDBFile()
-        pdb_file.set_structure(atom_array)
-        pdb_file.write(path)
-    else:
-        cif_file = _pdbx.CIFFile()
-        _pdbx.set_structure(cif_file, atom_array, data_block='model')
-        label_positions = label_sequence_positions(atom_array)
-        renumber_label_sequence_ids(cif_file['model'], label_positions)
-        address_bond_partners(cif_file['model'], label_positions)
-        declare_polymer_entities(cif_file['model'], atom_array, protein_complex, receptor_chains)
-        #a reader, and bindcraft score, should not have to guess which written chain is the binder
-        roles = written_chain_roles(protein_complex, receptor_chains)
-        cif_file['model']['bindcraft'] = _pdbx.CIFCategory({stamp_keyword(name): str(value) for name, value in {'stamp_format_version': STAMP_FORMAT_VERSION, **roles, **(metadata or {})}.items()})
-        scalar_metrics = {name: value for name, value in (metadata or {}).items() if isinstance(value, (int, float)) and not isinstance(value, bool)}
-        for category, columns in quality_metric_categories(atom_array, protein_complex, residue_metrics or {}, scalar_metrics, label_positions, receptor_chains).items():
-            cif_file['model'][category] = _pdbx.CIFCategory(columns)
-        cif_file.write(path)
+    partial_path = f'{path}.{platform.node()}.{os.getpid()}.{threading.get_ident()}.partial'
+    try:
+        if path.lower().endswith('.pdb'):
+            pdb_file = _pdb.PDBFile()
+            pdb_file.set_structure(atom_array)
+            pdb_file.write(partial_path)
+        else:
+            cif_file = _pdbx.CIFFile()
+            _pdbx.set_structure(cif_file, atom_array, data_block='model')
+            label_positions = label_sequence_positions(atom_array)
+            renumber_label_sequence_ids(cif_file['model'], label_positions)
+            address_bond_partners(cif_file['model'], label_positions)
+            declare_polymer_entities(cif_file['model'], atom_array, protein_complex, receptor_chains)
+            #a reader, and bindcraft score, should not have to guess which written chain is the binder
+            roles = written_chain_roles(protein_complex, receptor_chains)
+            cif_file['model']['bindcraft'] = _pdbx.CIFCategory({stamp_keyword(name): str(value) for name, value in {'stamp_format_version': STAMP_FORMAT_VERSION, **roles, **(metadata or {})}.items()})
+            scalar_metrics = {name: value for name, value in (metadata or {}).items() if isinstance(value, (int, float)) and not isinstance(value, bool)}
+            for category, columns in quality_metric_categories(atom_array, protein_complex, residue_metrics or {}, scalar_metrics, label_positions, receptor_chains).items():
+                cif_file['model'][category] = _pdbx.CIFCategory(columns)
+            cif_file.write(partial_path)
+        os.replace(partial_path, path)
+    except BaseException:
+        try:
+            os.unlink(partial_path)
+        except OSError:
+            pass
+        raise
 
 def written_chain_roles(protein_complex: dict[str, Protein], receptor_chains: dict[str, tuple[tuple[str, int, int], ...]] | None=None) -> dict[str, str]:
     """Which written chains are the designed binder and which are the target it was designed against."""

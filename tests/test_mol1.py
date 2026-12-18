@@ -2207,3 +2207,146 @@ def test_multigpu_singleflight_dedup_slurm_inline_memory_and_worker_handoff(tmp_
     assert launched["count"] == 0
     assert dw_mod.dispatch_design_workers({"mol1": True}, str(tmp_path / "w_yes"), worker_command=["true"]) == 0
     assert launched["count"] == 1
+
+
+def test_phase2d_mol1_atomic_rescore_samples_check_preflight_memo_and_early_defer(tmp_path, monkeypatch):
+    """Phase 2D: killed rescore preserves prior CIF+JSON, samples_parsed gate, memoized preflight, tight OOM markers, early inline defer."""
+    import bindcraft._mol1 as mol1_mod
+    from bindcraft._mol1_inputs import build_mol1_job_spec
+    import bindcraft.campaign as camp_mod
+
+    # 1. Tightened memory refusal markers reject false positives and match genuine OOM/memory refusals.
+    assert mol1_mod.is_memory_refusal("bloom filter error: key exceeds 1024 tokens") is False
+    assert mol1_mod.is_memory_refusal("out of room in temp directory") is False
+    assert mol1_mod.is_memory_refusal("CUDA OOM while allocating pair representation") is True
+    assert mol1_mod.is_memory_refusal("Requested buffer exceeds device memory") is True
+    assert mol1_mod.is_memory_refusal("Error: fold does not fit on this card (out of memory)") is True
+
+    # 2. Memoized preflight_mol1 skips repeated `--help` forks for unchanged binary, re-probes if binary changes.
+    fake_bin = tmp_path / "memo_cf_af3"
+    fake_bin.write_text("#!/bin/sh\necho 'usage: cf-af3 --model=mol1'\n")
+    fake_bin.chmod(0o755)
+    help_calls = []
+    real_run = mol1_mod.subprocess.run
+
+    def _spy_run(cmd, *a, **kw):
+        if len(cmd) >= 2 and cmd[1] == "--help":
+            help_calls.append(cmd[0])
+        return real_run(cmd, *a, **kw)
+
+    monkeypatch.setattr(mol1_mod.subprocess, "run", _spy_run)
+    assert mol1_mod.preflight_mol1({"mol1": True, "mol1_binary": str(fake_bin)}) == str(fake_bin.resolve())
+    assert mol1_mod.preflight_mol1({"mol1": True, "mol1_binary": str(fake_bin)}) == str(fake_bin.resolve())
+    assert len(help_calls) == 1
+    # Modifying binary changes size/mtime -> triggers fresh probe!
+    fake_bin.write_text("#!/bin/sh\necho 'usage: cf-af3 --model=mol1 v2'\n")
+    assert mol1_mod.preflight_mol1({"mol1": True, "mol1_binary": str(fake_bin)}) == str(fake_bin.resolve())
+    assert len(help_calls) == 2
+
+    # 3. Killed rescore between CIF publication and result JSON replace preserves previous CIF + JSON intact,
+    #    and samples_parsed < min_samples rejects stale cache hits!
+    t_seq = "ACDEFGHIKLMNPQRSTVWY"
+    b_seq = "GGGGAAAALLLLVVVV"
+    t_ca = np.stack([np.arange(len(t_seq), dtype=np.float32) * 3.8, np.zeros(len(t_seq)), np.zeros(len(t_seq))], axis=-1)
+    b_ca1 = np.stack([np.arange(len(b_seq), dtype=np.float32) * 3.8, np.full(len(b_seq), 10.0), np.zeros(len(b_seq))], axis=-1)
+    b_ca2 = np.stack([np.arange(len(b_seq), dtype=np.float32) * 3.8, np.full(len(b_seq), 25.0), np.zeros(len(b_seq))], axis=-1)
+    t_cif = _write_synthetic_cif(tmp_path / "t.cif", [("A", t_seq, t_ca)])
+    ref_cif = _write_synthetic_cif(
+        tmp_path / "ref.cif",
+        [("A", t_seq, t_ca), ("B", b_seq, b_ca1)],
+        bindcraft_meta={"binder_chains": "B", "target_chains": "A"},
+    )
+    pred1 = _write_synthetic_cif(tmp_path / "pred1.cif", [("A", t_seq, t_ca), ("B", b_seq, b_ca1)])
+    pred2 = _write_synthetic_cif(tmp_path / "pred2.cif", [("A", t_seq, t_ca), ("B", b_seq, b_ca2)])
+    counter_file = tmp_path / "c.txt"
+    beh_file = tmp_path / "b.json"
+    beh_file.write_text(json.dumps({"d_atom": {"pred_cif": str(pred1), "sample_iptms": [0.88, 0.86]}}))
+    mock_bin = _write_mock_cf_af3(tmp_path / "cf-af3-atom", counter_file, beh_file)
+    spec = build_mol1_job_spec(
+        design="d_atom",
+        state_name="",
+        is_detarget=False,
+        reference_cif=str(ref_cif),
+        binder_sequence_fallback="",
+        target_entry={"name": "T1", "target_path": str(t_cif), "chains": "A", "weight": 1.0, "objective": "target"},
+        settings={},
+        templates_dir=str(tmp_path / "tpl"),
+        recycles=3,
+        samples=2,
+    )
+    out_dir = str(tmp_path / "mol1_atom")
+    res1 = mol1_mod.run_mol1_job(spec, out_dir, binary=str(mock_bin), recycles=3, samples=2)
+    assert res1.status == "ok" and res1.samples_parsed == 2
+    orig_cif_bytes = Path(res1.prediction_cif).read_bytes()
+
+    # min_samples validation on cache lookup!
+    assert mol1_mod.load_cached_mol1_job(spec, out_dir, 2.5, min_samples=2) is not None
+    assert mol1_mod.load_cached_mol1_job(spec, out_dir, 2.5, min_samples=5) is None
+
+    # Simulate SIGKILL right after _publish_work_outputs and BEFORE _write_json_atomic during --rescore!
+    beh_file.write_text(json.dumps({"d_atom": {"pred_cif": str(pred2), "sample_iptms": [0.10, 0.12]}}))
+    real_write_json = mol1_mod._write_json_atomic
+
+    def _crash_before_json_commit(path, payload):
+        if str(path).endswith("_mol1_result.json"):
+            raise RuntimeError("simulated SIGKILL before JSON commit")
+        return real_write_json(path, payload)
+
+    monkeypatch.setattr(mol1_mod, "_write_json_atomic", _crash_before_json_commit)
+    with pytest.raises(RuntimeError, match="simulated SIGKILL"):
+        mol1_mod.run_mol1_job(spec, out_dir, binary=str(mock_bin), recycles=3, samples=2, rescore=True)
+
+    # Original cached result AND its exact CIF must still be 100% intact (zero clobbering!).
+    cached_after_crash = mol1_mod.load_cached_mol1_job(spec, out_dir, 2.5, min_samples=2)
+    assert cached_after_crash is not None
+    assert cached_after_crash.status == "ok"
+    assert cached_after_crash.prediction_cif == res1.prediction_cif
+    assert Path(res1.prediction_cif).read_bytes() == orig_cif_bytes
+    assert cached_after_crash.i_ptm == pytest.approx(0.87, abs=1e-6)
+
+    # Astra P1 #9 / P1-C: Cleaning superseded outputs for stem `D_T` MUST NOT delete neighboring stems
+    # (`D_T.v2.<tag>.cif`, `D_T_sample0.<tag>.cif`, `D_T_sample0_mol1_result.json`), while cleaning manifest-owned files!
+    sib_dir = tmp_path / "mol1_sibling_guard"
+    sib_dir.mkdir()
+    keep_a = sib_dir / "D_T.abcdef012345_100_000000002.cif"
+    old_a = sib_dir / "D_T.abcdef012345_100_000000001.cif"
+    old_aux = sib_dir / "D_T_sample2_summary_confidences.json"
+    neighbor_v2 = sib_dir / "D_T.v2.abcdef012345_100_000000001.cif"
+    neighbor_s0_cif = sib_dir / "D_T_sample0.abcdef123456_123_123456789.cif"
+    neighbor_s0_json = sib_dir / "D_T_sample0_mol1_result.json"
+    for p in (keep_a, old_a, old_aux, neighbor_v2, neighbor_s0_cif, neighbor_s0_json):
+        p.write_text("data_model\n")
+    mol1_mod._cleanup_superseded_outputs(
+        str(sib_dir),
+        "D_T",
+        str(keep_a),
+        str(old_a),
+        prev_published_names=[old_a.name, old_aux.name],
+    )
+    assert keep_a.is_file()
+    assert not old_a.exists()
+    assert not old_aux.exists()
+    assert neighbor_v2.is_file()
+    assert neighbor_s0_cif.is_file()
+    assert neighbor_s0_json.is_file()
+
+    # 4. Early inline deferral for mol1_inline='never' and BINDCRAFT_GPU_SHARED=1 skips bg_compiler.wait_idle & nvidia-smi!
+    proj = tmp_path / "proj_early_defer"
+    rdir = proj / "3_Ranked"
+    rdir.mkdir(parents=True)
+    with open(rdir / "!_Ranked.csv", "w", newline="") as fh:
+        w = csv.DictWriter(fh, fieldnames=["rank", "design", "Binder_Sequence", "i_pDAE"])
+        w.writeheader()
+        w.writerow({"rank": "1", "design": "d0", "Binder_Sequence": b_seq, "i_pDAE": "0.88"})
+
+    class _BoomBG:
+        def wait_idle(self):
+            raise AssertionError("bg_compiler.wait_idle() should not run when inline Mol-1 is statically deferred")
+
+    monkeypatch.setattr(mol1_mod, "live_cuda_free_gib", lambda *a, **kw: (_ for _ in ()).throw(AssertionError("unexpected nvidia-smi")))
+    camp_mod._score_newly_accepted_mol1(str(proj), ["d0"], {"mol1": True, "mol1_inline": "never"}, bg_compiler=_BoomBG())
+    with open(rdir / "!_Ranked.csv", newline="") as fh:
+        assert list(csv.DictReader(fh))[0]["Mol1_Status"] == "deferred"
+
+    monkeypatch.setenv("BINDCRAFT_GPU_SHARED", "1")
+    camp_mod._score_newly_accepted_mol1(str(proj), ["d0"], {"mol1": True, "mol1_inline": "auto"}, bg_compiler=_BoomBG())

@@ -254,6 +254,7 @@ def test_evaluable_filters_state_attribution_and_reference_state():
         **stage_filters,
         **extra_built,
         "Opaque_Custom": DesignFilter(lambda s, p: float(p[BINDER_ALONE].metrics["ptm"]), 0.5, True, frozenset()),
+        "Opaque_With_Req_No_Deps": DesignFilter(lambda s, p: float(p[BINDER_ALONE].metrics["ptm"]), 0.5, True, frozenset({"pdl1"})),
     }
 
     on_primary = _evaluable_filters(all_filters, {"pdl1"}, protein_states)
@@ -265,6 +266,7 @@ def test_evaluable_filters_state_attribution_and_reference_state():
     assert "Induced_Fit_Interface_RMSD" not in on_primary
     assert "Induced_Fit_TM" not in on_primary
     assert "Opaque_Custom" not in on_primary
+    assert "Opaque_With_Req_No_Deps" not in on_primary
 
     # Even without passing all_states, 2-arg call excludes BINDER_ALONE & reference_state filters safely
     on_primary_2arg = _evaluable_filters(all_filters, {"pdl1"})
@@ -272,12 +274,23 @@ def test_evaluable_filters_state_attribution_and_reference_state():
     assert "Binder_RMSD" not in on_primary_2arg
     assert "Induced_Fit_RMSD" not in on_primary_2arg
     assert "Opaque_Custom" not in on_primary_2arg
+    assert "Opaque_With_Req_No_Deps" not in on_primary_2arg
     assert "i_pTM" in on_primary_2arg
     assert "Target_pLDDT" in on_primary_2arg
 
     # Once both states are present, every filter (including Binder_RMSD, Induced_Fit_*, and Opaque_Custom) is evaluable
     on_all = _evaluable_filters(all_filters, {"pdl1", BINDER_ALONE}, protein_states)
     assert set(on_all) == set(all_filters)
+
+    # Astra P2 #6: Manually constructed unattributed filter stays conservative through design_stage_filters,
+    # and reads_unbound_binder tolerates unregistered custom filter names.
+    from bindcraft.filters import reads_unbound_binder
+    ds, _, _ = _make_single_target_fixture("pdl1", include_binder_rmsd=False)
+    custom_manual = {"Custom_Multi": DesignFilter(lambda s, p, prediction_state="complex": float(p[BINDER_ALONE].metrics["plddt"].mean()), 0.5, True, frozenset())}
+    assert reads_unbound_binder("Custom_Multi", custom_manual["Custom_Multi"]) is False
+    staged_custom = design_stage_filters(ds, protein_states, "final", campaign_filters=custom_manual)
+    assert "Custom_Multi" not in _evaluable_filters(staged_custom, {"pdl1"}, protein_states)
+    assert "Custom_Multi" in _evaluable_filters(staged_custom, {"pdl1", BINDER_ALONE}, protein_states)
 
 
 def test_1_primary_fails_confidence_skips_binder_alone_and_model2(tmp_path):

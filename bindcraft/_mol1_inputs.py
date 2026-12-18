@@ -735,21 +735,10 @@ def resolve_existing_structure_path(path: str | None, project_folder: str = "") 
 
 
 def _read_metadata_settings_from_dir(root: Path) -> dict | None:
-    if not root.is_dir():
-        return None
-    versioned = sorted(
-        root.glob("campaign_metadata_*.json"),
-        key=lambda p: p.stat().st_mtime,
-        reverse=True,
-    )
-    candidates = versioned + ([root / "campaign_metadata.json"] if (root / "campaign_metadata.json").is_file() else [])
-    for path in candidates:
-        try:
-            payload = json.loads(path.read_text())
-            if isinstance(payload, dict) and isinstance(payload.get("settings"), dict):
-                return dict(payload["settings"])
-        except (OSError, ValueError):
-            continue
+    from bindcraft.campaign_output import read_campaign_metadata_record
+    record = read_campaign_metadata_record(str(root))
+    if record and isinstance(record.get("settings"), dict):
+        return dict(record["settings"])
     return None
 
 

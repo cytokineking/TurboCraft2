@@ -130,15 +130,16 @@ def test_dropout_wrapper_zero_rate_emits_zero_rng_ops_even_with_traced_use_dropo
     hlo_zero = fn_zero.lower(x, mask, key, jnp.asarray(True)).as_text("hlo")
     assert not _has_rng_ops(hlo_zero), f"Unexpected RNG op in zero-rate dropout_wrapper HLO:\n{hlo_zero}"
 
-    # Positive control: BC2_SKIP_DEAD_DROPOUT=0 restores stock RNG emission on zero-rate module
-    monkeypatch.setenv("BC2_SKIP_DEAD_DROPOUT", "0")
+    # Positive control: forcing should_skip_dropout=False restores stock RNG emission on zero-rate module
+    real_skip = prng.should_skip_dropout
+    monkeypatch.setattr(prng, "should_skip_dropout", lambda *_a, **_kw: False)
     fn_zero_stock = jax.jit(
         lambda a, m, k, ud: modules.dropout_wrapper(mod_zero, a, m, prng.SafeKey(k), gc_dyn, ud)
     )
     hlo_zero_stock = fn_zero_stock.lower(x, mask, key, jnp.asarray(True)).as_text("hlo")
     assert _has_rng_ops(hlo_zero_stock), "Positive control: stock path should emit RNG ops"
     out_stock = fn_zero_stock(x, mask, key, jnp.asarray(True))
-    monkeypatch.delenv("BC2_SKIP_DEAD_DROPOUT", raising=False)
+    monkeypatch.setattr(prng, "should_skip_dropout", real_skip)
     out_bypass = fn_zero(x, mask, key, jnp.asarray(True))
     assert out_bypass.dtype == out_stock.dtype == jnp.bfloat16
     np.testing.assert_array_equal(np.asarray(out_bypass), np.asarray(out_stock))
@@ -211,8 +212,9 @@ def test_evoformer_iteration_deterministic_zero_rng_and_active_same_seed_exact_p
     t_det = _build(deterministic=True, empty_extra=empty_extra_msa)
     apply_key = jax.random.PRNGKey(42)
 
-    # 1. Stock baseline with BC2_SKIP_DEAD_DROPOUT=0 (distinct lambda to prevent JAX lu.cache reuse)
-    monkeypatch.setenv("BC2_SKIP_DEAD_DROPOUT", "0")
+    # 1. Stock baseline with dead-dropout skip forced off
+    real_skip = prng.should_skip_dropout
+    monkeypatch.setattr(prng, "should_skip_dropout", lambda *_a, **_kw: False)
     jit_stock = jax.jit(lambda *a: t_dyn.apply(*a))
     hlo_stock_true = jit_stock.lower(params, apply_key, msa_j, pair_j, msa_mask_j, pair_mask_j, jnp.asarray(True)).as_text("hlo")
     out_stock_false_eager = t_dyn.apply(params, apply_key, msa_j, pair_j, msa_mask_j, pair_mask_j, jnp.asarray(False))
@@ -221,7 +223,7 @@ def test_evoformer_iteration_deterministic_zero_rng_and_active_same_seed_exact_p
     out_stock_true = jit_stock(params, apply_key, msa_j, pair_j, msa_mask_j, pair_mask_j, jnp.asarray(True))
 
     # 2. W2-A1 enabled: gc.deterministic=True -> ZERO RNG ops in HLO & exact match with stock dropout=False
-    monkeypatch.delenv("BC2_SKIP_DEAD_DROPOUT", raising=False)
+    monkeypatch.setattr(prng, "should_skip_dropout", real_skip)
     jit_det = jax.jit(lambda *a: t_det.apply(*a))
     hlo_det = jit_det.lower(params, apply_key, msa_j, pair_j, msa_mask_j, pair_mask_j, jnp.asarray(True)).as_text("hlo")
     assert not _has_rng_ops(hlo_det), f"Expected 0 RNG ops in deterministic EvoformerIteration HLO:\n{hlo_det}"
@@ -321,13 +323,14 @@ def test_folding_and_template_deterministic_zero_rng_and_active_parity(monkeypat
     params = t_dyn.init(jax.random.PRNGKey(1), act_1d, act_2d, jnp.asarray(False))
     key = jax.random.PRNGKey(99)
 
-    monkeypatch.setenv("BC2_SKIP_DEAD_DROPOUT", "0")
+    real_skip = prng.should_skip_dropout
+    monkeypatch.setattr(prng, "should_skip_dropout", lambda *_a, **_kw: False)
     out_stock_false_eager = t_dyn.apply(params, key, act_1d, act_2d, jnp.asarray(False))
     out_stock_true_eager = t_dyn.apply(params, key, act_1d, act_2d, jnp.asarray(True))
     out_stock_false = jax.jit(lambda *a: t_dyn.apply(*a))(params, key, act_1d, act_2d, jnp.asarray(False))
     out_stock_true = jax.jit(lambda *a: t_dyn.apply(*a))(params, key, act_1d, act_2d, jnp.asarray(True))
 
-    monkeypatch.delenv("BC2_SKIP_DEAD_DROPOUT", raising=False)
+    monkeypatch.setattr(prng, "should_skip_dropout", real_skip)
     jit_det = jax.jit(lambda *a: t_det.apply(*a))
     hlo_det = jit_det.lower(params, key, act_1d, act_2d, jnp.asarray(True)).as_text("hlo")
     assert not _has_rng_ops(hlo_det), f"Expected 0 RNG ops in deterministic FoldIteration:\n{hlo_det}"
@@ -375,10 +378,10 @@ def test_folding_and_template_deterministic_zero_rng_and_active_parity(monkeypat
     hlo_tpl_det = jax.jit(lambda *a: tt_det.apply(*a)).lower(tp, key, act_2d, pair_mask, jnp.asarray(True)).as_text("hlo")
     assert not _has_rng_ops(hlo_tpl_det), f"Expected 0 RNG ops in deterministic Template stack:\n{hlo_tpl_det}"
 
-    monkeypatch.setenv("BC2_SKIP_DEAD_DROPOUT", "0")
+    monkeypatch.setattr(prng, "should_skip_dropout", lambda *_a, **_kw: False)
     hlo_tpl_stock = jax.jit(lambda *a: tt_dyn.apply(*a)).lower(tp, key, act_2d, pair_mask, jnp.asarray(True)).as_text("hlo")
     tpl_stock_true_eager = tt_dyn.apply(tp, key, act_2d, pair_mask, jnp.asarray(True))
-    monkeypatch.delenv("BC2_SKIP_DEAD_DROPOUT", raising=False)
+    monkeypatch.setattr(prng, "should_skip_dropout", real_skip)
     hlo_tpl_opt = jax.jit(lambda *a: tt_dyn.apply(*a)).lower(tp, key, act_2d, pair_mask, jnp.asarray(True)).as_text("hlo")
     tpl_dyn_true_eager = tt_dyn.apply(tp, key, act_2d, pair_mask, jnp.asarray(True))
     np.testing.assert_array_equal(np.asarray(tpl_dyn_true_eager), np.asarray(tpl_stock_true_eager))
@@ -495,25 +498,7 @@ def test_alphafold_design_model_static_no_dropout_cache_keys_and_zero_design_rec
     assert bool(val_slow._alphafold_runner(fam, None).config.model.global_config.deterministic) is False
     assert bool(val_slow._alphafold_runner(fam, None, intermediate_recycle=True).config.model.global_config.deterministic) is False
 
-    # 3. Escape hatch BC2_SKIP_DEAD_DROPOUT=0 / "false" disables static_no_dropout even on fast validation model
-    for off_val in ("0", "false"):
-        monkeypatch.setenv("BC2_SKIP_DEAD_DROPOUT", off_val)
-        val_disabled = af2.AlphaFoldDesignModel(
-            "model_1_multimer_v3",
-            data_dir="fixture-only",
-            num_recycle=1,
-            dropout=False,
-            length_bucket_size=8,
-            attention_backend="chunked",
-            subbatch_size=None,
-            fast_kernels=True,
-            is_validation=True,
-        )
-        assert bool(val_disabled._alphafold_runner(fam, None).config.model.global_config.deterministic) is False
-        assert bool(val_disabled._alphafold_runner(fam, None, intermediate_recycle=True).config.model.global_config.deterministic) is False
-    monkeypatch.delenv("BC2_SKIP_DEAD_DROPOUT", raising=False)
-
-    # 4. Design model (is_validation=False) stays dynamic across dropout=True -> False (ZERO recompile!)
+    # 3. Design model (is_validation=False) stays dynamic across dropout=True -> False (ZERO recompile!)
     design_model = af2.AlphaFoldDesignModel(
         "model_1_multimer_v3",
         data_dir="fixture-only",
@@ -693,29 +678,6 @@ def test_cuda_tri_mul_post_bias_hlo_zero_pad_and_vjp_parity(
         hlo_fwd_post,
     ) is not None, f"Expected {dt_str}[{c_mid},{n},{n}] batched dot in post-bias HLO:\n{hlo_fwd_post}"
 
-    # Positive control: BC2_CUDA_TRIMUL_POST_BIAS=0 restores pre-bias [N*N, 4*C] broadcast + add before reshape!
-    monkeypatch.setenv("BC2_CUDA_TRIMUL_POST_BIAS", "0")
-
-    def _fwd_pre(a, p):
-        with accel.fast_kernels_context(True):
-            return t_fast.apply(p, a, m_j)
-
-    hlo_fwd_pre = jax.jit(_fwd_pre).lower(x_j, params).as_text("hlo")
-    dot_name_pre = _find_packed_pg4_dot_name(hlo_fwd_pre, n2, four_c)
-    assert dot_name_pre is not None
-    assert f"{dt_str}[{n2},{four_c}]" + "{1,0} broadcast(" in hlo_fwd_pre
-    assert f"add({dot_name_pre}," in hlo_fwd_pre
-
-    def _loss_pre(a, p):
-        with accel.fast_kernels_context(True):
-            y = t_fast.apply(p, a, m_j)
-        return jnp.sum(y.astype(jnp.float32) * cot_j), y
-
-    (_, out_pre), (gx_pre, gp_pre) = jax.jit(jax.value_and_grad(_loss_pre, argnums=(0, 1), has_aux=True))(x_j, params)
-
-    # Restore default post-bias path for full backward HLO & VJP parity checks
-    monkeypatch.delenv("BC2_CUDA_TRIMUL_POST_BIAS", raising=False)
-
     def _loss_ref(a, p):
         with accel.fast_kernels_context(False):
             y = t_ref.apply(p, a, m_j)
@@ -733,7 +695,7 @@ def test_cuda_tri_mul_post_bias_hlo_zero_pad_and_vjp_parity(
     (_, out_ref), (gx_ref, gp_ref) = jax.jit(jax.value_and_grad(_loss_ref, argnums=(0, 1), has_aux=True))(x_j, params)
     (_, out_post), (gx_post, gp_post) = grad_post_jit(x_j, params)
 
-    assert out_post.dtype == out_pre.dtype == out_ref.dtype == dtype
+    assert out_post.dtype == out_ref.dtype == dtype
     assert bool(jnp.all(jnp.isfinite(out_post)))
     assert bool(jnp.all(jnp.isfinite(gx_post)))
 
@@ -745,43 +707,10 @@ def test_cuda_tri_mul_post_bias_hlo_zero_pad_and_vjp_parity(
 
     ref_leaves = jax.tree_util.tree_leaves(gp_ref)
     post_leaves = jax.tree_util.tree_leaves(gp_post)
-    pre_leaves = jax.tree_util.tree_leaves(gp_pre)
-    assert len(ref_leaves) == len(post_leaves) == len(pre_leaves)
-    pre_cos_thresh = 0.999 if dtype == jnp.bfloat16 else 0.9995
-    for rl, pl, prel in zip(ref_leaves, post_leaves, pre_leaves):
+    assert len(ref_leaves) == len(post_leaves)
+    for rl, pl in zip(ref_leaves, post_leaves):
         assert bool(jnp.all(jnp.isfinite(pl)))
         assert _cos_sim(pl, rl) > 0.998
-        assert _cos_sim(pl, prel) > pre_cos_thresh
-
-    # Exact parity vs pre-bias PG4 ablation path (identical arithmetic in bf16/f16!)
-    np.testing.assert_allclose(
-        np.asarray(out_post, np.float32),
-        np.asarray(out_pre, np.float32),
-        rtol=1e-2 if dtype == jnp.bfloat16 else 1e-3,
-        atol=1e-2 if dtype == jnp.bfloat16 else 1e-3,
-    )
-    assert _cos_sim(gx_post, gx_pre) > 0.9999
-
-
-def test_disk_cache_shape_marker_tracks_w2_a_env_flags(monkeypatch, tmp_path):
-    """Disk cache shape markers distinguish BC2_SKIP_DEAD_DROPOUT and BC2_CUDA_TRIMUL_POST_BIAS toggles."""
-    monkeypatch.setattr(_apple, "is_metal_backend", lambda: False)
-    monkeypatch.setenv("JAX_COMPILATION_CACHE_DIR", str(tmp_path))
-
-    monkeypatch.delenv("BC2_SKIP_DEAD_DROPOUT", raising=False)
-    monkeypatch.delenv("BC2_CUDA_TRIMUL_POST_BIAS", raising=False)
-    m_default = af2._disk_cache_shape_marker_path(("predict", 192))
-
-    monkeypatch.setenv("BC2_SKIP_DEAD_DROPOUT", "0")
-    m_no_drop_skip = af2._disk_cache_shape_marker_path(("predict", 192))
-    monkeypatch.delenv("BC2_SKIP_DEAD_DROPOUT", raising=False)
-
-    monkeypatch.setenv("BC2_CUDA_TRIMUL_POST_BIAS", "0")
-    m_pre_bias = af2._disk_cache_shape_marker_path(("predict", 192))
-
-    assert m_default is not None
-    assert m_default != m_no_drop_skip
-    assert m_default != m_pre_bias
 
 
 def test_should_skip_dropout_tight_static_zero_predicate(monkeypatch):

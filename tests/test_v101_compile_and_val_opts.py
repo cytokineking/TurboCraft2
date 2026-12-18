@@ -271,7 +271,7 @@ def test_post_first_gradient_hook_and_shape_lock_dedup(monkeypatch):
             return _Lowered()
 
     monkeypatch.setattr(model, "_compiled_complex_prediction", lambda _m, _l, **_kw: _CountingJit())
-    model.compiled_shapes.clear()
+    model.prediction_executables.compiled_functions.clear()
 
     t1 = threading.Thread(target=lambda: model.predict(states, model="model_1_multimer_v3", compile_only=True))
     t2 = threading.Thread(target=lambda: model.predict(states, model="model_1_multimer_v3", compile_only=True))
@@ -521,8 +521,8 @@ def test_kdtree_clashes_and_contacts_exact_parity():
         np.testing.assert_array_equal(np.asarray(cm_fast[1]), np.asarray(cm_base[1]))
 
 
-def test_compile_only_distinguishes_argument_dtypes_and_disk_markers(tmp_path, monkeypatch):
-    """compile_only must not treat FP16 readiness as satisfying FP32 inputs, and disk markers must be shape-specific."""
+def test_compile_only_distinguishes_argument_dtypes(tmp_path, monkeypatch):
+    """compile_only must not treat FP16 readiness as satisfying FP32 inputs."""
     import threading
     from bindcraft import af2 as af2_mod
     from bindcraft.prediction import CompiledModelCache
@@ -530,9 +530,6 @@ def test_compile_only_distinguishes_argument_dtypes_and_disk_markers(tmp_path, m
 
     cache_dir = tmp_path / "xla_cache"
     cache_dir.mkdir()
-    # Unrelated tiny files (e.g. from preflight/imports) must NOT mark AF2 shapes as disk-cached
-    (cache_dir / "tiny_init_1").write_bytes(b"x")
-    (cache_dir / "tiny_init_2").write_bytes(b"y")
     monkeypatch.setenv("JAX_COMPILATION_CACHE_DIR", str(cache_dir))
 
     m = object.__new__(af2_mod.AlphaFoldDesignModel)
@@ -564,8 +561,6 @@ def test_compile_only_distinguishes_argument_dtypes_and_disk_markers(tmp_path, m
     m._shape_compile_locks = {}
     m.prediction_compile_cache = CompiledModelCache(8)
     m.prediction_executables = CompiledModelCache(8)
-    m._compiled_predict_exec_keys = CompiledModelCache(8)
-    m.compiled_shapes = set()
 
     compile_calls = []
 
@@ -594,7 +589,6 @@ def test_compile_only_distinguishes_argument_dtypes_and_disk_markers(tmp_path, m
             residue_index=jnp.arange(8, dtype=jnp.int32),
         )
 
-    assert not m.has_disk_cached_prediction_shape("model_1_ptm", 32)
     m.predict({"complex": {"binder": _make_prot(jnp.float16)}}, model="model_1_ptm", compile_only=True)
     assert len(compile_calls) == 1
     assert getattr(m._tls, "predict_compile_ready") is True
@@ -604,15 +598,12 @@ def test_compile_only_distinguishes_argument_dtypes_and_disk_markers(tmp_path, m
     # Distinct FP32 signature at the SAME padded length MUST compile (not falsely satisfied by FP16)
     m.predict({"complex": {"binder": _make_prot(jnp.float32)}}, model="model_1_ptm", compile_only=True)
     assert len(compile_calls) == 2
-
-    if not af2_mod._apple.is_metal_backend():
-        assert m.has_disk_cached_prediction_shape("model_1_ptm", 32) is True
-        assert m.has_disk_cached_prediction_shape("model_1_ptm", 64) is False
+    assert not list(cache_dir.glob(".tc2_shape_*.ok"))
 
 
 def test_mpnn_warmup_signature_distinguishes_binder_buckets_within_same_af2_bucket():
     """With complex-aligned design padding (W1-A), target=115 + binders 60 & 65 share (77,115)=192, while binder 78 crosses to (109,115)=224."""
-    from bindcraft.campaign import _mpnn_warmup_signature
+    from bindcraft.proteinmpnn import ProteinMPNNSequenceModel
     from bindcraft.protein import ATOM_INDEX, Protein, ResidueFlags
 
     def _prot(n: int, design: bool) -> Protein:
@@ -626,9 +617,9 @@ def test_mpnn_warmup_signature_distinguishes_binder_buckets_within_same_af2_buck
         )
 
     tgt = _prot(115, design=False)
-    sig60 = _mpnn_warmup_signature({"complex": {"binder": _prot(60, design=True), "target_complex": tgt}}, 32, 0, False, 2)
-    sig65 = _mpnn_warmup_signature({"complex": {"binder": _prot(65, design=True), "target_complex": tgt}}, 32, 0, False, 2)
-    sig78 = _mpnn_warmup_signature({"complex": {"binder": _prot(78, design=True), "target_complex": tgt}}, 32, 0, False, 2)
+    sig60 = ProteinMPNNSequenceModel.shape_signature({"complex": {"binder": _prot(60, design=True), "target_complex": tgt}}, bucket_size=32, target_pad_length=0, tied=False, candidate_count=2)
+    sig65 = ProteinMPNNSequenceModel.shape_signature({"complex": {"binder": _prot(65, design=True), "target_complex": tgt}}, bucket_size=32, target_pad_length=0, tied=False, candidate_count=2)
+    sig78 = ProteinMPNNSequenceModel.shape_signature({"complex": {"binder": _prot(78, design=True), "target_complex": tgt}}, bucket_size=32, target_pad_length=0, tied=False, candidate_count=2)
     assert sig60 == sig65
     assert sig60 != sig78
     assert sig60[1][0][2] == (77, 115)
@@ -955,14 +946,6 @@ def test_threefry_fast_kernels_scoping_and_cache_marker_hygiene(tmp_path, monkey
         assert bool(jax.config.jax_threefry_gpu_kernel_lowering) is False
     monkeypatch.delenv("JAX_THREEFRY_GPU_KERNEL_LOWERING", raising=False)
 
-    # Disk cache shape marker must distinguish Threefry / fast_kernels / TriMul changes
-    monkeypatch.setenv("JAX_COMPILATION_CACHE_DIR", str(tmp_path))
-    with accel.fast_kernels_context(False):
-        p_off = af2_mod._disk_cache_shape_marker_path(("predict", 192))
-    with accel.fast_kernels_context(True):
-        p_on = af2_mod._disk_cache_shape_marker_path(("predict", 192))
-    assert p_off != p_on
-
 
 def test_memory_estimator_recalibration_and_explicit_val_cueq_gate(monkeypatch):
     """Recalibrated fast_kernels VRAM estimates match RTX PRO 6000 peaks + 20% headroom, and TriMul defaults to PG4 with explicit val_cueq opt-in."""
@@ -1149,7 +1132,7 @@ def test_easy_wins_shared_filter_cache_inert_betasheet_and_ram_preload(monkeypat
     assert after_second == after_first  # Zero extra Biotite SASA calls on repeated pass!
     assert m1 == m2
 
-    # Easy Win #2: has_in_memory_prediction_shape reflects live prediction_executables residency (eviction-aware!)
+    # has_in_memory_prediction_shape reflects live prediction_executables residency (eviction-aware, zero VRAM probes!)
     from bindcraft.prediction import CompiledModelCache
     m = af2_mod.AlphaFoldDesignModel.__new__(af2_mod.AlphaFoldDesignModel)
     m._state_lock = threading.Lock()
@@ -1162,16 +1145,14 @@ def test_easy_wins_shared_filter_cache_inert_betasheet_and_ram_preload(monkeypat
     m.is_validation = False
     m.multi_chain_binders = ()
     m.model_families = {"model_1_ptm": ("monomer", "ptm", False)}
-    m.compiled_shapes = set()
     m.prediction_executables = CompiledModelCache(1)
-    shape_192 = (("monomer", "ptm", False), 192, None, (), 1, 0.0, False, True, False, False)
-    shape_224 = (("monomer", "ptm", False), 224, None, (), 1, 0.0, False, True, False, False)
+    base_192 = m._prediction_base_shape_key("model_1_ptm", 192, num_recycle=1, target_flexibility=0.0, large_complex_initialization=False, static_no_dropout=False)
+    base_224 = m._prediction_base_shape_key("model_1_ptm", 224, num_recycle=1, target_flexibility=0.0, large_complex_initialization=False, static_no_dropout=False)
     assert m.has_in_memory_prediction_shape("model_1_ptm", 192) is False
-    m.compiled_shapes.add(shape_192)
-    m.prediction_executables.set((shape_192, "sig1"), object())
+    m.prediction_executables.set((base_192, "sig1"), af2_mod._CompiledPredictionEntry(lambda *a: None, None, True))
     assert m.has_in_memory_prediction_shape("model_1_ptm", 192) is True
-    # Evicting shape_192 from bounded prediction_executables must flip has_in_memory_prediction_shape back to False
-    m.prediction_executables.set((shape_224, "sig2"), object())
+    # Evicting base_192 from bounded prediction_executables must flip has_in_memory_prediction_shape back to False
+    m.prediction_executables.set((base_224, "sig2"), af2_mod._CompiledPredictionEntry(lambda *a: None, None, True))
     assert m.has_in_memory_prediction_shape("model_1_ptm", 192) is False
     assert m.has_in_memory_prediction_shape("model_1_ptm", 224) is True
 

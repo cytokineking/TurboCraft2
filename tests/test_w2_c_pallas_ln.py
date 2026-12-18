@@ -126,13 +126,6 @@ def test_eligibility_and_escape_hatches(monkeypatch):
     assert _run_direct(jnp.ones((2, 4, 128), jnp.bfloat16), axis=(-2, -1), param_axis=-1) is False
     assert _run_direct(jnp.ones((2, 4, 128), jnp.bfloat16), axis=-1, param_axis=1) is False
 
-    # Escape hatches: BC2_CUDA_FUSED_LN=0 / false
-    for off_val in ("0", "false", "FALSE", "off"):
-        monkeypatch.setenv("BC2_CUDA_FUSED_LN", off_val)
-        assert _run_direct(jnp.ones((4, 128), jnp.bfloat16)) is False
-        assert _accel_cuda.active_cuda_layernorm_mode(True) == "stock"
-    monkeypatch.delenv("BC2_CUDA_FUSED_LN", raising=False)
-
     # BC2_CUDA_LN_IMPL values & runtime summary
     monkeypatch.setenv("BC2_CUDA_LN_IMPL", "pallas")
     assert _accel_cuda.active_cuda_layernorm_mode(True) == "pallas"
@@ -803,32 +796,6 @@ def test_is_cuda_backend_fails_closed_on_unknown_gpu(monkeypatch):
     assert _accel_cuda.is_cuda_backend() is True
     monkeypatch.setattr(jax, "devices", lambda: [SimpleNamespace(platform="cuda", device_kind="")])
     assert _accel_cuda.is_cuda_backend() is True
-
-
-def test_disk_cache_shape_marker_tracks_layernorm_mode(monkeypatch, tmp_path):
-    """Disk cache shape marker separates Pallas LayerNorm vs stock (BC2_CUDA_FUSED_LN=0) for predict and grad."""
-    from bindcraft import af2
-
-    monkeypatch.setattr(_apple, "is_metal_backend", lambda: False)
-    monkeypatch.setattr(_accel_cuda, "is_cuda_backend", lambda: True)
-    monkeypatch.setenv("JAX_COMPILATION_CACHE_DIR", str(tmp_path))
-
-    monkeypatch.delenv("BC2_CUDA_FUSED_LN", raising=False)
-    monkeypatch.delenv("BC2_CUDA_LN_IMPL", raising=False)
-    m_pred_pallas = af2._disk_cache_shape_marker_path(("predict", 192))
-    m_grad_pallas = af2._disk_cache_shape_marker_path(("grad", 192))
-
-    monkeypatch.setenv("BC2_CUDA_FUSED_LN", "0")
-    m_pred_stock = af2._disk_cache_shape_marker_path(("predict", 192))
-    m_grad_stock = af2._disk_cache_shape_marker_path(("grad", 192))
-
-    monkeypatch.delenv("BC2_CUDA_FUSED_LN", raising=False)
-    m_pred_pallas2 = af2._disk_cache_shape_marker_path(("predict", 192))
-
-    assert m_pred_pallas is not None and m_grad_pallas is not None
-    assert m_pred_pallas != m_pred_stock
-    assert m_grad_pallas != m_grad_stock
-    assert m_pred_pallas == m_pred_pallas2
 
 
 def test_cuda_layernorm_i32_element_guard(monkeypatch):

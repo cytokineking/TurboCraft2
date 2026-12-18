@@ -179,21 +179,39 @@ def configured_weight_scales(settings: dict, overrides: dict) -> dict[str, float
 def mean_design_loss(metric_rows: list[dict], loss_names: frozenset[str], weight_scales: dict[str, float]) -> float | None:
     return mean_metric_values(metric_rows, lambda column: design_loss_name(column) in loss_names, lambda column: weight_scales.get(design_loss_name(column), 1.0))
 
-def stage_loss_thirds(metric_rows: list[dict], design_stage: str, loss_names: frozenset[str], weight_scales: dict[str, float]) -> tuple[float, float, float] | None:
+def stage_loss_thirds(metric_rows: list[dict], design_stage: str, loss_names: frozenset[str], weight_scales: dict[str, float], expected_rounds: int | None=None) -> tuple[float, float, float] | None:
     stage_rows = [row for row in metric_rows if row.get('phase') == design_stage]
+    if expected_rounds is not None and len(stage_rows) < expected_rounds:
+        return None
     final_third = len(stage_rows) // 3
     if not final_third:
         return None
     thirds = tuple(mean_design_loss(rows, loss_names, weight_scales) for rows in (stage_rows[:final_third], stage_rows[-2 * final_third:-final_third], stage_rows[-final_third:]))
     return None if None in thirds else thirds
 
+def _is_empirical_stage_exit(trajectory: dict, design_stage: str) -> bool:
+    return bool(trajectory.get('early_exit_gate')) and trajectory.get('terminated') == design_stage
+
 def autotune_review(settings: dict, project_folder: str, record: dict, trajectory_rows: list[dict], accepted_designs: int) -> tuple[dict, list[str]]:
+    from bindcraft.settings import design_stage_rounds
     loss_names = frozenset(build_losses(settings))
     weight_axes = modality_loss_weight_axes(settings) if settings.get('autotune_loss_weights') else ()
     weight_scales = configured_weight_scales(settings, record['overrides'])
     block = trajectory_rows[record['reviewed']:]
     block_losses = [recorded_trajectory_rows(project_folder, trajectory['design']) for trajectory in block]
-    stage_outcomes = {design_stage: [(trajectory.get('terminated') == design_stage, thirds) for trajectory, metric_rows in zip(block, block_losses) if (thirds := stage_loss_thirds(metric_rows, design_stage, loss_names, weight_scales)) is not None] for design_stage in (axis.removesuffix('_steps') for axis in FILTER_STAGE_AXES)}
+    stage_rounds = design_stage_rounds({**settings, **record['overrides']})
+    stage_outcomes = {}
+    for design_stage in (axis.removesuffix('_steps') for axis in FILTER_STAGE_AXES):
+        outcomes = []
+        for trajectory, metric_rows in zip(block, block_losses):
+            if _is_empirical_stage_exit(trajectory, design_stage):
+                continue
+            ee_eff = trajectory.get('early_exit_effective')
+            exp_rounds = stage_rounds.get(design_stage) if ee_eff in ('safe', 'balanced') else None
+            thirds = stage_loss_thirds(metric_rows, design_stage, loss_names, weight_scales, expected_rounds=exp_rounds)
+            if thirds is not None:
+                outcomes.append((trajectory.get('terminated') == design_stage, thirds))
+        stage_outcomes[design_stage] = outcomes
     block_closing = [closing for _, (_, _, closing) in stage_outcomes[AUTOTUNE_BLOCK_STAGE]]
     block_loss = statistics.fmean(block_closing) if len(block_closing) >= AUTOTUNE_MIN_MEASURED_TRAJECTORIES else None
     overrides, report, changes, drawn = ({name: value for name, value in record['overrides'].items() if name in FILTER_STAGE_AXES or name in weight_axes}, [], [], [])
