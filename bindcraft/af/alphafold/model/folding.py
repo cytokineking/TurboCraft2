@@ -11,6 +11,12 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+#
+# Modifications Copyright (c) 2026 Ariax Bio, LLC.
+# SPDX-License-Identifier: Apache-2.0 AND LicenseRef-AriaxBio-SAL-1.0
+# Modified for TurboCraft2 (hoisted IPA pair bias and structure-module optimizations);
+# Ariax Bio, LLC modifications are governed by LICENSE; underlying AlphaFold 2
+# code remains governed by Apache-2.0 (see LICENSES/Apache-2.0.txt).
 
 """Modules and utilities for the structure module."""
 
@@ -206,9 +212,9 @@ class InvariantPointAttention(hk.Module):
     attn_qk_scalar = jnp.matmul(q, jnp.swapaxes(k, -2, -1))
     attn_logits = attn_qk_scalar + attn_qk_point
 
+    inputs_2d = utils.ensure_fp32_head_input(inputs_2d, self.global_config)
     attention_2d = common_modules.Linear(
-        num_head, name='attention_2d')(
-            inputs_2d)
+        num_head, name='attention_2d')(inputs_2d)
 
     attention_2d = jnp.transpose(attention_2d, [2, 0, 1])
     attention_2d = attention_2d_weights * attention_2d
@@ -452,7 +458,7 @@ def generate_affines(representations, batch, config, global_config, safe_key):
       create_scale=True,
       create_offset=True,
       name='pair_layer_norm')(
-          representations['pair'])
+          utils.ensure_fp32_head_input(representations['pair'], global_config))
 
   def fold_iter(act, key):
     act, out = fold_iteration(

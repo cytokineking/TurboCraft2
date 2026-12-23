@@ -101,10 +101,10 @@ def fast_transition_forward(trans_module, act, mask):
             return metal_out
         from bindcraft import _accel_cuda
         return _accel_cuda.flat_transition_forward(trans_module, act, mask)
-    if jax.default_backend().lower() not in ('gpu', 'cuda'):
-        return None
     from bindcraft import _accel_cuda
-    return _accel_cuda.flat_transition_forward(trans_module, act, mask)
+    if _accel_cuda.is_cuda_backend() or jax.default_backend().lower() in ('gpu', 'cuda'):
+        return _accel_cuda.flat_transition_forward(trans_module, act, mask)
+    return None
 
 
 def fast_opm_forward(opm_module, act, mask):

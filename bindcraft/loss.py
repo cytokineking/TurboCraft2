@@ -5,6 +5,7 @@ import random
 import threading
 import jax
 import jax.numpy as jnp
+import numpy as np
 from jax.scipy.linalg import block_diag
 from typing import Callable, NamedTuple
 from jax import Array
@@ -944,21 +945,86 @@ def domain_linker_membership(pae: Array, domain_membership: Array, gap: float, s
     nearest_other_pae = jnp.min(pae_to_domain + domain_membership * 1000000000.0 + empty_domains[None, :] * 1000000000.0, axis=-1)
     return jax.nn.sigmoid((gap - (nearest_other_pae - own_domain_pae)) / sharpness)
 
-def multidomain_linker_residues(settings: dict, binder: Protein, binder_pae: Array, seed: int=0) -> Array:
-    domain_ids = binder_domain_ids(len(binder), settings.get('n_domains', 2), settings.get('min_domain_size', 50), settings.get('max_domain_size', 180), seed)
-    if max(domain_ids) < 1:
-        return jnp.zeros(len(binder), dtype=bool)
-    domain_membership = binder_domain_membership(binder, domain_ids, max(settings.get('max_domains', 2), settings.get('n_domains', 2), max(domain_ids) + 1))
+def _concrete_true_length(flags: Array) -> int | None:
+    if isinstance(flags, jax.core.Tracer):
+        return None
+    try:
+        return int(np.count_nonzero((np.asarray(flags) & int(ResidueFlags.PADDING)) == 0))
+    except jax.errors.ConcretizationTypeError:
+        return None
+
+def _domain_size_table(padded_length: int, n_domains: int, min_domain_size: int, max_domain_size: int, domain_count: int, seed: int) -> np.ndarray:
+    table = np.zeros((padded_length + 1, domain_count), dtype=np.int32)
+    minimum_size = max(1, min_domain_size)
+    max_size = max(max_domain_size, minimum_size)
+    max_k = min(n_domains, domain_count, padded_length // minimum_size)
+    for length in range(min(padded_length + 1, 2 * minimum_size)):
+        table[length, 0] = length
+    for k in range(2, max_k + 1):
+        start_len = k * minimum_size
+        end_len = padded_length if k == max_k else min(padded_length, (k + 1) * minimum_size - 1)
+        random_generator = random.Random(seed)
+        domain_sizes = [minimum_size] * k
+        for length in range(start_len, end_len + 1):
+            table[length, :k] = domain_sizes
+            if length < end_len:
+                extendable_domains = [index for index, domain_size in enumerate(domain_sizes) if domain_size < max_size]
+                domain_sizes[random_generator.choice(extendable_domains) if extendable_domains else random_generator.randrange(k)] += 1
+    return table
+
+def _traced_binder_domain_membership(protein: Protein, n_domains: int, min_domain_size: int, max_domain_size: int, max_domains: int, seed: int) -> Array:
+    padded_length = len(protein)
+    domain_count = max(1, max_domains, n_domains)
+    minimum_size = max(1, min_domain_size)
+    residue_weights = real_residue_weights(protein.flags)
+    if padded_length == 0:
+        return jnp.zeros((0, domain_count), dtype=jnp.float32)
+    if min(n_domains, domain_count, padded_length // minimum_size) < 2:
+        return jnp.zeros((padded_length, domain_count), dtype=jnp.float32).at[:, 0].set(residue_weights)
+    size_table = jnp.asarray(_domain_size_table(padded_length, n_domains, min_domain_size, max_domain_size, domain_count, seed))
+    true_len = jnp.clip(real_residue_count(protein.flags).astype(jnp.int32), 0, padded_length)
+    ends = jnp.cumsum(size_table[true_len])
+    domains = jnp.clip(jnp.sum(jnp.arange(padded_length, dtype=jnp.int32)[:, None] >= ends[None, :], axis=-1), 0, domain_count - 1)
+    return jax.nn.one_hot(domains, domain_count) * residue_weights[:, None]
+
+def multidomain_linker_residues(settings: dict, binder: Protein, binder_pae: Array, seed: int=0, domain_ids: tuple[int, ...]=()) -> Array:
+    n_domains = settings.get('n_domains', 2)
+    min_domain_size = settings.get('min_domain_size', 50)
+    max_domain_size = settings.get('max_domain_size', 180)
+    max_domains = max(settings.get('max_domains', 2), n_domains)
+    if domain_ids:
+        if max(domain_ids) < 1:
+            return jnp.zeros(len(binder), dtype=bool)
+        domain_membership = binder_domain_membership(binder, domain_ids, max(max_domains, max(domain_ids) + 1))
+    else:
+        true_length = _concrete_true_length(binder.flags)
+        if true_length is not None:
+            domain_ids = binder_domain_ids(true_length, n_domains, min_domain_size, max_domain_size, seed)
+            if not domain_ids or max(domain_ids) < 1:
+                return jnp.zeros(len(binder), dtype=bool)
+            domain_membership = binder_domain_membership(binder, domain_ids, max(max_domains, max(domain_ids) + 1))
+        else:
+            if min(n_domains, len(binder) // max(1, min_domain_size)) < 2:
+                return jnp.zeros(len(binder), dtype=bool)
+            domain_membership = _traced_binder_domain_membership(binder, n_domains, min_domain_size, max_domain_size, max_domains, seed)
     linker_membership = domain_linker_membership(binder_pae / 31.0, domain_membership, float(settings.get('domain_linker_gap', 0.1)), float(settings.get('domain_linker_sharpness', 0.03)))
-    return (linker_membership >= float(settings.get('domain_linker_fix_cut', 0.5))) & real_residue_mask(binder.flags)
+    has_multiple_domains = (domain_membership.sum(0) > 0.5).sum() > 1
+    return has_multiple_domains & (linker_membership >= float(settings.get('domain_linker_fix_cut', 0.5))) & real_residue_mask(binder.flags)
 
 @loss('multidomain')
 def multidomain_loss(protein_states: ProteinStates, predictions: StructurePredictions, prediction_state: str='complex', chain: str='binder', domain_ids: tuple[int, ...]=(), n_domains: int=2, min_domain_size: int=50, max_domain_size: int=180, max_domains: int=2, seed: int=0, domain_rg_weight: float=0.3, domain_sep_weight: float=0.0, domain_contact_cutoff: float=8.0, domain_pae_margin: float=0.15, domain_linker_gap: float=0.1, domain_linker_sharpness: float=0.03, domain_linker_helix_weight: float=0.0) -> Array:
     prediction_state = resolve_prediction_state(predictions, prediction_state)
     protein = protein_states[prediction_state][chain]
     residue_weights = real_residue_weights(protein.flags)
-    domain_ids = domain_ids or binder_domain_ids(len(protein), n_domains, min_domain_size, max_domain_size, seed)
-    domain_membership = binder_domain_membership(protein, domain_ids, max(max_domains, n_domains, max(domain_ids) + 1))
+    if domain_ids:
+        domain_membership = binder_domain_membership(protein, domain_ids, max(max_domains, n_domains, max(domain_ids) + 1))
+    else:
+        true_length = _concrete_true_length(protein.flags)
+        if true_length is not None:
+            domain_ids = binder_domain_ids(true_length, n_domains, min_domain_size, max_domain_size, seed)
+            domain_membership = binder_domain_membership(protein, domain_ids, max(max_domains, n_domains, max(domain_ids) + 1))
+        else:
+            domain_membership = _traced_binder_domain_membership(protein, n_domains, min_domain_size, max_domain_size, max_domains, seed)
     same_domain = domain_membership @ domain_membership.T
     different_domain = (1 - same_domain) * residue_weights[:, None] * residue_weights[None, :]
     chain_slice = chain_residue_slices(protein_states[prediction_state])[chain]

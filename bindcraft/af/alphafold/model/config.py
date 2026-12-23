@@ -11,6 +11,12 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+#
+# Modifications Copyright (c) 2026 Ariax Bio, LLC.
+# SPDX-License-Identifier: Apache-2.0 AND LicenseRef-AriaxBio-SAL-1.0
+# Modified for TurboCraft2 (acceleration and rematerialization config defaults);
+# Ariax Bio, LLC modifications are governed by LICENSE; underlying AlphaFold 2
+# code remains governed by Apache-2.0 (see LICENSES/Apache-2.0.txt).
 """Model config."""
 
 import copy
@@ -304,6 +310,7 @@ CONFIG = ml_collections.ConfigDict({
         'global_config': {
             'bfloat16': True,
             'bfloat16_output': False,
+            'bf16_pair_output': False,
             'multimer_mode': False,
             'subbatch_size': 4,
             'use_remat': False,
@@ -532,6 +539,7 @@ CONFIG_MULTIMER = ml_collections.ConfigDict({
         'global_config': {
             'bfloat16': True,
             'bfloat16_output': False,
+            'bf16_pair_output': False,
             'multimer_mode': True,
             'subbatch_size': 4,
             'use_remat': False,

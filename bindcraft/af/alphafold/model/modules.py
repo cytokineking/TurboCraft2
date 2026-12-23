@@ -35,9 +35,11 @@ from bindcraft.af.alphafold.model import mapping
 from bindcraft.af import accel
 from bindcraft.af.alphafold.model import prng
 from bindcraft.af.alphafold.model import quat_affine
+from bindcraft.af.alphafold.model import remat_policy
 from bindcraft.af.alphafold.model import utils
 import haiku as hk
 import jax
+from jax.ad_checkpoint import checkpoint_name
 import jax.numpy as jnp
 
 from bindcraft.af.alphafold.model.r3 import Rigids, Rots, Vecs
@@ -93,18 +95,21 @@ def _auto_select_tpu_remat_policy(global_config, seq_len: int | None) -> str:
 
 
 def _resolve_tpu_remat_policy(global_config, *, seq_len: int | None = None) -> str:
-  """Resolve effective TPU remat policy (default: ``'block'``).
+  """Resolve effective TPU remat policy (default: ``'auto'`` when fast_kernels=True).
 
   Checks ``global_config.get('tpu_remat_policy')`` first so ``af2.py`` cache
   keys own the authoritative value, then falls back to ``BC2_TPU_REMAT_POLICY``.
   ``'auto'`` resolves to ``'save_pallas'`` on TPU devices with >= 24 GiB HBM
-  when ``seq_len <= 512``, and stays conservatively on ``'block'`` otherwise.
+  when ``seq_len <= 512`` (or >= 80 GiB HBM when ``seq_len <= 768``), and
+  stays conservatively on ``'block'`` otherwise or when ``fast_kernels=False``.
   """
   raw = None
   if global_config is not None:
     raw = global_config.get('tpu_remat_policy')
   if raw is None or not str(raw).strip():
-    raw = os.environ.get('BC2_TPU_REMAT_POLICY', 'block')
+    fk = True if global_config is None else bool(global_config.get('fast_kernels', True))
+    default_pol = 'auto' if fk else 'block'
+    raw = os.environ.get('BC2_TPU_REMAT_POLICY', default_pol)
   policy = str(raw).strip().lower()
   if policy in _TPU_REMAT_POLICIES:
     if policy == 'auto':
@@ -128,7 +133,28 @@ def _wrap_tpu_remat(fn, global_config, *, seq_len: int | None = None):
 def _run_evoformer_layer_stack(
     num_blocks, evoformer_fn, init_x, global_config, *, use_rng: bool = True
 ):
-  """Run Evoformer ``layer_stack`` with the configured TPU remat policy."""
+  """Run Evoformer ``layer_stack`` with the active backend's remat policy."""
+  from bindcraft import _accel_cuda, _apple
+  if (
+      not _apple.is_metal_backend()
+      and jax.default_backend().lower() != 'tpu'
+      and _accel_cuda.is_cuda_backend()
+      and isinstance(init_x, tuple)
+      and len(init_x) == 2
+      and isinstance(init_x[0], dict)
+      and 'msa' in init_x[0]
+      and 'pair' in init_x[0]
+  ):
+    evoformer_input, safe_key = init_x
+    msa_act, pair_act, safe_key = remat_policy.run_evoformer_stack(
+        evoformer_fn,
+        num_blocks,
+        evoformer_input['msa'],
+        evoformer_input['pair'],
+        safe_key,
+        global_config=global_config,
+    )
+    return {'msa': msa_act, 'pair': pair_act}, safe_key
   seq_len = None
   if isinstance(init_x, tuple) and init_x and isinstance(init_x[0], dict):
     pair = init_x[0].get('pair')
@@ -341,7 +367,7 @@ class TemplatePairStack(hk.Module):
     self.config = config
     self.global_config = global_config
 
-  def __call__(self, pair_act, pair_mask, use_dropout, safe_key=None):
+  def __call__(self, pair_act, pair_mask, use_dropout, safe_key=None, kv_perm=None):
     """Builds TemplatePairStack module.
 
     Arguments:
@@ -381,13 +407,15 @@ class TemplatePairStack(hk.Module):
                             name='triangle_attention_starting_node'),
           pair_act,
           pair_mask,
-          next(sub_keys))
+          next(sub_keys),
+          kv_perm=kv_perm)
       pair_act = dropout_wrapper_fn(
           TriangleAttention(c.triangle_attention_ending_node, gc,
                             name='triangle_attention_ending_node'),
           pair_act,
           pair_mask,
-          next(sub_keys))
+          next(sub_keys),
+          kv_perm=kv_perm)
       pair_act = dropout_wrapper_fn(
           TriangleMultiplication(c.triangle_multiplication_outgoing, gc,
                                  name='triangle_multiplication_outgoing'),
@@ -503,7 +531,7 @@ class Attention(hk.Module):
     self.output_dim = output_dim
     self.role = role
 
-  def __call__(self, q_data, m_data, bias, nonbatched_bias=None):
+  def __call__(self, q_data, m_data, bias, nonbatched_bias=None, kv_perm=None):
     """Builds Attention module.
 
     Arguments:
@@ -512,12 +540,31 @@ class Attention(hk.Module):
         projected, shape [batch_size, N_keys, m_channels].
       bias: A bias for the attention, shape [batch_size, N_queries, N_keys].
       nonbatched_bias: Shared bias, shape [N_queries, N_keys].
+      kv_perm: Optional 1D int32 permutation compacting the key/value axis for
+        SM90 cuDNN triangle attention (ignored by stock/chunked/Metal paths).
 
     Returns:
       A float32 tensor of shape [batch_size, N_queries, output_dim].
     """
     if self.global_config.get('fast_kernels', True):
-      fast = accel.fast_attention_forward(self, q_data, m_data, bias, nonbatched_bias, role=self.role)
+      if kv_perm is None:
+        fast = accel.fast_attention_forward(
+            self, q_data, m_data, bias, nonbatched_bias, role=self.role)
+      elif accel.fast_kernels_enabled():
+        from bindcraft import _accel_cuda, _apple
+        if (
+            not _apple.is_metal_backend()
+            and jax.default_backend().lower() != 'tpu'
+            and _accel_cuda.is_cuda_backend()
+        ):
+          fast = _accel_cuda.cuda_attention_forward(
+              self, q_data, m_data, bias, nonbatched_bias, kv_perm=kv_perm
+          )
+        else:
+          fast = accel.fast_attention_forward(
+              self, q_data, m_data, bias, nonbatched_bias, role=self.role)
+      else:
+        fast = None
       if fast is not None:
         return fast
     # Sensible default for when the config keys are missing
@@ -549,6 +596,9 @@ class Attention(hk.Module):
         q, k, v, bias, nonbatched_bias,
         backend=self.global_config.get('attention_backend', 'stock'),
         chunk_size=self.global_config.get('attention_chunk_size', 256))
+    if remat_policy.should_tag_tri_attn_checkpoint(self.global_config):
+      weighted_avg = checkpoint_name(
+          weighted_avg, remat_policy.CUDA_TRI_ATTN_CHECKPOINT_NAME)
 
     if self.global_config.zero_init:
       init = hk.initializers.Constant(0.0)
@@ -984,12 +1034,14 @@ class TriangleAttention(hk.Module):
     self.config = config
     self.global_config = global_config
 
-  def __call__(self, pair_act, pair_mask, *, pre_delta=None, return_updated_act=False):
+  def __call__(self, pair_act, pair_mask, kv_perm=None, *, pre_delta=None, return_updated_act=False):
     """Builds TriangleAttention module.
 
     Arguments:
       pair_act: [N_res, N_res, c_z] pair activations tensor
       pair_mask: [N_res, N_res] mask of non-padded regions in the tensor.
+      kv_perm: Optional [N_res] int32 permutation compacting the key/value axis
+        for SM90 cuDNN triangle attention (passed unsharded through subbatching).
 
     Returns:
       Update to pair_act, shape [N_res, N_res, c_z] (or ``(updated_pair_act, delta)``
@@ -1058,12 +1110,16 @@ class TriangleAttention(hk.Module):
 
     attn_mod = Attention(
         c, self.global_config, pair_act.shape[-1], role='tri_attn')
-    pair_act = mapping.inference_subbatch(
-        attn_mod,
-        self.global_config.subbatch_size,
-        batched_args=[pair_act, pair_act, bias],
-        nonbatched_args=[nonbatched_bias],
-        low_memory=self.global_config.subbatch_size is not None)
+    nonbatched_args = (
+        [nonbatched_bias] if kv_perm is None else [nonbatched_bias, kv_perm]
+    )
+    with remat_policy.tri_attn_checkpoint_scope(self.global_config):
+      pair_act = mapping.inference_subbatch(
+          attn_mod,
+          self.global_config.subbatch_size,
+          batched_args=[pair_act, pair_act, bias],
+          nonbatched_args=nonbatched_args,
+          low_memory=self.global_config.subbatch_size is not None)
 
     if c.orientation == 'per_column':
       pair_act = jnp.swapaxes(pair_act, -2, -3)
@@ -1137,7 +1193,7 @@ class PredictedLDDTHead(hk.Module):
         * 'logits': logits of shape [N_res, N_bins] with
             (unnormalized) log probabilies of binned predicted lDDT.
     """
-    act = representations['structure_module']
+    act = utils.ensure_fp32_head_input(representations['structure_module'], self.global_config)
 
     act = common_modules.LayerNorm(
         axis=[-1],
@@ -1196,7 +1252,7 @@ class PredictedAlignedErrorHead(hk.Module):
         * bin_breaks: array containing bin breaks, shape [N_bins - 1].
     """
 
-    act = representations['pair']
+    act = utils.ensure_fp32_head_input(representations['pair'], self.global_config)
 
     # Shape (num_res, num_res, num_bins)
     logits = common_modules.Linear(
@@ -1479,11 +1535,11 @@ class DistogramHead(hk.Module):
         * logits: logits for distogram, shape [N_res, N_res, N_bins].
         * bin_breaks: array containing bin breaks, shape [N_bins - 1,].
     """
+    act = utils.ensure_fp32_head_input(representations['pair'], self.global_config)
     half_logits = common_modules.Linear(
         self.config.num_bins,
         initializer=utils.final_init(self.global_config),
-        name='half_logits')(
-            representations['pair'])
+        name='half_logits')(act)
 
     logits = half_logits + jnp.swapaxes(half_logits, -2, -3)
     breaks = jnp.linspace(self.config.first_break, self.config.last_break,
@@ -1649,7 +1705,7 @@ class EvoformerIteration(hk.Module):
     self.global_config = global_config
     self.is_extra_msa = is_extra_msa
 
-  def __call__(self, activations, masks, use_dropout, safe_key=None):
+  def __call__(self, activations, masks, use_dropout, safe_key=None, kv_perm=None):
     """Builds EvoformerIteration module.
 
     Arguments:
@@ -1682,6 +1738,19 @@ class EvoformerIteration(hk.Module):
         dropout_wrapper,
         global_config=gc,
         use_dropout=use_dropout)
+
+    inner_remat_mode = (
+        'none' if self.is_extra_msa else remat_policy.active_inner_remat_mode(gc)
+    )
+
+    def _submod_dropout_wrapper(submod_name, module, input_act, mask, safe_key, output_act=None, **kwargs):
+      if remat_policy.should_remat_submodule(submod_name, inner_remat_mode):
+        def _rematted(inp, msk, sk, out_act, kw):
+          return dropout_wrapper_fn(
+              module, inp, msk, safe_key=sk, output_act=out_act, **kw)
+        return hk.remat(_rematted)(input_act, mask, safe_key, output_act, kwargs)
+      return dropout_wrapper_fn(
+          module, input_act, mask, safe_key=safe_key, output_act=output_act, **kwargs)
 
     safe_key, *sub_keys = prng.safe_split(safe_key, 10, skip=skip_all_dropout)
     sub_keys = iter(sub_keys)
@@ -1746,7 +1815,8 @@ class EvoformerIteration(hk.Module):
           next(sub_keys)
           pending_pair_delta = outer_module(msa_act, msa_mask)
         else:
-          pair_act = dropout_wrapper_fn(
+          pair_act = _submod_dropout_wrapper(
+              'outer_product_mean',
               outer_module,
               msa_act,
               msa_mask,
@@ -1774,7 +1844,8 @@ class EvoformerIteration(hk.Module):
           msa_mask,
           safe_key=next(sub_keys))
 
-      msa_act = dropout_wrapper_fn(
+      msa_act = _submod_dropout_wrapper(
+          'msa_transition',
           Transition(c.msa_transition, gc, name='msa_transition'),
           msa_act,
           msa_mask,
@@ -1785,7 +1856,8 @@ class EvoformerIteration(hk.Module):
           next(sub_keys)
           pending_pair_delta = outer_module(msa_act, msa_mask)
         else:
-          pair_act = dropout_wrapper_fn(
+          pair_act = _submod_dropout_wrapper(
+              'outer_product_mean',
               outer_module,
               msa_act,
               msa_mask,
@@ -1819,33 +1891,40 @@ class EvoformerIteration(hk.Module):
           pair_act, pair_mask, pre_delta=pending_pair_delta, return_updated_act=True)
       pair_act = pair_act + pt_delta
     else:
-      pair_act = dropout_wrapper_fn(
+      pair_act = _submod_dropout_wrapper(
+          'triangle_multiplication_outgoing',
           TriangleMultiplication(c.triangle_multiplication_outgoing, gc,
                                  name='triangle_multiplication_outgoing'),
           pair_act,
           pair_mask,
           safe_key=next(sub_keys))
-      pair_act = dropout_wrapper_fn(
+      pair_act = _submod_dropout_wrapper(
+          'triangle_multiplication_incoming',
           TriangleMultiplication(c.triangle_multiplication_incoming, gc,
                                  name='triangle_multiplication_incoming'),
           pair_act,
           pair_mask,
           safe_key=next(sub_keys))
 
-      pair_act = dropout_wrapper_fn(
+      pair_act = _submod_dropout_wrapper(
+          'triangle_attention_starting_node',
           TriangleAttention(c.triangle_attention_starting_node, gc,
                             name='triangle_attention_starting_node'),
           pair_act,
           pair_mask,
-          safe_key=next(sub_keys))
-      pair_act = dropout_wrapper_fn(
+          safe_key=next(sub_keys),
+          kv_perm=kv_perm)
+      pair_act = _submod_dropout_wrapper(
+          'triangle_attention_ending_node',
           TriangleAttention(c.triangle_attention_ending_node, gc,
                             name='triangle_attention_ending_node'),
           pair_act,
           pair_mask,
-          safe_key=next(sub_keys))
+          safe_key=next(sub_keys),
+          kv_perm=kv_perm)
 
-      pair_act = dropout_wrapper_fn(
+      pair_act = _submod_dropout_wrapper(
+          'pair_transition',
           Transition(c.pair_transition, gc, name='pair_transition'),
           pair_act,
           pair_mask,
@@ -1897,6 +1976,11 @@ class EmbeddingsAndEvoformer(hk.Module):
 
       mask_2d = batch['seq_mask'][:, None] * batch['seq_mask'][None, :]
       mask_2d = mask_2d.astype(dtype)
+      tri_attn_kv_perm = (
+          batch.get('tri_attn_kv_perm')
+          if gc.get('tri_attn_kv_perm_enabled', False)
+          else None
+      )
 
       # Inject previous outputs for recycling.
       # Jumper et al. (2021) Suppl. Alg. 2 "Inference" line 6
@@ -1965,7 +2049,8 @@ class EmbeddingsAndEvoformer(hk.Module):
             template_batch,
             mask_2d,
             multichain_mask,
-            use_dropout=batch["use_dropout"])
+            use_dropout=batch["use_dropout"],
+            kv_perm=tri_attn_kv_perm)
 
         pair_activations += template_pair_representation
 
@@ -1992,7 +2077,8 @@ class EmbeddingsAndEvoformer(hk.Module):
               masks={'msa': batch['extra_msa_mask'].astype(dtype),
                      'pair': mask_2d},
               safe_key=safe_subkey,
-              use_dropout=batch["use_dropout"])
+              use_dropout=batch["use_dropout"],
+              kv_perm=tri_attn_kv_perm)
           return (extra_evoformer_output, safe_key)
         extra_msa_stack_fn = _wrap_tpu_remat(extra_msa_stack_fn, gc)
         extra_msa_stack = layer_stack.layer_stack(
@@ -2059,7 +2145,8 @@ class EmbeddingsAndEvoformer(hk.Module):
               activations=act,
               masks=evoformer_masks,
               safe_key=safe_subkey,
-              use_dropout=batch["use_dropout"])
+              use_dropout=batch["use_dropout"],
+              kv_perm=tri_attn_kv_perm)
           return (evoformer_output, safe_key)
         evoformer_output, safe_key = _run_evoformer_layer_stack(
             c.evoformer_num_block, evoformer_fn, (evoformer_input, safe_key), gc,
@@ -2079,10 +2166,11 @@ class EmbeddingsAndEvoformer(hk.Module):
         'msa_first_row': msa_activations[0],
     }
     
-    # Convert back to float32 if we're not saving memory.
+    # Convert back to float32 if we're not saving memory (optionally keeping pair in BF16).
     if not gc.bfloat16_output:
+      keep_pair_bf16 = utils.bf16_pair_output_enabled(gc)
       for k, v in output.items():
-        if v.dtype == jnp.bfloat16:
+        if v.dtype == jnp.bfloat16 and not (keep_pair_bf16 and k == 'pair'):
           output[k] = v.astype(jnp.float32)
     return output
   
@@ -2098,7 +2186,7 @@ class SingleTemplateEmbedding(hk.Module):
     self.config = config
     self.global_config = global_config
 
-  def __call__(self, query_embedding, batch, mask_2d, multichain_mask_2d, use_dropout):
+  def __call__(self, query_embedding, batch, mask_2d, multichain_mask_2d, use_dropout, kv_perm=None):
     """Build the single template embedding.
     Arguments:
       query_embedding: Query pair representation, shape [N_res, N_res, c_z].
@@ -2199,7 +2287,8 @@ class SingleTemplateEmbedding(hk.Module):
 
     # Jumper et al. (2021) Suppl. Alg. 2 "Inference" line 11
     act = TemplatePairStack(
-        self.config.template_pair_stack, self.global_config)(act, mask_2d, use_dropout=use_dropout)
+        self.config.template_pair_stack, self.global_config)(
+            act, mask_2d, use_dropout=use_dropout, kv_perm=kv_perm)
 
     act = common_modules.LayerNorm([-1], True, True, name='output_layer_norm')(act)
     return act
@@ -2216,7 +2305,7 @@ class TemplateEmbedding(hk.Module):
     self.config = config
     self.global_config = global_config
 
-  def __call__(self, query_embedding, template_batch, mask_2d, multichain_mask_2d, use_dropout):
+  def __call__(self, query_embedding, template_batch, mask_2d, multichain_mask_2d, use_dropout, kv_perm=None):
     """Build TemplateEmbedding module.
     Arguments:
       query_embedding: Query pair representation, shape [N_res, N_res, c_z].
@@ -2247,7 +2336,7 @@ class TemplateEmbedding(hk.Module):
 
     def map_fn(batch):
       return template_embedder(query_embedding, batch, mask_2d, multichain_mask_2d,
-        use_dropout=use_dropout)
+        use_dropout=use_dropout, kv_perm=kv_perm)
 
     template_pair_representation = mapping.sharded_map(map_fn, in_axes=0)(template_batch)
 

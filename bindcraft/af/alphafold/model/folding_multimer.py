@@ -11,11 +11,18 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+#
+# Modifications Copyright (c) 2026 Ariax Bio, LLC.
+# SPDX-License-Identifier: Apache-2.0 AND LicenseRef-AriaxBio-SAL-1.0
+# Modified for TurboCraft2 (hoisted IPA pair bias and final-iteration sidechain
+# computation); Ariax Bio, LLC modifications are governed by LICENSE; underlying
+# AlphaFold 2 code remains governed by Apache-2.0 (see LICENSES/Apache-2.0.txt).
 
 """Modules and utilities for the structure module in the multimer system."""
 
 import functools
 import numbers
+import os
 from typing import Any, Dict, Iterable, Mapping, Optional, Tuple, Union
 
 from bindcraft.af.alphafold.common import residue_constants
@@ -35,6 +42,19 @@ import numpy as np
 
 EPSILON = 1e-8
 Float = Union[float, jnp.ndarray]
+_FALSE_ENV_VALUES = frozenset({'0', 'false', 'no', 'off'})
+
+
+def _sm_fast_sidechain_ipa_enabled(
+    global_config: ml_collections.ConfigDict,
+) -> bool:
+  """Enable hoisted IPA pair bias and final-iter-only sidechains."""
+  if not bool(global_config.get('fast_kernels', False)):
+    return False
+  if hk.running_init():
+    return False
+  raw = os.environ.get('BC2_SM_FAST_SIDECHAIN_IPA', '1').strip().lower()
+  return raw not in _FALSE_ENV_VALUES
 
 
 def squared_difference(x: jnp.ndarray, y: jnp.ndarray) -> jnp.ndarray:
@@ -257,8 +277,10 @@ class InvariantPointAttention(hk.Module):
     num_head = self.config.num_head
     if only_attention_2d_bias:
       return common_modules.Linear(
-          num_head, name='attention_2d')(inputs_2d)
+          num_head, name='attention_2d')(
+              utils.ensure_fp32_head_input(inputs_2d, self.global_config))
 
+    inputs_2d = utils.ensure_fp32_head_input(inputs_2d, self.global_config)
     attn_logits = 0.
 
     num_point_qk = self.config.num_point_qk
@@ -312,7 +334,8 @@ class InvariantPointAttention(hk.Module):
 
     if attention_2d_bias is None:
       attention_2d_bias = common_modules.Linear(
-          num_head, name='attention_2d')(inputs_2d)
+          num_head, name='attention_2d')(
+              utils.ensure_fp32_head_input(inputs_2d, self.global_config))
     attn_logits += attention_2d_bias
 
     mask_2d = mask * jnp.swapaxes(mask, -1, -2)
@@ -562,26 +585,29 @@ def generate_monomer_rigids(representations: Mapping[str, jnp.ndarray],
       create_scale=True,
       create_offset=True,
       name='pair_layer_norm')(
-          representations['pair'])
+          utils.ensure_fp32_head_input(representations['pair'], global_config))
 
   use_dropout = batch.get('use_dropout', False)
   skip_all_dropout = (
       prng.should_skip_dropout(getattr(c, 'dropout', 0.0), global_config, use_dropout)
       and not hk.running_init()
   )
+  fast_sidechain_ipa = _sm_fast_sidechain_ipa_enabled(global_config)
   final_only_sc_cfg = c.get('final_iter_sidechain_only', None)
   final_iter_sidechain_only = (
-      bool(global_config.get('fast_kernels', False))
+      fast_sidechain_ipa
       if final_only_sc_cfg is None
       else bool(final_only_sc_cfg)
-  ) and not hk.running_init()
+  ) and not hk.running_init() and c.num_layer >= 1
   hoist_bias_cfg = c.get('hoist_ipa_pair_bias', None)
   hoist_ipa_pair_bias = (
-      bool(global_config.get('fast_kernels', False))
+      fast_sidechain_ipa
       if hoist_bias_cfg is None
       else bool(hoist_bias_cfg)
   ) and not hk.running_init()
 
+  # Hoist loop-invariant IPA pair bias projection outside the fold_iteration scan
+  # via self._ipa_module to preserve exact Haiku checkpoint parameter paths.
   attention_2d_bias = (
       fold_iteration(
           None,
@@ -596,6 +622,7 @@ def generate_monomer_rigids(representations: Mapping[str, jnp.ndarray],
       if hoist_ipa_pair_bias
       else None
   )
+
   def _run_iter(act, key, *, compute_sidechain: bool):
     return fold_iteration(
         act,

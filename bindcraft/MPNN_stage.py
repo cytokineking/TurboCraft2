@@ -1,9 +1,11 @@
+import math
 import os
 import time
 from collections.abc import Collection
 import jax
 import jax.numpy as jnp
-from jax import Array
+import numpy as np
+from jax import Array, jit as _jax_jit
 from typing import NamedTuple
 from bindcraft.prediction import ProteinPredictor
 from bindcraft.filters import ANY_COMPLEX_STATE, _filter_pass_cache, binder_assembly_sequence, binder_chain_sequences, binder_target_contact_masks, paired_cysteine_mask, confidence_stage_filters, design_sequence_report, design_stage_filters, evaluate_design_filters, protomer_identity_fraction, validates_unbound_binder, INTERFACE_PDAE_METRICS
@@ -94,15 +96,41 @@ def redesign_target_chain(protein_complex: dict[str, Protein], binder: str) -> s
     return next(name for name in sorted(protein_complex) if name not in binder_copy_chains(protein_complex, binder))
 
 def prepare_multitarget_redesign(target_states: ProteinStates, binder: str, settings: dict, cutoff: float=4.0, multi_chain_binder: tuple[str, ...]=(), report: bool=False, **trajectory) -> ProteinStates:
+    if not target_states:
+        return {}
     if any((not has_resolved_atom(protein_complex[binder].atom_mask, 'CA').any() for protein_complex in target_states.values())):
         raise ValueError(f'Multitarget redesign needs the predicted complex of every positive target; the {binder!r} chain it was given has no backbone')
     redesign_states = {name: mark_redesign_residues(protein_complex, binder, redesign_target_chain(protein_complex, binder), settings, cutoff, multi_chain_binder, report, **trajectory) for name, protein_complex in target_states.items()}
-    union_of_interfaces = jnp.zeros(len(next(iter(redesign_states.values()))[binder]), dtype=bool)
-    for protein_complex in redesign_states.values():
-        union_of_interfaces |= jnp.logical_not(has_residue_flag(protein_complex[binder].flags, ResidueFlags.DESIGN))
-    for protein_complex in redesign_states.values():
-        binder_flags = jnp.where(union_of_interfaces, protein_complex[binder].flags & _NOT_DESIGN, protein_complex[binder].flags | int(ResidueFlags.DESIGN))
-        protein_complex[binder] = protein_complex[binder].replace(flags=binder_flags.astype(jnp.uint8))
+    shared_chains = set.intersection(*(set(protein_complex) for protein_complex in redesign_states.values()))
+    first_complex = next(iter(redesign_states.values()))
+    binder_chains = set(binder_copy_chains(first_complex, binder)) | set(multi_chain_binder)
+    tie_groups: list[tuple[str, ...]] = []
+    covered: set[str] = set()
+    if multi_chain_binder:
+        symmetric_group = tuple(dict.fromkeys(name for name in multi_chain_binder if name in shared_chains))
+        if symmetric_group:
+            tie_groups.append(symmetric_group)
+            covered.update(symmetric_group)
+    for name in sorted(shared_chains & binder_chains):
+        if name not in covered:
+            tie_groups.append((name,))
+    for group in tie_groups:
+        lengths = {
+            (state_name, chain_name): len(protein_complex[chain_name])
+            for state_name, protein_complex in redesign_states.items()
+            for chain_name in group
+        }
+        if len(set(lengths.values())) > 1:
+            raise ValueError(f'Multitarget redesign tied chains {group} have mismatched lengths: {lengths}')
+        group_length = next(iter(lengths.values()))
+        union_of_held = jnp.zeros(group_length, dtype=bool)
+        for protein_complex in redesign_states.values():
+            for chain_name in group:
+                union_of_held |= jnp.logical_not(has_residue_flag(protein_complex[chain_name].flags, ResidueFlags.DESIGN))
+        for protein_complex in redesign_states.values():
+            for chain_name in group:
+                chain_flags = jnp.where(union_of_held, protein_complex[chain_name].flags & _NOT_DESIGN, protein_complex[chain_name].flags | int(ResidueFlags.DESIGN))
+                protein_complex[chain_name] = protein_complex[chain_name].replace(flags=chain_flags.astype(jnp.uint8))
     return redesign_states
 
 def ensemble_mean_predictions(protein_states: ProteinStates, model_predictions: dict[str, StructurePredictions]) -> StructurePredictions:
@@ -188,8 +216,6 @@ def _select_primary_validation_state(protein_states: ProteinStates, stage_filter
             return state_name
     return non_monomer_states[0]
 
-from jax import jit as _jax_jit
-
 _PROVED_FILTER_METRICS: dict[str, str] = {
     'pLDDT': 'plddt',
     'Unbound_Binder_pLDDT': 'plddt',
@@ -219,6 +245,31 @@ def _bounded_state_names(bounded: dict) -> frozenset[str] | None:
         return None
     return frozenset().union(*(design_filter.required_states for design_filter in bounded.values()))
 
+def _is_host_scalar_f32_safe(value) -> bool:
+    """Return True only for materialized 0D host scalars that stay FP32 in ensemble_mean_predictions.
+
+    Excludes Python ``float`` and ``np.float64`` so host float64 scores are averaged in
+    float64 matching ``ensemble_mean_predictions`` without silent FP32 rounding rejections.
+    """
+    if isinstance(value, Array):
+        return False
+    if isinstance(value, (int, np.bool_, np.integer, np.float32)):
+        return True
+    return (
+        isinstance(value, np.ndarray)
+        and value.ndim == 0
+        and (
+            value.dtype in (np.bool_, np.float32)
+            or np.issubdtype(value.dtype, np.integer)
+        )
+    )
+
+def _sum_host_scalars_f32(values: list) -> np.float32:
+    total = np.float32(values[0])
+    for value in values[1:]:
+        total = np.float32(total + np.float32(value))
+    return total
+
 def best_reachable_ensemble(
     model_predictions: dict[str, StructurePredictions],
     model_count: int,
@@ -231,6 +282,7 @@ def best_reachable_ensemble(
         return {}
     allowed_metrics = None if metric_names is None else set(metric_names)
     allowed_states = None if state_names is None else set(state_names)
+    x64_enabled = bool(getattr(jax.config, 'jax_enable_x64', False))
     predictions: StructurePredictions = {}
     for name in folded[0]:
         if allowed_states is not None and name not in allowed_states:
@@ -245,17 +297,39 @@ def best_reachable_ensemble(
             bounds = REACHABLE_CONFIDENCE_BOUNDS.get(metric_name)
             proved_bound = (bounds[1] if higher else bounds[0]) if bounds else None
             remaining = model_count - len(values)
-            total = values[0]
-            for value in values[1:]:
-                total = total + value
+            use_host_f32 = (not x64_enabled) and all(_is_host_scalar_f32_safe(value) for value in values)
             if remaining == 0 or proved_bound == 0.0:
-                metrics[metric_name] = total / model_count
+                if use_host_f32:
+                    metrics[metric_name] = np.float32(_sum_host_scalars_f32(values) / np.float32(model_count))
+                else:
+                    total = values[0]
+                    for value in values[1:]:
+                        total = total + value
+                    metrics[metric_name] = total / model_count
             elif proved_bound is None:
-                best = total / len(values)
-                metrics[metric_name] = (total + remaining * best) / model_count
+                if use_host_f32:
+                    total_f32 = _sum_host_scalars_f32(values)
+                    best_f32 = np.float32(total_f32 / np.float32(len(values)))
+                    metrics[metric_name] = np.float32(
+                        np.float32(total_f32 + np.float32(np.float32(remaining) * best_f32)) / np.float32(model_count)
+                    )
+                else:
+                    total = values[0]
+                    for value in values[1:]:
+                        total = total + value
+                    best = total / len(values)
+                    metrics[metric_name] = (total + remaining * best) / model_count
             else:
-                offset = float(remaining * proved_bound)
-                metrics[metric_name] = _reachable_affine(total, offset, float(model_count)) if isinstance(total, Array) else ((total + offset) / model_count)
+                if use_host_f32:
+                    total_f32 = _sum_host_scalars_f32(values)
+                    offset_f32 = np.float32(float(remaining * proved_bound))
+                    metrics[metric_name] = np.float32(np.float32(total_f32 + offset_f32) / np.float32(model_count))
+                else:
+                    total = values[0]
+                    for value in values[1:]:
+                        total = total + value
+                    offset = float(remaining * proved_bound)
+                    metrics[metric_name] = _reachable_affine(total, offset, float(model_count)) if isinstance(total, Array) else ((total + offset) / model_count)
         predictions[name] = StructurePrediction(protein_complex=state_outputs[0].protein_complex, metrics=metrics)
     return predictions
 
@@ -270,6 +344,10 @@ def _filter_can_reject_finite(filter_name: str, design_filter) -> bool:
     threshold = design_filter.threshold
     if threshold is None:
         return False
+    if math.isnan(threshold):
+        return True
+    if math.isinf(threshold):
+        return (threshold > 0) if design_filter.higher else (threshold < 0)
     bounds = _PROVED_FILTER_BOUNDS.get(filter_name.partition('.')[0])
     if bounds is None:
         return True
@@ -666,6 +744,40 @@ def write_refolded_candidate(refold_folder: str, candidate: str, predictions: St
         write_structure(superposed_on_binder(monomer.protein_complex, prediction.protein_complex), os.path.join(refold_folder, 'BinderMonomer', f'{candidate}_monomer.cif'), plddt=monomer.metrics.get('plddt'), metadata=metadata, receptor_chains=receptor_chains)
     return written
 
+def select_batched_validation_backend(candidate_count: int) -> tuple[str, int | str, int]:
+    """Select batched validation backend, giving the active accelerator strict priority."""
+    from bindcraft import _accel_cuda, _apple, _cuda_batched_val, _metal_batched_val
+
+    on_metal = _apple.is_metal_backend()
+    try:
+        on_tpu = (not on_metal) and (jax.default_backend().lower() == 'tpu')
+    except Exception:
+        on_tpu = False
+    on_cuda = (not on_metal) and (not on_tpu) and _accel_cuda.is_cuda_backend()
+    cuda_raw_mode = _cuda_batched_val.parse_cuda_val_batch_size()
+    cuda_chunk_width = _cuda_batched_val.cuda_val_chunk_size(candidate_count)
+    metal_raw_mode = _metal_batched_val.parse_metal_val_batch_size()
+    metal_chunk_width = _metal_batched_val.metal_val_chunk_size(candidate_count)
+    if on_metal:
+        if metal_chunk_width >= 2:
+            return 'metal', metal_raw_mode, metal_chunk_width
+        return 'none', 'auto', 1
+    if on_tpu:
+        return 'none', 'auto', 1
+    if on_cuda:
+        if cuda_chunk_width >= 2:
+            return 'cuda', cuda_raw_mode, cuda_chunk_width
+        return 'none', 'auto', 1
+    # CPU / simulated test environment: allow explicit integer override (>= 2) or mocked chunk width (>= 2).
+    explicit_cuda = (isinstance(cuda_raw_mode, int) and cuda_raw_mode >= 2) or (cuda_chunk_width >= 2)
+    explicit_metal = (isinstance(metal_raw_mode, int) and metal_raw_mode >= 2) or (metal_chunk_width >= 2)
+    if explicit_cuda and not explicit_metal:
+        return 'cuda', cuda_raw_mode, cuda_chunk_width
+    if explicit_metal and not explicit_cuda:
+        return 'metal', metal_raw_mode, metal_chunk_width
+    return 'none', 'auto', 1
+
+
 def redesign_and_validate_binders(protein_complex: dict[str, Protein],
                                   structure_predictor: ProteinPredictor,
                                   mpnn_model: ProteinPredictor, design_settings: BinderDesignSettings,
@@ -692,20 +804,41 @@ def redesign_and_validate_binders(protein_complex: dict[str, Protein],
     candidate_number = 0
     unbound_binder = binder_alone_complex is not None or validates_unbound_binder(design_settings.filters)
     refold_folder = stage_folder(project_folder, REFOLD_STAGE) if project_folder else None
-    from bindcraft import _metal_batched_val
+    from bindcraft import _cuda_batched_val, _metal_batched_val
 
-    raw_batch_mode = _metal_batched_val.parse_metal_val_batch_size()
-    val_chunk_width = _metal_batched_val.metal_val_chunk_size(candidate_count)
+    val_backend, raw_batch_mode, val_chunk_width = select_batched_validation_backend(candidate_count)
     effective_batch_cap = min(val_chunk_width, accepted_sequence_limit) if val_chunk_width >= 2 else None
     val_batch_width_override = None if raw_batch_mode == 'auto' else (
         min(int(raw_batch_mode), effective_batch_cap) if effective_batch_cap is not None else int(raw_batch_mode)
     )
+    val_mod = _cuda_batched_val if val_backend == 'cuda' else _metal_batched_val
     use_batched_val = (
-        val_chunk_width >= 2
+        val_backend != 'none'
+        and effective_batch_cap is not None
+        and effective_batch_cap >= 2
         and candidate_count >= 2
-        and _metal_batched_val.supports_batched_validation(structure_predictor)
+        and len(validation_models) > 0
+        and val_mod.supports_batched_validation(structure_predictor)
         and not bool(getattr(structure_predictor, 'dropout', False))
     )
+    if use_batched_val and val_backend == 'cuda':
+        binder_chains = {name: protein_complex[name] for name in binder_copy_chains(protein_complex, binder)}
+        state_complexes = [
+            {**target_complex, **binder_chains}
+            for target_complex in redesign.validation_states.values()
+        ]
+        if unbound_binder:
+            state_complexes.append(binder_chains)
+        use_batched_val = any(
+            min(
+                _cuda_batched_val.cuda_val_batch_size(
+                    candidate_count,
+                    padded_len=_cuda_batched_val.resolved_state_padded_length(structure_predictor, st_comp),
+                ),
+                effective_batch_cap,
+            ) >= 2
+            for st_comp in state_complexes
+        )
 
     def _finalize_candidate(
         cand_num: int,
@@ -717,6 +850,7 @@ def redesign_and_validate_binders(protein_complex: dict[str, Protein],
         ensemble: ValidationEnsemble,
         reprediction_started: float,
         reprediction_elapsed: float,
+        candidate_seq: str = '',
     ) -> tuple[bool, bool]:
         """Score, log, persist, and promote one candidate; returns (recorded, limit_reached)."""
         predictions = ensemble.predictions
@@ -754,7 +888,7 @@ def redesign_and_validate_binders(protein_complex: dict[str, Protein],
             append_campaign_metrics(candidates_csv, target_ordered_row({'design': f'{design}_candidate{cand_num}', 'length': len(binder_chain_sequences(designed_binder, binder).split('/')[0]), 'hash': design_hash, 'outcome': 'rejected' if failed_filters else 'passed', 'failed_filters': ','.join(failed_filters), **design_sequence_report(predictions, prediction_state=prediction_state, binder=binder, target=target, receptor_chains=receptor_chain_layouts(design_settings)), **metrics, **interface_pdae_scores, 'Timing': timing_stamp(worker=os.environ.get('BINDCRAFT_WORKER_ID', '0'), start=reprediction_started, reprediction=reprediction_elapsed)}, weighted_target_order(design_settings.prepared_states)))
         recorded = False
         if project_folder:
-            record_redesigned_sequence(project_folder, binder_assembly_sequence(designed_binder, binder))
+            record_redesigned_sequence(project_folder, candidate_seq or binder_assembly_sequence(designed_binder, binder))
             recorded = True
         limit_reached = False
         if not failed_filters and all_states_complete:
@@ -776,6 +910,9 @@ def redesign_and_validate_binders(protein_complex: dict[str, Protein],
             chunk_target = min(val_chunk_width, candidate_count - processed, accepted_sequence_limit - len(accepted_binders))
             chunk: list[tuple[int, str, dict[str, Protein], dict[str, Protein], str]] = []
             recorded_flags: list[bool] = []
+            chunk_states = None
+            chunk_filters = None
+            ensembles = None
             try:
                 for _ in range(chunk_target):
                     try:
@@ -797,20 +934,31 @@ def redesign_and_validate_binders(protein_complex: dict[str, Protein],
                 ]
                 call_timings: list[float] = []
                 reprediction_started = time.time()
-                ensembles, call_counts = predict_validation_ensembles_batched(
-                    structure_predictor,
-                    chunk_states,
-                    validation_models,
-                    chunk_filters,
-                    primary_state=prediction_state if any(prediction_state in ps for ps in chunk_states) else None,
-                    batch_width=val_batch_width_override,
-                    max_batch_cap=effective_batch_cap,
-                    out_timings=call_timings,
-                )
+                if val_backend == 'metal':
+                    ensembles, call_counts = predict_validation_ensembles_batched(
+                        structure_predictor,
+                        chunk_states,
+                        validation_models,
+                        chunk_filters,
+                        primary_state=prediction_state if any(prediction_state in ps for ps in chunk_states) else None,
+                        batch_width=val_batch_width_override,
+                        max_batch_cap=effective_batch_cap,
+                        out_timings=call_timings,
+                    )
+                else:
+                    ensembles, call_counts = _cuda_batched_val.predict_validation_ensembles_batched(
+                        structure_predictor,
+                        chunk_states,
+                        validation_models,
+                        chunk_filters,
+                        primary_state=prediction_state if any(prediction_state in ps for ps in chunk_states) else None,
+                        batch_width=val_batch_width_override,
+                        max_batch_cap=effective_batch_cap,
+                    )
                 chunk_elapsed = time.time() - reprediction_started
                 total_timed = sum(call_timings)
                 total_calls = sum(call_counts)
-                for idx, (cand_num, rotation_state, decoded_complex, designed_binder, _cand_seq) in enumerate(chunk):
+                for idx, (cand_num, rotation_state, decoded_complex, designed_binder, cand_seq) in enumerate(chunk):
                     if total_timed > 0.0:
                         share = chunk_elapsed * (call_timings[idx] / total_timed)
                     elif total_calls > 0:
@@ -828,6 +976,7 @@ def redesign_and_validate_binders(protein_complex: dict[str, Protein],
                             ensembles[idx],
                             reprediction_started,
                             share,
+                            cand_seq,
                         )
                     recorded_flags[idx] = recorded
                     if limit_reached:
@@ -847,6 +996,7 @@ def redesign_and_validate_binders(protein_complex: dict[str, Protein],
                             release_redesigned_sequence(project_folder, seq)
                         except Exception:
                             pass
+                del ensembles, chunk_states, chunk_filters, chunk
     else:
         for candidate_number, (rotation_state, decoded_complex, designed_binder) in enumerate(cand_iter, start=1):
             candidate_seq = ''
@@ -868,6 +1018,7 @@ def redesign_and_validate_binders(protein_complex: dict[str, Protein],
                         ensemble,
                         reprediction_started,
                         time.time() - reprediction_started,
+                        candidate_seq,
                     )
                     if limit_reached:
                         break

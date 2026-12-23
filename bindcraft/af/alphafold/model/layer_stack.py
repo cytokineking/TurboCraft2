@@ -11,6 +11,12 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+#
+# Modifications Copyright (c) 2026 Ariax Bio, LLC.
+# SPDX-License-Identifier: Apache-2.0 AND LicenseRef-AriaxBio-SAL-1.0
+# Modified for TurboCraft2 (split-stack hk.scan seam for adaptive rematerialization);
+# Ariax Bio, LLC modifications are governed by LICENSE; underlying AlphaFold 2 code
+# remains governed by the Apache License, Version 2.0 above.
 
 """Function to stack repeats of a layer function without shared parameters."""
 
@@ -212,6 +218,188 @@ class _LayerStackWithState(_LayerStack):
   @hk.transparent
   def _call_wrapped(self, x, *args):
     return self._f(x, *args)
+
+
+def _effective_unroll(unroll: Any, length: int) -> Any:
+  if isinstance(unroll, bool):
+    return unroll
+  if isinstance(unroll, int):
+    return max(1, min(unroll, length))
+  return unroll
+
+
+class _SplitLayerStackNoState(_LayerStack):
+  """Two-stage no-state LayerStack sharing a single ``(count, ...)`` parameter stack.
+
+  During ``init``, delegates directly to ``_LayerStack.__call__`` so parameter keys,
+  ``(count, ...)`` stacked shapes, and per-layer initialization RNG match stock
+  ``_LayerStackNoState`` bit-for-bit.
+
+  During ``apply``, executes blocks ``[0, count - tail_count)`` and
+  ``[count - tail_count, count)`` as two chained ``hk.scan`` stages over the same
+  stacked parameters while preserving global block indices and threading the exact
+  Haiku RNG carry across the split boundary.
+  """
+
+  def __init__(
+      self,
+      f: WrappedFn,
+      count: int,
+      tail_count: int,
+      unroll: int = 1,
+      head_wrapper: Optional[Callable[[WrappedFn], WrappedFn]] = None,
+      tail_wrapper: Optional[Callable[[WrappedFn], WrappedFn]] = None,
+      head_context: Optional[Callable[[], contextlib.AbstractContextManager]] = None,
+      tail_context: Optional[Callable[[], contextlib.AbstractContextManager]] = None,
+      name: Optional[str] = None,
+      use_rng: bool = True,
+  ):
+    super().__init__(
+        count=count,
+        unroll=unroll,
+        name=name if name is not None else '__layer_stack_no_state',
+        use_rng=use_rng,
+    )
+    _check_no_varargs(f)
+    self._f = f
+    self._tail_count = max(0, min(int(count), int(tail_count)))
+    self._head_wrapper = head_wrapper
+    self._tail_wrapper = tail_wrapper
+    self._head_context = head_context
+    self._tail_context = tail_context
+
+  @hk.transparent
+  def _call_wrapped(self, args, y):
+    del y
+    ret = self._f(*args)
+    if len(args) == 1:
+      ret = (ret,)
+    return ret, None
+
+  def __call__(self, x, *args_ys):
+    if hk.running_init():
+      init_ctx = self._head_context() if self._head_context is not None else nullcontext()
+      with init_ctx:
+        return super().__call__(x, *args_ys)
+
+    count = self._count
+    if count <= 0:
+      return x, None
+
+    head_count = count - self._tail_count
+    tail_count = self._tail_count
+
+    def _make_layer(wrapped_f):
+      def layer(carry: LayerStackCarry, scanned: LayerStackScanned):
+        rng = carry.rng
+
+        def getter(next_getter, value, context):
+          trailing_dims = len(context.original_shape) + 1
+          assert value.shape[value.ndim - trailing_dims] == count, (
+              f'Attempting to use a parameter stack of size '
+              f'{value.shape[value.ndim - trailing_dims]} for a LayerStack of '
+              f'size {count}.'
+          )
+          sliced_value = jax.lax.dynamic_index_in_dim(
+              value, scanned.i, axis=value.ndim - trailing_dims, keepdims=False
+          )
+          return next_getter(sliced_value)
+
+        with hk.experimental.custom_getter(getter):
+          if rng is None:
+            ret = wrapped_f(*carry.x)
+          else:
+            rng, rng_ = jax.random.split(rng)
+            with hk.with_rng(rng_):
+              ret = wrapped_f(*carry.x)
+        if len(carry.x) == 1:
+          ret = (ret,)
+        return LayerStackCarry(x=ret, rng=rng), None
+
+      return layer
+
+    carry = LayerStackCarry(
+        x=x, rng=hk.maybe_next_rng_key() if self._use_rng else None)
+
+    # Always use hk.scan (never raw jax.lax.scan): hk.remat and nested Haiku
+    # modules inside `layer` require hk.scan's internal_state threading and
+    # push_jax_trace_level() to avoid leaking RNG tracers (Metal 65061e3).
+    if head_count > 0:
+      head_f = self._head_wrapper(self._f) if self._head_wrapper is not None else self._f
+      scanned_head = LayerStackScanned(
+          i=jnp.arange(0, head_count, dtype=jnp.int32),
+          args_ys=None,
+      )
+      ctx = self._head_context() if self._head_context is not None else nullcontext()
+      with ctx:
+        carry, _ = hk.scan(
+            _make_layer(head_f),
+            carry,
+            scanned_head,
+            length=head_count,
+            unroll=_effective_unroll(self._unroll, head_count),
+        )
+
+    if tail_count > 0:
+      tail_f = self._tail_wrapper(self._f) if self._tail_wrapper is not None else self._f
+      scanned_tail = LayerStackScanned(
+          i=jnp.arange(head_count, count, dtype=jnp.int32),
+          args_ys=None,
+      )
+      ctx = self._tail_context() if self._tail_context is not None else nullcontext()
+      with ctx:
+        carry, _ = hk.scan(
+            _make_layer(tail_f),
+            carry,
+            scanned_tail,
+            length=tail_count,
+            unroll=_effective_unroll(self._unroll, tail_count),
+        )
+
+    return carry.x, None
+
+
+def split_layer_stack(
+    num_layers: int,
+    tail_count: int,
+    *,
+    unroll: int = 1,
+    head_wrapper: Optional[Callable[[WrappedFn], WrappedFn]] = None,
+    tail_wrapper: Optional[Callable[[WrappedFn], WrappedFn]] = None,
+    head_context: Optional[Callable[[], contextlib.AbstractContextManager]] = None,
+    tail_context: Optional[Callable[[], contextlib.AbstractContextManager]] = None,
+    name: Optional[str] = None,
+    use_rng: bool = True,
+):
+  """No-state LayerStack running ``num_layers - tail_count`` head + ``tail_count`` tail layers.
+
+  Preserves the exact ``(num_layers, ...)`` Haiku parameter stack, global layer indices,
+  ``hk.running_init()`` behavior, and ``hk.scan`` RNG carry across the split seam.
+  """
+  def iterate(f):
+    _check_no_varargs(f)
+
+    @functools.wraps(f)
+    def wrapped(*args):
+      ret = _SplitLayerStackNoState(
+          f,
+          count=num_layers,
+          tail_count=tail_count,
+          unroll=unroll,
+          head_wrapper=head_wrapper,
+          tail_wrapper=tail_wrapper,
+          head_context=head_context,
+          tail_context=tail_context,
+          name=name,
+          use_rng=use_rng,
+      )(args, None)[0]
+      if len(args) == 1:
+        ret = ret[0]
+      return ret
+
+    return wrapped
+
+  return iterate
 
 
 def layer_stack(num_layers: int,

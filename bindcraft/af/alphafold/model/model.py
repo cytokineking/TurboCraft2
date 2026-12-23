@@ -11,6 +11,12 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+#
+# Modifications Copyright (c) 2026 Ariax Bio, LLC.
+# SPDX-License-Identifier: Apache-2.0 AND LicenseRef-AriaxBio-SAL-1.0
+# Modified for TurboCraft2 (runtime acceleration hooks and rolled-recycle support);
+# Ariax Bio, LLC modifications are governed by LICENSE; underlying AlphaFold 2
+# code remains governed by Apache-2.0 (see LICENSES/Apache-2.0.txt).
 
 """Code for constructing the model."""
 from typing import Any, Mapping, Optional, Union
@@ -18,9 +24,11 @@ from typing import Any, Mapping, Optional, Union
 from absl import logging
 from bindcraft.af.alphafold.model import modules
 from bindcraft.af.alphafold.model import modules_multimer
+from bindcraft.af.alphafold.model import utils
 
 import haiku as hk
 import jax
+import jax.numpy as jnp
 import ml_collections
 import numpy as np
 
@@ -63,16 +71,23 @@ class RunModel:
                 'prev_pos': np.zeros([L,37,3])}
         if self.config.global_config.use_dgram:
           prev['prev_dgram'] = np.zeros([L,L,64])
-        feat["prev"] = prev
 
       ################################
       # decide how to run recycles
       ################################
       if self.config.model.num_recycle:
+        gc = self.config.model.global_config
+        if 'prev_pair' in prev:
+          if utils.bf16_pair_output_enabled(gc):
+            if getattr(prev['prev_pair'], 'dtype', None) != jnp.bfloat16:
+              prev = {**prev, 'prev_pair': jnp.asarray(prev['prev_pair'], dtype=jnp.bfloat16)}
+          elif not (bool(getattr(gc, 'bfloat16', False)) and bool(getattr(gc, 'bfloat16_output', False))):
+            if getattr(prev['prev_pair'], 'dtype', None) != jnp.float32:
+              prev = {**prev, 'prev_pair': jnp.asarray(prev['prev_pair'], dtype=jnp.float32)}
         # use scan()
         def loop(prev, sub_key):
-          feat["prev"] = prev
-          results = self.apply_fn(params, sub_key, feat)
+          recycled_feat = {**feat, "prev": prev}
+          results = self.apply_fn(params, sub_key, recycled_feat)
           prev = results["prev"]
           if "backprop" not in self.mode:
               prev = jax.lax.stop_gradient(prev)
@@ -89,7 +104,7 @@ class RunModel:
       
       else:
         # single pass
-        results = self.apply_fn(params, key, feat)
+        results = self.apply_fn(params, key, {**feat, "prev": prev})
       
       return results
     

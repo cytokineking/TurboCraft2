@@ -38,6 +38,7 @@ from bindcraft.af.alphafold.model import geometry
 from bindcraft.af.alphafold.model import layer_stack
 from bindcraft.af.alphafold.model import modules
 from bindcraft.af.alphafold.model import prng
+from bindcraft.af.alphafold.model import remat_policy
 from bindcraft.af.alphafold.model import utils
 
 import haiku as hk
@@ -328,6 +329,11 @@ class EmbeddingsAndEvoformer(hk.Module):
       pair_activations = left_single[:, None] + right_single[None]
       mask_2d = batch['seq_mask'][:, None] * batch['seq_mask'][None, :]
       mask_2d = mask_2d.astype(dtype)
+      tri_attn_kv_perm = (
+          batch.get('tri_attn_kv_perm')
+          if gc.get('tri_attn_kv_perm_enabled', False)
+          else None
+      )
 
       if c.recycle_pos:
         prev_pseudo_beta = modules.pseudo_beta_fn(batch['aatype'], batch['prev_pos'], None)
@@ -375,7 +381,8 @@ class EmbeddingsAndEvoformer(hk.Module):
             padding_mask_2d=mask_2d,
             multichain_mask_2d=multichain_mask,
             use_dropout=batch["use_dropout"],
-            safe_key=safe_subkey)
+            safe_key=safe_subkey,
+            kv_perm=tri_attn_kv_perm)
         pair_activations += template_act
 
       # Extra MSA stack.
@@ -398,7 +405,8 @@ class EmbeddingsAndEvoformer(hk.Module):
             activations=act,
             masks=extra_masks,
             use_dropout=batch["use_dropout"],
-            safe_key=safe_subkey)
+            safe_key=safe_subkey,
+            kv_perm=tri_attn_kv_perm)
         return (extra_evoformer_output, safe_key)
 
       extra_evoformer_fn = _wrap_tpu_remat(extra_evoformer_fn, gc)
@@ -436,7 +444,8 @@ class EmbeddingsAndEvoformer(hk.Module):
             activations=act,
             masks=evoformer_masks,
             use_dropout=batch["use_dropout"],
-            safe_key=safe_subkey)
+            safe_key=safe_subkey,
+            kv_perm=tri_attn_kv_perm)
         return (evoformer_output, safe_key)
 
       safe_key, safe_subkey = prng.safe_split(safe_key, skip=skip_all_dropout)
@@ -470,10 +479,11 @@ class EmbeddingsAndEvoformer(hk.Module):
             msa_activations[0],
     })
 
-    # Convert back to float32 if we're not saving memory.
+    # Convert back to float32 if we're not saving memory (optionally keeping pair in BF16).
     if not gc.bfloat16_output:
+      keep_pair_bf16 = utils.bf16_pair_output_enabled(gc)
       for k, v in output.items():
-        if v.dtype == jnp.bfloat16:
+        if v.dtype == jnp.bfloat16 and not (keep_pair_bf16 and k == 'pair'):
           output[k] = v.astype(jnp.float32)
 
     return output
@@ -488,7 +498,7 @@ class TemplateEmbedding(hk.Module):
     self.global_config = global_config
 
   def __call__(self, query_embedding, template_batch, padding_mask_2d,
-               multichain_mask_2d, use_dropout, safe_key=None):
+               multichain_mask_2d, use_dropout, safe_key=None, kv_perm=None):
     """Generate an embedding for a set of templates.
 
     Args:
@@ -530,7 +540,8 @@ class TemplateEmbedding(hk.Module):
                                padding_mask_2d,
                                multichain_mask_2d,
                                use_dropout,
-                               safe_key)
+                               safe_key,
+                               kv_perm=kv_perm)
 
     safe_key, unsafe_key = prng.safe_split(safe_key, skip=skip_all_dropout)
     if skip_all_dropout or unsafe_key is None:
@@ -564,7 +575,8 @@ class SingleTemplateEmbedding(hk.Module):
     self.global_config = global_config
 
   def __call__(self, query_embedding, template_batch,               
-               padding_mask_2d, multichain_mask_2d, use_dropout, safe_key):
+               padding_mask_2d, multichain_mask_2d, use_dropout, safe_key,
+               kv_perm=None):
     """Build the single template embedding graph.
 
     Args:
@@ -684,7 +696,8 @@ class SingleTemplateEmbedding(hk.Module):
           act=act,
           pair_mask=padding_mask_2d,
           use_dropout=use_dropout,
-          safe_key=safe_subkey)
+          safe_key=safe_subkey,
+          kv_perm=kv_perm)
       return (act, safe_key)
 
     template_iteration_fn = _wrap_tpu_remat(template_iteration_fn, gc)
@@ -712,7 +725,7 @@ class TemplateEmbeddingIteration(hk.Module):
     self.config = config
     self.global_config = global_config
 
-  def __call__(self, act, pair_mask, use_dropout, safe_key=None):
+  def __call__(self, act, pair_mask, use_dropout, safe_key=None, kv_perm=None):
     """Build a single iteration of the template embedder.
 
     Args:
@@ -802,14 +815,16 @@ class TemplateEmbeddingIteration(hk.Module):
                                   name='triangle_attention_starting_node'),
         act,
         pair_mask,
-        safe_key=next(sub_keys))
+        safe_key=next(sub_keys),
+        kv_perm=kv_perm)
 
     act = dropout_wrapper_fn(
         modules.TriangleAttention(c.triangle_attention_ending_node, gc,
                                   name='triangle_attention_ending_node'),
         act,
         pair_mask,
-        safe_key=next(sub_keys))
+        safe_key=next(sub_keys),
+        kv_perm=kv_perm)
 
     act = dropout_wrapper_fn(
         modules.Transition(c.pair_transition, gc,

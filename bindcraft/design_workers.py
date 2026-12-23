@@ -406,13 +406,13 @@ def design_worker_launch_stagger(settings: dict) -> float:
     return float(os.environ.get('BINDCRAFT_WORKER_LAUNCH_STAGGER', settings.get('worker_launch_stagger', PACKED_LAUNCH_STAGGER_SECONDS)))
 
 def campaign_length_buckets(settings: dict) -> tuple[tuple[int, ...], ...]:
-    from bindcraft.af2 import campaign_length_bucket, padded_prediction_length
+    from bindcraft.af2 import af2_length_bucket, padded_prediction_length
     from bindcraft.protein_preparation import crops_a_disordered_target, prepare_targets
     from bindcraft.settings import build_design_settings
     design_settings = build_design_settings(settings)
     binder_lengths = None if design_settings.binder.scaffold else design_settings.binder.lengths  #fold conditioning case
     unique_lengths = sorted(set(binder_lengths or ()))
-    bucket_size = campaign_length_bucket(settings)
+    bucket_size = af2_length_bucket(settings)
     target_offset = 0
     if len(unique_lengths) > 1 and design_settings.binder.copies == 1 and design_settings.targets and not crops_a_disordered_target(design_settings):
         try:

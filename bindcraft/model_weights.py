@@ -1,12 +1,16 @@
+import logging
 import os
 import shutil
 import sys
 import tarfile
+import traceback
 import urllib.error
 import urllib.request
 from collections.abc import Callable, Iterable
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from pathlib import Path
+
+logger = logging.getLogger(__name__)
 
 MPNN_WEIGHT_VARIANTS = {'neutral': 'weights_neutral', 'negative': 'weights_negative', 'positive': 'weights_positive'}
 DEFAULT_MPNN_MODEL = 'v_48_020'
@@ -105,15 +109,17 @@ def load_alphafold_model_parameters(
     data_dir: str | None,
     *,
     fuse: bool = True,
+    bf16_residency: bool | None = None,
     max_workers: int = DEFAULT_WEIGHT_LOAD_WORKERS,
     loader: Callable[..., object] | None = None,
 ) -> dict[str, object]:
-    """Load AlphaFold Haiku parameters for `models` using bounded parallel `.npz` I/O.
+    """Load AlphaFold Haiku parameters for `models` using bounded rolling-window `.npz` I/O.
 
     Preserves deterministic input dict order and raises the earliest failing model's error.
-    When using the default AlphaFold loader, disk read + zlib decompression runs across
-    up to `min(max_workers, len(unique_models))` threads while Haiku/JAX tree assembly
-    runs sequentially on the calling thread to avoid concurrent device queue contention.
+    When using the default AlphaFold loader, disk read + zlib decompression runs across a
+    rolling window of up to `min(max_workers, RAW_NPZ_ROLLING_WINDOW)` threads reading
+    directly via `np.load(path)` (avoiding `io.BytesIO(f.read())` host RAM doubling) while
+    Haiku/JAX tree assembly runs sequentially on the calling thread.
     """
     model_names = tuple(models)
     if not model_names:
@@ -128,6 +134,14 @@ def load_alphafold_model_parameters(
         getattr(raw_loader, '__module__', None) == 'bindcraft.af.alphafold.model.data'
         and getattr(raw_loader, '__qualname__', None) == 'get_model_haiku_params'
     )
+    use_cpu_prep = (
+        use_raw_npz
+        and getattr(af_utils.flat_params_to_haiku, '__module__', None) == 'bindcraft.af.alphafold.model.utils'
+        and getattr(af_utils.flat_params_to_haiku, '__qualname__', None) == 'flat_params_to_haiku'
+    )
+    use_bf16 = bool(bf16_residency)
+    import jax
+    x64_enabled = bool(jax.config.jax_enable_x64)
 
     def _missing(model_name: str) -> ValueError:
         return ValueError(f'no AlphaFold parameters for {model_name!r} in data_dir {data_dir!r}; run "bindcraft fetch-weights" to download them')
@@ -138,29 +152,93 @@ def load_alphafold_model_parameters(
             raise _missing(model_name)
         return raw
 
+    def _load_raw_and_prepare(model_name: str):
+        raw = _load_raw(model_name)
+        return af_utils.prepare_haiku_params_cpu(
+            raw,
+            fuse=fuse,
+            bf16_residency=use_bf16,
+            consume_input=True,
+            x64_enabled=x64_enabled,
+        )
+
     def _load_via_callable(model_name: str):
-        params = raw_loader(model_name=model_name, data_dir=data_dir, fuse=fuse)
+        if bf16_residency is None:
+            params = raw_loader(model_name=model_name, data_dir=data_dir, fuse=fuse)
+        else:
+            params = raw_loader(
+                model_name=model_name,
+                data_dir=data_dir,
+                fuse=fuse,
+                bf16_residency=bf16_residency,
+            )
         if params is None:
             raise _missing(model_name)
         return params
 
+    def _raw_bf16_candidate_bytes(raw_dict: dict) -> int:
+        total = 0
+        for path, array in raw_dict.items():
+            if '//' not in path:
+                continue
+            scope, name = path.split('//', 1)
+            if af_utils.is_bf16_resident_param(scope, name) and getattr(array, 'ndim', 0) >= 2:
+                dtype_str = str(getattr(array, 'dtype', ''))
+                if dtype_str == 'float32':
+                    total += int(array.nbytes) // 2
+                elif dtype_str == 'float64' and not x64_enabled:
+                    total += int(array.nbytes) // 4
+        return total
+
     unique_names = tuple(dict.fromkeys(model_names))
     worker_count = min(max(1, int(max_workers)), len(unique_names))
     loaded_by_name: dict[str, object] = {}
+    total_saved_bytes = 0
+
+    def _assemble_raw(name: str, raw: dict) -> tuple[object, int]:
+        saved = _raw_bf16_candidate_bytes(raw) if use_bf16 else 0
+        params = af_utils.flat_params_to_haiku(
+            raw,
+            fuse=fuse,
+            bf16_residency=use_bf16,
+            model_name=name,
+        )
+        return params, saved
+
+    def _clear_inner_traceback(exc: BaseException) -> None:
+        tb = exc.__traceback__
+        if tb is not None and tb.tb_next is not None:
+            traceback.clear_frames(tb.tb_next)
 
     if worker_count <= 1:
-        for name in unique_names:
-            if use_raw_npz:
-                raw = _load_raw(name)
-                loaded_by_name[name] = af_utils.flat_params_to_haiku(raw, fuse=fuse)
-                del raw
-            else:
-                loaded_by_name[name] = _load_via_callable(name)
+        raw = None
+        params = None
+        try:
+            for name in unique_names:
+                if use_raw_npz:
+                    raw = _load_raw(name)
+                    params, saved = _assemble_raw(name, raw)
+                    raw = None
+                    loaded_by_name[name] = params
+                    total_saved_bytes += saved
+                    params = None
+                else:
+                    loaded_by_name[name] = _load_via_callable(name)
+        except Exception as exc:
+            raw = None
+            params = None
+            loaded_by_name.clear()
+            _clear_inner_traceback(exc)
+            raise
     else:
-        errors: dict[str, Exception] = {}
-        worker_fn = _load_raw if use_raw_npz else _load_via_callable
+        index_by_name = {name: idx for idx, name in enumerate(unique_names)}
+        earliest_failure: tuple[int, Exception] | None = None
+        worker_fn = _load_raw_and_prepare if use_cpu_prep else (_load_raw if use_raw_npz else _load_via_callable)
         window = min(worker_count, RAW_NPZ_ROLLING_WINDOW) if use_raw_npz else worker_count
         pending_iter = iter(unique_names)
+        result = None
+        host_tree = None
+        params = None
         with ThreadPoolExecutor(max_workers=window) as executor:
             in_flight = {}
             for _ in range(window):
@@ -170,25 +248,84 @@ def load_alphafold_model_parameters(
                 in_flight[executor.submit(worker_fn, next_name)] = next_name
             while in_flight:
                 done, _ = wait(in_flight, return_when=FIRST_COMPLETED)
-                while done:
-                    future = done.pop()
-                    name = in_flight.pop(future)
+                done_items = sorted(
+                    ((index_by_name[in_flight.pop(future)], future) for future in done),
+                    key=lambda item: item[0],
+                )
+                done.clear()
+                while done_items:
+                    idx, future = done_items.pop(0)
+                    name = unique_names[idx]
+                    if future.cancelled():
+                        del future
+                        continue
+                    if earliest_failure is not None and idx >= earliest_failure[0]:
+                        del future
+                        continue
                     try:
                         result = future.result()
-                        if use_raw_npz:
-                            loaded_by_name[name] = af_utils.flat_params_to_haiku(result, fuse=fuse)
-                            del result
-                        else:
+                        del future
+                        if use_cpu_prep:
+                            host_tree, saved = result
+                            result = None
+                            params = af_utils.haiku_params_to_device(host_tree, saved, model_name=name)
+                            host_tree = None
+                            if earliest_failure is None:
+                                loaded_by_name[name] = params
+                                total_saved_bytes += saved
+                            params = None
+                        elif use_raw_npz:
+                            params, saved = _assemble_raw(name, result)
+                            result = None
+                            if earliest_failure is None:
+                                loaded_by_name[name] = params
+                                total_saved_bytes += saved
+                            params = None
+                        elif earliest_failure is None:
                             loaded_by_name[name] = result
+                        result = None
                     except Exception as exc:
-                        errors[name] = exc
-                    del future
+                        result = None
+                        host_tree = None
+                        params = None
+                        future = None
+                        del future
+                        _clear_inner_traceback(exc)
+                        loaded_by_name.clear()
+                        if earliest_failure is None or idx < earliest_failure[0]:
+                            earliest_failure = (idx, exc)
+                        for queued in list(in_flight):
+                            if queued.cancel():
+                                in_flight.pop(queued, None)
+                        queued = None
+                while earliest_failure is None and len(in_flight) < window:
                     next_name = next(pending_iter, None)
-                    if next_name is not None:
-                        in_flight[executor.submit(worker_fn, next_name)] = next_name
-        for name in unique_names:
-            if name in errors:
-                raise errors[name]
+                    if next_name is None:
+                        break
+                    in_flight[executor.submit(worker_fn, next_name)] = next_name
+            in_flight.clear()
+        done = None
+        done_items = None
+        queued = None
+        future = None
+        result = None
+        host_tree = None
+        params = None
+        del pending_iter
+        if earliest_failure is not None:
+            loaded_by_name.clear()
+            earliest_err = earliest_failure[1]
+            earliest_failure = None
+            raise earliest_err
+
+    if use_raw_npz and use_bf16 and total_saved_bytes:
+        logger.info(
+            'bindcraft: BF16 weight residency saved %.2f MiB (%.4f GiB) across %d model(s) (%d bytes)',
+            total_saved_bytes / (1024.0 ** 2),
+            total_saved_bytes / (1024.0 ** 3),
+            len(unique_names),
+            total_saved_bytes,
+        )
 
     return {name: loaded_by_name[name] for name in model_names}
 

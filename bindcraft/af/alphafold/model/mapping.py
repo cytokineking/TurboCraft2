@@ -11,6 +11,12 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+#
+# Modifications Copyright (c) 2026 Ariax Bio, LLC.
+# SPDX-License-Identifier: Apache-2.0 AND LicenseRef-AriaxBio-SAL-1.0
+# Modified for TurboCraft2 (sharded_apply self-attention aliasing preservation);
+# Ariax Bio, LLC modifications are governed by LICENSE; underlying AlphaFold 2
+# code remains governed by Apache-2.0 (see LICENSES/Apache-2.0.txt).
 
 """Specialized mapping functions."""
 

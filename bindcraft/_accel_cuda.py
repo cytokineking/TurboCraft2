@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import ctypes
+import functools
 import glob
 import hashlib
 import importlib.metadata
@@ -33,7 +34,37 @@ from bindcraft._gpu_env import (
 )
 
 _FALSE_VALUES = frozenset({"0", "false", "f", "no", "n", "off"})
+_TRUE_VALUES = frozenset({"1", "true", "t", "yes", "y", "on"})
 _SELFTEST_SCHEMA_VERSION = "tc2_v3"
+
+SM90_CUDNN_TRI_ATTN_ENV = "BC2_CUDA_SM90_CUDNN_TRI_ATTN"
+# Conservative VRAM-gated unchunked length ceiling for Hopper SM90 cuDNN WGMMA
+# triangle attention in `"auto"` mode. Calibrated from H100 80GB SXM/NVL live
+# measurements (`+0.82 GiB` @ N=480, `+1.74 GiB` @ N=640, `+14.77 GiB` @ N=1280
+# unchunked / `~+3.13 GiB` @ N=1280 chunk_b=256 -> 42.74 GiB JAX peak on 80 GB
+# H100 SXM whose default 75% JAX budget is `59.74 GiB`).
+CUDA_SM90_CUDNN_TRI_MAX_LEN_TIERS_GIB: tuple[tuple[float, int], ...] = (
+    (16.0, 480),
+    (22.0, 640),
+    (42.0, 768),
+    (56.0, 1280),
+)
+# Max fraction of effective VRAM budget permitted for the estimated O(B*H*S^2)
+# BF16 cuDNN fmha_dbias workspace in `"auto"` mode (allows N=480/640 unchunked
+# and N=1280 sb=256 on 80 GB H100 while blocking N=1280 unchunked +15.6 GiB).
+_SM90_CUDNN_TRI_WORKSPACE_VRAM_FRAC = 0.20
+# Forward-only validation allocates no backward dBias workspace; use a separate
+# forward estimate cap allowing N=1280 unchunked on >=40 GiB Hopper GPUs.
+_SM90_CUDNN_TRI_FWD_WORKSPACE_VRAM_FRAC = 0.15
+_SM90_CUDNN_TRI_FWD_MIN_GIB_1280 = 40.0
+# Preferred outer-batch chunk sizes for TriangleAttention-only chunking when
+# unchunked backward dBias workspace exceeds the 0.20 * VRAM budget.
+_SM90_CUDNN_TRI_CHUNK_B_LADDER: tuple[int, ...] = (256, 128)
+# Minimum sequence length for SM90 cuDNN WGMMA triangle attention in `"auto"`
+# mode. Live H100 NVL runs proved wins at N=480 (+10.87%), N=640 (+15.12%),
+# N=1280 sb=256 (+40.21%), and N=1280 sb=None (+32.56%) with +0.00 GiB VRAM
+# delta, while regressing -13.44% at N=192. Explicit `=1` keeps `n_qo >= 16`.
+_SM90_CUDNN_TRI_ATTN_AUTO_MIN_N = 384
 
 _NVIDIA_LIBS_PRELOADED = False
 _CUEQ_SELFTEST_CACHE: dict[tuple[str, bool], bool] = {}
@@ -192,12 +223,43 @@ def is_cuda_backend() -> bool:
     return False
 
 
+def _target_cuda_device():
+    """Return the active CUDA/GPU device, respecting ``jax.config.jax_default_device``."""
+    try:
+        default_dev = getattr(jax.config, "jax_default_device", None)
+        if default_dev is not None and str(getattr(default_dev, "platform", "") or "").lower() in ("gpu", "cuda"):
+            return default_dev
+    except Exception:
+        pass
+    for query in ("cuda", "gpu", None):
+        try:
+            devs = jax.devices() if query is None else jax.devices(query)
+            if devs:
+                return devs[0]
+        except Exception:
+            continue
+    return None
+
+
+def _target_cuda_ordinal(dev) -> int:
+    if dev is None:
+        return 0
+    try:
+        raw_ord = getattr(dev, "local_hardware_id", None)
+        if raw_ord is None:
+            raw_ord = getattr(dev, "id", 0)
+        return int(raw_ord or 0)
+    except Exception:
+        return 0
+
+
 def cuda_compute_capability() -> tuple[int, int]:
-    """Return (major, minor) CUDA compute capability of device 0, or (0, 0) if unknown."""
+    """Return (major, minor) CUDA compute capability of the active target device, or (0, 0) if unknown."""
     if not is_cuda_backend():
         return (0, 0)
     try:
-        raw = getattr(jax.devices()[0], "compute_capability", None)
+        target_dev = _target_cuda_device()
+        raw = getattr(target_dev, "compute_capability", None) if target_dev is not None else None
         if raw is None:
             return (0, 0)
         if isinstance(raw, tuple) and len(raw) >= 2:
@@ -327,8 +389,9 @@ def cuda_device_info() -> dict:
     }
     if info["is_cuda"]:
         try:
-            d0 = jax.devices()[0]
-            info["device_kind"] = getattr(d0, "device_kind", None)
+            d0 = _target_cuda_device()
+            if d0 is not None:
+                info["device_kind"] = getattr(d0, "device_kind", None)
             cc = cuda_compute_capability()
             if cc != (0, 0):
                 info["compute_capability"] = f"{cc[0]}.{cc[1]}"
@@ -338,15 +401,12 @@ def cuda_device_info() -> dict:
 
 
 def _cuda_default_mempool_lib_and_handle():
-    """Return (libcuda, CUmemoryPool) for device 0 under cuda_async, or (None, None)."""
+    """Return (libcuda, CUmemoryPool) for the active target device under cuda_async, or (None, None)."""
     if os.environ.get("XLA_PYTHON_CLIENT_ALLOCATOR", "").strip().lower() != "cuda_async":
         return None, None
     if not is_cuda_backend():
         return None, None
-    try:
-        dev_ordinal = int(getattr(jax.devices()[0], "local_hardware_id", 0) or 0)
-    except Exception:
-        dev_ordinal = 0
+    dev_ordinal = _target_cuda_ordinal(_target_cuda_device())
     try:
         lib = ctypes.CDLL("libcuda.so.1")
         lib.cuInit.argtypes = [ctypes.c_uint]
@@ -413,9 +473,10 @@ def effective_cuda_vram_gib() -> float:
     free_gib: float | None = None
     self_held_gib = 0.0
     from_jax_limit = False
+    target_dev = _target_cuda_device()
     if is_cuda_backend():
         try:
-            stats = jax.devices()[0].memory_stats() or {}
+            stats = (target_dev.memory_stats() if target_dev is not None else {}) or {}
             b_lim = stats.get("bytes_limit")
             if b_lim and int(b_lim) > 0:
                 total_gib = float(b_lim) / (1024.0 ** 3)
@@ -431,13 +492,14 @@ def effective_cuda_vram_gib() -> float:
         except Exception:
             pass
     if total_gib <= 0.0:
+        dev_ordinal = _target_cuda_ordinal(target_dev)
         cvd_tokens = _visible_cuda_device_tokens()
         if cvd_tokens is not None:
             if not cvd_tokens:
                 return 0.0
-            first_dev = cvd_tokens[0]
+            first_dev = cvd_tokens[dev_ordinal] if 0 <= dev_ordinal < len(cvd_tokens) else cvd_tokens[0]
         else:
-            first_dev = ""
+            first_dev = str(dev_ordinal) if dev_ordinal > 0 else ""
         rows = _query_nvidia_smi_rows("memory.free,memory.total", device=first_dev, timeout=5.0)
         if rows:
             parts = rows[0]
@@ -621,6 +683,7 @@ def _selftest_fingerprint(
         "backend": backend_name,
         "cuda_major": major,
         "pad_kv8": bool(pad_kv8),
+        "device_key": _active_cuda_device_key(),
         "device_kind": info.get("device_kind"),
         "cc": info.get("compute_capability"),
         "driver": info.get("driver_version"),
@@ -706,7 +769,9 @@ def _cueq_triangle_attention_guarded(cuex, q, k, v, tri_bias, tri_mask, scale: f
 
 def _active_cuda_device_key() -> str:
     try:
-        d0 = jax.devices()[0]
+        d0 = _target_cuda_device()
+        if d0 is None:
+            return "cuda:0"
         return f"{getattr(d0, 'device_kind', 'cuda')}:{getattr(d0, 'id', 0)}"
     except Exception:
         return "cuda:0"
@@ -834,7 +899,430 @@ def cueq_tri_attn_available() -> bool:
     return False
 
 
-def cuda_attention_forward(attn_module, q_data, m_data, bias, nonbatched_bias=None):
+def _cudnn_sm90_tri_attn_raw(q, k, v, tri_bias, kvl, *, scale: float, implementation: str):
+    return jax.nn.dot_product_attention(
+        q,
+        k,
+        v,
+        bias=tri_bias,
+        key_value_seq_lengths=kvl,
+        scale=scale,
+        implementation=implementation,
+    )
+
+
+@functools.lru_cache(maxsize=16)
+def _make_sm90_cudnn_tri_attn_op(scale: float, implementation: str):
+    """Build a custom_vjp + sequential_vmap wrapper around cuDNN SDPA tri-attention.
+
+    Unbatched calls invoke ``dot_product_attention`` exactly once in forward and
+    once in backward (saving the VJP closure rather than recomputing forward).
+    Under ``jax.vmap``, ``sequential_vmap`` peels the vmap axis(es) lane-by-lane so
+    JAX 0.11's cuDNN batcher never fails reshaping ``(T, 1, H, S, S)`` to
+    ``(T*B, H, S, S)`` or tiles a shared ``(1, H, S, S)`` bias across ``T*B``,
+    preserving exact ``(T, 1, H, S, S)`` dBias and zero cross-lane leakage.
+    """
+    from jax import custom_batching
+
+    @custom_batching.sequential_vmap
+    def _fwd_only(q, k, v, tri_bias, kvl):
+        return _cudnn_sm90_tri_attn_raw(
+            q, k, v, tri_bias, kvl, scale=scale, implementation=implementation
+        )
+
+    @custom_batching.sequential_vmap
+    def _vjp_fwd(q, k, v, tri_bias, kvl):
+        return jax.vjp(
+            lambda qq, kk, vv, bb: _cudnn_sm90_tri_attn_raw(
+                qq, kk, vv, bb, kvl, scale=scale, implementation=implementation
+            ),
+            q,
+            k,
+            v,
+            tri_bias,
+        )
+
+    @custom_batching.sequential_vmap
+    def _vjp_bwd(vjp_fn, dout):
+        dq, dk, dv, db = vjp_fn(dout)
+        return (dq, dk, dv, db, None)
+
+    @jax.custom_vjp
+    def _op(q, k, v, tri_bias, kvl):
+        return _fwd_only(q, k, v, tri_bias, kvl)
+
+    _op.defvjp(_vjp_fwd, _vjp_bwd)
+    return _op
+
+
+def sm90_cudnn_tri_attn_mode() -> str:
+    """Resolve ``BC2_CUDA_SM90_CUDNN_TRI_ATTN`` into ``'0'``, ``'1'``, or ``'auto'`` (default ``'auto'``)."""
+    raw = os.environ.get(SM90_CUDNN_TRI_ATTN_ENV, "auto").strip().lower()
+    if not raw or raw == "auto":
+        return "auto"
+    if raw in _FALSE_VALUES:
+        return "0"
+    if raw in _TRUE_VALUES:
+        return "1"
+    warnings.warn(
+        f"Unknown {SM90_CUDNN_TRI_ATTN_ENV}={raw!r}; falling back to '0'.",
+        RuntimeWarning,
+    )
+    return "0"
+
+
+def sm90_cudnn_tri_attn_max_len(
+    effective_vram_gib: float | None = None,
+    *,
+    validation_mode: bool = False,
+) -> int:
+    """Return VRAM-gated max sequence length for SM90 cuDNN triangle attention in ``'auto'`` mode."""
+    gib = effective_cuda_vram_gib() if effective_vram_gib is None else float(effective_vram_gib)
+    if gib <= 0.0:
+        return 0
+    cap = 0
+    for min_gib, max_len in CUDA_SM90_CUDNN_TRI_MAX_LEN_TIERS_GIB:
+        if gib >= min_gib:
+            cap = max_len
+    if validation_mode and gib >= _SM90_CUDNN_TRI_FWD_MIN_GIB_1280:
+        cap = max(cap, 1280)
+    return cap
+
+
+def sm90_cudnn_tri_attn_fits_vram(
+    bsz: int,
+    num_head: int,
+    n_qo: int,
+    n_kv: int,
+    *,
+    effective_vram_gib: float | None = None,
+    validation_mode: bool = False,
+) -> bool:
+    """Return True if the estimated cuDNN SDPA workspace fits the VRAM budget.
+
+    Backward/training runs budget the BF16 ``fmha_dbias`` workspace
+    (``B * H * n_qo * n_kv * 2`` bytes <= ``0.20 * vram``). Forward-only
+    validation runs allocate no backward ``dBias`` buffer and instead apply a
+    dedicated forward budget (``0.25x`` conservative scratch <= ``0.15 * vram``,
+    allowing ``N=1280`` unchunked on ``>=40 GiB`` GPUs).
+    """
+    gib = effective_cuda_vram_gib() if effective_vram_gib is None else float(effective_vram_gib)
+    if gib <= 0.0:
+        return False
+    if max(int(n_qo), int(n_kv)) > sm90_cudnn_tri_attn_max_len(gib, validation_mode=validation_mode):
+        return False
+    if validation_mode:
+        extra_gib_fwd = (float(bsz) * float(num_head) * float(n_qo) * float(n_kv) * 0.5) / (1024.0 ** 3)
+        return extra_gib_fwd <= _SM90_CUDNN_TRI_FWD_WORKSPACE_VRAM_FRAC * gib
+    extra_gib = (float(bsz) * float(num_head) * float(n_qo) * float(n_kv) * 2.0) / (1024.0 ** 3)
+    return extra_gib <= _SM90_CUDNN_TRI_WORKSPACE_VRAM_FRAC * gib
+
+
+def resolve_sm90_cudnn_tri_attn_chunk_b(
+    bsz: int,
+    num_head: int,
+    n_qo: int,
+    n_kv: int,
+    *,
+    validation_mode: bool = False,
+    effective_vram_gib: float | None = None,
+) -> int | None:
+    """Return outer-batch chunk size for SM90 cuDNN ``TriangleAttention``.
+
+    Returns:
+      - ``None`` when ``(bsz, num_head, n_qo, n_kv)`` fits unchunked.
+      - ``256`` or ``128`` when outer-batch chunking fits within the VRAM budget
+        (keeping ``TriMul``, ``PairTransition``, and projections unchunked).
+      - ``0`` when even ``chunk_b=128`` does not fit (caller should fall back to ``cuex``).
+    """
+    gib = effective_cuda_vram_gib() if effective_vram_gib is None else float(effective_vram_gib)
+    if gib <= 0.0:
+        return 0
+    if sm90_cudnn_tri_attn_fits_vram(
+        bsz, num_head, n_qo, n_kv, effective_vram_gib=gib, validation_mode=validation_mode
+    ):
+        return None
+    if max(int(n_qo), int(n_kv)) > sm90_cudnn_tri_attn_max_len(gib, validation_mode=validation_mode):
+        return 0
+    for chunk_b in _SM90_CUDNN_TRI_CHUNK_B_LADDER:
+        if chunk_b < int(bsz) and sm90_cudnn_tri_attn_fits_vram(
+            chunk_b, num_head, n_qo, n_kv, effective_vram_gib=gib, validation_mode=validation_mode
+        ):
+            return chunk_b
+    return 0
+
+
+def _host_valid_mask(mask, *, is_additive_bias: bool = False) -> np.ndarray | None:
+    """Convert a non-tracer 1D/2D host mask array to bool, or return None if invalid."""
+    if mask is None or isinstance(mask, jax.core.Tracer):
+        return None
+    try:
+        arr = np.asarray(mask)
+    except Exception:
+        return None
+    if arr.ndim not in (1, 2) or arr.size == 0:
+        return None
+    if arr.dtype == np.bool_:
+        return arr
+    if np.issubdtype(arr.dtype, np.number):
+        if np.issubdtype(arr.dtype, np.floating) and not np.all(np.isfinite(arr)):
+            return None
+        threshold = -1e4 if is_additive_bias else 0
+        return arr > threshold
+    return None
+
+
+def is_contiguous_prefix_mask(mask, *, is_additive_bias: bool = False) -> bool:
+    """Host-side check that a 1D seq_mask or 2D pair_mask has only contiguous right-padded prefixes.
+
+    Returns ``False`` on JAX tracers, empty/non-1D/2D inputs, non-finite values, or
+    any interior gap (``False`` followed by ``True``). For 2D masks, checks both
+    rows and columns so both ``per_row`` and ``per_column`` TriangleAttention are
+    guaranteed gap-free. Intended to be called once on static host/packing arrays
+    (never per step inside ``jit``).
+    """
+    valid = _host_valid_mask(mask, is_additive_bias=is_additive_bias)
+    if valid is None:
+        return False
+    # True iff there is never a False immediately followed by a True along the axis.
+    if valid.ndim == 1:
+        return bool(valid.shape[0] <= 1 or np.all(valid[:-1] | ~valid[1:]))
+    rows_ok = valid.shape[1] <= 1 or bool(np.all(valid[:, :-1] | ~valid[:, 1:]))
+    cols_ok = valid.shape[0] <= 1 or bool(np.all(valid[:-1, :] | ~valid[1:, :]))
+    return rows_ok and cols_ok
+
+
+def analyze_prefix_or_kv_perm(
+    mask,
+    *,
+    is_additive_bias: bool = False,
+) -> tuple[bool, bool, np.ndarray | None]:
+    """Classify a 1D seq_mask (or 2D pair_mask) for SM90 cuDNN triangle attention.
+
+    Returns ``(is_contiguous_prefix, needs_kv_perm, kv_perm_int32_or_none)``:
+      - Contiguous right-padded prefix: ``(True, False, None)`` (zero-gather fast path).
+      - 1D mask with interior gap(s): ``(False, True, perm)`` where
+        ``perm = concat(live_indices, pad_indices)`` is a stable ``int32[S]`` bijection
+        (relative order preserved within live and padded groups).
+      - Non-factorizable 2D gap mask, tracer, empty, non-finite, or wrong rank:
+        ``(False, False, None)``.
+    """
+    valid = _host_valid_mask(mask, is_additive_bias=is_additive_bias)
+    if valid is None:
+        return False, False, None
+    if valid.ndim == 2:
+        rows_ok = valid.shape[1] <= 1 or bool(np.all(valid[:, :-1] | ~valid[:, 1:]))
+        cols_ok = valid.shape[0] <= 1 or bool(np.all(valid[:-1, :] | ~valid[1:, :]))
+        if rows_ok and cols_ok:
+            return True, False, None
+        return False, False, None
+    if valid.shape[0] <= 1 or bool(np.all(valid[:-1] | ~valid[1:])):
+        return True, False, None
+    live_idx = np.flatnonzero(valid).astype(np.int32)
+    pad_idx = np.flatnonzero(~valid).astype(np.int32)
+    return False, True, np.concatenate([live_idx, pad_idx], axis=0)
+
+
+def _resolve_sm90_cudnn_tri_attn_decision(
+    attn_module,
+    q_data,
+    bias,
+    nonbatched_bias,
+    *,
+    bsz: int,
+    n_qo: int,
+    n_kv: int,
+    num_head: int,
+    kd: int,
+    requested_backend: str,
+    effective_vram_gib: float | None = None,
+    kv_perm=None,
+    allow_batch_chunk: bool = False,
+    validation_mode: bool | None = None,
+) -> tuple[bool, int | None]:
+    """Atomically resolve ``(use_sm90, batch_chunk)`` with a single live VRAM query.
+
+    Preserves ``chunk_b == 0`` strictly as ``(False, None)`` so callers fall back to ``cuex``
+    rather than dispatching unchunked.
+    """
+    mode = sm90_cudnn_tri_attn_mode()
+    if mode == "0":
+        return False, None
+    if requested_backend in ("stock", "chunked"):
+        return False, None
+    has_prefix = bool(attn_module.global_config.get("contiguous_prefix_mask", False))
+    has_kv_perm = (
+        kv_perm is not None
+        and bool(attn_module.global_config.get("tri_attn_kv_perm_enabled", True))
+        and getattr(kv_perm, "ndim", None) == 1
+        and int(kv_perm.shape[0]) == n_kv
+        and jnp.issubdtype(kv_perm.dtype, jnp.integer)
+    )
+    if not (has_prefix or has_kv_perm):
+        return False, None
+    if nonbatched_bias is None or q_data.dtype not in (jnp.bfloat16, jnp.float16):
+        return False, None
+    if not (
+        bsz >= 32
+        and n_qo == n_kv
+        and n_qo >= 16
+        and (n_qo % 8 == 0)
+        and kd in (16, 32)
+        and bias.ndim == 4
+        and bias.shape[1] == 1
+        and bias.shape[2] == 1
+        and bias.shape[3] == n_kv
+        and (bias.shape[0] == bsz or bias.shape[0] == 1)
+        and nonbatched_bias.ndim == 3
+        and nonbatched_bias.shape == (num_head, n_qo, n_kv)
+    ):
+        return False, None
+    cc = cuda_compute_capability()
+    if mode == "auto":
+        if cc != (9, 0) or n_qo < _SM90_CUDNN_TRI_ATTN_AUTO_MIN_N:
+            return False, None
+        is_val = (
+            bool(attn_module.global_config.get("validation_mode", False))
+            if validation_mode is None
+            else bool(validation_mode)
+        )
+        gib = effective_cuda_vram_gib() if effective_vram_gib is None else float(effective_vram_gib)
+        if allow_batch_chunk:
+            resolved_chunk = resolve_sm90_cudnn_tri_attn_chunk_b(
+                bsz,
+                num_head,
+                n_qo,
+                n_kv,
+                validation_mode=is_val,
+                effective_vram_gib=gib,
+            )
+            if resolved_chunk == 0:
+                return False, None
+            return True, (None if resolved_chunk is None else int(resolved_chunk))
+        fits = sm90_cudnn_tri_attn_fits_vram(
+            bsz,
+            num_head,
+            n_qo,
+            n_kv,
+            effective_vram_gib=gib,
+            validation_mode=is_val,
+        )
+        return fits, None
+    # Explicit "1": allow Hopper/Blackwell/Ampere (and unknown cc=(0, 0) in mocked tests),
+    # blocking Volta/Turing (sm_70/sm_75) which lack BF16 FlashAttention support.
+    if cc[0] > 0 and cc[0] < 8:
+        return False, None
+    return True, None
+
+
+def should_use_sm90_cudnn_tri_attn(
+    attn_module,
+    q_data,
+    bias,
+    nonbatched_bias,
+    *,
+    bsz: int,
+    n_qo: int,
+    n_kv: int,
+    num_head: int,
+    kd: int,
+    requested_backend: str,
+    effective_vram_gib: float | None = None,
+    kv_perm=None,
+    allow_batch_chunk: bool = False,
+    validation_mode: bool | None = None,
+) -> bool:
+    """Return True when ``cuda_attention_forward`` may route to cuDNN ``key_value_seq_lengths`` SDPA."""
+    use_sm90, _batch_chunk = _resolve_sm90_cudnn_tri_attn_decision(
+        attn_module,
+        q_data,
+        bias,
+        nonbatched_bias,
+        bsz=bsz,
+        n_qo=n_qo,
+        n_kv=n_kv,
+        num_head=num_head,
+        kd=kd,
+        requested_backend=requested_backend,
+        effective_vram_gib=effective_vram_gib,
+        kv_perm=kv_perm,
+        allow_batch_chunk=allow_batch_chunk,
+        validation_mode=validation_mode,
+    )
+    return use_sm90
+
+
+def _cudnn_sm90_triangle_attention_guarded(
+    q,
+    k,
+    v,
+    tri_bias,
+    tri_mask,
+    *,
+    scale: float,
+    implementation: str = "cudnn",
+    batch_chunk: int | None = None,
+):
+    """Run cuDNN SDPA triangle attention using ``key_value_seq_lengths`` only (no bool mask).
+
+    Shapes:
+      q, k, v: ``(B, S, H, D)`` (BTNH layout; zero transposes vs packed QKVG GEMM)
+      tri_bias: ``(1, H, S, S)`` (broadcast across B so dBias reduces over B only)
+      tri_mask: ``(B, S)`` bool, guaranteed contiguous right-padded prefix per row
+
+    Dead (all-False) rows use safe dummy ``kv_len=1`` plus output zero-masking on
+    ``has_valid`` so forward produces exact 0.0 and backward receives exact 0.0
+    cotangent (preventing NaN and ensuring exact 0.0 dBias contribution from dead rows).
+
+    When ``batch_chunk`` is set (``0 < batch_chunk < B``), shards only the outer
+    batch axis ``B`` via ``jax.lax.scan`` (plus a remainder call if ``B % batch_chunk != 0``)
+    so peak ``fmha_dbias`` workspace scales as ``batch_chunk`` while surrounding
+    projections, ``TriMul``, and ``PairTransition`` remain unchunked.
+    """
+    if tri_bias.dtype != q.dtype:
+        tri_bias = tri_bias.astype(q.dtype)
+    mask_b = jnp.asarray(tri_mask, dtype=jnp.bool_)
+    op = _make_sm90_cudnn_tri_attn_op(float(scale), str(implementation))
+    bsz = int(q.shape[0])
+
+    def _run_chunk(qc, kc, vc, mc):
+        has_valid = jnp.any(mc, axis=-1)  # (chunk,)
+        kvl = jnp.where(has_valid, jnp.sum(mc, axis=-1, dtype=jnp.int32), jnp.int32(1))
+        oc = op(qc, kc, vc, tri_bias, kvl)
+        return jnp.where(has_valid[:, None, None, None], oc, jnp.zeros((), dtype=oc.dtype))
+
+    if batch_chunk is None or int(batch_chunk) <= 0 or int(batch_chunk) >= bsz:
+        return _run_chunk(q, k, v, mask_b)
+
+    chunk = int(batch_chunk)
+    n_full = bsz // chunk
+    rem = bsz - n_full * chunk
+    outs = []
+    if n_full > 0:
+        full_len = n_full * chunk
+        q_c = q[:full_len].reshape((n_full, chunk, *q.shape[1:]))
+        k_c = k[:full_len].reshape((n_full, chunk, *k.shape[1:]))
+        v_c = v[:full_len].reshape((n_full, chunk, *v.shape[1:]))
+        m_c = mask_b[:full_len].reshape((n_full, chunk, *mask_b.shape[1:]))
+
+        def _scan_body(carry, xs):
+            return carry, _run_chunk(*xs)
+
+        _, out_full = jax.lax.scan(_scan_body, None, (q_c, k_c, v_c, m_c))
+        outs.append(out_full.reshape((full_len, *out_full.shape[2:])))
+    if rem > 0:
+        outs.append(
+            _run_chunk(
+                q[n_full * chunk :],
+                k[n_full * chunk :],
+                v[n_full * chunk :],
+                mask_b[n_full * chunk :],
+            )
+        )
+    return outs[0] if len(outs) == 1 else jnp.concatenate(outs, axis=0)
+
+
+def cuda_attention_forward(attn_module, q_data, m_data, bias, nonbatched_bias=None, *, kv_perm=None):
     """Fused QKVG + Tier-1 cuEquivariance Flash Triangle Attention + flat-2D output GEMM.
 
     Returns None when the call should fall through to stock Attention.__call__
@@ -874,16 +1362,74 @@ def cuda_attention_forward(attn_module, q_data, m_data, bias, nonbatched_bias=No
         "gating_b", shape=(num_head, vd), dtype=q_data.dtype, init=hk.initializers.Constant(1.0)
     )
 
-    w_all = jnp.concatenate([q_weights, k_weights, v_weights, gating_weights], axis=1).reshape(
-        (c_in, 4 * num_head * kd)
-    )
-    qkvg = jnp.matmul(q_data.reshape((bsz * n_qo, c_in)), w_all).reshape((bsz, n_qo, 4, num_head, kd))
-    q_raw, k_raw, v_raw, g_raw = jnp.unstack(qkvg, axis=2)
-    gate_pre = g_raw + gating_bias
-
     requested_backend = attn_module.global_config.get("attention_backend", "stock")
     # Respect explicit fallback/reference attention routes ('chunked' during OOM recovery or 'stock').
     allow_native_tri = requested_backend not in ("stock", "chunked")
+    scale = float(kd) ** (-0.5)
+    # Check SM90 cuDNN WGMMA path before cueq_tri_attn_available() so eligible calls
+    # never pay cuEquivariance import/self-test overhead.
+    has_prefix = bool(attn_module.global_config.get("contiguous_prefix_mask", False))
+    validation_mode = bool(attn_module.global_config.get("validation_mode", False))
+    use_sm90, batch_chunk = _resolve_sm90_cudnn_tri_attn_decision(
+        attn_module,
+        q_data,
+        bias,
+        nonbatched_bias,
+        bsz=bsz,
+        n_qo=n_qo,
+        n_kv=n_kv,
+        num_head=num_head,
+        kd=kd,
+        requested_backend=requested_backend,
+        kv_perm=kv_perm,
+        allow_batch_chunk=True,
+        validation_mode=validation_mode,
+    )
+    if use_sm90:
+        init = hk.initializers.Constant(0.0) if attn_module.global_config.zero_init else glorot_uniform()
+        o_weights = hk.get_parameter(
+            "output_w", shape=(num_head, vd, attn_module.output_dim), dtype=q_data.dtype, init=init
+        )
+        o_bias = hk.get_parameter(
+            "output_b", shape=(attn_module.output_dim,), dtype=q_data.dtype, init=hk.initializers.Constant(0.0)
+        )
+        from bindcraft import _cuda_triattn_layout
+        from bindcraft.af.alphafold.model import remat_policy
+
+        q_raw, k_raw, v_raw, g_raw = _cuda_triattn_layout.project_qkvg_packed(
+            q_data, q_weights, k_weights, v_weights, gating_weights
+        )
+        tri_bias = nonbatched_bias[None, ...]  # [1, H, S, S]
+        tri_mask = (bias > -1e4)[:, 0, 0, :]  # [bsz_or_1, S_kv]
+        effective_kv_perm = None if has_prefix else kv_perm
+        if effective_kv_perm is not None:
+            # Compact only the key/value axis S; Q, gate, output, dropout, and residual stay logical.
+            # JAX autodiff automatically inverse-permutes dK, dV, and dBias (deterministic scatter via unique_indices).
+            k_raw = jnp.take(k_raw, effective_kv_perm, axis=1, unique_indices=True)
+            v_raw = jnp.take(v_raw, effective_kv_perm, axis=1, unique_indices=True)
+            tri_mask = jnp.take(tri_mask, effective_kv_perm, axis=1)
+            tri_bias = jnp.take(tri_bias, effective_kv_perm, axis=-1, unique_indices=True)
+        if tri_mask.shape[0] == 1 and bsz > 1:
+            tri_mask = jnp.broadcast_to(tri_mask, (bsz, n_kv))
+
+        out_bshd = _cudnn_sm90_triangle_attention_guarded(
+            q_raw,
+            k_raw,
+            v_raw,
+            tri_bias,
+            tri_mask,
+            scale=scale,
+            implementation="cudnn",
+            batch_chunk=batch_chunk,
+        )
+        if remat_policy.should_tag_tri_attn_checkpoint(attn_module.global_config):
+            from jax.ad_checkpoint import checkpoint_name
+
+            out_bshd = checkpoint_name(out_bshd, remat_policy.CUDA_TRI_ATTN_CHECKPOINT_NAME)
+        return _cuda_triattn_layout.gate_and_project_output_flat(
+            out_bshd, g_raw, gating_bias, o_weights, o_bias
+        )
+
     use_cueq_tri = (
         allow_native_tri
         and nonbatched_bias is not None
@@ -901,38 +1447,67 @@ def cuda_attention_forward(attn_module, q_data, m_data, bias, nonbatched_bias=No
         and nonbatched_bias.shape == (num_head, n_qo, n_kv)
         and cueq_tri_attn_available()
     )
-
-    scale = float(kd) ** (-0.5)
     if use_cueq_tri:
+        init = hk.initializers.Constant(0.0) if attn_module.global_config.zero_init else glorot_uniform()
+        o_weights = hk.get_parameter(
+            "output_w", shape=(num_head, vd, attn_module.output_dim), dtype=q_data.dtype, init=init
+        )
+        o_bias = hk.get_parameter(
+            "output_b", shape=(attn_module.output_dim,), dtype=q_data.dtype, init=hk.initializers.Constant(0.0)
+        )
         import cuequivariance_jax as cuex
+        from bindcraft import _cuda_triattn_layout
 
         dev_key = _active_cuda_device_key()
         pad_kv8 = bool(_CUEQ_ACTIVE_PAD_KV8.get(dev_key, False))
-        q = jnp.transpose(q_raw, (0, 2, 1, 3))[None, ...]
-        k = jnp.transpose(k_raw, (0, 2, 1, 3))[None, ...]
-        v = jnp.transpose(v_raw, (0, 2, 1, 3))[None, ...]
         tri_bias = nonbatched_bias[None, None, ...]  # [1, 1, H, S, S]
         tri_mask = (bias > -1e4)[None, ...]  # [1, bsz_or_1, 1, 1, S_kv]
         if tri_mask.shape[1] == 1 and bsz > 1:
             tri_mask = jnp.broadcast_to(tri_mask, (1, bsz, 1, 1, n_kv))
-        out = _cueq_triangle_attention_guarded(
-            cuex, q, k, v, tri_bias, tri_mask, scale=scale, pad_kv8=pad_kv8
+
+        def _attend_bhsd(q, k, v):
+            return _cueq_triangle_attention_guarded(
+                cuex, q, k, v, tri_bias, tri_mask, scale=scale, pad_kv8=pad_kv8
+            )
+
+        return _cuda_triattn_layout.cueq_triangle_attention_with_layout(
+            q_data,
+            q_weights,
+            k_weights,
+            v_weights,
+            gating_weights,
+            gating_bias,
+            o_weights,
+            o_bias,
+            _attend_bhsd,
         )
-        weighted_avg = jnp.transpose(jnp.squeeze(out, axis=0), (0, 2, 1, 3))  # [bsz, S_qo, H, D]
-    else:
-        # Apply query scaling exactly once before BC2's accel.attend (which uses scale=1.0).
-        q = q_raw * jnp.asarray(scale, dtype=q_data.dtype)
-        k = k_raw
-        v = v_raw
-        weighted_avg = accel.attend(
-            q,
-            k,
-            v,
-            bias,
-            nonbatched_bias,
-            backend=requested_backend,
-            chunk_size=attn_module.global_config.get("attention_chunk_size", 256),
-        )
+
+    w_all = jnp.concatenate([q_weights, k_weights, v_weights, gating_weights], axis=1).reshape(
+        (c_in, 4 * num_head * kd)
+    )
+    qkvg = jnp.matmul(q_data.reshape((bsz * n_qo, c_in)), w_all).reshape((bsz, n_qo, 4, num_head, kd))
+    q_raw, k_raw, v_raw, g_raw = jnp.unstack(qkvg, axis=2)
+    gate_pre = g_raw + gating_bias
+
+    # Apply query scaling exactly once before BC2's accel.attend (which uses scale=1.0).
+    q = q_raw * jnp.asarray(scale, dtype=q_data.dtype)
+    k = k_raw
+    v = v_raw
+    weighted_avg = accel.attend(
+        q,
+        k,
+        v,
+        bias,
+        nonbatched_bias,
+        backend=requested_backend,
+        chunk_size=attn_module.global_config.get("attention_chunk_size", 256),
+    )
+    from bindcraft.af.alphafold.model import remat_policy
+
+    if remat_policy.should_tag_tri_attn_checkpoint(attn_module.global_config):
+        from jax.ad_checkpoint import checkpoint_name
+
+        weighted_avg = checkpoint_name(weighted_avg, remat_policy.CUDA_TRI_ATTN_CHECKPOINT_NAME)
 
     weighted_avg = weighted_avg * jax.nn.sigmoid(gate_pre)
 
@@ -1294,14 +1869,11 @@ def cuda_tri_mul_forward(tm_module, left_act, left_mask):
         b_p = jnp.concatenate([b_lp, b_rp], axis=0)
         b_g = jnp.concatenate([b_lg, b_rg], axis=0)
 
+    from bindcraft import _pallas_trimul
+
     norm_2d = norm_act.reshape((n * n, c_in))
-    pg = jnp.matmul(norm_2d, w_pg).reshape((n, n, 4 * c_mid))
-    pg_t = jnp.transpose(pg, (2, 0, 1))
-    p_t, g_t = jnp.split(pg_t, 2, axis=0)
-    ab_t = (
-        (p_t + b_p[:, None, None])
-        * jax.nn.sigmoid(g_t + b_g[:, None, None])
-        * left_mask[None, :, :].astype(norm_act.dtype)
+    ab_t = _pallas_trimul.pg4_trimul_prologue_ab_t(
+        norm_2d, w_pg, b_p, b_g, left_mask, n=n, c_mid=c_mid
     )
     a_t, b_t = jnp.split(ab_t, 2, axis=0)
     if incoming:
@@ -1332,6 +1904,12 @@ def flat_transition_forward(trans_module, act, mask):
         or act.ndim != 3
     ):
         return None
+    if is_cuda_backend() and act.dtype == jnp.bfloat16:
+        from bindcraft import _pallas_transition_cuda
+
+        fused = _pallas_transition_cuda.cuda_fused_transition_forward(trans_module, act, mask)
+        if fused is not None:
+            return fused
     from bindcraft.af.alphafold.model import common_modules, utils
 
     b, n, nc = int(act.shape[0]), int(act.shape[1]), int(act.shape[2])
@@ -1506,6 +2084,7 @@ def cuda_runtime_summary(fast_kernels: bool = True, attention_backend: str | Non
         **info,
         "fast_kernels": fk,
         "flash_triangle_attention": flash_attn_label,
+        "sm90_cudnn_tri_attn_mode": sm90_cudnn_tri_attn_mode(),
         "pad_kv8": bool(_CUEQ_ACTIVE_PAD_KV8.get(dev_key, False)) if cueq_ok else False,
         "qkvg_fused": fk,
         "tri_mul_impl": tri_mul_active,

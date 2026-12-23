@@ -45,16 +45,108 @@ def proteinmpnn_input_features(atoms: Array, resolved_residue_mask: Array, resid
     decoding_step = jnp.zeros(resolved_residue_mask.shape, dtype=jnp.int32).at[decoding_order].set(jnp.arange(decoding_order.shape[0], dtype=jnp.int32)[:, None])
     return {**features, 'decoding_order': decoding_order, 'ar_mask': (decoding_step[:, None] > decoding_step[None, :]).astype(jnp.float32)}
 
-def tied_chain_residue_groups(chain_names: tuple[str, ...], chain_lengths: tuple[int, ...], chain_groups: tuple[tuple[str, ...], ...]) -> tuple[tuple[int, ...], ...]:
+def tied_chain_residue_groups(
+    chain_names: tuple[str, ...],
+    chain_lengths: tuple[int, ...],
+    chain_groups: tuple[tuple[str, ...], ...],
+    chain_true_lengths: tuple[int, ...] | None = None,
+) -> tuple[tuple[int, ...], ...]:
+    if len(chain_names) != len(chain_lengths):
+        raise ValueError(f'chain_names and chain_lengths must match in length ({len(chain_names)} vs {len(chain_lengths)})')
+    if chain_true_lengths is not None and len(chain_true_lengths) != len(chain_names):
+        raise ValueError(f'chain_true_lengths and chain_names must match in length ({len(chain_true_lengths)} vs {len(chain_names)})')
     chain_offsets, residue_count = {}, 0
-    for name, length in zip(chain_names, chain_lengths):
+    chain_true_length_map: dict[str, int] = {}
+    effective_true_lengths = chain_lengths if chain_true_lengths is None else chain_true_lengths
+    for name, length, true_length in zip(chain_names, chain_lengths, effective_true_lengths):
+        if length < 0 or true_length < 0:
+            raise ValueError(f'Chain {name!r} has negative length (padded={length}, true={true_length})')
+        if true_length > length:
+            raise ValueError(f'Chain {name!r} true length {true_length} exceeds padded length {length}')
         chain_offsets[name], residue_count = residue_count, residue_count + length
-    tied_groups = tuple(tuple(chain_offsets[name] + position for name in group) for group in chain_groups if set(group) <= set(chain_names) for position in range(chain_lengths[chain_names.index(group[0])]))
+        chain_true_length_map[name] = true_length
+    chain_name_set = set(chain_names)
+    tied_group_list: list[tuple[int, ...]] = []
+    for group in chain_groups:
+        if not group or not (set(group) <= chain_name_set):
+            continue
+        if chain_true_lengths is not None:
+            group_true_lengths = {name: chain_true_length_map[name] for name in group}
+            if len(set(group_true_lengths.values())) > 1:
+                raise ValueError(f'Tied MPNN chains {group} have mismatched unpadded lengths: {group_true_lengths}')
+        group_span = min(chain_true_length_map[name] for name in group)
+        for position in range(group_span):
+            rows = tuple(chain_offsets[name] + position for name in group)
+            for name, row in zip(group, rows):
+                start = chain_offsets[name]
+                stop = start + chain_true_length_map[name]
+                if not (start <= row < stop):
+                    raise AssertionError(f'Tied residue index {row} for chain {name!r} fell outside [{start}, {stop})')
+            tied_group_list.append(rows)
+    tied_groups = tuple(tied_group_list)
     if not tied_groups:
         return ()
     tied_rows = {row for group in tied_groups for row in group}
     group_width = max((len(group) for group in tied_groups))
     return tuple(sorted(tied_groups + tuple((row,) * group_width for row in range(residue_count) if row not in tied_rows)))
+
+def _pad_tied_mpnn_complex(
+    protein_complex: dict[str, Protein],
+    bucket_size: int,
+    target_pad_length: int,
+    chain_groups: tuple[tuple[str, ...], ...] = (),
+) -> dict[str, Protein]:
+    if not protein_complex:
+        return {}
+    chain_name_set = set(protein_complex)
+    active_groups = tuple(group for group in chain_groups if group and set(group) <= chain_name_set)
+    member_to_group: dict[str, tuple[str, ...]] = {}
+    for group in active_groups:
+        true_lens = {name: len(protein_complex[name]) for name in group}
+        if len(set(true_lens.values())) > 1:
+            raise ValueError(f'Tied MPNN chains {group} have mismatched unpadded lengths: {true_lens}')
+        for name in group:
+            if name in member_to_group and member_to_group[name] != group:
+                raise ValueError(f'Chain {name!r} belongs to overlapping MPNN tie groups: {member_to_group[name]} and {group}')
+            member_to_group[name] = group
+    multi_chain_groups = tuple(group for group in active_groups if len(set(group)) > 1)
+    if not multi_chain_groups:
+        return padded_prediction_complex(protein_complex, bucket_size, target_pad_length)
+    group_designed = {
+        group: any(bool(has_residue_flag(protein_complex[name].flags, ResidueFlags.DESIGN).any()) for name in group)
+        for group in active_groups
+    }
+    target_lengths: dict[str, int] = {}
+    designed_chains: list[str] = []
+    untied_non_designed: list[str] = []
+    untied_designed: list[str] = []
+    for name, protein in protein_complex.items():
+        group = member_to_group.get(name)
+        is_tied_multi = group is not None and len(set(group)) > 1
+        is_designed = group_designed[group] if group is not None else bool(has_residue_flag(protein.flags, ResidueFlags.DESIGN).any())
+        if is_designed:
+            designed_chains.append(name)
+            target_lengths[name] = padded_prediction_length(len(protein), bucket_size) if bucket_size > 1 else len(protein)
+            if not is_tied_multi:
+                untied_designed.append(name)
+        else:
+            target_lengths[name] = max(len(protein), target_pad_length) if target_pad_length else len(protein)
+            if not is_tied_multi:
+                untied_non_designed.append(name)
+    if bucket_size > 1 and designed_chains:
+        raw_total = sum(target_lengths.values())
+        aligned_total = padded_prediction_length(raw_total, bucket_size)
+        remainder = aligned_total - raw_total
+        if remainder > 0:
+            if untied_non_designed:
+                target_lengths[sorted(untied_non_designed)[-1]] += remainder
+            elif len(untied_designed) == 1:
+                target_lengths[untied_designed[0]] += remainder
+    for group in active_groups:
+        padded_lens = {name: target_lengths[name] for name in group}
+        if len(set(padded_lens.values())) > 1:
+            raise AssertionError(f'Tied MPNN chains {group} received unequal padded lengths: {padded_lens}')
+    return {name: protein.padded_to(target_lengths[name]) for name, protein in protein_complex.items()}
 
 def read_mpnn_checkpoint(path: str) -> tuple[dict[str, dict[str, np.ndarray]], int]:
     with np.load(path, allow_pickle=False) as checkpoint:
@@ -227,21 +319,34 @@ class ProteinMPNNSequenceModel(ProteinPredictor):
             sum(tl for _, tl in eff_t_lens) if tied else max((tl for _, tl in eff_t_lens), default=0)
         )
         max_res = padded_prediction_length(raw_total, bucket) if bucket > 1 else raw_total
-        return (padded_b_lens, eff_t_lens), max_res
+        shape_key = (padded_b_lens, eff_t_lens, tuple(int(cl) for cl in binder_chain_lengths)) if tied else (padded_b_lens, eff_t_lens)
+        return shape_key, max_res
 
     @staticmethod
-    def shape_signature(decode_states: ProteinStates, *, bucket_size: int = DEFAULT_LENGTH_BUCKET, target_pad_length: int = 0, tied: bool = False, candidate_count: int = 1) -> tuple:
+    def shape_signature(decode_states: ProteinStates, *, bucket_size: int = DEFAULT_LENGTH_BUCKET, target_pad_length: int = 0, tied: bool = False, candidate_count: int = 1, multi_chain_binders: tuple[tuple[str, ...], ...] = ()) -> tuple:
         """Exact ProteinMPNN padded chain-length signature per state, tie mode, and candidate batch count."""
         if tied:
+            if not decode_states:
+                return ('tied', candidate_count, (), ())
             state_names = tuple(sorted(decode_states))
+            shared_chain_names = tuple(sorted(set.intersection(*(set(protein_complex) for protein_complex in decode_states.values()))))
             separated = {
                 f'{chain_name}.{state_name}': protein
                 for state_name in state_names
                 for chain_name, protein in decode_states[state_name].items()
             }
-            padded = padded_prediction_complex(separated, bucket_size, target_pad_length)
+            decode_chain_groups = tuple(
+                tuple(f'{chain_name}.{state_name}' for chain_name in chain_group for state_name in state_names)
+                for chain_group in (multi_chain_binders or tuple((name,) for name in shared_chain_names))
+            )
+            padded = _pad_tied_mpnn_complex(separated, bucket_size, target_pad_length, decode_chain_groups)
             chain_lens = tuple(len(padded[name]) for name in sorted(padded))
-            return ('tied', candidate_count, chain_lens)
+            tied_true_lens = tuple(
+                tuple(len(separated[name]) for name in group)
+                for group in decode_chain_groups
+                if len(set(group)) > 1 and set(group) <= set(separated)
+            )
+            return ('tied', candidate_count, chain_lens, tied_true_lens)
         rotation = tuple(decode_states)
         assigned = [rotation[i % len(rotation)] for i in range(candidate_count)]
         per_state = []
@@ -253,10 +358,11 @@ class ProteinMPNNSequenceModel(ProteinPredictor):
         return ('untied', tuple(per_state))
 
     def _pad_mpnn_complex(self, protein_complex: dict[str, Protein], chain_groups: tuple[tuple[str, ...], ...]=()) -> dict[str, Protein]:
-        padded = padded_prediction_complex(protein_complex, self.length_bucket_size, self.target_pad_length)
+        effective_groups = chain_groups or self.multi_chain_binders
+        padded = _pad_tied_mpnn_complex(protein_complex, self.length_bucket_size, self.target_pad_length, effective_groups)
         if (
             self.length_bucket_size > 1
-            and not chain_groups
+            and not effective_groups
             and 'binder' in padded
             and not any(bool(has_residue_flag(p.flags, ResidueFlags.DESIGN).any()) for p in protein_complex.values())
         ):
@@ -301,9 +407,10 @@ class ProteinMPNNSequenceModel(ProteinPredictor):
         if candidate_count <= 0 or not protein_complex:
             return True
         chain_names = tuple(sorted(protein_complex))
+        true_lengths = tuple(len(protein_complex[name]) for name in chain_names)
         padded_complex = self._pad_mpnn_complex(protein_complex, chain_groups)
         chain_lengths = tuple(len(padded_complex[name]) for name in chain_names)
-        resolved_tied_groups = tied_residue_groups or tied_chain_residue_groups(chain_names, chain_lengths, chain_groups or self.multi_chain_binders)
+        resolved_tied_groups = tied_residue_groups or tied_chain_residue_groups(chain_names, chain_lengths, chain_groups or self.multi_chain_binders, chain_true_lengths=true_lengths)
         eff_atoms_dtype = jnp.dtype(atoms_dtype) if atoms_dtype is not None else jnp.result_type(*(padded_complex[name].atoms.dtype for name in chain_names))
         mask_dtype = jnp.result_type(*(padded_complex[name].atom_mask.dtype for name in chain_names))
         residx_dtype = jnp.result_type(*(padded_complex[name].residue_index.dtype for name in chain_names))
@@ -422,7 +529,7 @@ class ProteinMPNNSequenceModel(ProteinPredictor):
         sequence = chain_arrays['sequence'].astype(jnp.float32)
         fixed_residue_mask = jnp.logical_not(has_residue_flag(flags, ResidueFlags.DESIGN))
         self.key, *sampling_random_keys = jax.random.split(self.key, candidate_count + 1)
-        compiled_sequence_prediction = self._compiled_complex_prediction(chain_lengths, tied_residue_groups or tied_chain_residue_groups(chain_names, chain_lengths, chain_groups or self.multi_chain_binders))
+        compiled_sequence_prediction = self._compiled_complex_prediction(chain_lengths, tied_residue_groups or tied_chain_residue_groups(chain_names, chain_lengths, chain_groups or self.multi_chain_binders, chain_true_lengths=true_lengths))
         updated_sequence, sequence_negative_log_likelihood, sequence_recovery = compiled_sequence_prediction(self.model_parameters, jnp.stack(sampling_random_keys), atoms, atom_mask, residue_index, sequence, fixed_residue_mask, jnp.asarray(self.temperature))
         redesigned_chain_arrays = [split_residue_arrays_by_chain(chain_names, chain_lengths, sequence=updated_sequence[candidate_index]) for candidate_index in range(candidate_count)]
         return [StructurePrediction(protein_complex={name: protein_complex[name].replace(sequence=candidate[name]['sequence'][:true_length]) for name, true_length in zip(chain_names, true_lengths)}, metrics={'score': sequence_negative_log_likelihood[candidate_index], 'seqid': sequence_recovery[candidate_index]}) for candidate_index, candidate in enumerate(redesigned_chain_arrays)]

@@ -6,7 +6,7 @@ import jax.numpy as jnp
 from dataclasses import replace
 from jax import Array
 from bindcraft.protein import AMINO_ACIDS, Protein, ProteinStates, ResidueFlags, has_residue_flag, parse_residue_length_choices, selected_chain_names, structure_chain_labels, structure_chain_names, structure_source_description, superposed_on_reference_target, target_chain_name, target_fit_quality
-from bindcraft.af2 import DEFAULT_LENGTH_BUCKET, campaign_length_bucket, padded_prediction_complex, padded_prediction_length
+from bindcraft.af2 import af2_length_bucket, campaign_length_bucket, padded_prediction_complex, padded_prediction_length
 from bindcraft.design_identity import target_conformation_fingerprint
 from bindcraft.loss import DesignLoss, build_design_losses, induced_fit_binder_alone_losses, induced_fit_hinge_names, sampled_loss_weights
 from bindcraft.sequence_optimization import OMITTED_AMINO_ACID_LOGIT
@@ -155,15 +155,16 @@ def prepare_binder_chains(design_settings: BinderDesignSettings, key: Array) -> 
 
 def design_residue_count(settings: dict) -> int:
     design_settings = build_design_settings(settings)
-    bucket_size = campaign_length_bucket(settings)
+    bucket_size = af2_length_bucket(settings)
+    shared_bucket_size = campaign_length_bucket(settings)
     #longest_crop: for disordered targets only
     targets = prepare_targets(design_settings, longest_crop=True)
+    target_lengths = {len(target) for target in targets.values()}
+    target_pad_length = padded_prediction_length(max(target_lengths), shared_bucket_size) if len(target_lengths) > 1 else 0
     if design_settings.binder.scaffold:
         longest_edits = re.sub(r'\(([^)]+)\)', lambda match: f'({max(parse_residue_length_choices(match.group(1)))})', design_settings.binder.scaffold_edits)
         design_settings = replace(design_settings, binder=replace(design_settings.binder, scaffold_edits=longest_edits))
         binder_chains = prepare_binder_chains(design_settings, jax.random.PRNGKey(design_settings.seed))
-        target_lengths = {len(target) for target in targets.values()}
-        target_pad_length = padded_prediction_length(max(target_lengths), bucket_size) if len(target_lengths) > 1 else 0
         if targets:
             target_chain = design_settings.settings.get('target_chain', 'target')
             return max(
@@ -173,7 +174,8 @@ def design_residue_count(settings: dict) -> int:
         return sum(len(p) for p in padded_prediction_complex(binder_chains, bucket_size, 0).values())
     else:
         binder_length = padded_prediction_length(max(design_settings.binder.lengths), bucket_size) * design_settings.binder.copies
-    return padded_prediction_length(max((len(target) for target in targets.values()), default=0) + binder_length, bucket_size)
+    max_target_length = target_pad_length or max(target_lengths, default=0)
+    return padded_prediction_length(max_target_length + binder_length, bucket_size)
 
 def sampled_trajectory_values(design_settings: BinderDesignSettings, key: Array) -> tuple[dict[str, int | float | str], dict[str, Protein]]:
     binder_initialization_key, conformation_random_key = jax.random.split(jax.random.split(key)[0])
@@ -192,11 +194,11 @@ def initialize_design_trajectory(design_settings: BinderDesignSettings, key: Arr
     multi_chain_binders = (design_settings.binder_chains,) if design_settings.binder.copies > 1 else ()  #for oligomers
     target_chain = design_settings.settings.get('target_chain', 'target')
     protein_states: ProteinStates = {name: {**binder, target_chain_name(target_chain, name): protein} for name, protein in targets.items()} or {'seed': dict(binder)}
-    # Keep multi-domain split boundaries anchored to DEFAULT_LENGTH_BUCKET (or explicit setting),
-    # never shifting domain sizes when TC2_METAL_LENGTH_BUCKET_SIZE changes padding cadence.
-    domain_bucket_size = int(design_settings.settings.get('length_bucket_size') or DEFAULT_LENGTH_BUCKET)
-    bucket_length = padded_prediction_length(len(next(iter(binder.values()))), domain_bucket_size)
-    losses = build_design_losses(design_settings.settings, {target.name: target.weight for target in design_settings.targets}, bucket_length, trajectory_seed)
+    # True unpadded protomer length for the designed binder chain so design and MPNN
+    # share identical domain boundaries; compiled functions pad only the domain-membership array.
+    # Also invariant to both TC2_METAL_LENGTH_BUCKET_SIZE and BC2_CUDA_AF2_LENGTH_BUCKET.
+    binder_length = len(binder[design_settings.designed_binder_chain]) if design_settings.designed_binder_chain else len(next(iter(binder.values())))
+    losses = build_design_losses(design_settings.settings, {target.name: target.weight for target in design_settings.targets}, binder_length, trajectory_seed)
     if induced_fit_hinge_names(losses):
         if len(targets) != 1:
             raise ValueError('Induced-fit design requires exactly one target')

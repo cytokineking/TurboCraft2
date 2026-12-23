@@ -50,6 +50,8 @@ Thumbs.db
 
 # Local assistant scratch directories
 .claude/
+.worktrees/
+.licenses/
 
 # Local installer tools, Sphinx builds, weights, and campaign outputs
 .bindcraft-tools/

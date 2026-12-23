@@ -2,6 +2,7 @@
 # Modifications and additions Copyright (c) 2026 Ariax Bio, LLC (see LICENSE).
 # SPDX-License-Identifier: LicenseRef-BindCraft2-SAL AND LicenseRef-AriaxBio-SAL-1.0
 from collections import OrderedDict
+import os
 import threading
 from typing import Callable, Protocol, runtime_checkable
 import jax
@@ -66,26 +67,28 @@ def _linear_sequence_schedule(start_weight: float, end_weight: float, iteration:
 def _quadratic_temperature_schedule(start_temperature: float, end_temperature: float, iteration: int, iterations: int) -> Array:
     return jnp.asarray(end_temperature + (start_temperature - end_temperature) * (1 - (iteration + 1) / iterations) ** 2)
 
-_MODULE_COMPILED_UPDATE_FNS: OrderedDict[tuple, Callable] = OrderedDict()
-_MODULE_COMPILED_UPDATE_LOCK = threading.Lock()
-_MAX_MODULE_UPDATE_CACHE = 64
+_FALSE_VALUES = frozenset({'0', 'false', 'f', 'no', 'n', 'off'})
 
 
-def _guarded_optimizer_step(
-    sequence_logits: dict[str, Array],
-    stacked_gradients: dict[str, Array],
-    design_masks: dict[str, Array],
-    optimizer_state,
-    softmax_weight: Array,
-    temperature: Array,
-    *,
+def finite_grad_guard_enabled() -> bool:
+    return os.environ.get('BC2_FINITE_GRAD_GUARD', '1').strip().lower() not in _FALSE_VALUES
+
+
+def _apply_masked_sequence_update(
     gradient_transform: optax.GradientTransformation,
     combine_state_gradients: Callable[[Array], Array],
     designed_chain_names: tuple[str, ...],
     chain_lengths: tuple[int, ...],
     dtype_map: dict[str, object],
     active_multi_chain_binders: tuple[tuple[str, ...], ...],
-    fallback_sequences: dict[str, Array] | None=None,
+    sequence_logits: dict[str, Array],
+    fallback_sequences: dict[str, Array] | None,
+    stacked_gradients: dict[str, Array],
+    design_masks: dict[str, Array],
+    optimizer_state,
+    softmax_weight: Array,
+    temperature: Array,
+    guard_enabled: bool,
 ):
     chain_gradients = {name: combine_state_gradients(grad_stack) for name, grad_stack in stacked_gradients.items()}
     for binder_chain_names in active_multi_chain_binders:
@@ -96,13 +99,15 @@ def _guarded_optimizer_step(
         name: jnp.where(design_masks[name][:, None], chain_gradients[name].astype(jnp.float32), 0.0)
         for name in designed_chain_names
     }
-    combined_masked_gradient = jnp.concatenate(
-        [masked_chain_gradients[name] for name in designed_chain_names], axis=0
-    )
-    grad_finite = jnp.all(jnp.isfinite(combined_masked_gradient))
-    safe_combined_gradient = jnp.where(
-        grad_finite, combined_masked_gradient, jnp.zeros_like(combined_masked_gradient)
-    )
+    combined_masked_gradient = jnp.concatenate([masked_chain_gradients[name] for name in designed_chain_names], axis=0)
+    if guard_enabled:
+        grad_finite = jnp.all(jnp.isfinite(combined_masked_gradient))
+        safe_combined_gradient = jnp.where(
+            grad_finite, combined_masked_gradient, jnp.zeros_like(combined_masked_gradient)
+        )
+    else:
+        grad_finite = None
+        safe_combined_gradient = combined_masked_gradient
     normalized_gradient = normalize_sequence_gradient(safe_combined_gradient)
     normalized_gradient = normalized_gradient * (1.0 - softmax_weight + softmax_weight * temperature)
     scaled_chain_gradients = {
@@ -118,6 +123,8 @@ def _guarded_optimizer_step(
         ).astype(dtype_map[name])
         for name in designed_chain_names
     }
+    if not guard_enabled:
+        return candidate_sequences, candidate_optimizer_state, None
     seq_finite_checks = [jnp.all(jnp.isfinite(candidate_sequences[name])) for name in designed_chain_names]
     opt_finite_checks = [
         jnp.all(jnp.isfinite(leaf))
@@ -142,6 +149,45 @@ def _guarded_optimizer_step(
     return updated_sequences, new_optimizer_state, step_valid
 
 
+_MODULE_COMPILED_UPDATE_FNS: OrderedDict[tuple, Callable] = OrderedDict()
+_MODULE_COMPILED_UPDATE_LOCK = threading.Lock()
+_MAX_MODULE_UPDATE_CACHE = 64
+
+
+def _guarded_optimizer_step(
+    sequence_logits: dict[str, Array],
+    stacked_gradients: dict[str, Array],
+    design_masks: dict[str, Array],
+    optimizer_state,
+    softmax_weight: Array,
+    temperature: Array,
+    *,
+    gradient_transform: optax.GradientTransformation,
+    combine_state_gradients: Callable[[Array], Array],
+    designed_chain_names: tuple[str, ...],
+    chain_lengths: tuple[int, ...],
+    dtype_map: dict[str, object],
+    active_multi_chain_binders: tuple[tuple[str, ...], ...],
+    fallback_sequences: dict[str, Array] | None=None,
+):
+    return _apply_masked_sequence_update(
+        gradient_transform,
+        combine_state_gradients,
+        designed_chain_names,
+        chain_lengths,
+        dtype_map,
+        active_multi_chain_binders,
+        sequence_logits,
+        fallback_sequences,
+        stacked_gradients,
+        design_masks,
+        optimizer_state,
+        softmax_weight,
+        temperature,
+        True,
+    )
+
+
 class GradientSequenceOptimizer(SequenceOptimizer):
     def __init__(self, iterations: int, sequence_optimizer: optax.GradientTransformation | None=None, learning_rate: float=0.1, logit_scale: float=2.0, multi_chain_binders: tuple[tuple[str, ...], ...]=(), combine_state_gradients: Callable[[Array], Array]=_sum_state_gradients):
         self.iterations = iterations
@@ -150,7 +196,7 @@ class GradientSequenceOptimizer(SequenceOptimizer):
         self.logit_scale = jnp.asarray(logit_scale)
         self.optimizer_state = None
         self.sequence_update_count = 0
-        self.last_update_valid = None
+        self.last_update_valid: Array | None = None
         self.multi_chain_binders = multi_chain_binders
         self.combine_state_gradients = combine_state_gradients
         self.designed_chain_cache: dict[tuple[str, ...], tuple[str, ...]] = {}
@@ -163,9 +209,10 @@ class GradientSequenceOptimizer(SequenceOptimizer):
         softmax_weight, one_hot_weight, temperature = self._sequence_parameters_at_step(self.sequence_update_count)
         return softmax_weight, one_hot_weight, temperature, self.logit_scale
 
-    def _get_compiled_update_fn(self, designed_chain_names: tuple[str, ...], chain_lengths: tuple[int, ...], seq_dtypes: tuple, active_multi_chain_binders: tuple[tuple[str, ...], ...]) -> Callable:
+    def _get_compiled_update_fn(self, designed_chain_names: tuple[str, ...], chain_lengths: tuple[int, ...], seq_dtypes: tuple, active_multi_chain_binders: tuple[tuple[str, ...], ...], *, _guard_enabled: bool | None=None) -> Callable:
+        guard_enabled = finite_grad_guard_enabled() if _guard_enabled is None else _guard_enabled
         use_shared_cache = self._default_sgd_lr is not None and self.combine_state_gradients is _sum_state_gradients
-        key = (designed_chain_names, chain_lengths, seq_dtypes, active_multi_chain_binders)
+        key = (designed_chain_names, chain_lengths, seq_dtypes, active_multi_chain_binders, guard_enabled)
         if use_shared_cache:
             shared_key = ('sgd', self._default_sgd_lr, key)
             with _MODULE_COMPILED_UPDATE_LOCK:
@@ -184,20 +231,30 @@ class GradientSequenceOptimizer(SequenceOptimizer):
 
         @jax.jit
         def _jit_step(sequence_logits, stacked_gradients, design_masks, optimizer_state, softmax_weight, temperature):
-            return _guarded_optimizer_step(
+            fallback_sequences = (
+                {name: sequence_logits[name].astype(dtype_map[name]) for name in designed_chain_names}
+                if guard_enabled
+                else None
+            )
+            updated_sequences, new_optimizer_state, step_valid = _apply_masked_sequence_update(
+                gradient_transform,
+                combine_state_gradients,
+                designed_chain_names,
+                chain_lengths,
+                dtype_map,
+                active_multi_chain_binders,
                 sequence_logits,
+                fallback_sequences,
                 stacked_gradients,
                 design_masks,
                 optimizer_state,
                 softmax_weight,
                 temperature,
-                gradient_transform=gradient_transform,
-                combine_state_gradients=combine_state_gradients,
-                designed_chain_names=designed_chain_names,
-                chain_lengths=chain_lengths,
-                dtype_map=dtype_map,
-                active_multi_chain_binders=active_multi_chain_binders,
+                guard_enabled,
             )
+            if guard_enabled:
+                return updated_sequences, new_optimizer_state, step_valid
+            return updated_sequences, new_optimizer_state
 
         if use_shared_cache:
             with _MODULE_COMPILED_UPDATE_LOCK:
@@ -238,26 +295,35 @@ class GradientSequenceOptimizer(SequenceOptimizer):
         chain_lengths = tuple(len(shared_chains[name]) for name in designed_chain_names)
         seq_dtypes = tuple(shared_chains[name].sequence.dtype for name in designed_chain_names)
         from bindcraft.af import accel
+        guard_enabled = finite_grad_guard_enabled()
         if accel.fast_kernels_enabled():
-            step_fn = self._get_compiled_update_fn(designed_chain_names, chain_lengths, seq_dtypes, self.multi_chain_binders)
-            updated_sequences, self.optimizer_state, step_valid = step_fn(
+            step_fn = self._get_compiled_update_fn(designed_chain_names, chain_lengths, seq_dtypes, self.multi_chain_binders, _guard_enabled=guard_enabled)
+            step_out = step_fn(
                 sequence_logits, stacked_gradients, design_masks, self.optimizer_state, softmax_weight, temperature
             )
+            if guard_enabled:
+                updated_sequences, self.optimizer_state, step_valid = step_out
+            else:
+                updated_sequences, self.optimizer_state = step_out
+                step_valid = None
         else:
-            updated_sequences, self.optimizer_state, step_valid = _guarded_optimizer_step(
+            dtype_map = dict(zip(designed_chain_names, seq_dtypes))
+            fallback_sequences = {name: shared_chains[name].sequence for name in designed_chain_names} if guard_enabled else None
+            updated_sequences, self.optimizer_state, step_valid = _apply_masked_sequence_update(
+                self.gradient_transform,
+                self.combine_state_gradients,
+                designed_chain_names,
+                chain_lengths,
+                dtype_map,
+                self.multi_chain_binders,
                 sequence_logits,
+                fallback_sequences,
                 stacked_gradients,
                 design_masks,
                 self.optimizer_state,
                 softmax_weight,
                 temperature,
-                gradient_transform=self.gradient_transform,
-                combine_state_gradients=self.combine_state_gradients,
-                designed_chain_names=designed_chain_names,
-                chain_lengths=chain_lengths,
-                dtype_map=dict(zip(designed_chain_names, seq_dtypes)),
-                active_multi_chain_binders=self.multi_chain_binders,
-                fallback_sequences={name: shared_chains[name].sequence for name in designed_chain_names},
+                guard_enabled,
             )
         self.last_update_valid = step_valid
         self.sequence_update_count += 1

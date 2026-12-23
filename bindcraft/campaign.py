@@ -15,12 +15,12 @@ import jax.numpy as jnp
 import numpy as np
 from bindcraft import _apple, protein_preparation as _protein_preparation
 from bindcraft._tpu_tuning import is_v6e_or_newer
-from bindcraft.af2 import AlphaFoldDesignModel, MONOMER_POOL, MULTIMER_POOL, _settings_variable_length, campaign_length_bucket, pad_design_chains, padded_prediction_length
+from bindcraft.af2 import AlphaFoldDesignModel, MONOMER_POOL, MULTIMER_POOL, _settings_variable_length, af2_length_bucket, campaign_length_bucket, pad_design_chains, padded_prediction_length
 from bindcraft.campaign_output import CAMPAIGN_METADATA_NAME, SUMMARY_FILENAME, trajectory_output_path, CampaignProgress, DEFAULT_PROJECT_FOLDER, RANKING_METRIC, RANK_STAGE, REFOLD_STAGE, TRAJECTORY_STAGE, accepted_state_suffixes, accepted_table, append_accepted_design, append_campaign_metrics, archive_trajectory_folder, campaign_folders, claimed_trajectory_directory, designed_span_stamp, discard_trajectory_structures, drawn_weight_stamp, model_score_stamp, rank_accepted_designs, read_metric_rows, reprediction_facts, structure_metadata, stage_folder, stage_table, target_ordered_row, timing_stamp, update_accepted_design_metrics, weighted_target_order, write_campaign_metadata, write_campaign_summary
 from bindcraft.campaign_log import binder_optimization, campaign_budget_exhausted, campaign_closed, campaign_header, campaign_label, design_worker_index, speaks_for_the_campaign, trajectory_already_designed, trajectory_design_label, trajectory_header
 from bindcraft.design_identity import design_hash, design_name, output_hash, runtime_fingerprint
 from bindcraft.parameter_sweep import arm_trajectory_budget, autotuned_settings, autotuned_stamp, parameter_sweep_arms, parameter_sweep_options, sweep_block_budgets, write_sweep_record
-from bindcraft.MPNN_stage import redesign_and_validate_binders
+from bindcraft.MPNN_stage import redesign_and_validate_binders, select_batched_validation_backend
 from bindcraft.filters import INTERFACE_PDAE_METRICS, all_atom_clashes_metric, backbone_clashes_metric, binder_chain_sequences, design_sequence_report, design_stage_filters, evaluate_design_filters, residue_confidence_tracks, validates_unbound_binder
 from bindcraft.design_workers import dispatch_design_workers, report_campaign_close, running_as_design_worker, selected_design_gpus
 from bindcraft.desperation import desperate_settings_with_rung
@@ -228,7 +228,7 @@ def trajectory_length_bucket(design_settings, key: jax.Array, trajectory_number:
         return _grad_length_bucket_key(
             drawn_len,
             targets,
-            campaign_length_bucket(design_settings.settings),
+            af2_length_bucket(design_settings.settings),
             target_pad_length=target_pad_length,
             binder_copies=copies,
             binder_chain_lengths=(protomer_len,) * copies,
@@ -245,7 +245,7 @@ def trajectory_length_bucket(design_settings, key: jax.Array, trajectory_number:
     return _grad_length_bucket_key(
         sum(chain_lens),
         targets,
-        campaign_length_bucket(design_settings.settings),
+        af2_length_bucket(design_settings.settings),
         target_pad_length=target_pad_length,
         binder_copies=max(1, int(getattr(design_settings.binder, 'copies', 1))),
         binder_chain_lengths=chain_lens,
@@ -420,6 +420,103 @@ def _validation_warmup_states(
             atoms_dt, seq_dt = expected_validation_dtypes(target_chains, unbound=False)
         casted[state_name] = _cast_complex_dtypes(comp, atoms_dt, seq_dt)
     return casted
+
+
+def _validation_effective_batch_cap(design_settings, validation_model) -> tuple[int, int] | None:
+    """Return ``(sequence_candidates, effective_cap)`` matching MPNN_stage batched validation policy."""
+    from bindcraft import _cuda_batched_val
+
+    if validation_model is None or not _cuda_batched_val.supports_batched_validation(validation_model):
+        return None
+    if bool(getattr(validation_model, 'dropout', False)):
+        return None
+    settings = design_settings.settings
+    seq_candidates = int(settings.get('sequence_candidates', DEFAULT_SETTINGS['sequence_candidates']))
+    if seq_candidates < 2:
+        return None
+    enough_raw = settings.get('enough_passing_sequences', DEFAULT_SETTINGS['enough_passing_sequences'])
+    accepted_limit = int(enough_raw) if enough_raw else seq_candidates
+    if accepted_limit < 2:
+        return None
+    val_backend, _raw_mode, val_chunk_width = select_batched_validation_backend(seq_candidates)
+    if val_backend != 'cuda' or val_chunk_width < 2:
+        return None
+    effective_cap = min(val_chunk_width, accepted_limit)
+    if effective_cap < 2:
+        return None
+    return seq_candidates, effective_cap
+
+
+def _validation_state_batch_width(val_batch_cap: tuple[int, int] | None, padded_len: int) -> int:
+    if val_batch_cap is None:
+        return 1
+    from bindcraft import _cuda_batched_val
+
+    seq_candidates, effective_cap = val_batch_cap
+    return min(
+        _cuda_batched_val.cuda_val_batch_size(seq_candidates, padded_len=int(padded_len)),
+        effective_cap,
+    )
+
+
+def _compile_validation_states(
+    validation_model,
+    v_states: dict,
+    val_rep: str,
+    design_settings,
+    *,
+    compile_blocking: bool,
+) -> bool:
+    """Precompile validation states, prioritizing batched unbound before serial fallbacks."""
+    from bindcraft import _cuda_batched_val
+
+    val_batch_cap = _validation_effective_batch_cap(design_settings, validation_model)
+    if val_batch_cap is None or not v_states:
+        validation_model.predict(v_states, model=val_rep, compile_only=True, compile_blocking=compile_blocking)
+        return bool(getattr(getattr(validation_model, '_tls', None), 'predict_compile_ready', True))
+
+    state_widths: dict[str, int] = {}
+    for st_name, comp in v_states.items():
+        vlen = _cuda_batched_val.resolved_state_padded_length(validation_model, comp)
+        state_widths[st_name] = _validation_state_batch_width(val_batch_cap, vlen)
+
+    batched_order = sorted(
+        (name for name, width in state_widths.items() if width >= 2),
+        key=lambda name: (0 if name == BINDER_ALONE else 1, name),
+    )
+    if not batched_order:
+        validation_model.predict(v_states, model=val_rep, compile_only=True, compile_blocking=compile_blocking)
+        return bool(getattr(getattr(validation_model, '_tls', None), 'predict_compile_ready', True))
+
+    all_ready = True
+    for st_name in batched_order:
+        ready = _cuda_batched_val.compile_batched_prediction(
+            validation_model,
+            v_states[st_name],
+            val_rep,
+            state_widths[st_name],
+            compile_blocking=compile_blocking,
+        )
+        all_ready = all_ready and bool(ready)
+
+    # Keep serial complex warmup (e.g. complex_192) ahead of lower-priority serial unbound fallback.
+    serial_complex_states = {
+        st_name: comp for st_name, comp in v_states.items() if st_name != BINDER_ALONE and state_widths[st_name] <= 1
+    }
+    if serial_complex_states:
+        validation_model.predict(serial_complex_states, model=val_rep, compile_only=True, compile_blocking=compile_blocking)
+        all_ready = all_ready and bool(getattr(getattr(validation_model, '_tls', None), 'predict_compile_ready', True))
+
+    serial_fallback_states = {
+        st_name: comp
+        for st_name in sorted(v_states, key=lambda name: (1 if name == BINDER_ALONE else 0, name))
+        if (st_name == BINDER_ALONE or state_widths[st_name] >= 2)
+        for comp in (v_states[st_name],)
+    }
+    if serial_fallback_states:
+        validation_model.predict(serial_fallback_states, model=val_rep, compile_only=True, compile_blocking=compile_blocking)
+        all_ready = all_ready and bool(getattr(getattr(validation_model, '_tls', None), 'predict_compile_ready', True))
+    return all_ready
 
 
 def _representative_models_by_family(model, model_names: tuple[str, ...]) -> tuple[str, ...]:
@@ -648,16 +745,26 @@ def _make_bg_scheduler(
             for d_rep in design_reps:
                 d_fam = alphafold_model.model_families[d_rep]
                 d_skip_key = ('design_predict', predict_complex_lens, d_fam, design_cfg, str(design_pred_atoms_dt), str(design_pred_seq_dt))
-                if (
-                    not force_bg
-                    and all(
+                if hasattr(alphafold_model, 'has_matching_prediction_exec'):
+                    design_ready = all(
                         _has_matching_prediction_exec(
                             alphafold_model, d_rep, clen, design_cfg,
                             atoms_dtype=design_pred_atoms_dt, sequence_dtype=design_pred_seq_dt,
                         )
                         for clen in predict_complex_lens
                     )
-                ):
+                else:
+                    design_ready = (
+                        design_cfg is not None
+                        and hasattr(alphafold_model, 'has_in_memory_prediction_shape')
+                        and all(
+                            alphafold_model.has_in_memory_prediction_shape(
+                                d_rep, clen, num_recycle=design_cfg[0], target_flexibility=design_cfg[1], large_complex_initialization=design_cfg[2]
+                            )
+                            for clen in predict_complex_lens
+                        )
+                    )
+                if not force_bg and design_ready:
                     continue
                 if submitted_skip_keys is not None and d_skip_key in submitted_skip_keys:
                     continue
@@ -697,6 +804,7 @@ def _make_bg_scheduler(
                     )
                     if _background_compile_allowed(mpnn_max_res):
                         eff_mpnn_atoms_dt = jnp.float32 if mpnn_tied else mpnn_atoms_dt
+                        mpnn_tied_lengths = eff_binder_lens if (mpnn_tied or getattr(mpnn_model, 'multi_chain_binders', ())) else ()
                         mpnn_skip_key = (
                             'mpnn_predict',
                             id(mpnn_model),
@@ -707,6 +815,7 @@ def _make_bg_scheduler(
                             mpnn_tpad,
                             str(eff_mpnn_atoms_dt),
                             str(mpnn_seq_out_dt),
+                            mpnn_tied_lengths,
                         )
                         mpnn_skip = submitted_skip_keys is not None and mpnn_skip_key in submitted_skip_keys
                         if not mpnn_skip:
@@ -748,9 +857,19 @@ def _make_bg_scheduler(
                                 submitted_skip_keys.add(mpnn_skip_key)
                             bg_compiler.submit_once(mpnn_skip_key, _compile_mpnn)
 
-        # Priority 2b: held-out validation model (complex + unbound monomer) needed right after MPNN.
+        # Priority 2b: held-out validation model (batched unbound first, then serial complex + unbound fallback).
         if validation_model is not None and validation_models and _background_compile_allowed(val_max_res):
+            from bindcraft import _cuda_batched_val
+
             val_reps = _representative_models_by_family(validation_model, validation_models)
+            val_batch_cap = _validation_effective_batch_cap(design_settings, validation_model)
+            val_batch_lens_and_widths = tuple(
+                dict.fromkeys(
+                    (vlen, bs)
+                    for vlen in val_predict_lens
+                    if (bs := _validation_state_batch_width(val_batch_cap, vlen)) >= 2
+                )
+            )
             for val_rep in val_reps:
                 val_fam = validation_model.model_families[val_rep]
                 v_skip_key = (
@@ -758,25 +877,53 @@ def _make_bg_scheduler(
                     val_predict_lens,
                     val_fam,
                     val_cfg,
+                    val_batch_lens_and_widths,
                     str(bound_val_atoms_dt),
                     str(bound_val_seq_dt),
                     str(unbound_val_atoms_dt),
                     str(unbound_val_seq_dt),
                 )
-                bound_ready = all(
-                    _has_matching_prediction_exec(
-                        validation_model, val_rep, vlen, val_cfg,
-                        atoms_dtype=bound_val_atoms_dt, sequence_dtype=bound_val_seq_dt,
+                if hasattr(validation_model, 'has_matching_prediction_exec'):
+                    bound_ready = all(
+                        _has_matching_prediction_exec(
+                            validation_model, val_rep, vlen, val_cfg,
+                            atoms_dtype=bound_val_atoms_dt, sequence_dtype=bound_val_seq_dt,
+                        )
+                        for vlen in val_complex_lens
                     )
-                    for vlen in val_complex_lens
-                )
-                unbound_ready = (not needs_unbound_val) or _has_matching_prediction_exec(
-                    validation_model, val_rep, unbound_val_len, val_cfg,
-                    atoms_dtype=unbound_val_atoms_dt, sequence_dtype=unbound_val_seq_dt,
+                    unbound_ready = (not needs_unbound_val) or _has_matching_prediction_exec(
+                        validation_model, val_rep, unbound_val_len, val_cfg,
+                        atoms_dtype=unbound_val_atoms_dt, sequence_dtype=unbound_val_seq_dt,
+                    )
+                    serial_ready = bound_ready and unbound_ready
+                else:
+                    serial_ready = (
+                        val_cfg is not None
+                        and hasattr(validation_model, 'has_in_memory_prediction_shape')
+                        and all(
+                            validation_model.has_in_memory_prediction_shape(
+                                val_rep, vlen, num_recycle=val_cfg[0], target_flexibility=val_cfg[1], large_complex_initialization=val_cfg[2]
+                            )
+                            for vlen in val_predict_lens
+                        )
+                    )
+                batched_ready = (
+                    not val_batch_lens_and_widths
+                    or (
+                        val_cfg is not None
+                        and _cuda_batched_val.has_in_memory_batched_prediction_length(
+                            validation_model,
+                            val_rep,
+                            val_batch_lens_and_widths,
+                            num_recycle=val_cfg[0],
+                            target_flexibility=val_cfg[1],
+                            large_complex_initialization=val_cfg[2],
+                        )
+                    )
                 )
                 if submitted_skip_keys is not None and v_skip_key in submitted_skip_keys:
                     continue
-                if not force_bg and not has_val_crop_flank and val_cfg is not None and bound_ready and unbound_ready:
+                if not force_bg and not has_val_crop_flank and val_cfg is not None and serial_ready and batched_ready:
                     continue
                 def _compile_val(rep_name=val_rep) -> bool:
                     v_t0 = time.perf_counter()
@@ -785,8 +932,7 @@ def _make_bg_scheduler(
                         sample_p = next(iter(s_comp.values()), None)
                         if sample_p is not None:
                             _log_compile('val_warmup', model=rep_name, state=s_name, atoms_dtype=sample_p.atoms.dtype, sequence_dtype=sample_p.sequence.dtype)
-                    validation_model.predict(v_states, model=rep_name, compile_only=True, compile_blocking=False)
-                    ready = bool(getattr(getattr(validation_model, '_tls', None), 'predict_compile_ready', True))
+                    ready = _compile_validation_states(validation_model, v_states, rep_name, design_settings, compile_blocking=False)
                     _log_compile('val_warmup_result', model=rep_name, ready=ready, elapsed=f'{time.perf_counter() - v_t0:.3f}s')
                     return ready
                 if submitted_skip_keys is not None:
@@ -1305,7 +1451,7 @@ def _claim_metal_batched_slots(
                 extra_claims.pop()
                 continue
             campaign_progress.register_claim_design(t_num, t_name)
-            b_size = campaign_length_bucket(settings)
+            b_size = af2_length_bucket(settings)
             t_pad = getattr(alphafold_model, 'target_pad_length', 0)
             b_lens, b_des = _trajectory_binder_chain_specs(t_ds, t_key, int(t_drawn['binder_length']))
             t_bucket = _grad_length_bucket_key(
@@ -1449,7 +1595,7 @@ def run_campaign_arm(settings: dict, project_folder: str, alphafold_model, valid
                     apply_desperation_settings(alphafold_model, validation_model, tuned_settings)
                     autotuned = autotuned_stamp(settings, tuned_settings)
                     print(trajectory_header(trajectory_number, name, accepted_design_count, requested_designs, worker_label, autotuned), flush=True)
-                    bucket_size = campaign_length_bucket(settings)
+                    bucket_size = af2_length_bucket(settings)
                     target_pad_len = getattr(alphafold_model, 'target_pad_length', 0)
                     trajectory_length = padded_prediction_length(drawn['binder_length'], bucket_size)
                     binder_chain_lengths, binder_chain_designed = _trajectory_binder_chain_specs(design_settings, trajectory_random_key, int(drawn['binder_length']))
@@ -1482,7 +1628,7 @@ def run_campaign_arm(settings: dict, project_folder: str, alphafold_model, valid
                         print(trajectory_already_designed(name), flush=True)
                         continue
                     campaign_progress.register_claim_design(trajectory_number, name)
-                    bucket_size = campaign_length_bucket(settings)
+                    bucket_size = af2_length_bucket(settings)
                     target_pad_len = getattr(alphafold_model, 'target_pad_length', 0)
                     trajectory_length = padded_prediction_length(drawn['binder_length'], bucket_size)
                     binder_chain_lengths, binder_chain_designed = _trajectory_binder_chain_specs(design_settings, trajectory_random_key, int(drawn['binder_length']))
@@ -2061,12 +2207,22 @@ def warmup_campaign(settings_path: str, setting_overrides: list[str] | tuple[str
         validation_model = design_plan.validation_model(selected_models.validation_models, af2_weights, settings) if not settings.get('trajectory_only') else None
         apply_desperation_settings(alphafold_model, validation_model, settings)
         # Enumerate every reachable (grad_bucket, predict_complex_buckets) combination across binder_lengths.
-        bucket_size = design_plan.length_bucket_size
+        bucket_size = design_plan.length_bucket_size if design_plan.af2_length_bucket_size is None else design_plan.af2_length_bucket_size
         target_lens = tuple(len(p) for _, p in sorted(prepare_targets(design_settings, longest_crop=True).items()))
         binder_copies = max(1, int(design_settings.binder.copies))
         needs_unbound_val = (
             validates_unbound_binder(design_settings.filters)
             or any(BINDER_ALONE in group for group in design_settings.binder_shapes)
+        )
+        seq_candidates = int(settings.get('sequence_candidates', DEFAULT_SETTINGS['sequence_candidates']))
+        positive_target_count = sum(1 for state in design_settings.prepared_states if state.objective != 'detarget')
+        tied_mpnn_warmup = bool(
+            mpnn_model is not None
+            and seq_candidates > 0
+            and (
+                (positive_target_count > 1 and settings.get('multitarget_tied_redesign', True))
+                or design_plan.multi_chain_binders
+            )
         )
         lengths = design_settings.binder.lengths
         if lengths:
@@ -2087,13 +2243,12 @@ def warmup_campaign(settings_path: str, setting_overrides: list[str] | tuple[str
                     )
                     if needs_unbound_val else 0
                 )
-                by_shape.setdefault((grad_b, pred_bs, unbound_b), length_i)
+                by_shape.setdefault((grad_b, pred_bs, unbound_b, length_i if tied_mpnn_warmup else 0), length_i)
             rep_lengths = tuple(by_shape[k] for k in sorted(by_shape))
         else:
             rep_lengths = (None,)
         design_reps = _representative_models_by_family(alphafold_model, selected_models.design_models)
         val_reps = _representative_models_by_family(validation_model, selected_models.validation_models) if validation_model is not None else ()
-        seq_candidates = int(settings.get('sequence_candidates', DEFAULT_SETTINGS['sequence_candidates']))
         warmed_grad_buckets: set = set()
         warmed_pred_shapes: set = set()
         warmed_val_shapes: set = set()
@@ -2119,16 +2274,23 @@ def warmup_campaign(settings_path: str, setting_overrides: list[str] | tuple[str
             t2 = time.perf_counter()
             val_s = 0.0
             if validation_model is not None:
+                from bindcraft import _cuda_batched_val
+
                 v_states = _validation_warmup_states(ds_override, key, 0)
                 val_dtype_sig = tuple(
                     (s_name, str(next(iter(s_comp.values())).atoms.dtype), str(next(iter(s_comp.values())).sequence.dtype))
                     for s_name, s_comp in sorted(v_states.items()) if s_comp
                 )
-                val_key = (validation_model.prediction_state_lengths(v_states), val_dtype_sig)
+                val_batch_cap = _validation_effective_batch_cap(ds_override, validation_model)
+                val_batch_entries = []
+                for st_name, comp in sorted(v_states.items()):
+                    vlen = _cuda_batched_val.resolved_state_padded_length(validation_model, comp)
+                    val_batch_entries.append((st_name, vlen, _validation_state_batch_width(val_batch_cap, vlen)))
+                val_key = (validation_model.prediction_state_lengths(v_states), val_dtype_sig, tuple(val_batch_entries))
                 if val_key not in warmed_val_shapes:
                     for val_rep in val_reps:
                         _log_compile('val_warmup', model=val_rep, key=val_key)
-                        validation_model.predict(v_states, model=val_rep, compile_only=True, compile_blocking=True)
+                        _compile_validation_states(validation_model, v_states, val_rep, ds_override, compile_blocking=True)
                     warmed_val_shapes.add(val_key)
                 val_s = time.perf_counter() - t2
             mpnn_s = 0.0
@@ -2164,6 +2326,10 @@ class CampaignDesignPlan:
     target_pad_length: int
     fast_kernels: bool = True
     variable_length: bool = False
+    af2_length_bucket_size: int | None = None
+
+    def _effective_af2_length_bucket(self) -> int:
+        return self.length_bucket_size if self.af2_length_bucket_size is None else self.af2_length_bucket_size
 
     def design_model(self, design_models, af2_weights: str | None, settings: dict) -> AlphaFoldDesignModel:
         return AlphaFoldDesignModel(
@@ -2177,12 +2343,13 @@ class CampaignDesignPlan:
             attention_backend=self.attention_backend,
             use_cueq=self.use_cueq,
             use_remat=self.use_remat,
-            length_bucket_size=self.length_bucket_size,
+            length_bucket_size=self._effective_af2_length_bucket(),
             multi_chain_binders=self.multi_chain_binders,
             target_pad_length=self.target_pad_length,
             amino_acid_bias=self.design_settings.binder.amino_acid_bias,
             fast_kernels=self.fast_kernels,
             variable_length=self.variable_length,
+            target_chain=self.design_settings.target_chain_prefix,
         )
 
     def validation_model(self, validation_models, af2_weights: str | None, settings: dict) -> AlphaFoldDesignModel:
@@ -2196,13 +2363,14 @@ class CampaignDesignPlan:
             attention_backend=self.attention_backend,
             use_cueq=self.use_cueq,
             use_remat=self.use_remat,
-            length_bucket_size=self.length_bucket_size,
+            length_bucket_size=self._effective_af2_length_bucket(),
             dropout=False,
             multi_chain_binders=self.multi_chain_binders,
             target_pad_length=self.target_pad_length,
             fast_kernels=self.fast_kernels,
             is_validation=True,
             variable_length=self.variable_length,
+            target_chain=self.design_settings.target_chain_prefix,
         )
 
     def mpnn_model(self, mpnn_weights: str | None, settings: dict) -> ProteinMPNNSequenceModel | None:
@@ -2222,6 +2390,7 @@ class CampaignDesignPlan:
 
 def campaign_design_plan(settings: dict) -> CampaignDesignPlan:
     length_bucket_size = campaign_length_bucket(settings)
+    af2_bucket_size = af2_length_bucket(settings)
     design_settings = build_design_settings(settings)
     target_lengths = {len(protein) for protein in prepare_targets(design_settings, longest_crop=True).values()}
     target_pad_length = padded_prediction_length(max(target_lengths), length_bucket_size) if len(target_lengths) > 1 else 0
@@ -2235,7 +2404,8 @@ def campaign_design_plan(settings: dict) -> CampaignDesignPlan:
                               multi_chain_binders=(design_settings.binder_chains,) if design_settings.binder.copies > 1 and design_settings.oligomer_tie == 'symmetric' else (),
                               target_pad_length=target_pad_length,
                               fast_kernels=resolve_fast_kernels(settings),
-                              variable_length=variable_length)
+                              variable_length=variable_length,
+                              af2_length_bucket_size=af2_bucket_size)
 
 def campaign_design_model(design_plan: CampaignDesignPlan, design_models, af2_weights: str | None, settings: dict) -> AlphaFoldDesignModel:
     return design_plan.design_model(design_models, af2_weights, settings)
