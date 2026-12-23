@@ -6,17 +6,21 @@ container toolkit. ProteinMPNN is inside the package and therefore inside the im
 parameters are not, unless the build is asked for them.
 
 ```bash
-bash containers/build.sh bindcraft:1.0                   # x86-64 and aarch64
-bash containers/build.sh bindcraft:1.0 linux/arm64       # aarch64 alone, on an aarch64 build node
-docker run --gpus all -v "$PWD:/work" bindcraft:1.0 design settings.json
+bash containers/build.sh turbocraft2:1.3.0               # x86-64 and aarch64
+bash containers/build.sh turbocraft2:1.3.0 linux/arm64   # aarch64 alone, on an aarch64 build node
+docker run --gpus all -v "$PWD:/work" turbocraft2:1.3.0 design settings.json
 ```
+
+## Mol-1 (`--mol1` / `mol1-rank`) inside containers
+
+The base image omits the CUDA compiler toolchain (`nvcc`) to stay small and architecture-neutral. To enable `--mol1` inside containers, either mount a pre-built `cf-af3` binary (`CF_AF3_BIN`) and Mol-1 weight directory (`LOCALFOLD_WEIGHTS_DIR`, default `~/.cache/localfold`), or build with `--build-arg BASE_IMAGE=nvidia/cuda:13.0.0-devel-ubuntu24.04` and run `bash /opt/bindcraft/scripts/install_mol1.sh --archs="80 89 90 120"` inside a child image.
 
 ## A compute node with no route to the internet
 
 The parameters have to be in the image, or on a filesystem the node mounts.
 
 ```bash
-bash containers/build.sh bindcraft:1.0 --build-arg ALPHAFOLD_PARAMETERS=bake
+bash containers/build.sh turbocraft2:1.3.0 --build-arg ALPHAFOLD_PARAMETERS=bake
 ```
 
 The alternative is to run `bindcraft fetch-weights` once on a login node, which downloads them to
@@ -26,16 +30,16 @@ what a cluster that already holds a shared copy should set.
 ## Apptainer and enroot
 
 ```bash
-apptainer build bindcraft.sif docker-daemon://bindcraft:1.0
-apptainer run --nv --bind "$PWD:/work" bindcraft.sif design settings.json
+apptainer build turbocraft2.sif docker-daemon://turbocraft2:1.3.0
+apptainer run --nv --bind "$PWD:/work" turbocraft2.sif design settings.json
 ```
 
 A site that runs enroot imports the image to squashfs and launches it through an environment
 definition instead:
 
 ```bash
-podman build -t bindcraft:1.0 -f containers/Dockerfile .
-enroot import -o /path/to/bindcraft.sqsh podman://bindcraft:1.0
+podman build -t turbocraft2:1.3.0 -f containers/Dockerfile .
+enroot import -o /path/to/turbocraft2.sqsh podman://turbocraft2:1.3.0
 srun --environment=/path/to/bindcraft.toml bindcraft design settings.json
 ```
 

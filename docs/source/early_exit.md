@@ -33,16 +33,16 @@ Early exit runs in **`safe`** mode by default. Override it on the CLI or in your
 
 ```bash
 # Default (safe): conservative pruning, zero winner loss in replay
-turbocraft2 design examples/pdl1.json --modality VHH
+turbocraft2 design examples/pdl1.json --modality VHH --set 'project_folder=results/pdl1_vhh_safe'
 
 # Higher throughput (balanced): up to +23.3% VHH, +23.7% ARP (+26.1% elite), +12.6% historical non-FT binder
-turbocraft2 design examples/pdl1.json --modality VHH --early-exit balanced
+turbocraft2 design examples/pdl1.json --modality VHH --early-exit balanced --set 'project_folder=results/pdl1_vhh_bal'
 
 # Counterfactual audit mode (runs full trajectories, logs safe/balanced decisions to early_exit_shadow.jsonl)
-turbocraft2 design examples/pdl1.json --modality VHH --early-exit shadow
+turbocraft2 design examples/pdl1.json --modality VHH --early-exit shadow --set 'project_folder=results/pdl1_vhh_shadow'
 
 # Disable early exit for lossless upstream parity (also forced by --core benchmark)
-turbocraft2 design examples/pdl1.json --modality VHH --early-exit off
+turbocraft2 design examples/pdl1.json --modality VHH --early-exit off --set 'project_folder=results/pdl1_vhh_off'
 ```
 
 Or in a campaign JSON file:

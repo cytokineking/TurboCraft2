@@ -191,7 +191,7 @@ Distance parameters use Å; sequence separations and terminal lengths count resi
 
 ## Mol-1 validation
 
-When `--mol1` or `turbocraft2 mol1-rank` runs, Mol-1 co-folds each design against each positive target state (mean-aggregated across `mol1_samples`, default 5) and checks whether the top predicted complex reproduces the BindCraft2 reference binding interface.
+When `--mol1` or `turbocraft2 mol1-rank` runs, Mol-1 co-folds each design against each positive target state (mean-aggregated across `mol1_samples`, default 5) via native `cf-af3` (NVIDIA CUDA / Apple Silicon Metal) or `bindcraft._mol1_tpu` (Google Cloud TPU) and checks whether the top predicted complex reproduces the BindCraft2 reference binding interface. On single-owner VFIO Cloud TPU VMs, `--mol1` automatically defers inline scoring while the AF2 design worker holds the TPU and runs post-worker Mol-1 catch-up cleanly once design exits (on multi-chip TPU hosts, `turbocraft2 mol1-rank <folder>` automatically shards and runs persistent-weight batches across all visible chips).
 
 ### How Mol-1 poses are calculated
 
@@ -219,7 +219,7 @@ The predicted complex is Kabsch-aligned onto the reference using backbone atoms 
 - **Multi-chain targets and binders (scFv/Fab):** Target epitopes are fitted jointly; VH and VL binder interfaces are evaluated together in that shared epitope frame (excluding intra-binder contacts).
 - **Multi-copy binders and homomers:** Each reference-engaged binder copy must pass (reporting worst-copy RMSDs and minimum `Fnat`, `Contact_Precision`, and `Ref_Contacts`; returns `unverified_pose` if no single copy reaches minimum support). Identical homomer chains use one consistent chain assignment across all metrics (`unverified_pose` if symmetry exceeds the exact search budget without a passing match while predicted target–binder contacts remain; detached binders return `pose_mismatch`).
 - **Peptides and targetless oligomers:** Backbone `N/CA/C/O` requires no Cβ atoms (supporting Gly-rich and cyclic peptides without cyclic register shifts). Targetless oligomers bypass the target–binder pose gate.
-- **Knobs:** Tune the interface RMSD ceiling with `--max-rmsd` (`mol1_max_rmsd`, default `2.5 Å`; `≤ 0` disables) or disable the pose gate with `--no-pose-gate` (`mol1_pose_gate: false`). Steric clash vetoing stays active. Changing pose gate settings reuses cached Mol-1 folds without rerunning inference.
+- **Knobs & cache migration:** Tune the interface RMSD ceiling with `--max-rmsd` (`mol1_max_rmsd`, default `2.5 Å`; `≤ 0` disables) or disable the pose gate with `--no-pose-gate` (`mol1_pose_gate: false`). Steric clash vetoing stays active. Changing pose gate settings — or running `turbocraft2 mol1-rank` on a campaign cached under pre-`v1.3.0` global pose gating — automatically re-evaluates the `interface_v1` metrics from cached Mol-1 folds without rerunning inference.
 - **Ranking tiers:** `3_Ranked/!_Ranked.csv` orders `ok` (by `Mol1_i_pTM`) above `unverified_pose`, above `pose_mismatch`/`clash`, above `deferred`/`failed`/unscored.
 
 ## Trajectory records and viewers

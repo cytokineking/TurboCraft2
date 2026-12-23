@@ -1,34 +1,82 @@
 # TurboCraft2
 
-**Up to 3.85×–4.08× projected VHH throughput (3.30× lossless kernel speed), 3.05×–3.43× PD-L1 campaigns, up to 71% lower GPU memory, 16–24 GB consumer GPU unlocks, Apple Silicon Metal, native Mol-1 validation, and crash-safe resume.**
+**5.2× faster VHH design (5.9× cached wall), 3.2× faster binders, 5× larger complexes (up to 1,920 aa) — plus native Cloud TPU (up to 292 traj/hr), Apple Silicon, Mol-1 validation, and crash-safe resume.**
 
-TurboCraft2 is an independent accelerated fork maintained by **[Ariax Bio, LLC](https://www.ariax.bio)** and derived from **[BindCraft2](https://github.com/PacesaLab/BindCraft2)** (`b972681`). It preserves full BindCraft2 workflow, preset, and CLI compatibility while accelerating design, compilation, trajectory pruning, and validation on NVIDIA CUDA (12 & 13) GPUs and Apple Silicon Macs (Metal backend ported from [FreeBindCraft](https://github.com/cytokineking/FreeBindCraft); see [NOTICE](NOTICE)).
+TurboCraft2 is an independent accelerated fork of **[BindCraft2](https://github.com/PacesaLab/BindCraft2)** (`b972681`) maintained by **[Ariax Bio, LLC](https://www.ariax.bio)**. It runs the **same BindCraft2 design algorithm, weights, and acceptance filters** — drop-in compatible with every upstream preset, JSON file, and CLI flag — while accelerating execution across **NVIDIA CUDA GPUs**, **Google Cloud TPUs**, and **Apple Silicon Macs** (Metal backend ported from [FreeBindCraft](https://github.com/cytokineking/FreeBindCraft); see [NOTICE](NOTICE)).
 
-[Quickstart](#quickstart) · [Early Exit](#empirical-trajectory-early-exit-default-safe) · [Mol-1 Validation](#mol-1-co-folding-validation--ranking) · [Benchmarks](#benchmarks) · [Changelog](#changelog) · [Acknowledgements](#acknowledgements) · [License](#license) · [Upstream BindCraft2 Guide](#upstream-bindcraft2-guide)
+[Same Algorithm, Verified](#same-algorithm-verified) · [Benchmarks](#benchmarks) · [Quickstart](#quickstart) · [Early Exit](#empirical-trajectory-early-exit-default-safe) · [Mol-1 Validation](#mol-1-co-folding-validation--ranking) · [Changelog](#changelog) · [License](#license) · [Upstream BindCraft2 Guide](#upstream-bindcraft2-guide)
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/.assets/turbocraft2_hero_dark.svg">
   <source media="(prefers-color-scheme: light)" srcset="docs/.assets/turbocraft2_hero_light.svg">
-  <img alt="TurboCraft2 v1.2.0 vs. upstream BindCraft2 (b972681): up to 4.08x projected VHH throughput (3.30x lossless engine + early exit), early-exit accepted and elite i_pTM >= 0.80 gains across 7 modalities, and unchunked memory and step-speed scaling to 1,280 aa" src="docs/.assets/turbocraft2_hero_light.svg">
+  <img alt="TurboCraft2 v1.3.0 vs. upstream BindCraft2 (b972681): 5.22x faster VHH throughput (4.23x pure kernels, 5.87x cached wall), 3.24x PD-L1 campaigns, early-exit accepted and elite i_pTM >= 0.80 gains across 7 modalities, and unchunked memory and step-speed scaling to 1,920 aa" src="docs/.assets/turbocraft2_hero_light.svg">
 </picture>
 
-- **Up to 3.85×–4.08× VHH throughput & 3.05×–3.43× PD-L1 campaigns:** Paired lossless kernels already deliver **3.30×** warm `VHH` (`62.3` vs. `18.9 traj/hr`), **3.05×** variable-length `PD-L1` (`3.6` vs. `11.1 min`), **2.58×** `IL-2R` (`7.2` vs. `18.5 min`), and **2.34×** `scFv` on RTX PRO 6000. Stacking `v1.2.0` default **`--early-exit safe`** (or **`balanced`**) projects **`3.85×–4.08×`** on `VHH`, **`3.18×–3.43×`** on `PD-L1`, **`2.70×–2.90×`** on `IL-2R`, and **`2.54×–2.63×`** on `scFv`.
-- **Default-on empirical early exit calibrated across 36,313 trajectories:** Reclaims dead-end GPU hours before downstream optimization and ProteinMPNN refolding—lifting both accepted and **elite (`i_pTM ≥ 0.80`) hits per GPU-hour** by **`+9.2%`** (`safe`, `695/695` winners, `283/283` elite, `97/97` `#1` retained) to **`+13.9%`** (`balanced`, `+13.8%` elite, up to **`+23.3%`** on `VHH` and **`+26.1%`** elite on `ARP`). Canonical `--core benchmark` stays `early_exit: "off"`.
-- **Up to 71% lower VRAM & unchunked scaling up to 1,280 aa:** Native `cuda_async` pooling drops `IL-2R` peak VRAM from **32.5–33.2 → 9.4–10.7 GiB**, runs unchunked up to **960 aa** on 48 GB GPUs and **1,280 aa** on 96 GB GPUs, and turns **`OOM → PASS`** on 16 GB RTX 5080 (`IL-2R 457 aa`) and 24 GB RTX 4090 (`hIL2R_large 544 aa`, `≤ 640 aa` unchunked).
-- **Apple Silicon Metal, native Mol-1 validation & crash-safe resume:** Runs natively on macOS arm64 (`M5 Max`: 4t `PD-L1` in **10.8 min**, `≤ 1,024 aa` unchunked), ships zero-PyTorch **[Mol-1](https://github.com/molence/Mol-1)** co-folding (`--mol1` / `turbocraft2 mol1-rank`), and uses `flock`-backed claims + atomic commits for instant, zero-friction campaign resume (`<2 s` no-op on completed runs).
+- **5.2× faster VHH & 3.2× faster binder campaigns on NVIDIA GPUs:** **5.2× faster** VHH nanobodies (**4.2×** pure kernels; **5.9×** cached end-to-end), **3.2× faster** de novo binders, **2.9× faster** scFvs and receptors, and **50%–58% less VRAM** on medium targets.
+- **2×–5× larger complexes & 16–24 GB consumer GPUs:** Runs complexes up to **1,920 aa** on 96 GB, **1,792 aa** on 80 GB, and **1,280 aa** on 48 GB without chunking, and unlocks previously OOM **457–544 aa** targets (`IL-2R`) on 16–24 GB RTX 5080 and RTX 4090 cards.
+- **Google Cloud TPU & Apple Silicon support:** Runs natively out of the box on Cloud TPUs (`v5e` Colab, `v6e`, `v5p` — up to **292 traj/hr** on 4-chip hosts) and Apple Silicon Macs (up to **1,664 aa** on M5 Max 128 GB unified memory).
+- **Built-in Mol-1 validation, calibrated early exit & crash-safe resume:** Zero-PyTorch orthogonal **[Mol-1](https://github.com/molence/Mol-1)** co-folding with epitope-aligned pose verification across CUDA, TPU, and Metal, calibrated default-on trajectory early exit (**+9%–24%** more accepted & elite designs per GPU-hour), and `flock`-backed crash-safe resume.
+
+---
+
+## Same Algorithm, Verified
+
+Speedups in protein design only matter if they preserve design quality. TurboCraft2 is built around **mathematical equivalence to upstream BindCraft2**, not algorithmic shortcuts:
+
+- **Identical optimization loop, weights, and filters:** TurboCraft2 uses the exact upstream AlphaFold 2 weights, ProteinMPNN checkpoints, 140-round stage schedule (`50/25/45/5/15`), loss functions, and acceptance thresholds. Every fast kernel (Flash Triangle Attention, fused LayerNorm & transitions, BF16 weight residency, `cuda_async` pooling, complex-aligned padding) computes the same mathematical operations faster and in less memory.
+- **Actively blocks unsafe precision shortcuts:** Against a 48-layer FP32 Evoformer reference, upstream-style CUDA BF16 query-chunked attention drops gradient cosine similarity to `0.54–0.82`. TurboCraft2 refuses silent fallback to chunked attention by default (`BC2_ALLOW_CUDA_CHUNKED_ATTENTION` opt-in only) and keeps Flash attention at **`0.993–0.995` FP32 gradient cosine similarity**.
+- **Automated numerical & paired verification:** Automated tests verify forward/backward kernel parity against FP32/stock-JAX references, zero cross-lane padding leakage, and bit-exact ProteinMPNN decoding order across CUDA, TPU, and Metal. Every CUDA benchmark pairs `v1.3.0` 1:1 against unmodified upstream `PacesaLab/BindCraft2` (`b972681`) on the same physical GPU with verified `design_hash` matching and full 140-round execution.
+- **Early exit is explicit, empirically calibrated, and opt-out:** The *only* default feature that changes which trajectories finish is `--early-exit safe`, which terminates clearly failing trajectories early without modifying any loss or acceptance filter. Calibrated across **`36,313` trajectories** (`21` targets, `8` modalities), `safe` mode retained **`695 / 695` (`100%`)** accepted designs, **`283 / 283` (`100%`)** elite (`i_pTM ≥ 0.80`) designs, and **`97 / 97`** `#1` winners, and automatically bypasses uncalibrated targets, modalities, or relaxed filters.
+- **One-flag escape hatch:** Pass `--early-exit off` to run 100% complete trajectories with fast kernels, or `--set fast_kernels=false --early-exit off` to run stock upstream kernels on any target (`--core benchmark` always forces `early_exit=off`).
+
+> *Independent derivative work: TurboCraft2 is maintained by Ariax Bio, LLC and is not affiliated with or endorsed by the University of Zurich or the upstream BindCraft2 authors.*
+
+---
+
+## Benchmarks
+
+Steady-state throughput (**trajectories/hour**, higher is better) and **maximum unchunked complex size** across every tested accelerator in **`v1.3.0`**. Speedups on NVIDIA GPUs are paired **same-host** against unmodified upstream **BindCraft2 (`b972681`)**; Cloud TPU and Apple Silicon are **new in TurboCraft2**.
+
+Each throughput range shows **pure kernel speed (`--early-exit off`) → with `--early-exit balanced`** (and its matching speedup vs. upstream BindCraft2 on NVIDIA GPUs).
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/.assets/turbocraft2_hardware_overview_dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="docs/.assets/turbocraft2_hardware_overview_light.svg">
+  <img alt="TurboCraft2 v1.3.0 cross-hardware throughput (PD-L1 Fixed and PD-L1 + VHH trajectories per hour) and maximum complex size across Cloud TPU, NVIDIA Server and Consumer GPUs, and Apple Silicon" src="docs/.assets/turbocraft2_hardware_overview_light.svg">
+</picture>
+
+| Hardware | PD-L1 (`179 aa`, traj/hr) | vs. Upstream BC2 | PD-L1 + VHH (`244 aa`, traj/hr) | vs. Upstream BC2 | IL-2R (`457 aa`, traj/hr) | vs. Upstream BC2 | Max Complex Size |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| **Cloud TPU v6e-4** (`4×32 GB`) | **259 → 292** | *New in TC2* (`3.04×` 4-chip) | **171 → 211** | *New in TC2* (`3.23×` 4-chip) | **54.9 → 61.9** | *New in TC2* (`3.69×` 4-chip) | `896 aa` / chip |
+| **Cloud TPU v5p-8** (`4×95 GB`) | **255 → 287** | *New in TC2* (`3.24×` 4-chip) | **166 → 205** | *New in TC2* (`3.37×` 4-chip) | **75.5 → 85.0** | *New in TC2* (`3.65×` 4-chip) | `1,280 aa` / chip |
+| **RTX PRO 6000** (`96 GB`, CUDA) | **126 → 142** | **1.95× → 2.20×** *(2.32× wall)* | **80.2 → 98.9** | **4.23× → 5.22×** *(5.87× wall)* | **20.6 → 23.2** | **2.54× → 2.86×** *(-53% VRAM)* | **1,920 aa** *(2.14×)* |
+| **H100 SXM5** (`80 GB`, CUDA) | **102 → 115** | **1.51× → 1.69×** *(2.05× wall)* | **58.3 → 71.9** | **2.74× → 3.37×** | **21.7 → 24.5** | **1.88× → 2.12×** *(-53% VRAM)* | **1,792 aa** *(2.00×)* |
+| **Cloud TPU v6e-1** (`32 GB`) | **85.1 → 95.8** | *New in TC2* | **52.8 → 65.1** | *New in TC2* | **14.9 → 16.7** | *New in TC2* | **896 aa** |
+| **Cloud TPU v5p-1** (`95 GB`) | **78.7 → 88.6** | *New in TC2* | **49.2 → 60.7** | *New in TC2* | **20.7 → 23.3** | *New in TC2* | **1,280 aa** *(1,664 spill)* |
+| **RTX 5080** (`16 GB`, Consumer)† | **77.4 → 87.1** | **2.02× → 2.28×** *(2.45× wall)* | **39.6 → 48.8** | **3.51× → 4.33×** | **9.7 → 11.0** | **OOM → PASS** | **768 aa** *(4.29×)* |
+| **RTX 4090** (`24 GB`, Consumer) | **75.4 → 84.9** | **1.67× → 1.88×** *(2.13× wall)* | **39.8 → 49.1** | **2.92× → 3.60×** | **9.7 → 11.0** | **OOM → PASS** | **896 aa** *(5.01×)* |
+| **H100 PCIe** (`80 GB`, CUDA) | **74.0 → 83.4** | **1.60× → 1.80×** *(2.15× wall)* | **36.5 → 45.0** | **2.46× → 3.04×** | **14.3 → 16.1** | **1.82× → 2.05×** *(-50% VRAM)* | **1,792 aa** *(2.00×)* |
+| **L40S** (`48 GB`, CUDA) | **66.1 → 74.4** | **1.86× → 2.09×** *(2.26× wall)* | **33.1 → 40.8** | **3.13× → 3.86×** | **8.1 → 9.1** | **2.23× → 2.51×** *(-53% VRAM)* | **1,280 aa** *(2.07×)* |
+| **Cloud TPU v5e-1** (`16 GB` Colab) | **64.2 → 72.3** | *New in TC2* | **37.5 → 46.3** | *New in TC2* | **7.9 → 8.9** | *New in TC2* | **617 aa** *(640 auto)* |
+| **A100 PCIe** (`80 GB`, CUDA) | **62.5 → 70.4** | **1.58× → 1.78×** *(2.12× wall)* | **35.8 → 44.2** | **2.89× → 3.56×** | **11.2 → 12.7** | **2.05× → 2.31×** *(-58% VRAM)* | **1,792 aa** *(2.00×)* |
+| **Apple M5 Max** (`128 GB`, Metal) | **28.8 → 32.4** | *New in TC2* | **17.0 → 21.0** | *New in TC2* | **4.65 → 5.23** | *New in TC2* | **1,536 aa** *(1,664 auto)* |
+
+*† RTX 5080 `PD-L1` rate (`77.4/hr`, `4.58 GiB`) is from the 4/4 passing diagnostic repro after a transient cold `gpu_async_0` OOM in the initial suite pass. `RTX PRO 6000` VHH shows warm steady-state throughput (`80.2/hr` pure kernels → `93.5/98.9/hr` with safe/balanced early exit).*
+
+Full multi-release NVIDIA CUDA tables, consumer 16/24 GB unlocks, Cloud TPU `v5e/v6e/v5p` deep dive, Apple Silicon Metal benchmarks, VHH/scFv antibody campaigns, Mol-1 3-backend throughput & parity, and reproduction commands live in **[docs/source/benchmarks.md](docs/source/benchmarks.md)** and **[benchmarks/ledger/](benchmarks/ledger/)**.
 
 ---
 
 ## Quickstart
 
-From a `TurboCraft2` checkout on Linux (NVIDIA CUDA 12/13) or macOS (Apple Silicon arm64), start in a clean terminal without an active Python or Conda environment:
+From a `TurboCraft2` checkout on Linux (NVIDIA CUDA 12/13 or Google Cloud TPU `v5e`/`v5p`/`v6e`) or macOS (Apple Silicon arm64), start in a clean terminal without an active Python or Conda environment:
 
 ```bash
 bash install.sh
 source .venv/bin/activate
 ```
 
-`install.sh` auto-detects `cuda13`, `cuda12`, or `metal`, installs both `turbocraft2` and `bindcraft` CLI entrypoints, fetches AF2 weights, and builds native `cf-af3` + Mol-1 weights by default (opt out with `--no-mol1` or `--no-weights`). See the [installation guide](docs/source/installation.md) for clusters, containers, and GPU controls.
+`install.sh` auto-detects `cuda13`, `cuda12`, `tpu`, or `metal`, installs both `turbocraft2` and `bindcraft` CLI entrypoints, fetches AF2 weights, and builds native `cf-af3` / TPU Mol-1 + Mol-1 weights by default (opt out with `--no-mol1` or `--no-weights`). See the [installation guide](docs/source/installation.md) for Cloud TPU VM setup, clusters, containers, and GPU controls.
 
 If you prefer not to manage local GPUs, TurboCraft2 is also available as a hosted runner on [Ariax Bio](https://www.ariax.bio/resources/faster-bindcraft-and-bindcraft2) ([project setup guide](https://www.ariax.bio/docs/bindcraft2-project-setup)).
 
@@ -38,7 +86,7 @@ If you prefer not to manage local GPUs, TurboCraft2 is also available as a hoste
 turbocraft2 design examples/pdl1.json                              # 10 accepted PD-L1 binders -> results/pdl1/
 turbocraft2 design examples/pdl1.json --modality VHH --humanize \
   --set 'project_folder=results/pdl1_vhh'                          # humanized VHH binders
-turbocraft2 warmup examples/pdl1.json                              # optional: pre-compile CUDA XLA cache once
+turbocraft2 warmup examples/pdl1.json                              # optional: pre-compile CUDA or TPU graph cache once
 ```
 
 ### Empirical trajectory early exit (default: `safe`)
@@ -62,14 +110,14 @@ Calibrated across **`5,747` full per-step trajectories** (`121` campaigns, `21` 
 
 ```bash
 # Default (safe): zero winner loss in replay, +16.6% VHH & +16.7% ARP hits/GPU-hr
-turbocraft2 design examples/pdl1.json --modality VHH
+turbocraft2 design examples/pdl1.json --modality VHH --set 'project_folder=results/pdl1_vhh_safe'
 
 # Higher throughput (balanced): +23.3% VHH, +23.7% ARP (+26.1% elite), +12.6% historical non-FT binder
-turbocraft2 design examples/pdl1.json --modality VHH --early-exit balanced
+turbocraft2 design examples/pdl1.json --modality VHH --early-exit balanced --set 'project_folder=results/pdl1_vhh_bal'
 
-# Counterfactual audit log (early_exit_shadow.jsonl) or lossless parity (also used by --core benchmark)
-turbocraft2 design examples/pdl1.json --modality VHH --early-exit shadow
-turbocraft2 design examples/pdl1.json --modality VHH --early-exit off
+# Counterfactual audit log (early_exit_shadow.jsonl) or full trajectories (also used by --core benchmark)
+turbocraft2 design examples/pdl1.json --modality VHH --early-exit shadow --set 'project_folder=results/pdl1_vhh_shadow'
+turbocraft2 design examples/pdl1.json --modality VHH --early-exit off --set 'project_folder=results/pdl1_vhh_off'
 ```
 
 - **Higher accepted & elite (`i_pTM ≥ 0.80`) hit rates per GPU-hour:** Early refine `G = max(S, R)` tracks final accepted `i_pTM` across every calibrated modality (`Spearman ρ = +0.43` to `+0.55`, all nominal `p < 0.002`; elite winners run `+0.03` to `+0.06` higher median `G`). While the elite share within accepted designs stays steady at **`40.7%`**, reinvesting pruned compute lifts fixed-budget odds (`2,000` paired draws, `20` avg baseline attempts) from **`68.3% → 70.5% → 71.4%`** for `≥ 1` accepted hit and **`38.4% → 39.6% → 40.4%`** for `≥ 1` elite `i_pTM ≥ 0.80` hit.
@@ -77,7 +125,7 @@ turbocraft2 design examples/pdl1.json --modality VHH --early-exit off
 
 ### Mol-1 co-folding validation & ranking
 
-Orthogonal **[Mol-1](https://github.com/molence/Mol-1)** ([Molence Bio](https://www.molence.com), Apache-2.0) validation runs through Sergey Ovchinnikov's native `cf-af3` binary ([`colabfold-cuda`](https://github.com/sokrypton/colabfold-cuda) / [`colabfold-metal`](https://github.com/sokrypton/colabfold-metal), Beerware) — installed by default via `install.sh` (or run `bash scripts/install_mol1.sh` standalone).
+Orthogonal **[Mol-1](https://github.com/molence/Mol-1)** ([Molence Bio](https://www.molence.com), Apache-2.0) validation runs natively across all three accelerator backends — Sergey Ovchinnikov's `cf-af3` binary on NVIDIA CUDA ([`colabfold-cuda`](https://github.com/sokrypton/colabfold-cuda)) and Apple Silicon ([`colabfold-metal`](https://github.com/sokrypton/colabfold-metal)), plus **`bindcraft._mol1_tpu`** (JAX TPU inference + `colabfold-cpp` CPU featurisation) on Google Cloud TPU — installed by default via `install.sh` (or run `bash scripts/install_mol1.sh` / `--tpu` standalone).
 
 ```bash
 # Validate & rank accepted designs live during a campaign (updates 3_Ranked/!_Ranked.csv)
@@ -89,55 +137,27 @@ turbocraft2 mol1-rank results/pdl1 --table candidates --top 50 --no-msa
 ```
 
 - **Target-only MSA + modality-aware templates:** Caches one target-only ColabFold MSA per campaign (`≥ 15 aa`, never sending binders; `--no-msa` for offline, `--msa-server URL` for custom MMseqs2) alongside structural templates (Slot 0 target; Slot 1 CDR-stripped framework for `VHH`/`scFv`/`Fab`/`ARP`; AF3 JSON `bondedAtomPairs` for `cyclic_peptide`).
-- **Full Mol-1 defaults & interface pose gate:** Runs 20 trunk passes (`recycles=19`) × 5 mean-aggregated samples (~13–16 s/design at 401 aa on RTX PRO 6000), ranking inside `3_Ranked/!_Ranked.csv` (preserving `BC2_Rank`) by `Mol1_i_pTM`. Poses are verified against the BindCraft2 complex by fitting backbone atoms (`N, CA, C, O`) on the reference target epitope (`< 10 Å` heavy-atom) and requiring binder interface backbone RMSD `Mol1_iB_RMSD ≤ 2.5 Å` (`< 8 Å` binder patch; tunable via `--max-rmsd`), native contact recall `Mol1_Fnat ≥ 0.50` (`< 5 Å` heavy-atom pairs), and epitope backbone RMSD `Mol1_Epitope_RMSD ≤ 2.5 Å` (`--no-pose-gate` disables the gate; see [Mol-1 validation](docs/source/outputs.md#mol-1-validation)).
-- **VRAM-safe execution:** Scores inline right after acceptance when single-worker VRAM headroom permits (with `--memory` capping), automatically handing off tight or multi-worker GPUs to post-worker catch-up after JAX exits.
-
----
-
-## Benchmarks
-
-Paired 140-round lossless kernel campaigns (`--core benchmark`, which explicitly sets `early_exit: "off"`, `workers_per_gpu=1`, identical seeds and binder lengths) comparing **TurboCraft2** (`v1.1.1` / `v1.2.0` — AF2 kernels are unchanged in `v1.2.0`) against **upstream BindCraft2 (`b972681`)** ([raw ledgers](benchmarks/ledger/)):
-
-| NVIDIA GPU | First Fixed PD-L1 Trajectory (Empty Cache) | 4 Variable-Length PD-L1 Trajectories (Total Wall) | IL-2R Campaign (`457 aa`, 2t Wall · Warm Rate) | IL-2R Peak GPU Memory | Longest Tested Unchunked Step |
-| --- | --- | --- | --- | --- | --- |
-| **RTX PRO 6000** (`96 GB`) | `257.9 → 91.8 s` (**`2.81×`**) | `11.1 → 3.6 min` (**`3.05×`**) | `18.5 → 7.2 min` (**`2.58×`**) · `19.2 /hr` | `32.8 → 9.6 GiB` (**`-71%`**) | `896 → 1,280 aa*` |
-| **NVIDIA H100 PCIe** (`80 GB`) | `268.4 → 102.9 s` (**`2.61×`**) | `11.2 → 4.4 min` (**`2.53×`**) | `18.3 → 10.0 min` (**`1.82×`**) · `13.2 /hr` | `32.7 → 9.8 GiB` (**`-70%`**) | `896 → 1,280 aa*` |
-| **NVIDIA A100 PCIe** (`80 GB`) | `285.7 → 118.3 s` (**`2.42×`**) | `13.1 → 5.4 min` (**`2.43×`**) | `27.0 → 12.6 min` (**`2.15×`**) · `10.3 /hr` | `32.5 → 9.4 GiB` (**`-71%`**) | `896 → 1,280 aa*` |
-| **NVIDIA L40** (`48 GB`) | `353.2 → 129.7 s` (**`2.72×`**) | `15.2 → 5.6 min` (**`2.70×`**) | `38.2 → 17.2 min` (**`2.22×`**) · `7.5 /hr` | `33.2 → 10.7 GiB` (**`-68%`**) | `617 → 1,280 aa*` |
-
-*\*`1,280 aa` was the largest unchunked step tested.*
-
-### Consumer 16 GB & 24 GB GPUs (`RTX 5080` & `RTX 4090`, `v1.0.3` vs. `v1.0.2`)
-
-- **RTX 5080 (`16 GB`):** `457–480 aa` steps **`1.63×` faster** (`-3.69 GiB`), **`OOM → PASS`** on `512 aa` grad and full `IL-2R` (`457 aa`) campaigns, and `1.08×–1.12×` faster cold `PD-L1` campaigns.
-- **RTX 4090 (`24 GB`):** **`OOM → PASS`** unchunked on `544 / 608 / 640 aa` steps and full `hIL2R_large` (`544 aa`) campaigns, `1.48×–1.55×` faster `544–640 aa` validation, and **`1.28×` faster** (`-109.7 s`) cold variable-length `PD-L1`.
-
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/.assets/turbocraft2_consumer_gpus_dark.svg">
-  <source media="(prefers-color-scheme: light)" srcset="docs/.assets/turbocraft2_consumer_gpus_light.svg">
-  <img alt="TurboCraft2 v1.0.3 vs v1.0.2 on physical 16 GB RTX 5080 and 24 GB RTX 4090 consumer GPUs: unchunked step speedups, OOM-to-PASS unlocks up to 640 aa, and end-to-end 140-round campaign wall-time gains" src="docs/.assets/turbocraft2_consumer_gpus_light.svg">
-</picture>
-
-### Apple Silicon (Metal, `M5 Max 128 GB`)
-
-Fixed `PD-L1` (`179 aa`): **`26.8 /hr`** warm (`153.2 s` first trajectory) · Variable-length `PD-L1` (4t): **`10.8 min`** total (`23.4 /hr` warm) · `IL-2R` (`457 aa`): **`3.4 /hr`** warm · Unchunked single step: **`≤ 1,024 aa`** (`33.7 GiB`).
-
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/.assets/turbocraft2_apple_silicon_dark.svg">
-  <source media="(prefers-color-scheme: light)" srcset="docs/.assets/turbocraft2_apple_silicon_light.svg">
-  <img alt="TurboCraft2 v1.0.1 Apple Silicon M5 Max Metal step latencies, speedups vs matched portable Metal baseline, 140-round campaign throughput, and 1,024 aa unchunked single-step capacity" src="docs/.assets/turbocraft2_apple_silicon_light.svg">
-</picture>
-
-Full multi-release tables, VHH/scFv antibody runs, cache/`warmup` timings, parity checks, early-exit compute analysis, and reproduction commands live in **[docs/source/benchmarks.md](docs/source/benchmarks.md)** and **[docs/source/early_exit.md](docs/source/early_exit.md)**.
+- **Full Mol-1 defaults & `interface_v1` epitope-aligned pose gate:** Runs 20 trunk passes (`recycles=19`) × 5 mean-aggregated samples (**`294.7 designs/hr`** on RTX PRO 6000, **`155.7 designs/hr`** warm on Cloud TPU `v6e-1` with **`100%` (8/8) rank agreement and `0.002` median `|Δi_pTM|`** across the 7 CUDA-passing designs, **`73.2 designs/hr`** on M5 Max). Poses are verified against the BindCraft2 complex by fitting backbone atoms (`N, CA, C, O`) on the reference target epitope (`< 10 Å` heavy-atom) and requiring `Mol1_iB_RMSD ≤ 2.5 Å` (`--max-rmsd`), native contact recall `Mol1_Fnat ≥ 0.50`, and `Mol1_Epitope_RMSD ≤ 2.5 Å` (`--no-pose-gate` disables the gate; see [Mol-1 validation](docs/source/outputs.md#mol-1-validation)).
+- **VRAM/VFIO-safe execution:** Scores inline right after acceptance when single-worker CUDA/Metal headroom permits (with `--memory` capping), automatically handing off tight GPUs, multi-worker runs, and single-owner VFIO Cloud TPUs to post-worker catch-up after JAX exits.
 
 ---
 
 ## Changelog
 
-### What's new in v1.2.0 — Default-safe empirical early exit, crash-safe resume & runtime simplification
-- **Default-on empirical trajectory early exit (`--early-exit safe|balanced|shadow|off`, default `safe`):** Calibrated across `36,313` trajectories (`5,747` full per-step traces across `121` campaigns / `21` targets / `8` modalities + `30,566` historical stage-boundary trajectories across `201` campaigns). Reclaims `8.5%` (`safe`, `695/695` winners, `283/283` elite `≥ 0.80`, `97/97` `#1` retained) to `12.5%` (`balanced`, `693/695` winners, `282/283` elite) of GPU compute—projecting **`+9.2%` to `+13.9%`** accepted and **`+9.2%` to `+13.8%`** elite hits/GPU-hr overall (**`+16.6% / +23.3%`** on `VHH` for **`3.85×–4.08×`** stacked throughput, **`+16.7% / +23.7%`** accepted & **`+26.1%`** elite on `ARP`, **`+4.5% / +12.6%`** on historical non-FT `binder`). Automatically bypasses `large_binder`, multistate, custom scaffolds/rounds, and relaxed filters; `--core benchmark` remains `early_exit: "off"`.
+### What's new in v1.3.0 — CUDA Wave 1–4 (`1,920 aa`), Cloud TPU (`v5e`/`v5p`/`v6e`) + TPU Mol-1, Metal 4 NAX (`fbc7`) & Mol-1 `interface_v1` pose gate
+- **NVIDIA CUDA Wave 1–4 speedups & 2.00×–5.01× complex size leap (`_accel_cuda.py`, `_pallas_cuda.py`, `af2.py`, `modules.py`, `modules_multimer.py`):** Enabled BF16 weight residency (`BC2_BF16_WEIGHT_RESIDENCY=1`), fused cuBLAS/Pallas transitions (`BC2_CUDA_FUSED_TRANSITION=auto`), Hopper SM90 cuDNN triangle attention routing (`BC2_CUDA_SM90_CUDNN_TRI_ATTN=auto`), and batched candidate validation (`BC2_CUDA_VAL_BATCH_SIZE=auto`) by default. Lifts RTX PRO 6000 warm throughput over `v1.1.1` (**`80.2 /hr`** warm `VHH`, **`126.2 /hr`** `PD-L1`, **`30.8 /hr`** `scFv`, **`20.6 /hr`** `IL-2R`) and raises max unchunked complex size to **`1,920 aa`** on 96 GB, **`1,792 aa`** on 80 GB, **`1,280 aa`** on 48 GB, **`896 aa`** on 24 GB, and **`768 aa`** on 16 GB.
+- **First-class Google Cloud TPU support & native TPU Mol-1 (`_accel_tpu.py`, `_pallas_tpu.py`, `bindcraft/_mol1_tpu/`, `install.sh`, `scripts/install_mol1.sh`):** Full support for `v5e` (Colab 16 GB), `v6e` (Trillium 32 GB), and `v5p` (Megacore 95.7 GiB) with default-on Pallas Mosaic LayerNorm (`BC2_TPU_LN_IMPL=pallas`, centered variance) and `BC2_TPU_REMAT_POLICY=auto` (`save_pallas` — **`1.20×–2.11×`** faster vs. `fk=off`), multi-chip VFIO host scaling (**`259.0 /hr`** `PD-L1` / **`170.9 /hr`** `VHH` on `v6e-4`; **`75.5 /hr`** `IL-2R` on `v5p-8`), TPU `warmup` + persistent XLA cache, and native JAX TPU Mol-1 (**`155.7 designs/hr`** on `v6e-1`, **`100%` (8/8) rank match** & `0.002` median `|Δi_pTM|` across the 7 CUDA-passing designs).
+- **Apple Silicon Metal 4 NAX (`metaljax 0.11.9+fbc7`) & batched design (`_accel_metal.py`, `af2.py`):** Ships `metaljax 0.11.9+fbc7` (`caps=0x3ff`) with fused Metal NAX Flash attention, PG4+LN TriMul, automatic `T=4` batched small-complex design (`28.8 /hr` `PD-L1`, `26.8 /hr` `Varlen`, `17.0 /hr` `VHH`, `4.65 /hr` `IL-2R` — **`+36%`** faster `IL-2R` & up to **`9.12×`** vs. `fk=off`), and **`1,536 aa` unchunked (`1,664 aa` auto)** capacity on M5 Max (`128 GB`) while retaining `fbc3`/`fbc4` backward compatibility.
+- **Epitope-aligned Mol-1 `interface_v1` pose gate (`_mol1.py`, `mol1_rank.py`):** Replaced global Cα target-aligned RMSD with epitope-aligned (`< 10 Å` N/CA/C/O fit) `Mol1_iB_RMSD ≤ 2.5 Å`, native contact recall `Mol1_Fnat ≥ 0.50`, and `Mol1_Epitope_RMSD ≤ 2.5 Å` (plus `unverified_pose` sparse-interface protection and homomer/multichain handling) — eliminating false disqualifications on flexible multi-domain targets (e.g. rescuing valid `WT1` pMHC binders with global `Pose_RMSD = 3.24 Å` yet `iB_RMSD = 0.67 Å`, `Fnat = 0.83`).
+
+<details>
+<summary><strong>v1.2.0</strong> — Default-safe empirical early exit, crash-safe resume &amp; runtime simplification</summary>
+
+- **Default-on empirical trajectory early exit (`--early-exit safe|balanced|shadow|off`, default `safe`):** Calibrated across `36,313` trajectories (`5,747` full per-step traces across `121` campaigns / `21` targets / `8` modalities + `30,566` historical stage-boundary trajectories across `201` campaigns). Reclaims `8.5%` (`safe`, `695/695` winners, `283/283` elite `≥ 0.80`, `97/97` `#1` retained) to `12.5%` (`balanced`, `693/695` winners, `282/283` elite) of GPU compute—projecting **`+9.2%` to `+13.9%`** accepted and **`+9.2%` to `+13.8%`** elite hits/GPU-hr overall (**`+16.6% / +23.3%`** on `VHH`, **`+16.7% / +23.7%`** accepted & **`+26.1%`** elite on `ARP`, **`+4.5% / +12.6%`** on historical non-FT `binder`). Automatically bypasses `large_binder`, multistate, custom scaffolds/rounds, and relaxed filters; `--core benchmark` remains `early_exit: "off"`.
 - **Crash-safe `flock` claims & instant resume (`campaign_output.py`, `campaign.py`, `_mol1.py`, `mol1_rank.py`):** Replaced fragile PID/timestamp stale-claim heuristics with OS-reclaimed `fcntl.flock` locks under `.claims/`, added `<2 s` no-op resume on completed campaigns, atomic `.partial` structure/CSV/metadata writes, cross-worker sequence reservation deduplication, and manifest-owned Mol-1 cleanup.
 - **Runtime & cache simplification (`af2.py`, `campaign.py`, `_gpu_env.py`, `filters.py`, `settings.py`):** Eliminated startup SHA-256 checkpoint hashing (now records checkpoint sizes in canonical format-2 `campaign_metadata.json`), unified AF2 base-shape locking with a bounded LRU cache, moved shape planning into the model layer, and stripped unnecessary JAX imports from `_gpu_env`.
+
+</details>
 
 <details>
 <summary><strong>v1.1.1</strong> — Pipeline fast-path, scoring JITs, background MPNN &amp; higher unchunked tiers</summary>
@@ -201,9 +221,9 @@ In addition to the [upstream BindCraft2 acknowledgements](#acknowledgements-1), 
 
 - **[BindCraft2](https://github.com/PacesaLab/BindCraft2)** (Martin Pacesa, University of Zurich, and contributors) — upstream binder design methodology, settings hierarchy, modalities, and validation pipeline.
 - **[Mol-1](https://github.com/molence/Mol-1)** ([technical report](https://arxiv.org/abs/2612.08103), [Molence Bio](https://www.molence.com), Apache-2.0) — open biomolecular co-folding model used for orthogonal binder validation and ranking (`--mol1` / `turbocraft2 mol1-rank`).
-- **[colabfold-cuda](https://github.com/sokrypton/colabfold-cuda)** and **[colabfold-metal](https://github.com/sokrypton/colabfold-metal)** (Sergey Ovchinnikov, Beerware) — native CUDA and Apple Silicon Metal `cf-af3` inference engines (plus [`af3-any-model`](https://huggingface.co/sokrypton/af3-any-model) quantized weights and the ColabFold MMseqs2 MSA API).
+- **[colabfold-cuda](https://github.com/sokrypton/colabfold-cuda)**, **[colabfold-metal](https://github.com/sokrypton/colabfold-metal)**, and **[colabfold-cpp](https://github.com/sokrypton/colabfold-cpp)** (Sergey Ovchinnikov, Beerware) — native CUDA and Apple Silicon Metal `cf-af3` inference engines, CPU `af3-featurise` for native Cloud TPU Mol-1, [`af3-any-model`](https://huggingface.co/sokrypton/af3-any-model) quantized weights, and the ColabFold MMseqs2 MSA API.
 - **[FreeBindCraft](https://github.com/cytokineking/FreeBindCraft)** and **[metaljax](https://github.com/cytokineking/metaljax)** (upstream [eterevsky/metaljax](https://github.com/eterevsky/metaljax)) — Apple Silicon Metal backend and CUDA/Metal acceleration utilities.
-- **[NVIDIA cuEquivariance](https://github.com/NVIDIA/cuEquivariance)** — accelerated CUDA triangle-attention and triangle-multiplication kernels.
+- **[NVIDIA cuEquivariance](https://github.com/NVIDIA/cuEquivariance)** and **[JAX Pallas / Mosaic](https://docs.jax.dev/en/latest/pallas/index.html)** — accelerated CUDA triangle-attention/triangle-multiplication and Cloud TPU Pallas kernels.
 
 ---
 

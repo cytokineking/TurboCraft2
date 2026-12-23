@@ -1,430 +1,327 @@
 # Benchmarks, Methodology & Technical Notes
 
-We timed complete binder-design runs from launch to exit on NVIDIA CUDA 13 GPUs (four server SKUs plus physical 16 GB and 24 GB consumer cards) and Apple Silicon (Metal). In the variable-length `PD-L1` comparison, each version designed the same four binder lengths (`74`, `63`, `70`, and `94` residues drawn from `[60, 100]`), completed all **140 optimization rounds** per trajectory, and refolded eight candidates. Across four server NVIDIA GPUs, **TurboCraft2** (`v1.1.1` / `v1.2.0` — AF2 kernels are unchanged in `v1.2.0`, and `--core benchmark` sets `early_exit: "off"` for lossless parity) finishes the campaign **2.43×–3.05× as fast as upstream BindCraft2 (`b972681`)**, accelerates `PD-L1 + VHH` warm rate to **`3.30×`** (`62.3 /hr`), cuts `IL-2R` peak GPU memory **67.9%–71.3%**, and expands default `subbatch_size="auto"` unchunked ceilings to **`896–960 aa`** on 48 GB GPUs (`L40/L40S`) and **`1,280 aa`** on 96 GB GPUs (`RTX PRO 6000`). Stacking `v1.2.0` default `--early-exit safe` (or `balanced`) projects up to **`3.85×–4.08×`** on `VHH` and **`3.18×–3.43×`** on `PD-L1` campaigns (see Section 10). The tables below report time to complete the first trajectory, total wall time, later-trajectory throughput (`traj/hr`, averaged over trajectories after the first), and sampled process peak GPU memory separately.
+We timed complete 140-round binder-design runs from launch to exit across **5 NVIDIA CUDA 13 server GPUs** (`RTX PRO 6000 96 GB`, `H100 SXM5 80 GB`, `H100 PCIe 80 GB`, `A100 PCIe 80 GB`, `L40S 48 GB`), **2 physical NVIDIA CUDA 13 consumer GPUs** (`RTX 5080 16 GB`, `RTX 4090 24 GB`), **3 Google Cloud TPU generations** (`v5e-1` Colab 16 GB, `v6e-1`/`v6e-4` Trillium 32 GB, `v5p-1`/`v5p-8` Megacore 95.7 GiB), and **Apple Silicon** (`M5 Max 128 GB` via `metaljax 0.11.9+fbc7`), all collected on the frozen `v1.3.0` kernel commit (pre-cleanup **`835a5a0`**; subsequent release-prep edits touched only `install.sh`, TPU Mol-1/chip-selector bugfixes, test-suite cleanup, and docs/ledgers with zero changes to AF2/MPNN kernels).
 
-![TurboCraft2 v1.2.0 vs. upstream BindCraft2 (b972681): up to 4.08x projected VHH throughput (3.30x lossless engine + early exit), early-exit accepted and elite i_pTM >= 0.80 gains across 7 modalities, and unchunked memory and step-speed scaling to 1,280 aa](../.assets/turbocraft2_hero_light.svg)
+Across all 7 NVIDIA CUDA GPUs, every `v1.3.0` benchmark was paired **same-host** against unmodified upstream **BindCraft2 (`b972681`)** under `--core benchmark` (`early_exit="off"`, `workers_per_gpu=1`, identical seeds, verified 1:1 `design_hash` pairing). Because real campaigns run hundreds to thousands of trajectories after the initial 1–4 compile trajectories, headline tables lead with **warm steady-state throughput (`traj/hr`)**. **TurboCraft2 `v1.3.0`** delivers **`5.22×`** warm `PD-L1 + VHH` throughput on `RTX PRO 6000` (**`4.23×`** pure kernels, **`5.87×`** cached 2-traj wall; **`80.2 → 98.9 traj/hr`**), **`3.24×`** `PD-L1 Varlen` (`82.2 → 92.6 /hr`), **`2.89×`** `scFv`, **`2.86×`** `IL-2R` (`-53%` VRAM), **`126.2 → 142.1 traj/hr`** `PD-L1 Fixed`, **`4.33×`** VHH & **`OOM → PASS`** (`IL-2R`) on 16–24 GB consumer cards, and **2×–5× larger unchunked complexes** (`1,920 aa` on 96 GB, `1,792 aa` on 80 GB, `1,280 aa` on 48 GB, `896 aa` on 24 GB, `768 aa` on 16 GB). On Cloud TPU, default-on Pallas LayerNorm + `save_pallas` remat scale cleanly across 4-chip VFIO hosts to **`259.0 → 291.6 traj/hr`** `PD-L1` and **`170.9 → 210.7 traj/hr`** `VHH`, with native TPU Mol-1 matching CUDA at **`100%` (8/8) exact rank agreement** and **`0.002` median `|Δi_pTM|`** across the 7 CUDA-passing designs.
+
+![TurboCraft2 v1.3.0 vs. same-host BindCraft2 (b972681): 5.22x faster VHH throughput (4.23x pure kernels, 5.87x cached wall), 3.24x PD-L1 campaigns, early-exit accepted and elite i_pTM >= 0.80 gains across 7 modalities, and unchunked memory and step-speed scaling to 1,920 aa](../.assets/turbocraft2_hero_light.svg)
 
 ---
 
-## 1. Complete 140-Round Binder Campaigns (`b972681 → v1.0.0 → v1.0.1 → v1.0.2 → v1.0.3 → v1.1.1`)
+## 1. Cross-Hardware Summary: `traj/hr` & Max Complex Size (`v1.3.0`)
+
+To make cost-efficacy decisions straightforward across clouds, workstations, and laptops, the table below compares every tested accelerator on the same common `traj/hr` metrics (`PD-L1 Fixed 179 aa`, `PD-L1 + VHH 244 aa`, and `IL-2R 457 aa`) plus **maximum complex size (`aa`)**. Both **pure kernel speed (`--core benchmark`, `early_exit="off"`)** and **`--early-exit safe` / `balanced`** rates are shown (`+4.53% / +12.59%` on `PD-L1`/`IL-2R`, `+16.60% / +23.34%` on `VHH`). Upstream `b972681` speedups are reported on NVIDIA CUDA GPUs, where unmodified `b972681` runs on the same physical host.
+
+![TurboCraft2 v1.3.0 cross-hardware throughput (PD-L1 Fixed and PD-L1 + VHH trajectories per hour) and maximum complex size across Cloud TPU, NVIDIA Server and Consumer GPUs, and Apple Silicon](../.assets/turbocraft2_hardware_overview_light.svg)
+
+| Platform / SKU | PD-L1 Fixed Warm (`traj/hr`; `+safe/+bal`) | PD-L1 8-hr Amort. | PD-L1 + VHH Warm (`traj/hr`; `+safe/+bal`) | IL-2R `457 aa` Warm (`traj/hr`) | Max Unchunked Complex (`aa`) |
+| --- | --- | --- | --- | --- | --- |
+| **Cloud TPU v6e-4** (`4×32 GB`, 4-chip VFIO) | **`259.0`** (`270.8–291.6`) · `3.04×` 4-chip | `259.0 /hr` | **`170.9`** (`199.2–210.7`) · `3.23×` 4-chip | **`54.9`** (`3.69×` 4-chip) | `896 aa` / chip |
+| **Cloud TPU v5p-8** (`4×95.7 GiB`, 4-chip VFIO) | **`255.3`** (`266.8–287.4`) · `3.24×` 4-chip | `255.3 /hr` | **`165.9`** (`193.4–204.6`) · `3.37×` 4-chip | **`75.5`** (`3.65×` 4-chip) | `1,280 aa` HBM / chip |
+| **RTX PRO 6000** (`96 GB`, `600 W`, CUDA) | `64.6 →` **`126.2`** (`1.95×`; `132.0–142.1`) | `125.9 /hr` | `19.0 →` **`80.2`** (**`4.23×`**; **`93.5–98.9` / `4.93–5.22×`**) | `8.1 →` **`20.6`** (`2.54×`, `-53%` VRAM) | `896 →` **`1,920`** (**`2.14×`**) |
+| **H100 SXM5** (`80 GB`, `700 W`, CUDA) | `68.0 →` **`102.3`** (`1.51×`; `107.0–115.2`) | `102.1 /hr` | `21.3 →` **`58.3`** (**`2.74×`**; `68.0–71.9` / `3.19–3.37×`) | `11.5 →` **`21.7`** (`1.88×`, `-53%` VRAM) | `896 →` **`1,792`** (**`2.00×`**) |
+| **Cloud TPU v6e-1** (`32 GB` HBM, 1 chip) | **`85.1`** (`1.35×` vs. `fk=off`; `89.0–95.8`) | `84.8 /hr` | **`52.8`** (`61.6–65.1`) | **`14.9`** | **`896 aa`** (`8.3 s`) |
+| **Cloud TPU v5p-1** (`95.7 GiB` Megacore) | **`78.7`** (`1.23×` vs. `fk=off`; `82.3–88.6`) | `78.5 /hr` | **`49.2`** (`57.4–60.7`) | **`20.7`** | **`1,280 aa`** HBM (`1,664` spill) |
+| **RTX 5080** (`16 GB`, `360 W`, Consumer)† | `38.2 →` **`77.4†`** (`2.02×`; `80.9–87.1`) | `77.1 /hr` | `11.3 →` **`39.6`** (**`3.51×`**; **`46.1–48.8` / `4.09–4.33×`**) | **`OOM → 9.7 PASS`** (`13.7 GiB`) | `179 →` **`768`** (**`4.29×`**) |
+| **RTX 4090** (`24 GB`, `450 W`, Consumer) | `45.2 →` **`75.4`** (`1.67×`; `78.8–84.9`) | `75.2 /hr` | `13.7 →` **`39.8`** (**`2.92×`**; `46.4–49.1` / `3.40–3.60×`) | **`OOM → 9.7 PASS`** (`15.3 GiB`) | `179 →` **`896`** (**`5.01×`**) |
+| **H100 PCIe** (`80 GB`, `350 W` act., CUDA) | `46.3 →` **`74.0`** (`1.60×`; `77.4–83.4`) | `73.8 /hr` | `14.8 →` **`36.5`** (`2.46×`; `42.6–45.0` / `2.87–3.04×`) | `7.9 →` **`14.3`** (`1.82×`, `-50%` VRAM) | `896 →` **`1,792`** (**`2.00×`**) |
+| **L40S** (`48 GB`, `350 W`, CUDA) | `35.5 →` **`66.1`** (`1.86×`; `69.0–74.4`) | `65.8 /hr` | `10.6 →` **`33.1`** (**`3.13×`**; `38.6–40.8` / `3.65–3.86×`) | `3.6 →` **`8.1`** (`2.23×`, `-53%` VRAM) | `617 →` **`1,280`** (**`2.07×`**) |
+| **Cloud TPU v5e-1** (`16 GB` Colab TPU) | **`64.2`** (`1.53×` vs. `fk=off`; `67.1–72.3`) | `63.9 /hr` | **`37.5`** (`43.7–46.3`) | **`7.9`** | **`617 aa`** (`640 aa` auto) |
+| **A100 PCIe** (`80 GB`, `300 W`, CUDA) | `39.5 →` **`62.5`** (`1.58×`; `65.3–70.4`) | `62.3 /hr` | `12.4 →` **`35.8`** (`2.89×`; `41.8–44.2` / `3.37–3.56×`) | `5.5 →` **`11.2`** (`2.05×`, `-58%` VRAM) | `896 →` **`1,792`** (**`2.00×`**) |
+| **Apple M5 Max** (`128 GB`, Metal `fbc7`) | **`28.8`** (`2×T=4`; `30.1–32.4`) | `28.8 /hr` | **`17.0`** (`19.8–21.0`) | **`4.65`** (`1.36×` vs. `v1.0.1`) | **`1,536 aa`** (`1,664 aa` auto) |
+
+*† RTX 5080 `PD-L1 Fixed` (`77.4 /hr`, `218.5 s` 3t wall, `4.58 GiB`) is derived from the 4/4 passing diagnostic repro (Section 3). 8-hr amortized `PD-L1 Fixed` includes initial cold launch + compile overhead over an 8-hour wall window (`(1 + (28800 − T1) / T_warm) / 8`, or `(4 + (28800 − 505.4) / 124.96) / 8 = 28.8 /hr` using full 4-traj batch-1 completion for `T=4` Metal); Cloud TPU 4-chip rows report measured end-to-end 4-worker throughput after one shared warmup.*
+
+---
+
+## 2. NVIDIA CUDA Server Campaigns (`b972681 → v1.3.0`)
 
 ![First-launch vs. later-trajectory speedup across releases and NVIDIA GPUs](../.assets/turbocraft2_cold_warm_pareto_light.svg)
 
-All runs below used `--core benchmark` (`workers_per_gpu=1`, fixed seeds, relaxed acceptance filters so zero trajectories exit early, and verified 1:1 `design_hash` pairing across versions). Each entry is a single timed launch per configuration; because relaxed filters hold compute work constant rather than measuring production acceptance yield or wet-lab binding success, these numbers strictly measure computational speed and memory footprint.
+All runs below used `--core benchmark` (`workers_per_gpu=1`, fixed seeds, relaxed acceptance filters so zero trajectories exit early, and verified 4/4 1:1 `design_hash` pairing on every server GPU). Because **`v1.3.0`** ran on fresh full-TDP server hosts (adding **`H100 SXM5 80 GB`** and **`L40S 48 GB`** alongside `RTX PRO 6000`, `H100 PCIe`, and `A100 PCIe`), every `v1.3.0` GPU collected a **fresh same-host `b972681` baseline** stored in [`benchmarks/ledger/supplemental/cuda_v130_paired_baselines.json`](https://github.com/cytokineking/TurboCraft2/blob/main/benchmarks/ledger/supplemental/cuda_v130_paired_baselines.json) while preserving historical `b972681`..`v1.1.1` ledgers verbatim.
 
-### Primary Campaign Matrix (All 4 Server NVIDIA CUDA 13 GPUs)
+### Primary `v1.3.0` Server Campaign Matrix (All 5 NVIDIA CUDA 13 Server GPUs, Same-Host Paired)
 
-| GPU SKU | Campaign (`140 rounds`) | Release | First Trajectory (`s`) | Total Wall (`s`) | Later-Traj Cycle (`s`) | Warm Throughput (`traj/hr`) | Peak GPU Memory (`GiB`) |
-| --- | --- | --- | --- | --- | --- | --- | --- |
-| **RTX PRO 6000** (`96 GB`, `600 W`) | `PD-L1 Fixed` (`179 aa`, 3t, `sc=10`) | `b972681` | `257.9 s` | `373.7 s` | `56.8 s` | `63.4 /hr` | `8.80 GiB` |
-| | | `v1.0.0` | `225.3 s` (`1.14×`) | `303.2 s` (`1.23×`) | `38.0 s` | `94.8 /hr` (`1.50×`) | `8.81 GiB` |
-| | | `v1.0.1` | `105.9 s` (`2.43×`) | `176.1 s` (`2.12×`) | `34.2 s` | `105.2 /hr` (`1.66×`) | `4.81 GiB` (`-45.4%`) |
-| | | `v1.0.2` | `95.5 s` (`2.70×`) | `166.3 s` (`2.25×`) | `34.3 s` | `104.9 /hr` (`1.65×`) | `4.79 GiB` (`-45.5%`) |
-| | | `v1.0.3` | `93.8 s` (`2.75×`) | `162.7 s` (`2.30×`) | `33.7 s` | `107.0 /hr` (`1.69×`) | `4.45 GiB` (`-49.5%`) |
-| | | **`v1.1.1`** | **`91.8 s`** (**`2.81×`**) | **`158.0 s`** (**`2.36×`**) | **`32.3 s`** | **`111.5 /hr`** (**`1.76×`**) | **`4.38 GiB`** (**`-50.2%`**) |
-| **RTX PRO 6000** | `PD-L1 Varlen` (`[60,100]`, 4t, `sc=2`) | `b972681` | `280.2 s` | `663.6 s` | `126.5 s` | `28.5 /hr` | `8.85 GiB` |
-| | | `v1.0.0` | `285.1 s` (`0.98×`) | `582.0 s` (`1.14×`) | `97.8 s` | `36.8 /hr` (`1.29×`) | `8.85 GiB` |
-| | | `v1.0.1` | `118.3 s` (`2.37×`) | `299.2 s` (`2.22×`) | `59.5 s` | `60.5 /hr` (`2.13×`) | `4.83 GiB` (`-45.4%`) |
-| | | `v1.0.2` | `91.5 s` (`3.06×`) | `241.1 s` (`2.75×`) | `48.9 s` | `73.7 /hr` (`2.59×`) | `4.82 GiB` (`-45.6%`) |
-| | | `v1.0.3` | `90.0 s` (`3.11×`) | `233.8 s` (`2.84×`) | `47.1 s` | `76.5 /hr` (`2.69×`) | `4.84 GiB` (`-45.3%`) |
-| | | **`v1.1.1`** | **`85.3 s`** (**`3.29×`**) | **`217.9 s`** (**`3.05×`**) | **`43.4 s`** | **`82.9 /hr`** (**`2.91×`**) | **`4.81 GiB`** (**`-45.6%`**) |
-| **RTX PRO 6000** | `IL-2R Receptor` (`457 aa`, 2t, `sc=2`) | `b972681` | `665.5 s` | `1,112.8 s` | `445.1 s` | `8.1 /hr` | `32.81 GiB` |
-| | | `v1.0.0` | `437.9 s` (`1.52×`) | `683.9 s` (`1.63×`) | `244.1 s` | `14.8 /hr` (`1.82×`) | `21.10 GiB` (`-35.7%`) |
-| | | `v1.0.1` | `315.3 s` (`2.11×`) | `559.5 s` (`1.99×`) | `242.5 s` | `14.8 /hr` (`1.84×`) | `13.10 GiB` (`-60.1%`) |
-| | | `v1.0.2` | `248.7 s` (`2.68×`) | `440.4 s` (`2.53×`) | `189.5 s` | `19.0 /hr` (`2.35×`) | `12.79 GiB` (`-61.0%`) |
-| | | `v1.0.3` | `245.6 s` (`2.71×`) | `435.1 s` (`2.56×`) | `187.8 s` | `19.2 /hr` (`2.37×`) | `9.60 GiB` (`-70.7%`) |
-| | | **`v1.1.1`** | **`242.7 s`** (**`2.74×`**) | **`431.5 s`** (**`2.58×`**) | **`187.0 s`** | **`19.2 /hr`** (**`2.38×`**) | **`9.60 GiB`** (**`-70.7%`**) |
-| **H100 80GB PCIe** (`350 W` active) | `PD-L1 Fixed` (`179 aa`, 3t, `sc=10`) | `b972681` | `268.4 s` | `413.3 s` | `71.2 s` | `50.5 /hr` | `8.71 GiB` |
-| | | `v1.0.0` | `236.7 s` (`1.13×`) | `336.7 s` (`1.23×`) | `48.7 s` | `73.9 /hr` (`1.46×`) | `8.71 GiB` |
-| | | `v1.0.1` | `121.5 s` (`2.21×`) | `221.0 s` (`1.87×`) | `48.7 s` | `73.9 /hr` (`1.46×`) | `4.72 GiB` (`-45.9%`) |
-| | | `v1.0.2` | `113.2 s` (`2.37×`) | `211.5 s` (`1.95×`) | `48.2 s` | `74.7 /hr` (`1.48×`) | `4.70 GiB` (`-46.1%`) |
-| | | `v1.0.3` | `116.1 s` (`2.31×`) | `217.9 s` (`1.90×`) | `49.9 s` | `72.1 /hr` (`1.43×`) | `4.32 GiB` (`-50.4%`) |
-| | | **`v1.1.1`** | **`102.9 s`** (**`2.61×`**) | **`196.1 s`** (**`2.11×`**) | **`46.0 s`** | **`78.3 /hr`** (**`1.55×`**) | **`4.35 GiB`** (**`-50.1%`**) |
-| **H100 80GB PCIe** | `PD-L1 Varlen` (`[60,100]`, 4t, `sc=2`) | `b972681` | `273.5 s` | `673.1 s` | `131.5 s` | `27.4 /hr` | `8.76 GiB` |
-| | | `v1.0.0` | `243.3 s` (`1.12×`) | `574.8 s` (`1.17×`) | `108.9 s` | `33.0 /hr` (`1.21×`) | `8.76 GiB` |
-| | | `v1.0.1` | `141.5 s` (`1.93×`) | `361.7 s` (`1.86×`) | `72.3 s` | `49.8 /hr` (`1.82×`) | `4.74 GiB` (`-45.9%`) |
-| | | `v1.0.2` | `108.9 s` (`2.51×`) | `296.9 s` (`2.27×`) | `61.6 s` | `58.4 /hr` (`2.13×`) | `8.72 GiB` |
-| | | `v1.0.3` | `108.1 s` (`2.53×`) | `296.2 s` (`2.27×`) | `61.8 s` | `58.3 /hr` (`2.13×`) | `4.66 GiB` (`-46.9%`) |
-| | | **`v1.1.1`** | **`97.4 s`** (**`2.81×`**) | **`265.8 s`** (**`2.53×`**) | **`55.5 s`** | **`64.9 /hr`** (**`2.37×`**) | **`4.71 GiB`** (**`-46.2%`**) |
-| **H100 80GB PCIe** | `IL-2R Receptor` (`457 aa`, 2t, `sc=2`) | `b972681` | `659.3 s` | `1,095.9 s` | `433.8 s` | `8.3 /hr` | `32.72 GiB` |
-| | | `v1.0.0` | `493.3 s` (`1.34×`) | `795.6 s` (`1.38×`) | `299.5 s` | `12.0 /hr` (`1.45×`) | `20.71 GiB` (`-36.7%`) |
-| | | `v1.0.1` | `395.3 s` (`1.67×`) | `722.7 s` (`1.52×`) | `325.6 s` | `11.1 /hr` (`1.33×`) | `12.72 GiB` (`-61.1%`) |
-| | | `v1.0.2` | `333.3 s` (`1.98×`) | `605.7 s` (`1.81×`) | `270.3 s` | `13.3 /hr` (`1.60×`) | `12.70 GiB` (`-61.2%`) |
-| | | `v1.0.3` | `336.9 s` (`1.96×`) | `611.2 s` (`1.79×`) | `272.5 s` | `13.2 /hr` (`1.59×`) | `9.57 GiB` (`-70.7%`) |
-| | | **`v1.1.1`** | **`328.3 s`** (**`2.01×`**) | **`602.5 s`** (**`1.82×`**) | **`273.0 s`** | **`13.2 /hr`** (**`1.59×`**) | **`9.85 GiB`** (**`-69.9%`**) |
-| **A100 80GB PCIe** (`300 W`) | `PD-L1 Fixed` (`179 aa`, 3t, `sc=10`) | `b972681` | `285.7 s` | `473.4 s` | `92.6 s` | `38.9 /hr` | `8.54 GiB` |
-| | | `v1.0.0` | `252.3 s` (`1.13×`) | `381.1 s` (`1.24×`) | `63.1 s` | `57.1 /hr` (`1.47×`) | `8.53 GiB` |
-| | | `v1.0.1` | `129.6 s` (`2.21×`) | `259.0 s` (`1.83×`) | `63.3 s` | `56.8 /hr` (`1.46×`) | `4.53 GiB` (`-47.0%`) |
-| | | `v1.0.2` | `124.5 s` (`2.30×`) | `255.9 s` (`1.85×`) | `64.3 s` | `56.0 /hr` (`1.44×`) | `4.51 GiB` (`-47.1%`) |
-| | | `v1.0.3` | `124.5 s` (`2.29×`) | `253.4 s` (`1.87×`) | `63.8 s` | `56.4 /hr` (`1.45×`) | `4.14 GiB` (`-51.6%`) |
-| | | **`v1.1.1`** | **`118.3 s`** (**`2.42×`**) | **`243.4 s`** (**`1.95×`**) | **`61.7 s`** | **`58.3 /hr`** (**`1.50×`**) | **`4.14 GiB`** (**`-51.5%`**) |
-| **A100 80GB PCIe** | `PD-L1 Varlen` (`[60,100]`, 4t, `sc=2`) | `b972681` | `302.0 s` | `783.6 s` | `158.7 s` | `22.7 /hr` | `8.59 GiB` |
-| | | `v1.0.0` | `260.1 s` (`1.16×`) | `633.4 s` (`1.24×`) | `122.6 s` | `29.4 /hr` (`1.29×`) | `8.57 GiB` |
-| | | `v1.0.1` | `155.8 s` (`1.94×`) | `422.3 s` (`1.86×`) | `87.7 s` | `41.0 /hr` (`1.81×`) | `8.55 GiB` |
-| | | `v1.0.2` | `116.0 s` (`2.60×`) | `346.5 s` (`2.26×`) | `75.8 s` | `47.5 /hr` (`2.09×`) | `4.53 GiB` (`-47.3%`) |
-| | | `v1.0.3` | `116.9 s` (`2.58×`) | `342.4 s` (`2.29×`) | `74.5 s` | `48.3 /hr` (`2.13×`) | `4.50 GiB` (`-47.6%`) |
-| | | **`v1.1.1`** | **`110.6 s`** (**`2.73×`**) | **`322.4 s`** (**`2.43×`**) | **`70.0 s`** | **`51.4 /hr`** (**`2.27×`**) | **`4.46 GiB`** (**`-48.1%`**) |
-| **A100 80GB PCIe** | `IL-2R Receptor` (`457 aa`, 2t, `sc=2`) | `b972681` | `911.7 s` | `1,621.1 s` | `705.6 s` | `5.1 /hr` | `32.55 GiB` |
-| | | `v1.0.0` | `617.8 s` (`1.48×`) | `1,045.0 s` (`1.55×`) | `423.6 s` | `8.5 /hr` (`1.67×`) | `20.53 GiB` (`-36.9%`) |
-| | | `v1.0.1` | `489.9 s` (`1.86×`) | `913.5 s` (`1.77×`) | `421.6 s` | `8.5 /hr` (`1.67×`) | `12.53 GiB` (`-61.5%`) |
-| | | `v1.0.2` | `422.3 s` (`2.16×`) | `788.4 s` (`2.06×`) | `364.2 s` | `9.9 /hr` (`1.94×`) | `12.51 GiB` (`-61.5%`) |
-| | | `v1.0.3` | `414.3 s` (`2.20×`) | `765.4 s` (`2.12×`) | `349.7 s` | `10.3 /hr` (`2.02×`) | `9.14 GiB` (`-71.9%`) |
-| | | **`v1.1.1`** | **`403.2 s`** (**`2.26×`**) | **`754.3 s`** (**`2.15×`**) | **`349.9 s`** | **`10.3 /hr`** (**`2.02×`**) | **`9.36 GiB`** (**`-71.3%`**) |
-| **L40 48GB** (`300 W`) | `PD-L1 Fixed` (`179 aa`, 3t, `sc=10`) | `b972681` | `353.2 s` | `545.0 s` | `94.4 s` | `38.1 /hr` | `8.55 GiB` |
-| | | `v1.0.0` | `300.6 s` (`1.17×`) | `418.7 s` (`1.30×`) | `57.6 s` | `62.5 /hr` (`1.64×`) | `8.54 GiB` |
-| | | `v1.0.1` | `145.1 s` (`2.43×`) | `259.7 s` (`2.10×`) | `56.1 s` | `64.1 /hr` (`1.68×`) | `4.54 GiB` (`-47.0%`) |
-| | | `v1.0.2` | `135.7 s` (`2.60×`) | `250.8 s` (`2.17×`) | `56.6 s` | `63.6 /hr` (`1.67×`) | `4.52 GiB` (`-47.1%`) |
-| | | `v1.0.3` | `137.6 s` (`2.57×`) | `258.4 s` (`2.11×`) | `59.0 s` | `61.0 /hr` (`1.60×`) | `4.14 GiB` (`-51.5%`) |
-| | | **`v1.1.1`** | **`129.7 s`** (**`2.72×`**) | **`242.7 s`** (**`2.25×`**) | **`55.5 s`** | **`64.8 /hr`** (**`1.70×`**) | **`4.11 GiB`** (**`-51.9%`**) |
-| **L40 48GB** | `PD-L1 Varlen` (`[60,100]`, 4t, `sc=2`) | `b972681` | `365.0 s` | `910.8 s` | `179.6 s` | `20.0 /hr` | `8.59 GiB` |
-| | | `v1.0.0` | `315.3 s` (`1.16×`) | `743.2 s` (`1.23×`) | `139.7 s` | `25.8 /hr` (`1.29×`) | `8.58 GiB` |
-| | | `v1.0.1` | `176.0 s` (`2.07×`) | `451.0 s` (`2.02×`) | `90.6 s` | `39.7 /hr` (`1.98×`) | `8.56 GiB` |
-| | | `v1.0.2` | `131.2 s` (`2.78×`) | `356.6 s` (`2.55×`) | `74.0 s` | `48.7 /hr` (`2.43×`) | `8.54 GiB` |
-| | | `v1.0.3` | `133.2 s` (`2.74×`) | `359.6 s` (`2.53×`) | `74.5 s` | `48.4 /hr` (`2.41×`) | `4.63 GiB` (`-46.1%`) |
-| | | **`v1.1.1`** | **`123.0 s`** (**`2.97×`**) | **`337.1 s`** (**`2.70×`**) | **`70.4 s`** | **`51.1 /hr`** (**`2.55×`**) | **`4.50 GiB`** (**`-47.6%`**) |
-| **L40 48GB** | `IL-2R Receptor` (`457 aa`, 2t, `sc=2`) | `b972681` | `1,287.0 s` | `2,291.7 s` | `1,000.5 s` | `3.6 /hr` | `33.21 GiB` |
-| | | `v1.0.0` | `840.5 s` (`1.53×`) | `1,426.2 s` (`1.61×`) | `582.3 s` | `6.2 /hr` (`1.72×`) | `21.20 GiB` (`-36.2%`) |
-| | | `v1.0.1` | `671.1 s` (`1.92×`) | `1,255.9 s` (`1.82×`) | `582.8 s` | `6.2 /hr` (`1.72×`) | `13.19 GiB` (`-60.3%`) |
-| | | `v1.0.2` | `552.2 s` (`2.33×`) | `1,029.4 s` (`2.23×`) | `474.9 s` | `7.6 /hr` (`2.11×`) | `13.52 GiB` (`-59.3%`) |
-| | | `v1.0.3` | `556.3 s` (`2.31×`) | `1,037.0 s` (`2.21×`) | `478.4 s` | `7.5 /hr` (`2.09×`) | `10.48 GiB` (`-68.4%`) |
-| | | **`v1.1.1`** | **`549.8 s`** (**`2.34×`**) | **`1,033.7 s`** (**`2.22×`**) | **`481.6 s`** | **`7.5 /hr`** (**`2.08×`**) | **`10.67 GiB`** (**`-67.9%`**) |
-
-*(Notes: On two-trajectory `IL-2R` runs, warm throughput reflects the single second trajectory; on four-trajectory variable-length `PD-L1` runs, the three warm trajectories have different binder lengths (`63`, `70`, `94` aa) with within-run cycle spreads of `20.4%–36.6%` in `v1.0.3`.)*
-
-### Release-to-Release Nuances (`v1.0.2 → v1.0.3`)
-
-`v1.0.3` focuses on memory-policy calibration, eliminating BFC pool fragmentation via native `cuda_async` pooling, and unlocking 16–24 GB consumer GPUs and 48 GB server capacity (`L40` `896 → 1,280 aa`) while preserving 100% verbatim upstream BindCraft2 math (`loss.py`, `filters.py`, `sequence_optimization.py` untouched). Where `v1.0.3` trades a small constant allocator tax on small server workloads, the tradeoffs are recorded explicitly below:
-
-| Observation (`v1.0.2 → v1.0.3`) | Detail |
-| --- | --- |
-| **Small `179 aa` warm validation (`cuda_async` per-call overhead)** | `cuda_async` adds a constant `~18–35 ms` per-call pool overhead on short `179 aa` 3-recycle refolds (`+7.8%` to `+18.4%`: `150.5 → 178.1 ms` RTX, `220.2 → 237.6 ms` H100, `308.8 → 332.8 ms` A100, `250.4 → 271.9 ms` L40), dropping to `≤ 2.1%` at `457–617 aa` (and `-2.1%` to `-3.2%` faster on A100 `457–617 aa`). Users prioritizing small-target micro-latency over VRAM headroom can export `XLA_PYTHON_CLIENT_ALLOCATOR=default` before launch. |
-| **Server `H100` & `L40` campaign wall times vs. VRAM drop** | All 5 fast-kernel campaigns on **RTX PRO 6000** (`-1.2%` to `-3.0%`) and all 3 campaigns on **A100 PCIe** (`-1.0%` to `-2.9%`) got slightly faster. On **H100** and **L40**, `PD-L1 Fixed` wall time ticked up `+3.0%` (`211.5 → 217.9 s` H100; `250.8 → 258.4 s` L40) and `IL-2R` `+0.7%–+0.9%` in exchange for **`-22.4%` to `-46.6%` lower campaign NVML VRAM** (`H100` varlen `8.72 → 4.66 GiB`, `L40` varlen `8.54 → 4.63 GiB`, `IL-2R` `-22.4%` to `-27.0%`) and **`L40`'s `896 → 1,280 aa` unchunked unlock**. |
-| **Supplemental `PD-L1 + scFv` (`RTX PRO 6000`)** | 2nd-trajectory rate moved `27.5 → 25.7 /hr` (`-6.4%`, total wall `+3.9%` vs. `v1.0.2`, still `2.23×` upstream) while NVML peak dropped **`-21.0%`** (`8.79 → 6.95 GiB`, `-58.7%` vs. upstream). |
-| **XLA GEMM autotuner basin check (`P0-B` randomized GPU control)** | In a 32-run randomized CUDA 13 single-step parity control on RTX PRO 6000 (`16` `cuda_async` vs. `16` stock `default` BFC, `model_1_ptm` padded gradient cosine), `cuda_async` observed `4/16` autotuner-basin dips vs. `1/16` on `default` BFC (two-sided Fisher `p = 0.333`, `0/5` revert triggers); unmodified `v1.0.2` (`742d454`) on `default` BFC reproduced the identical basin (`0.9124`), and `XLA_FLAGS=--xla_gpu_autotune_level=0` was `4/4` bit-exact across both allocators. |
-| **Qualification scope** | `v1.0.3` `cuda_async` defaults were qualified on single-GPU Linux CUDA 13 hosts (`16–96 GB`). CUDA 12, MIG, restricted vGPU, and physical multi-GPU topologies remain unqualified; export `XLA_PYTHON_CLIENT_ALLOCATOR=default` before launch on hosts lacking CUDA stream-ordered memory pools. |
-
----
-
-## 2. Consumer 16 GB & 24 GB NVIDIA GPUs (`RTX 5080` & `RTX 4090`, `v1.0.3` vs. `v1.0.2`)
-
-![TurboCraft2 v1.0.3 vs. v1.0.2 on physical 16 GB RTX 5080 and 24 GB RTX 4090 consumer GPUs: unchunked step speedups, OOM-to-PASS unlocks up to 640 aa, and 140-round campaign wall-time gains](../.assets/turbocraft2_consumer_gpus_light.svg)
-
-Matched same-GPU CUDA 13 benchmarks (`jax==0.11.2`, `cuequivariance==0.14.0`) compared **`v1.0.2` (`742d454`, `default` BFC)** directly against **`v1.0.3` (`412af84`, `cuda_async`)** on physical consumer **RTX 5080 (`15.92 GiB` usable, driver `580.95.05`, Ryzen 7 7700)** and **RTX 4090 (`23.99 GiB` usable, driver `595.99.02`, EPYC 7532)** cards (`10/10` passing campaign pairs `design_hash`-paired, `7/7` `v1.0.3` cold-vs-reload self-paired, **`0` new OOMs**, **`6` `OOM → PASS` unlocks**; raw JSON in [`benchmarks/ledger/supplemental/consumer_16gb_24gb_v103.json`](https://github.com/cytokineking/TurboCraft2/blob/v1.0.3/benchmarks/ledger/supplemental/consumer_16gb_24gb_v103.json)).
-
-### Per-Step Ladder (`subbatch_size="auto"`, `v1.0.2 → v1.0.3`)
-
-| Consumer GPU | Complex Length (`N`) | Design Step (`grad`: `v1.0.2 → v1.0.3`) | Design `subbatch` & NVML Peak | 3-Rec Refold (`val`: `v1.0.2 → v1.0.3`) | Val `subbatch` & NVML Peak |
+| GPU SKU | Campaign (`140 rounds`) | First Traj (`b972681 → v1.3.0`) | Total Wall (`b972681 → v1.3.0`) | Warm Rate (`b972681 → v1.3.0`) | Peak GPU Mem (`NVML`) |
 | --- | --- | --- | --- | --- | --- |
-| **RTX 5080** (`16 GB`) | `179 aa` | `0.31 → 0.31 s` (`1.00×`) | `full → full` · `2.48 → 1.82 GiB` (`-0.66`) | `0.24 → 0.28 s` (`0.87×`) | `full → full` · `1.46 → 1.02 GiB` |
-| **RTX 5080** (`16 GB`) | `320 aa` | `0.97 → 0.97 s` (`1.00×`) | `full → full` · `5.48 → 3.51 GiB` (`-1.97`) | `0.74 → 0.78 s` (`0.95×`) | `full → full` · `1.46 → 1.18 GiB` |
-| **RTX 5080** (`16 GB`) | **`457 aa`** | `4.56 → 2.80 s` (**`1.63×`**) | **`256 → full`** · `10.48 → 6.79 GiB` (**`-3.69`**) | `3.15 → 2.25 s` (**`1.40×`**) | **`256 → full`** · `2.46 → 1.52 GiB` |
-| **RTX 5080** (`16 GB`) | **`480 aa`** | `4.55 → 2.80 s` (**`1.63×`**) | **`256 → full`** · `10.48 → 6.79 GiB` (**`-3.69`**) | `3.14 → 2.24 s` (**`1.40×`**) | **`256 → full`** · `2.46 → 1.52 GiB` |
-| **RTX 5080** (`16 GB`) | **`512 aa`** | **`OOM → 3.76 s PASS`** | **`OOM → 256`** · `9.89 GiB` | `3.67 → 2.46 s` (**`1.49×`**) | **`256 → full`** · `4.47 → 1.49 GiB` (**`-2.98`**) |
-| **RTX 4090** (`24 GB`) | `179–480 aa` | `1.00×` (`0.34→0.35` … `2.84→2.85 s`) | `full → full` · `-0.66` to **`-3.69 GiB`** (`11.34 → 7.65` at `480`) | `0.86×` (`179`) … `0.98×` (`480`) | `full → full` · `-0.41` to `-0.91 GiB` |
-| **RTX 4090** (`24 GB`) | **`544 aa`** | **`OOM → 3.75 s PASS`** | **`OOM → full`** · `9.34 GiB` (**`-9.61`** vs. crash) | `4.18 → 2.83 s` (**`1.48×`**) | **`256 → full`** · `4.43 → 1.58 GiB` (**`-2.85`**) |
-| **RTX 4090** (`24 GB`) | **`608 aa`** | **`OOM → 4.87 s PASS`** | **`OOM → full`** · `11.01 GiB` (**`-7.70`** vs. crash) | `5.62 → 3.63 s` (**`1.55×`**) | **`256 → full`** · `4.43 → 1.77 GiB` (**`-2.66`**) |
-| **RTX 4090** (`24 GB`) | **`640 aa`** | **`OOM → 5.40 s PASS`** | **`OOM → full`** · `12.18 GiB` (**`-6.67`** vs. crash) | `6.15 → 4.04 s` (**`1.52×`**) | **`256 → full`** · `4.43 → 1.90 GiB` (**`-2.54`**) |
+| **RTX PRO 6000** (`96 GB`, `600 W`) | `PD-L1 Fixed` (`179 aa`, 3t, `sc=10`) | `257.4 → 100.8 s` (**`2.55×`**) | `370.8 → 159.8 s` (**`2.32×`**) | `64.6 →` **`126.2 /hr`** (**`1.95×`**) | `8.80 → 5.70 GiB` (`-35%`) |
+| **RTX PRO 6000** | `PD-L1 Varlen` (`[60,100]`, 4t, `sc=2`) | `282.1 → 98.6 s` (**`2.86×`**) | `663.3 → 232.8 s` (**`2.85×`**) | `28.6 →` **`82.2 /hr`** (**`2.87×`**) | `8.85 → 5.34 GiB` (`-40%`) |
+| **RTX PRO 6000** | **`PD-L1 + VHH`** (`242/244 aa`, 2t, `sc=4`) | `312.6 → 59.9 s` (**`5.22×`** warm) | `505.6 → 106.3 s` (**`4.76×`** warm) | `19.0 →` **`80.2 /hr`** (**`4.23×`**; `66.7 /hr` cold) | `8.83 → 6.06 GiB` (`-31%`) |
+| **RTX PRO 6000** | `IL-2R Receptor` (`457 aa`, 2t, `sc=2`) | `663.6 → 236.9 s` (**`2.80×`**) | `1,109.2 → 413.3 s` (**`2.68×`**) | `8.1 →` **`20.6 /hr`** (**`2.54×`**) | `32.81 → 15.38 GiB` (**`-53%`**) |
+| **H100 SXM5** (`80 GB`, `700 W`) | `PD-L1 Fixed` (`179 aa`, 3t, `sc=10`) | `231.1 → 93.7 s` (**`2.47×`**) | `338.9 → 165.5 s` (**`2.05×`**) | `68.0 →` **`102.3 /hr`** (**`1.51×`**) | `8.77 → 5.30 GiB` (`-40%`) |
+| **H100 SXM5** | `PD-L1 Varlen` (`[60,100]`, 4t, `sc=2`) | `242.7 → 92.3 s` (**`2.63×`**) | `576.9 → 240.4 s` (**`2.40×`**) | `32.7 →` **`74.0 /hr`** (**`2.26×`**) | `8.82 → 5.56 GiB` (`-37%`) |
+| **H100 SXM5** | **`PD-L1 + VHH`** (`242/244 aa`, 2t, `sc=4`) | `265.2 → 116.7 s` (**`2.27×`**) | `437.0 → 180.1 s` (**`2.43×`**) | `21.3 →` **`58.3 /hr`** (**`2.74×`**) | `8.87 → 6.80 GiB` (`-23%`) |
+| **H100 SXM5** | `IL-2R Receptor` (`457 aa`, 2t, `sc=2`) | `509.4 → 221.9 s` (**`2.30×`**) | `823.5 → 389.2 s` (**`2.12×`**) | `11.5 →` **`21.7 /hr`** (**`1.88×`**) | `32.79 → 15.55 GiB` (**`-53%`**) |
+| **H100 PCIe** (`80 GB`, `350 W` act.) | `PD-L1 Fixed` (`179 aa`, 3t, `sc=10`) | `386.4 → 154.6 s` (**`2.50×`**) | `544.0 → 253.3 s` (**`2.15×`**) | `46.3 →` **`74.0 /hr`** (**`1.60×`**) | `8.71 → 5.07 GiB` (`-42%`) |
+| **H100 PCIe** | `PD-L1 Varlen` (`[60,100]`, 4t, `sc=2`) | `373.4 → 148.5 s` (**`2.51×`**) | `931.6 → 356.0 s` (**`2.62×`**) | `19.6 →` **`52.6 /hr`** (**`2.69×`**) | `8.76 → 5.12 GiB` (`-42%`) |
+| **H100 PCIe** | **`PD-L1 + VHH`** (`242/244 aa`, 2t, `sc=4`) | `450.0 → 210.1 s` (**`2.14×`**) | `696.0 → 310.3 s` (**`2.24×`**) | `14.8 →` **`36.5 /hr`** (**`2.46×`**) | `8.79 → 5.95 GiB` (`-32%`) |
+| **H100 PCIe** | `IL-2R Receptor` (`457 aa`, 2t, `sc=2`) | `779.9 → 364.3 s` (**`2.14×`**) | `1,239.8 → 617.5 s` (**`2.01×`**) | `7.9 →` **`14.3 /hr`** (**`1.82×`**) | `32.72 → 16.36 GiB` (**`-50%`**) |
+| **A100 PCIe** (`80 GB`, `300 W`) | `PD-L1 Fixed` (`179 aa`, 3t, `sc=10`) | `356.7 → 138.4 s` (**`2.58×`**) | `542.8 → 256.5 s` (**`2.12×`**) | `39.5 →` **`62.5 /hr`** (**`1.58×`**) | `8.61 → 4.77 GiB` (`-45%`) |
+| **A100 PCIe** | `PD-L1 Varlen` (`[60,100]`, 4t, `sc=2`) | `375.6 → 130.4 s` (**`2.88×`**) | `918.8 → 357.0 s` (**`2.57×`**) | `20.1 →` **`48.6 /hr`** (**`2.42×`**) | `8.66 → 5.75 GiB` (`-34%`) |
+| **A100 PCIe** | **`PD-L1 + VHH`** (`242/244 aa`, 2t, `sc=4`) | `412.0 → 202.3 s` (**`2.04×`**) | `707.7 → 306.1 s` (**`2.31×`**) | `12.4 →` **`35.8 /hr`** (**`2.89×`**) | `8.63 → 7.00 GiB` (`-19%`) |
+| **A100 PCIe** | `IL-2R Receptor` (`457 aa`, 2t, `sc=2`) | `950.5 → 390.1 s` (**`2.44×`**) | `1,611.2 → 713.1 s` (**`2.26×`**) | `5.5 →` **`11.2 /hr`** (**`2.05×`**) | `32.62 → 13.83 GiB` (**`-58%`**) |
+| **L40S** (`48 GB`, `350 W`) | `PD-L1 Fixed` (`179 aa`, 3t, `sc=10`) | `412.2 → 162.4 s` (**`2.54×`**) | `619.7 → 273.7 s` (**`2.26×`**) | `35.5 →` **`66.1 /hr`** (**`1.86×`**) | `8.55 → 4.55 GiB` (`-47%`) |
+| **L40S** | `PD-L1 Varlen` (`[60,100]`, 4t, `sc=2`) | `414.7 → 154.9 s` (**`2.68×`**) | `1,002.0 → 384.0 s` (**`2.61×`**) | `18.5 →` **`47.8 /hr`** (**`2.58×`**) | `8.59 → 5.44 GiB` (`-37%`) |
+| **L40S** | **`PD-L1 + VHH`** (`242/244 aa`, 2t, `sc=4`) | `486.1 → 195.3 s` (**`2.49×`**) | `831.9 → 307.0 s` (**`2.71×`**) | `10.6 →` **`33.1 /hr`** (**`3.13×`**) | `8.57 → 5.72 GiB` (`-33%`) |
+| **L40S** | `IL-2R Receptor` (`457 aa`, 2t, `sc=2`) | `1,334.7 → 549.9 s` (**`2.43×`**) | `2,334.1 → 997.7 s` (**`2.34×`**) | `3.6 →` **`8.1 /hr`** (**`2.23×`**) | `33.21 → 15.56 GiB` (**`-53%`**) |
 
-### End-to-End 140-Round Consumer Campaigns (`v1.0.2 → v1.0.3`, Cold & Cached Reload)
+### Release Progression on Hero GPU (`RTX PRO 6000`, `v1.0.0 → v1.1.1 → v1.3.0`)
 
-| Consumer GPU | Campaign (`140 rounds`) | Cold Wall (`v1.0.2 → v1.0.3`) | Cold 1st Traj (`T1`) | Cold Warm Rate | Cold Peak NVML | Cached Reload (`v1.0.2 → v1.0.3`) |
+Comparing absolute warm throughput on RTX PRO 6000 (`96 GB`, `600 W`, `AMD EPYC 9575F`, driver `620.70.10`) across releases shows the Wave 1–4 leap in `v1.3.0`:
+
+| RTX PRO 6000 Workload | `v1.0.0` | `v1.0.1` | `v1.0.3` | `v1.1.1` | **`v1.3.0`** | `v1.3.0` vs. `v1.1.1` |
 | --- | --- | --- | --- | --- | --- | --- |
-| **RTX 5080** (`16 GB`) | `PD-L1 Fixed` (`179 aa`, 3t) | `186.0 → 172.4 s` (**`1.08×`**) | `100.4 → 84.6 s` (**`1.19×`**) | `85.0 → 83.0 /hr` | `4.51 → 4.14 GiB` | `148.5 → 146.0 s` (`1.02×`, T1 `1.07×`) |
-| **RTX 5080** (`16 GB`) | `PD-L1 Varlen` (`[60,100]`, 4t) | `310.9 → 277.5 s` (**`1.12×`**, `-33.4 s`) | `101.7 → 85.1 s` (**`1.20×`**) | `52.0 → 56.6 /hr` (**`+8.8%`**) | `4.53 → 4.53 GiB` | `225.1 → 218.8 s` (`1.03×`, T1 `1.07×`) |
-| **RTX 5080** (`16 GB`) | **`IL-2R Receptor`** (`457 aa`, 2t) | **`OOM → 822.6 s PASS`** | **`441.5 s`** | **`9.5 /hr`** | `11.98 → 9.36 GiB` | **`782.7 s`** (`9.5 /hr` · `9.03 GiB`) |
-| **RTX 4090** (`24 GB`) | `PD-L1 Fixed` (`179 aa`, 3t) | `283.9 → 246.7 s` (**`1.15×`**, `-37.2 s`) | `188.7 → 148.4 s` (**`1.27×`**) | `77.5 → 75.1 /hr` | `4.48 → 4.17 GiB` | `188.9 → 180.1 s` (`1.05×`, T1 `1.13×`) |
-| **RTX 4090** (`24 GB`) | **`PD-L1 Varlen`** (`[60,100]`, 4t) | `507.1 → 397.4 s` (**`1.28×`**, **`-109.7 s`**) | `192.4 → 150.9 s` (**`1.27×`**) | `34.7 → 44.5 /hr` (**`+28.0%`**) | `4.50 → 4.50 GiB` | `293.9 → 261.7 s` (**`1.12×`**, `-32.2 s`) |
-| **RTX 4090** (`24 GB`) | `IL-2R Receptor` (`457 aa`, 2t) | `929.3 → 881.4 s` (**`1.05×`**, `-47.8 s`) | `538.2 → 489.2 s` (**`1.10×`**) | `9.3 → 9.2 /hr` | `13.38 → 10.47 GiB` (`-2.91`) | `829.0 → 814.4 s` (`1.02×`, `-3.47 GiB`) |
-| **RTX 4090** (`24 GB`) | **`hIL2R_large`** (`544 aa`, 2t) | **`OOM → 1,122.7 s PASS`** | **`608.6 s`** | **`7.0 /hr`** (`full`) | `17.31 → 11.88 GiB` (`-5.43`) | **`1,056.5 s`** (`7.1 /hr` · `10.73 GiB`) |
+| `PD-L1 Fixed` warm (`traj/hr`) | `94.8 /hr` | `105.2 /hr` | `107.0 /hr` | `111.5 /hr` | **`126.2 /hr`** | **`+13.2%`** |
+| `PD-L1 Varlen` warm (`traj/hr`) | `36.8 /hr` | `60.5 /hr` | `76.5 /hr` | `82.9 /hr` | **`82.2 /hr`** | `−0.8%` *(cold `B=2` val compile)* |
+| **`PD-L1 + VHH`** warm (`traj/hr`) | — | `34.3 /hr` | `57.4 /hr` | `62.3 /hr` | **`80.2 /hr`** | **`+28.7%`** |
+| **`PD-L1 + scFv`** warm (`traj/hr`) | — | `24.8 /hr` | `25.7 /hr` | `26.6 /hr` | **`30.8 /hr`** | **`+15.6%`** |
+| `IL-2R Receptor` warm (`traj/hr`) | `14.8 /hr` | `14.8 /hr` | `19.2 /hr` | `19.2 /hr` | **`20.6 /hr`** | **`+7.1%`** |
+| Max Unchunked Complex (`aa`) | `1,280*` | `1,280*` | `1,280*` | `1,280*` | **`1,920 aa`** | **`+640 aa` (`+50%`)** |
+
+*(Historical `v1.0.0..v1.1.1` JSONs across `RTX PRO 6000`, `H100 PCIe`, `A100 PCIe`, and `L40` remain preserved verbatim under `benchmarks/ledger/epochs/cuda13-jax0.11.2-cueq0.14.0-e1/`. Note that `v1.3.0` BF16 weight residency + fused transition trade a modest `+5–6 GiB` of live NVML on `IL-2R` vs. `v1.1.1` (`9.6 → 15.4 GiB`, still `-50%` to `-58%` below `b972681`'s `32.8 GiB`) in exchange for faster warm steps and doubling peak unchunked complex length.)*
+
+### Live CUDA Off-By-Default Kernel Sweep Verification (`RTX PRO 6000`)
+
+Before locking `v1.3.0`, we ran an empirical A/B sweep on `RTX PRO 6000` across every off-by-default CUDA Wave 1–4 knob (`BC2_CUDA_REMAT_POLICY={save_cueq_attn,split,submod}`, `BC2_CUDA_TRI_MUL_IMPL=pallas`, `BC2_CUDA_BF16_PAIR_OUTPUT=1`, and `BC2_CUDA_VAL_BATCH_SIZE={2,4,5}` at `N=192/256`). Every off-by-default option either regressed speed (`pallas` TriMul `2%–9%` slower; `B=2/4/5` val `5%–40%` slower than `B=1` at `N ≥ 192`; remat alternatives slower at `N ≥ 244`), exploded VRAM/OOM (`save_cueq_attn` / `submod`), or added numerical drift (`bf16_pair_output`). **`v1.3.0`'s shipped default-on CUDA knobs are empirically optimal with zero speed left on the table.**
 
 ---
 
-## 3. Antibody (`VHH` & `scFv`) & Hero-GPU Supplemental Campaigns (`RTX PRO 6000`)
+## 3. Consumer 16 GB & 24 GB NVIDIA GPUs (`RTX 5080` & `RTX 4090`, `b972681 → v1.3.0`)
+
+![Consumer 16 GB and 24 GB NVIDIA GPU b972681 vs v1.3.0 step speedups, OOM to PASS unlocks, and VHH/binder campaign throughput](../.assets/turbocraft2_consumer_gpus_light.svg)
+
+Same-host paired CUDA 13 benchmarks (`jax==0.11.2`, `cuequivariance==0.14.0`) compared unmodified upstream **`b972681`** directly against **`v1.3.0`** on physical **RTX 5080 (`15.92 GiB`, `360 W`)** and **RTX 4090 (`23.99 GiB`, `450 W`)** cards (`72/72` live CUDA pytests passed on each card; raw JSON in [`benchmarks/ledger/supplemental/consumer_16gb_24gb_v130.json`](https://github.com/cytokineking/TurboCraft2/blob/main/benchmarks/ledger/supplemental/consumer_16gb_24gb_v130.json)).
+
+| Consumer GPU | Workload (`140 rounds` / Step) | `b972681` | **`v1.3.0`** | Speedup / Unlock (`+bal` EE) | Peak NVML VRAM |
+| --- | --- | --- | --- | --- | --- |
+| **RTX 5080** (`16 GB`) | **`PD-L1 + VHH`** (`244 aa`, 2t) | `11.3 /hr` · `731.1 s` wall | **`39.6 /hr`** · `258.0 s` wall | **`3.51×` warm** (**`4.33×` bal**) · `2.83×` wall | `8.54 → 5.60 GiB` |
+| **RTX 5080** (`16 GB`) | `PD-L1 Varlen` (`[60,100]`, 4t) | `20.5 /hr` · `889.7 s` wall | **`52.1 /hr`** · `336.0 s` wall | **`2.55×` warm** (`2.87×` bal) · `2.65×` wall | `8.56 → 4.90 GiB` |
+| **RTX 5080** (`16 GB`) | `PD-L1 Fixed` (`179 aa`, 3t)† | `38.2 /hr` · `535.7 s` wall | **`77.4 /hr`** · `218.5 s` wall | **`2.02×` warm** (`2.28×` bal) · `2.45×` wall | `8.52 → 4.58 GiB` |
+| **RTX 5080** (`16 GB`) | **`IL-2R Receptor`** (`457 aa`, 2t) | **OOM** (`11.99 GiB`) | **`9.7 /hr` PASS** (`865.4 s` wall) | **`OOM → PASS`** (`11.0 /hr` bal) | `13.73 GiB` |
+| **RTX 5080** (`16 GB`) | Max Unchunked Step (`subbatch=None`) | `179 aa` (OOM @ `457`) | **`768 aa`** (`8.03 s/step`) | **`4.29×` complex size** (`640 aa` `auto`) | `15.45 GiB` |
+| **RTX 4090** (`24 GB`) | **`PD-L1 + VHH`** (`244 aa`, 2t) | `13.7 /hr` · `627.2 s` wall | **`39.8 /hr`** · `248.5 s` wall | **`2.92×` warm** (**`3.60×` bal**) · `2.52×` wall | `8.53 → 6.02 GiB` |
+| **RTX 4090** (`24 GB`) | `PD-L1 Varlen` (`[60,100]`, 4t) | `24.0 /hr` · `765.6 s` wall | **`55.6 /hr`** · `311.1 s` wall | **`2.32×` warm** (`2.61×` bal) · `2.46×` wall | `8.56 → 5.33 GiB` |
+| **RTX 4090** (`24 GB`) | `PD-L1 Fixed` (`179 aa`, 3t) | `45.2 /hr` · `459.6 s` wall | **`75.4 /hr`** · `215.6 s` wall | **`1.67×` warm** (`1.88×` bal) · `2.13×` wall | `8.51 → 5.42 GiB` |
+| **RTX 4090** (`24 GB`) | **`IL-2R Receptor`** (`457 aa`, 2t) | **OOM** (`17.00 GiB`) | **`9.7 /hr` PASS** (`828.0 s` wall) | **`OOM → PASS`** (`11.0 /hr` bal) | `15.25 GiB` |
+| **RTX 4090** (`24 GB`) | **`hIL2R_large`** (`544 aa`, 2t) | **TIMEOUT** (`>2,400 s`, 1t) | **`7.4 /hr` PASS** (`1,060.8 s` wall) | **`TIMEOUT → PASS`** (`8.3 /hr` bal) | `17.98 GiB` |
+| **RTX 4090** (`24 GB`) | Max Unchunked Step (`subbatch=None`) | `179 aa` (OOM @ `457`) | **`896 aa`** (`11.86 s/step`) | **`5.01×` complex size** (`896 aa` `auto`) | `20.30 GiB` |
+
+- **† RTX 5080 `PD-L1 Fixed` diagnostic note:** The initial cold `pdl1_fixed` suite invocation on the 16 GB card hit a transient `gpu_async_0` OOM (`949.8 MiB` during `anneal` alongside background compilation). A targeted 4-run diagnostic matrix (`default_1t`, `default_3t`, `val_batch_0_1t`, `bg_compile_0_1t`) subsequently passed **4/4** cleanly at `4.51–4.76 GiB` (`default_3t`: `218.53 s` wall, `77.36 traj/hr` warm). On 16 GB hosts running tight cold launches, passing `BC2_BG_COMPILE=0` eliminates concurrent background-compile VRAM contention.
+- **Consumer `subbatch_size="auto"` tuning tip:** On 16–24 GB cards, `subbatch_size="auto"` currently switches to chunking (`sb=256/128`) above `480 aa` (16 GB) or `640 aa` (24 GB), capping 16 GB `auto` at `640 aa`. For complexes between `480–768 aa` (16 GB) or `640–896 aa` (24 GB), passing `--set subbatch_size=null` runs unchunked (`21%–23%` faster and `2.7–4.5 GiB` lower NVML peak).
+
+---
+
+## 4. Google Cloud TPU (`v5e`, `v6e` Trillium & `v5p` Megacore)
+
+![Google Cloud TPU v5e, v6e, and v5p single-chip and 4-chip throughput, default-on kernel speedups, HBM capacity, and native TPU Mol-1 parity](../.assets/turbocraft2_tpu_light.svg)
+
+All Cloud TPU benchmarks ran on CPython 3.12 with locked **`jax[tpu]==0.11.2` + `libtpu==0.0.48.1`** (`tpu-jax0.11.2-libtpu0.0.48.1-e1`) and **zero user environment overrides** — verifying default-on **`BC2_TPU_REMAT_POLICY=auto`** (`save_pallas`) and **`BC2_TPU_LN_IMPL=pallas`** (`centered` variance). Live TPU qualification pytests passed **`108/108`** on `v5e-1`, **`123/123`** on `v6e-4` (including `test_mol1_tpu.py`), and **`108/108`** on `v5p-8` (raw ledgers in `benchmarks/ledger/epochs/tpu-jax0.11.2-libtpu0.0.48.1-e1/v1.3.0/` and [`supplemental/tpu_v130_extras.json`](https://github.com/cytokineking/TurboCraft2/blob/main/benchmarks/ledger/supplemental/tpu_v130_extras.json)).
+
+### Single-Chip & 4-Chip Host VFIO Campaigns (`v1.3.0`)
+
+| Cloud TPU Configuration | PD-L1 Fixed (`traj/hr`; `+bal` EE) | PD-L1 Varlen (`traj/hr`) | PD-L1 + VHH (`traj/hr`; `+bal` EE) | IL-2R `457 aa` (`traj/hr`) | Max Complex Size (`aa`) |
+| --- | --- | --- | --- | --- | --- |
+| **`v5e-1`** (`16 GB` Colab TPU, 1 chip) | **`64.2`** (`72.3`) · `1.53×` vs. `fk=off` | **`45.5`** | **`37.5`** (`46.3`) | **`7.9`** | `617 aa` unchunked / **`640 aa`** auto (`6.5 s`) |
+| **`v6e-1`** (`32 GB` Trillium, 1 chip) | **`85.1`** (`95.8`) · `1.35×` vs. `fk=off` | **`57.8`** | **`52.8`** (`65.1`) | **`14.9`** | **`896 aa`** unchunked & auto (`8.3 s`) |
+| **`v5p-1`** (`95.7 GiB` Megacore, 1 chip) | **`78.7`** (`88.6`) · `1.23×` vs. `fk=off` | **`57.2`** | **`49.2`** (`60.7`) | **`20.7`** | **`1,280 aa`** HBM (`12.3 s`) · `1,664` spill |
+| **`v6e-4`** (`4×32 GB`, 4-chip VFIO host) | **`259.0`** (**`291.6`**) · `3.04×` scaling | — | **`170.9`** (**`210.7`**) · `3.23×` scaling | **`54.9`** (`3.69×` scaling) | `896 aa` / chip |
+| **`v5p-8`** (`4×95.7 GiB`, 4-chip VFIO host) | **`255.3`** (**`287.4`**) · `3.24×` scaling | — | **`165.9`** (**`204.6`**) · `3.37×` scaling | **`75.5`** (`3.65×` scaling) | `1,280 aa` HBM / chip |
+
+### Default-On Cloud TPU Fast Kernels vs. Same-Chip `fast_kernels=false` (`block` + `stock` LN)
+
+| TPU Chip | `179 aa` Grad (`fk=off → v1.3.0`) | `457 aa` Grad (`fk=off → v1.3.0`) | `617 aa` Grad (`fk=off → v1.3.0`) | `617 aa` 3-Rec Val (`fk=off → v1.3.0`) | `PD-L1 Fixed` Warm (`fk=off → v1.3.0`) |
+| --- | --- | --- | --- | --- | --- |
+| **`v5e-1`** (`16 GB`) | `548 → 369 ms` (**`1.49×`**) | `5,845 → 3,368 ms` (**`1.74×`**) | `13,662 → 6,477 ms` (**`2.11×`**) | `8,671 → 5,183 ms` (**`1.67×`**) | `41.9 → 64.2 /hr` (**`1.53×`**) |
+| **`v6e-1`** (`32 GB`) | `356 → 273 ms` (**`1.31×`**) | `3,334 → 1,777 ms` (**`1.88×`**) | `7,833 → 3,893 ms` (**`2.01×`**) | `5,055 → 3,163 ms` (**`1.60×`**) | `63.3 → 85.1 /hr` (**`1.35×`**) |
+| **`v5p-1`** (`95.7 GiB`) | `340 → 284 ms` (**`1.20×`**) | `2,324 → 1,264 ms` (**`1.84×`**) | `4,858 → 2,382 ms` (**`2.04×`**) | `3,347 → 2,120 ms` (**`1.58×`**) | `63.9 → 78.7 /hr` (**`1.23×`**) |
+
+*(Capacity notes: On `v5p` Megacore, single-chip execution stays fully HBM-resident through `1,280 aa` (`12.26 s/step`, `auto_unchunked_eligible=true`), completes `1,408–1,664 aa` via host-memory spilling (`153–252 s/step`), and hits HBM OOM at `1,792 aa` (`165.5 GiB > 95.7 GiB`). On `v6e-1`, `subbatch_size="auto"` cleanly rejects `1,024 aa` at memory admission (`28.84 GiB` est. vs. `24.99 GiB` threshold). On `v5e-1`, `617/640 aa` passes in `6.47 s/step` and `768 aa` OOMs at `18.30 GiB > 15.75 GiB`.)*
+
+---
+
+## 5. Apple Silicon M5 Max Metal (`128 GB Unified`, `metaljax 0.11.9+fbc7`)
+
+`v1.3.0` upgrades Apple Silicon to **`metaljax 0.11.9+fbc7`** (`caps=0x3ff`, `metal-jax0.11.2-metaljax0.11.9-fbc7-e2`) with fused Metal 4 NAX Flash Triangle Attention, fused PG4+LN TriMul, automatic `T=4` batched small-complex design (`N ≤ 256 aa`), and **`1,536 aa` unchunked (`1,664 aa` auto-chunked)** capacity (`182/182` live Metal GPU pytests passed; backward-compatibility smoke verified on `0.11.9+fbc4`; raw JSON in [`supplemental/metal_fbc7_v130_extras.json`](https://github.com/cytokineking/TurboCraft2/blob/main/benchmarks/ledger/supplemental/metal_fbc7_v130_extras.json)).
+
+![TurboCraft2 v1.3.0 Apple Silicon M5 Max Metal speedups, end-to-end campaign throughput, and unified memory capacity](../.assets/turbocraft2_apple_silicon_light.svg)
+
+### Tier 1 Per-Step Microbenchmarks (Apple M5 Max Metal, `v1.3.0` vs. Same-Commit `fk=off` & `v1.0.1`)
+
+| Workload (`N`, Pad) | Warm Design Step (`fk=off → v1.3.0`) | vs. `v1.0.1` (`fbc4`) | Warm 3-Rec Refold (`fk=off → v1.3.0`) | JAX Peak Unified Mem | Phys Footprint (`0` pageouts) |
+| --- | --- | --- | --- | --- | --- |
+| **Small** (`179`, `192`) | `2.12 → 0.82 s` (**`2.60×`**) | `1.00×` (`-26%` JAX mem) | `1.72 → 0.72 s` (**`2.41×`**) | `3.91 → 3.06 GiB` (`-22%`) | `5.08 GiB` |
+| **Medium** (`457`, `480`) | `26.47 → 5.52 s` (**`4.80×`**) | **`1.37×`** (`7.53 → 5.52 s`) | `16.24 → 4.97 s` (**`3.27×`**) | `12.39 → 8.49 GiB` (`-31%`) | `14.41 GiB` |
+| **Large** (`617`, `640`) | `99.17 → 10.87 s` (**`9.12×`**) | **`1.39×`** (`15.14 → 10.87 s`) | `>900 s TO →` **`9.39 s`** | `22.76 → 13.40 GiB` (**`-41%`**) | `23.11 GiB` |
+
+### Tier 2 Campaigns & Tier 3 Unified Memory Frontier (Apple M5 Max, `v1.3.0`)
+
+| Benchmark (`Apple M5 Max`, `fast_kernels=true`) | First Traj / Batch 1 | Total Wall | Warm Cycle | Warm Throughput (`+bal` EE) | Phys Footprint (`0` pageouts) |
+| --- | --- | --- | --- | --- | --- |
+| **`PD-L1 Fixed`** (`179 aa`, `8t` `2×T=4`, `sc=10`) | `448.5 s` T1 (`505.4 s` 4t batch) | `1,005.6 s` | `125.0 s/traj` | **`28.8 /hr`** (`32.4 /hr`) · `+7.4%` vs. `v1.0.1` | `14.99 GiB` |
+| **`PD-L1 Varlen`** (`[60,100]`, 4t, `sc=2`) | `136.2 s` | `538.9 s` (`1.20×` vs. `v1.0.1`) | `134.1 s` | **`26.8 /hr`** (`30.2 /hr`) · `+14.6%` vs. `v1.0.1` | `11.34 GiB` |
+| **`PD-L1 + VHH`** (`242–244 aa`, 4t, `sc=4`) | `226.9 s` | `861.8 s` | `211.5 s` | **`17.0 /hr`** (`21.0 /hr`) | `10.67 GiB` |
+| **`IL-2R Receptor`** (`457 aa`, 2t, `sc=2`) | `807.3 s` | `1,582.1 s` (`1.35×` vs. `v1.0.1`) | `774.5 s` | **`4.65 /hr`** (`5.23 /hr`) · `+35.9%` vs. `v1.0.1` | `19.12 GiB` |
+| **Max Unchunked Step** (`subbatch=None`) | — | — | `60.2 GiB` JAX | **`1,536 aa`** (`1,408 aa` zero-pageout; **`1,664 aa` `auto`**) | `128 GB` unified |
+
+---
+
+## 6. Antibody (`VHH` & `scFv`) & Hero-GPU Supplemental Campaigns (`RTX PRO 6000`)
 
 ![Antibody VHH and scFv paired campaign speedups and peak GPU memory reductions on RTX PRO 6000](../.assets/turbocraft2_antibody_light.svg)
 
-All three antibody rows below come strictly from the paired supplemental antibody ledger ([`benchmarks/ledger/supplemental/antibody_rtx_pro_6000.json`](https://github.com/cytokineking/TurboCraft2/blob/v1.1.1/benchmarks/ledger/supplemental/antibody_rtx_pro_6000.json)): `b972681` and `v1.0.1` were measured together on the same RTX PRO 6000 hardware class, and `v1.0.2`, `v1.0.3`, and `v1.1.1` ran on Split-Canary-qualified RTX PRO 6000 hosts with 3/3 verified 1:1 `design_hash` pairing (the primary `v1.1.1` RTX PRO 6000 ledger also recorded an independent `pdl1_vhh` run at `109.8 s` T1 / `169.1 s` wall / `62.6 /hr` (`3.31×`) / `5.11 GiB`). Validation runs two multimer checkpoints on both the target-bound complex and binder-alone states. Because each antibody launch runs two trajectories, the warm rate reflects the second trajectory (`PD-L1 + VHH` full two-trajectory throughput is `41.8 /hr` supplemental / `42.6 /hr` primary, up from `14.2 /hr` upstream).
+All antibody rows below come from [`benchmarks/ledger/supplemental/antibody_rtx_pro_6000.json`](https://github.com/cytokineking/TurboCraft2/blob/main/benchmarks/ledger/supplemental/antibody_rtx_pro_6000.json) — 100% same-host paired against `b972681` on RTX PRO 6000 (`96 GB`, `600 W`, `AMD EPYC 9575F`, driver `620.70.10`, 3/3 `design_hash` verified; matching historical `b972681` within `0.14%–1.1%`).
 
-| Supplemental Case (`140 rounds`, RTX PRO 6000) | `b972681` | `v1.0.2` | `v1.0.3` | **`v1.1.1`** | Key Takeaway (`v1.1.1` vs. `b972681`) |
+| Supplemental Case (`140 rounds`, RTX PRO 6000) | `b972681` | `v1.1.1` | **`v1.3.0`** | Pure Kernel Gain | `+ safe / balanced` EE |
 | --- | --- | --- | --- | --- | --- |
-| **`PD-L1 + VHH`** (`242/244 aa`, 2t, `sc=4`) | 1st `311.8 s` · Wall `505.5 s` · 2nd `18.9 /hr` · `8.83 GiB` | 1st `121.6 s` · Wall `186.6 s` · 2nd `57.0 /hr` · `5.42 GiB` | 1st `122.9 s` · Wall `187.3 s` · 2nd `57.4 /hr` · `5.10 GiB` | **1st `112.6 s` (`2.77×`) · Wall `172.2 s` (`2.94×`) · 2nd `62.3 /hr` (`3.30×`) · `5.10 GiB`** | **`2.94×` wall & `3.30×` 2nd-traj rate** (`-8.1%` wall vs. `v1.0.3`) & **`-42%` peak memory** |
-| **`PD-L1 + scFv`** (`338/342 aa`, 2-chain H+L, 2t, `sc=4`) | 1st `449.4 s` · Wall `757.1 s` · 2nd `11.8 /hr` · `16.82 GiB` | 1st `193.5 s` · Wall `326.8 s` · 2nd `27.5 /hr` · `8.79 GiB` | 1st `197.3 s` · Wall `339.5 s` · 2nd `25.7 /hr` · `6.95 GiB` | **1st `186.0 s` (`2.42×`) · Wall `323.2 s` (`2.34×`) · 2nd `26.6 /hr` (`2.25×`) · `6.92 GiB`** | **`2.34×` wall & `2.25×` 2nd-traj speedup** (`-4.8%` vs. `v1.0.3`) & **`-59%` peak memory** |
-| **`IL-2R + VHH`** (`514/516 aa`, receptor+VHH, 2t, `sc=4`) | 1st `719.7 s` · Wall `1,375.2 s` · 2nd `5.5 /hr` · `21.64 GiB` | 1st `326.4 s` · Wall `603.2 s` · 2nd `13.1 /hr` · `13.84 GiB` | 1st `331.8 s` · Wall `609.8 s` · 2nd `13.0 /hr` · `11.74 GiB` | **1st `321.2 s` (`2.24×`) · Wall `595.5 s` (`2.31×`) · 2nd `13.2 /hr` (`2.40×`) · `11.73 GiB`** | **`2.31×` wall & `2.40×` 2nd-traj rate** (`-2.4%` vs. `v1.0.3`) & **`-46%` peak memory** |
-| **`PD-L1 Default Workers`** (`workers_per_gpu="auto"`, 6t, `sc=2`) | `436.0 s` wall (`6` workers) · `49.5 /hr` · `37.17 GiB` | `233.8 s` wall (`1` worker, `1.87×`) · `92.4 /hr` · `4.79 GiB` | `229.8 s` wall (`1` worker, `1.90×`) · `94.0 /hr` · `4.48 GiB` | **`216.6 s` wall (`1` worker, `2.01×`) · `99.7 /hr` · `4.42 GiB`** | Single-worker `v1.1.1` beats upstream's 6-worker default by **`2.01×`** at **`88.1%` (`8.4×`) lower peak memory** |
-| **`PD-L1 Fallback Check`** (`fast_kernels=false`, 1t, `sc=2`) | *(Not matched — `pdl1_fixed` uses 3t, `sc=10`)* | 1st `246.2 s` · `8.79 GiB` | 1st `250.7 s` · `4.79 GiB` | **1st `238.7 s` · `4.75 GiB`** | Functional fallback verification (`design_hash` match; `cuda_async` cuts fallback NVML `-46.0%`) |
+| **`PD-L1 + VHH` (warm steady-state)** (`2t, sc=4`, `722/722` hits) | Wall `505.6 s` · `19.0 /hr` · `8.83 GiB` | — | **Wall `106.3 s` · `TTFD 59.9 s` · `80.2 /hr` · `6.06 GiB`** | **`4.23×` warm · `4.76×` wall · `5.22×` TTFD** | **`93.5 / 98.9 /hr` (`4.93×–5.22×` warm · `5.55×–5.87×` wall)** |
+| **`PD-L1 + VHH` (1st-run cold)** (`242/244 aa`, 2t, `sc=4`) | Wall `505.6 s` · `19.0 /hr` · `8.83 GiB` | Wall `172.2 s` · `62.3 /hr` · `5.10 GiB` | **Wall `177.4 s` · `66.7 /hr` · `6.98 GiB`** | **`3.52×` warm** (`2.85×` wall) | **`77.8 / 82.3 /hr` (`4.11×–4.34×`)** |
+| **`PD-L1 + scFv`** (`338/342 aa`, 2t, `sc=4`) | Wall `743.7 s` · `11.9 /hr` · `16.82 GiB` | Wall `323.2 s` · `26.6 /hr` · `6.92 GiB` | **Wall `303.5 s` · `30.8 /hr` · `6.79 GiB`** | **`2.57×` warm** (`2.45×` wall, `-60%` VRAM) | **`33.3 / 34.5 /hr` (`2.79×–2.89×`)** |
+| **`IL-2R + VHH`** (`514/516 aa`, 2t, `sc=4`) | Wall `1,372.7 s` · `5.5 /hr` · `21.64 GiB` | Wall `595.5 s` · `13.2 /hr` · `11.71 GiB` | **Wall `572.3 s` · `14.1 /hr` · `18.34 GiB`** | **`2.56×` warm** (`2.40×` wall) | **`16.4 / 17.4 /hr` (`2.98×–3.16×`)** |
+| **`PD-L1 Default Workers`** (`auto`, 6t, `sc=2`) | `434.9 s` (`6` w) · `49.7 /hr` · `37.17 GiB` | `216.6 s` (`1` w) · `99.7 /hr` · `4.42 GiB` | **`219.7 s` (`1` w) · `98.3 /hr` · `5.82 GiB`** | **`1.98×` wall** at **`-84%` VRAM** (`6.4×` less) | — |
+
+### Why `hPDL1 + VHH` (`242/244 aa`) Achieves Maximum VHH Speedup
+
+`scaffolds/VHH.cif` (`127 aa`) with `settings/modality/VHH.json` CDR edits (`CDR-H2: 5–7`, `CDR-H3: 3–25`) spans **`25` editable binder lengths (`114–138 aa`)**. Upstream `b972681` uses per-chain 32-aa padding, splitting `[114, 138]` across two buckets (`128` and `160`) on every target and forcing full XLA design + multimer validation recompiles whenever CDR-H3 crosses `128 aa`. TurboCraft2's complex-aligned 32-aa bucketing collapses **100% (`25/25`)** of VHH lengths on `hPDL1` (`115 aa`, `115 + [114..138] = [229..253] → 256 aa`) into one single bucket — eliminating recompilation completely and combining cleanly with Wave 1–4 CUDA kernels (**`4.23×`** pure kernels, **`5.22×`** warm / **`5.87×`** cached wall with `--early-exit balanced`; `3.52×` → `4.34×` 1st-run cold).
 
 ---
 
-## 4. Startup, Persistent Cache & `turbocraft2 warmup`
+## 7. Startup, Persistent Cache & `turbocraft2 warmup`
 
 ![Launch-to-exit wall-clock cold-start and warm-cache breakdown on RTX PRO 6000](../.assets/turbocraft2_cold_breakdown_light.svg)
 
-`turbocraft2 warmup <settings.json>` pre-compiles a campaign's design, ProteinMPNN, and validation executables into JAX's persistent on-disk cache. In **`v1.1.1`**, one-time `warmup` completes in **`75.7–109.5 s`** (**`20%–31%`** faster than `v1.0.1`'s `104.7–136.8 s`, at `3.2–3.4 GiB` NVML peak).
+`turbocraft2 warmup <settings.json>` pre-compiles design, ProteinMPNN, and validation graphs into JAX's persistent on-disk cache on both **NVIDIA CUDA** and **Google Cloud TPU** (including shared `gs://` buckets on TPU; Metal skips persistent XLA disk caching).
 
-Because JAX's persistent disk cache also accelerates repeat launches on upstream `b972681`, the table below keeps the two repeat-launch paths separate:
-- **Run B (repeat launch after a previous design):** `v1.1.1` finishes its first trajectory in **`49.5–89.8 s`** (**`1.67×–1.82×`** vs. cached upstream).
-- **Run C (repeat launch after explicit `turbocraft2 warmup`, excluding upfront warmup cost):** `v1.1.1` finishes its first trajectory in **`52.8–94.4 s`** (**`1.64×–1.71×`** vs. cached upstream).
-
-Across every Run B and Run C invocation, monitoring confirmed a **net change of `0` cache files `≥ 1 MiB`** (`425–427` cache hits in Run B; `372` cache hits and `55` small misses in Run C, vs. `718` hits in cached upstream).
-
-| GPU SKU (`PD-L1 Fixed`, 1-Traj Subprocess) | `b972681` Empty Cache | `b972681` Repeat (Run B) | **`v1.1.1` Repeat After Design (Run B)** | Run B vs. Cached `b972681` | One-Time `v1.1.1` `warmup` | **`v1.1.1` After `warmup` (Run C, excl. warmup)** |
+| Accelerator (`PD-L1 Fixed`, 1-Traj Subprocess) | `b972681` Empty Cache | `b972681` Repeat (Run B) | **`v1.3.0` Repeat After Design (Run B)** | Run B vs. Cached `b972681` | One-Time `v1.3.0` `warmup` | **`v1.3.0` After `warmup` (Run C, excl. warmup)** |
 | --- | --- | --- | --- | --- | --- | --- |
-| **RTX PRO 6000** | `257.9 s` | `90.1 s` (`718` hits) | **`49.5 s`** (`425` hits) | **`1.82×`** | **`75.7 s`** | **`52.8 s`** (`372` hits · **`1.71×`** vs. cached) |
-| **H100 80GB PCIe** | `268.4 s` | `121.1 s` (`718` hits) | **`71.6 s`** (`427` hits) | **`1.69×`** | **`81.0 s`** | **`73.9 s`** (`372` hits · **`1.64×`** vs. cached) |
-| **A100 80GB PCIe** | `285.7 s` | `142.4 s` (`718` hits) | **`85.4 s`** (`427` hits) | **`1.67×`** | **`81.6 s`** | **`86.9 s`** (`372` hits · **`1.64×`** vs. cached) |
-| **L40 48GB** | `353.2 s` | `159.1 s` (`718` hits) | **`89.8 s`** (`427` hits) | **`1.77×`** | **`109.5 s`** | **`94.4 s`** (`372` hits · **`1.69×`** vs. cached) |
+| **RTX PRO 6000** (`96 GB`) | `257.4 s` | `90.5 s` | **`46.1 s`** (`47.2 s` wall) | **`1.96×`** | **`93.2 s`** | **`57.6 s`** (`1.57×` vs. cached) |
+| **H100 SXM5** (`80 GB`) | `231.1 s` | `108.5 s` | **`60.2 s`** | **`1.80×`** | **`83.1 s`** | **`67.5 s`** (`1.61×` vs. cached) |
+| **H100 PCIe** (`80 GB`) | `386.4 s` | `131.2 s` | **`75.3 s`** | **`1.74×`** | **`130.4 s`** | **`94.3 s`** (`1.39×` vs. cached) |
+| **A100 PCIe** (`80 GB`) | `356.7 s` | `155.7 s` | **`83.0 s`** | **`1.88×`** | **`111.9 s`** | **`94.5 s`** (`1.65×` vs. cached) |
+| **L40S** (`48 GB`) | `412.2 s` | `169.2 s` | **`82.8 s`** | **`2.04×`** | **`147.3 s`** | **`95.4 s`** (`1.77×` vs. cached) |
+| **Cloud TPU v6e-1** (`32 GB`) | — | — | — | — | **`160.4 s`** | **`72.9 s`** (`345` cache hits) |
+| **Cloud TPU v5p-1** (`95.7 GiB`) | — | — | — | — | **`134.1 s`** | **`73.6 s`** (`345` cache hits, `delta=0`) |
+| **Cloud TPU v5e-1** (`16 GB`) | — | — | — | — | **`166.1 s`** | **`83.8 s`** (`345` cache hits, `delta=0`) |
 
 ---
 
-## 5. Largest Tested Unchunked Complexes (Single Design Step)
+## 8. Largest Tested Unchunked Complexes (Probed up to `2,048 aa`)
 
-![Unchunked memory scaling and tested size frontier across RTX PRO 6000, H100 PCIe, A100 PCIe, and L40 48GB](../.assets/turbocraft2_capacity_light.svg)
+![Unchunked memory scaling and tested size frontier across RTX PRO 6000, H100 SXM5, H100 PCIe, A100 PCIe, L40S, Consumer GPUs, Cloud TPU, and Apple Silicon](../.assets/turbocraft2_capacity_light.svg)
 
-To measure physical single-step headroom without attention chunking, Tier 3 probes one forced-unchunked design gradient step (`subbatch_size=None`, `model_1_multimer_v3`) across total complex lengths `N ∈ {179, 457, 617, 768, 896, 1024, 1152, 1280}` (target + binder residues). Note that `1,280 aa` was the highest rung tested across all four server cards (passing rungs establish a lower bound; unattempted higher rungs were not measured).
+Tier 3 probes one forced-unchunked design gradient step (`subbatch_size=None`, `model_1_multimer_v3`) across `N ∈ {179, 457, 617, 768, 896, 1024, 1152, 1280, 1408, 1536, 1664, 1792, 1920, 2048}`. Across all 5 server NVIDIA GPUs, `v1.3.0` **doubles or more than doubles** the maximum unchunked complex length over upstream `b972681`, and pushes **`+512` to `+640 aa` beyond `v1.1.1`**:
 
-- **`L40 48GB` jumped `896 → 1,280 aa` (`+384 aa` / `+42.9%` vs. `v1.0.2`, `+107%` vs. upstream's `617 aa`):** Eliminating BFC pool bloat via `cuda_async` unlocked `1,024 aa` (`28.72 GiB` NVML), `1,152 aa` (`35.07 GiB`), and **`1,280 aa`** (`42.56 GiB` JAX / `43.93 GiB` NVML, `36.35 s/step`) inside `44.99 GiB` usable VRAM with zero OOMs.
-- **20.1%–50.9% lower NVML process peak across every server capacity rung:** At `1,280 aa`, process peak drops `71.99 → 43.36 GiB` (**`-39.8%`**) on RTX PRO 6000, `60.06 → 43.27 GiB` (**`-28.0%`**) on H100, and `59.91 → 40.73 GiB` (**`-32.0%`**) on A100 (`30.77 s/step`, `-4.2%` faster than `v1.0.2`).
-- **`RTX PRO 6000` runs `1,280 aa` at `13.23 s/step`** (`42.56 GiB` JAX / `43.36 GiB` NVML) — faster than upstream `b972681` ran `896 aa` (`14.89 s/step` at `41.09 GiB` JAX / `72.96 GiB` NVML).
-
-| GPU SKU (Usable VRAM) | Release | `N=617` | `N=768` | `N=896` | `N=1024` | `N=1152` | `N=1280` | Longest Tested OK (Step Time · Process Peak) |
+| NVIDIA Server GPU (Usable VRAM) | Arm | `N=896` | `N=1280` | `N=1536` | `N=1792` | `N=1920` | `N=2048` | Max Unchunked OK (Step Time · NVML Peak) |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| **RTX PRO 6000** (`95.59 GiB`) | `b972681` | `18.10` | `28.07` | `41.09` | **OOM** (`64.7 GiB` req) | — | — | `896 aa` (`14.89 s` · `72.96 GiB`) |
-| **RTX PRO 6000** (`95.59 GiB`) | `v1.0.1` | `11.00` | `15.63` | `21.11` | `27.42` | `34.57` | `42.55` | `1,280 aa*` (`18.60 s` · `72.01 GiB`) |
-| **RTX PRO 6000** (`95.59 GiB`) | `v1.0.2` | `10.98` | `15.61` | `21.10` | `27.42` | `34.58` | `42.59` | `1,280 aa*` (`13.24 s` · `71.99 GiB`) |
-| **RTX PRO 6000** (`95.59 GiB`) | **`v1.0.3`** | `10.95` | `15.59` | `21.07` | **`27.39`** | **`34.56`** | **`42.56`** | **`1,280 aa*`** (**`13.23 s`** · **`43.36 GiB`**) |
-| **H100 80GB PCIe** (`79.65 GiB`) | `b972681` | `18.41` | `28.51` | `41.69` | **OOM** (`68.0 GiB` req) | — | — | `896 aa` (`13.60 s` · `70.50 GiB`) |
-| **H100 80GB PCIe** (`79.65 GiB`) | `v1.0.1` | `11.08` | `15.76` | `21.27` | `27.64` | `34.84` | `42.90` | `1,280 aa*` (`27.72 s` · `60.06 GiB`) |
-| **H100 80GB PCIe** (`79.65 GiB`) | `v1.0.2` | `10.98` | `15.63` | `21.11` | `27.44` | `34.60` | `42.59` | `1,280 aa*` (`22.90 s` · `60.06 GiB`) |
-| **H100 80GB PCIe** (`79.65 GiB`) | **`v1.0.3`** | `10.95` | `15.60` | `21.09` | **`27.41`** | **`34.58`** | **`42.56`** | **`1,280 aa*`** (**`22.95 s`** · **`43.27 GiB`**) |
-| **A100 80GB PCIe** (`80.00 GiB`) | `b972681` | `18.68` | `28.91` | `42.24` | **OOM** (`60.8 GiB` req) | — | — | `896 aa` (`20.72 s` · `60.41 GiB`) |
-| **A100 80GB PCIe** (`80.00 GiB`) | `v1.0.1` | `11.39` | `16.20` | `21.88` | `28.42` | `35.84` | Guard refusal | `1,152 aa` (`26.56 s` · `59.91 GiB`) |
-| **A100 80GB PCIe** (`80.00 GiB`) | `v1.0.2` | `10.35` | `14.74` | `19.91` | `25.89` | `32.67` | `40.24` | `1,280 aa*` (`32.11 s` · `59.91 GiB`) |
-| **A100 80GB PCIe** (`80.00 GiB`) | **`v1.0.3`** | `10.33` | `14.71` | `19.88` | **`25.86`** | **`32.64`** | **`40.21`** | **`1,280 aa*`** (**`30.77 s`** · **`40.73 GiB`**) |
-| **L40 48GB** (`44.99 GiB`) | `b972681` | `18.79` | **OOM** (`30.8 GiB` req) | — | — | — | — | `617 aa` (`14.26 s` · `34.46 GiB`) |
-| **L40 48GB** (`44.99 GiB`) | `v1.0.1` | `11.50` | `16.38` | Graph err* | Guard refusal | — | — | `768 aa` (`12.38 s` · `20.49 GiB`) |
-| **L40 48GB** (`44.99 GiB`) | `v1.0.2` | `10.94` | `15.59` | `21.06` | Guard refusal | — | — | `896 aa` (`14.64 s` · `33.78 GiB`) |
-| **L40 48GB** (`44.99 GiB`) | **`v1.0.3`** | `10.91` | **`15.56`** | **`21.03`** | **`27.35`** | **`33.57`** | **`42.56`** | **`1,280 aa*`** (**`36.35 s`** · **`43.93 GiB`**) |
-
-*Values in the `N=617..1280` columns are JAX allocator peak (`GiB`); the rightmost column lists warm single-step time and sampled process peak (`NVML`). In `v1.1.1`, default `subbatch_size="auto"` now runs unchunked (`auto_unchunked_eligible=true`) up to **`896–960 aa`** on 48 GB GPUs (`L40/L40S`), **`1,024 aa`** on 80 GB GPUs (`A100/H100`), and **`1,280 aa`** on 96 GB GPUs (`RTX PRO 6000`).*
+| **RTX PRO 6000** (`95.59 GiB`) | `b972681` | `41.1 G` | **OOM** (`@1024`) | — | — | — | — | `896 aa` (`14.88 s` · `73.00 GiB`) |
+| **RTX PRO 6000** (`95.59 GiB`) | **`v1.3.0`** | `19.6 G` | `39.7 G` | `57.1 G` | `72.3 G` | **`89.1 G`** | Guard refusal | **`1,920 aa`** (**`2.14×`**, `35.61 s` · `91.61 GiB`) |
+| **H100 SXM5** (`79.65 GiB`) | `b972681` | `41.7 G` | **OOM** (`@1024`) | — | — | — | — | `896 aa` (`9.69 s` · `60.12 GiB`) |
+| **H100 SXM5** (`79.65 GiB`) | **`v1.3.0`** | `23.7 G` | `42.7 G` | `54.9 G` | **`71.5 G`** | Guard refusal | — | **`1,792 aa`** (**`2.00×`**, `43.03 s` · `74.04 GiB`) |
+| **H100 PCIe** (`79.65 GiB`) | `b972681` | `41.7 G` | **OOM** (`@1024`) | — | — | — | — | `896 aa` (`14.00 s` · `60.04 GiB`) |
+| **H100 PCIe** (`79.65 GiB`) | **`v1.3.0`** | `24.9 G` | `44.7 G` | `57.7 G` | **`73.0 G`** | Guard refusal | — | **`1,792 aa`** (**`2.00×`**, `62.96 s` · `74.88 GiB`) |
+| **A100 PCIe** (`80.00 GiB`) | `b972681` | `42.2 G` | **OOM** (`@1024`) | — | — | — | — | `896 aa` (`19.03 s` · `60.01 GiB`) |
+| **A100 PCIe** (`80.00 GiB`) | **`v1.3.0`** | `19.0 G` | `38.5 G` | `55.4 G` | **`76.1 G`** | Guard refusal | — | **`1,792 aa`** (**`2.00×`**, `71.46 s` · `78.39 GiB`) |
+| **L40S** (`44.99 GiB`) | `b972681` | **OOM** (`@768`) | — | — | — | — | — | `617 aa` (`14.11 s` · `34.46 GiB`) |
+| **L40S** (`44.99 GiB`) | **`v1.3.0`** | `20.2 G` | **`37.8 G`** | Guard (`@1408`) | — | — | — | **`1,280 aa`** (**`2.07×`**, `32.43 s` · `39.64 GiB`) |
 
 ---
 
-## 6. Per-Step AlphaFold 2 Microbenchmarks & First-Use Compile Overhead (Tier 1)
+## 9. Per-Step AlphaFold 2 Microbenchmarks & First-Use Compile Overhead (Tier 1)
 
-![Per-step AlphaFold 2 warm design, warm candidate refold, and first-use validation compile speedups across RTX PRO 6000, H100, A100, and L40](../.assets/turbocraft2_cuda_scaling_light.svg)
+![Per-step AlphaFold 2 warm design, warm candidate refold, and first-use validation compile speedups across all 5 NVIDIA Server GPUs](../.assets/turbocraft2_cuda_scaling_light.svg)
 
-Isolated subprocess probes measure one warm design step (`model_1_multimer_v3`, 1 recycle, `dropout=False`), one warm candidate refold (`model_4_multimer_v3`, 3 recycles), and estimated first-use compile overhead (`cold first call − warm median`). Since `v1.0.2`, `pad_design_chains` pads total complex length to a multiple of `32` (`192 / 480 / 640` for `179 / 457 / 617 aa` inputs, whereas earlier releases padded the binder chain separately to `179 / 483 / 643`; validation uses `192 / 480 / 640` across all versions). Across all four server NVIDIA GPUs, `v1.1.1` accelerates warm design steps **`1.50×–2.40×`**, warm 3-recycle refolds **`1.63×–2.31×`**, first-use design compile **`1.38×–1.98×`**, and first-use 3-recycle validation compile **`3.56×–4.28×`**, while lowering design-step JAX peak **`19%–45%`**:
+Same-host paired isolated subprocess probes measure one warm design step (`model_1_multimer_v3`, 1 recycle), one warm 3-recycle candidate refold (`model_4_multimer_v3`), and first-use compile overhead (`cold − warm`):
 
-| GPU SKU | Complex Size (`N`) | Warm Design Step (`b972681 → v1.1.1`) | Design Compile Est. (`b972681 → v1.1.1`) | Warm 3-Rec Refold (`b972681 → v1.1.1`) | Val Compile Est. (`b972681 → v1.1.1`) | Design Step JAX Peak |
+| GPU SKU | Size (`N`) | Warm Design Step (`b972681 → v1.3.0`) | Design Compile (`b972681 → v1.3.0`) | Warm 3-Rec Refold (`b972681 → v1.3.0`) | Val Compile (`b972681 → v1.3.0`) | Design JAX Peak |
 | --- | --- | --- | --- | --- | --- | --- |
-| **RTX PRO 6000** | Small (`179 aa`) | `348.5 → 203.6 ms` (**`1.71×`**) | `50.1 → 29.1 s` (**`1.72×`**) | `314.4 → 160.5 ms` (**`1.96×`**) | `48.6 → 12.9 s` (**`3.76×`**) | `1.62 → 1.32 GiB` (`-19%`) |
-| **RTX PRO 6000** | Medium (`457 aa`) | `3,337.7 → 1,402.8 ms` (**`2.38×`**) | `55.0 → 30.9 s` (**`1.78×`**) | `2,109.7 → 1,040.6 ms` (**`2.03×`**) | `52.7 → 13.4 s` (**`3.93×`**) | `9.54 → 6.30 GiB` (`-34%`) |
-| **RTX PRO 6000** | Large (`617 aa`) | `6,561.9 → 2,735.7 ms` (**`2.40×`**) | `62.0 → 31.3 s` (**`1.98×`**) | `4,836.9 → 2,093.5 ms` (**`2.31×`**) | `56.7 → 13.2 s` (**`4.28×`**) | `18.10 → 10.95 GiB` (`-39%`) |
-| **H100 80GB PCIe** | Small (`179 aa`) | `431.8 → 287.5 ms` (**`1.50×`**) | `49.7 → 31.3 s` (**`1.59×`**) | `390.3 → 216.6 ms` (**`1.80×`**) | `47.3 → 13.1 s` (**`3.61×`**) | `1.62 → 1.32 GiB` (`-19%`) |
-| **H100 80GB PCIe** | Medium (`457 aa`) | `3,150.7 → 2,003.7 ms` (**`1.57×`**) | `54.3 → 30.4 s` (**`1.79×`**) | `2,325.1 → 1,425.1 ms` (**`1.63×`**) | `49.8 → 13.1 s` (**`3.80×`**) | `9.43 → 6.31 GiB` (`-33%`) |
-| **H100 80GB PCIe** | Large (`617 aa`) | `5,926.6 → 3,741.9 ms` (**`1.58×`**) | `56.0 → 31.3 s` (**`1.79×`**) | `5,144.4 → 2,656.5 ms` (**`1.94×`**) | `53.0 → 13.4 s` (**`3.96×`**) | `18.41 → 10.95 GiB` (`-41%`) |
-| **A100 80GB PCIe** | Small (`179 aa`) | `595.7 → 387.8 ms` (**`1.54×`**) | `46.2 → 33.5 s` (**`1.38×`**) | `515.1 → 304.8 ms` (**`1.69×`**) | `46.8 → 12.8 s` (**`3.67×`**) | `1.62 → 1.31 GiB` (`-19%`) |
-| **A100 80GB PCIe** | Medium (`457 aa`) | `5,204.7 → 2,585.2 ms` (**`2.01×`**) | `50.7 → 33.2 s` (**`1.53×`**) | `3,465.0 → 1,895.7 ms` (**`1.83×`**) | `50.5 → 13.0 s` (**`3.90×`**) | `9.76 → 6.03 GiB` (`-38%`) |
-| **A100 80GB PCIe** | Large (`617 aa`) | `9,291.6 → 4,837.2 ms` (**`1.92×`**) | `56.9 → 34.1 s` (**`1.67×`**) | `7,508.6 → 3,482.6 ms` (**`2.16×`**) | `55.0 → 13.2 s` (**`4.16×`**) | `18.68 → 10.33 GiB` (`-45%`) |
-| **L40 48GB** | Small (`179 aa`) | `588.1 → 350.5 ms` (**`1.68×`**) | `63.9 → 40.1 s` (**`1.59×`**) | `538.3 → 241.7 ms` (**`2.23×`**) | `58.3 → 16.4 s` (**`3.56×`**) | `1.62 → 1.31 GiB` (`-19%`) |
-| **L40 48GB** | Medium (`457 aa`) | `7,388.5 → 3,502.4 ms` (**`2.11×`**) | `69.6 → 42.6 s` (**`1.63×`**) | `5,325.3 → 2,652.6 ms` (**`2.01×`**) | `66.4 → 18.3 s` (**`3.63×`**) | `9.76 → 6.30 GiB` (`-35%`) |
-| **L40 48GB** | Large (`617 aa`) | `14,271.5 → 6,762.6 ms` (**`2.11×`**) | `77.6 → 42.3 s` (**`1.83×`**) | `10,968.5 → 5,193.8 ms` (**`2.11×`**) | `72.4 → 18.4 s` (**`3.93×`**) | `18.79 → 10.91 GiB` (`-42%`) |
+| **RTX PRO 6000** | `179 aa` | `335.9 → 177.3 ms` (**`1.89×`**) | `51.1 → 37.8 s` (`1.35×`) | `298.2 → 134.0 ms` (**`2.22×`**) | `46.7 → 17.4 s` (**`2.69×`**) | `1.62 → 1.48 GiB` |
+| **RTX PRO 6000** | `457 aa` | `3,292.0 → 1,285.0 ms` (**`2.56×`**) | `55.4 → 38.3 s` (`1.45×`) | `2,097.6 → 988.5 ms` (**`2.12×`**) | `51.5 → 17.3 s` (**`2.97×`**) | `9.54 → 8.12 GiB` |
+| **RTX PRO 6000** | `617 aa` | `6,549.1 → 2,561.2 ms` (**`2.56×`**) | `62.5 → 42.1 s` (`1.49×`) | `4,816.5 → 2,013.5 ms` (**`2.39×`**) | `54.0 → 17.9 s` (**`3.01×`**) | `18.10 → 14.27 GiB` |
+| **H100 SXM5** | `179 aa` | `315.3 → 222.8 ms` (**`1.42×`**) | `46.2 → 30.9 s` (`1.50×`) | `251.1 → 169.5 ms` (**`1.48×`**) | `41.5 → 15.2 s` (**`2.73×`**) | `1.62 → 1.06 GiB` |
+| **H100 SXM5** | `457 aa` | `2,294.8 → 1,222.1 ms` (**`1.88×`**) | `49.9 → 33.6 s` (`1.49×`) | `1,560.5 → 877.4 ms` (**`1.78×`**) | `46.3 → 15.8 s` (**`2.92×`**) | `9.65 → 6.42 GiB` |
+| **H100 SXM5** | `617 aa` | `4,241.4 → 2,177.7 ms` (**`1.95×`**) | `51.6 → 35.5 s` (`1.45×`) | `3,562.2 → 1,577.7 ms` (**`2.26×`**) | `49.5 → 16.0 s` (**`3.09×`**) | `18.41 → 11.52 GiB` |
+| **H100 PCIe** | `179 aa` | `443.9 → 282.4 ms` (**`1.57×`**) | `70.1 → 48.9 s` (`1.43×`) | `437.7 → 212.8 ms` (**`2.06×`**) | `77.0 → 29.7 s` (**`2.59×`**) | `1.62 → 1.12 GiB` |
+| **H100 PCIe** | `457 aa` | `3,443.3 → 1,884.8 ms` (**`1.83×`**) | `74.4 → 51.5 s` (`1.44×`) | `2,319.0 → 1,290.7 ms` (**`1.80×`**) | `79.9 → 23.1 s` (**`3.46×`**) | `9.43 → 6.76 GiB` |
+| **H100 PCIe** | `617 aa` | `6,093.8 → 3,294.1 ms` (**`1.85×`**) | `85.3 → 73.4 s` (`1.16×`) | `5,098.8 → 2,376.7 ms` (**`2.15×`**) | `78.3 → 31.8 s` (**`2.46×`**) | `18.41 → 12.10 GiB` |
+| **A100 PCIe** | `179 aa` | `573.4 → 365.5 ms` (**`1.57×`**) | `66.5 → 41.8 s` (`1.59×`) | `500.8 → 283.5 ms` (**`1.77×`**) | `62.4 → 19.9 s` (**`3.14×`**) | `1.62 → 1.10 GiB` |
+| **A100 PCIe** | `457 aa` | `4,827.0 → 2,361.6 ms` (**`2.04×`**) | `69.3 → 42.5 s` (`1.63×`) | `3,207.2 → 1,757.0 ms` (**`1.83×`**) | `64.8 → 19.6 s` (**`3.31×`**) | `9.76 → 5.60 GiB` |
+| **A100 PCIe** | `617 aa` | `8,645.8 → 4,386.4 ms` (**`1.97×`**) | `82.3 → 44.7 s` (`1.84×`) | `6,959.3 → 3,207.7 ms` (**`2.17×`**) | `78.0 → 19.6 s` (**`3.98×`**) | `18.79 → 9.81 GiB` |
+| **L40S** | `179 aa` | `591.0 → 342.1 ms` (**`1.73×`**) | `72.1 → 52.2 s` (`1.38×`) | `519.2 → 236.5 ms` (**`2.19×`**) | `66.6 → 24.7 s` (**`2.70×`**) | `1.62 → 1.10 GiB` |
+| **L40S** | `457 aa` | `7,347.2 → 3,298.0 ms` (**`2.23×`**) | `78.0 → 67.6 s` (`1.15×`) | `5,328.1 → 2,539.5 ms` (**`2.10×`**) | `73.3 → 26.7 s` (**`2.75×`**) | `9.76 → 5.93 GiB` |
+| **L40S** | `617 aa` | `14,113.5 → 6,391.0 ms` (**`2.21×`**) | `99.6 → 75.7 s` (`1.32×`) | `10,884.4 → 4,918.5 ms` (**`2.21×`**) | `92.9 → 23.6 s` (**`3.94×`**) | `18.79 → 10.39 GiB` |
 
 ---
 
-## 7. Apple Silicon M5 Max Metal (`128 GB Unified`, `v1.0.1` Ledger)
+## 10. Mol-1 Cross-Backend Throughput & `interface_v1` Pose-Gate Parity (`v1.3.0`)
 
-Because `v1.0.2–v1.0.3` changes target NVIDIA CUDA, Apple Silicon numbers below come from the `v1.0.1` Metal Epoch-1 ledger (`metal-jax0.11.2-metaljax0.11.9-e1`, `metaljax==0.11.9+fbc4`), comparing `fast_kernels=true` (M5 NAX Flash Triangle Attention + 1-dispatch Metal LayerNorm + PG4 TriMul + Metal Threefry + `unchunked_max_len=1024`) against matched same-commit `fast_kernels=false` portable Metal (`unchunked_max_len=384`; Metal compatibility helpers remain active in both arms).
+We benchmarked `turbocraft2 mol1-rank --no-msa` (`19` recycles × `5` diffusion samples × `200` steps) on the 8-design **4-chain WT1 pMHC** corpus (`HLA-A*02:01 + β2m + WT1 9-mer + binder`) across all three accelerator backends ([`benchmarks/ledger/supplemental/mol1_cross_backend_v130.json`](https://github.com/cytokineking/TurboCraft2/blob/main/benchmarks/ledger/supplemental/mol1_cross_backend_v130.json)):
 
-![TurboCraft2 v1.0.1 Apple Silicon M5 Max Metal speedups, end-to-end campaign throughput, and unified memory capacity](../.assets/turbocraft2_apple_silicon_light.svg)
-
-### Tier 1 Per-Step Microbenchmarks (Apple M5 Max Metal, `v1.0.1`)
-
-| Workload (`N`, Grad Pad) | Warm Design Step (`fk=off → fk=on`) | Warm 3-Rec Refold (`fk=off → fk=on`) | JAX Peak Unified Mem | First-Call Cold+Exec (`fk=on`, Grad / Val) |
-| --- | --- | --- | --- | --- |
-| **Small** (`179`, pad `179`) | `2.07 → 0.82 s` (**`2.53×`**) | `1.91 → 0.76 s` (**`2.53×`**) | `7.24 → 4.13 GiB` (**`-43%`**) | `3.91 s` / `1.95 s` |
-| **Medium** (`457`, pad `483`) | `27.42 → 7.53 s` (**`3.64×`**) | `16.26 → 5.96 s` (**`2.73×`**) | `14.40 → 12.27 GiB` (**`-15%`**) | `10.62 s` / `6.31 s` |
-| **Large** (`617`, pad `643`) | Unmeasured (`fk=off` omitted)* → **`15.14 s`** | Unmeasured (`fk=off` omitted)* → **`11.09 s`** | **`15.51 GiB`** (unchunked) | `17.27 s` / `11.54 s` |
-
-*\*The canonical `v1.0.1_metal_fk_off` ledger records `small_179` and `medium_457` only (`large_617` was omitted from the `fk=off` arm).*
-
-### Tier 2 Campaigns & Tier 3 Unchunked Capacity (`v1.0.1` Metal NAX)
-
-| Benchmark (`Apple M5 Max`, `fast_kernels=true`) | First Trajectory | Total Wall | Later-Traj Cycle | Warm Throughput | Peak Unified Memory |
+| Backend / Hardware | Engine | Total Wall (`8` designs) | Rate (`designs/hr`) | `ok` / `pose_mismatch` | Cross-Backend Parity & Notes |
 | --- | --- | --- | --- | --- | --- |
-| **`PD-L1 Fixed`** (`179 aa`, 3t, `sc=10`, 140 rounds) | `153.2 s` | `422.0 s` | `134.2 s` | **`26.8 traj/hr`** | — |
-| **`PD-L1 Varlen`** (`[60,100]`, 4t, `sc=2`, 140 rounds) | `185.7 s` | `647.4 s` | `153.8 s` | **`23.4 traj/hr`** | — |
-| **`IL-2R Receptor`** (`457 aa`, 2t, `sc=2`, 140 rounds) | `1,084.3 s` | `2,137.4 s` | `1,052.7 s` | **`3.4 traj/hr`** | — |
-| **Longest Tested Unchunked Step (`179 → 1,024 aa`)** | — | — | `0.92 s` (`179`) → `56.8 s` (`1024`) | **`≤ 1,024 aa` single step** | **`33.65 GiB`** JAX / `128 GB` |
+| **NVIDIA CUDA** (`RTX PRO 6000`) | `colabfold-cuda cf-af3` (`int8`) | **`97.7 s`** (`12.2 s/design`) | **`294.7 /hr`** | `7 ok` · `1 mismatch` · `0 clash` | Reference CUDA baseline |
+| **Cloud TPU** (`v6e-1`, `32 GB`) | `bindcraft._mol1_tpu` + `colabfold-cpp` | **`184.9 s` warm** (`305.7 s` cold; `23.1 s/design`) | **`155.7 /hr`** | `8 ok` · `0 mismatch` · `0 clash` | **100% (8/8) exact rank match** vs. CUDA; across the 7 CUDA-passing designs: median `\|Δi_pTM\| = 0.0020`, max `\|ΔiB_RMSD\| = 0.20 Å`, max `\|ΔFnat\| = 0.038`; byte-identical CSV across cold/warm/4-chip |
+| **Apple Silicon** (`M5 Max 128 GB`) | `colabfold-metal cf-af3` (`half`) | `393.7 s` (`49.2 s/design`; `0.9–2.3 s` cache re-gate) | **`73.2 /hr`** | `0 ok` · `8 mismatch`* | Spearman `ρ = 0.922` vs. BC2 `i_pDAE`; FP16 diffusion drift (see note below) |
+
+- **`interface_v1` rescue highlight:** Design `WT-VLD-A02-rht_l115_s49740_mpnn3` had global `Mol1_Pose_RMSD = 3.24 Å` (CUDA) / `3.25 Å` (TPU) due to distal MHC domain motion — which `v1.1.0`'s `2.5 Å` global gate falsely disqualified — yet passes cleanly under `v1.3.0`'s epitope-aligned **`interface_v1`** gate (`iB_RMSD = 0.67 / 0.81 Å`, `Fnat = 0.827 / 0.846`, `Epitope_RMSD = 0.48 / 0.51 Å`). Low-confidence rank-#8 `WT-VLD-A02-rht_l84_s198574_mpnn6` (ranked last on both backends) is the sole status boundary flip (`pose_mismatch` on CUDA at `i_pTM = 0.25` vs. `ok` on TPU at `i_pTM = 0.47`).
+- **Cloud TPU end-to-end VFIO handoff smoke:** Verified live on `v6e-1` with `turbocraft2 design examples/pdl1.json --mol1` — design worker deferred inline scoring cleanly due to single-owner VFIO, exited, and post-worker catch-up scored the accepted design (`status=ok`, `i_pTM=0.892`, `iB_RMSD=1.66 Å`, `Epitope_RMSD=1.40 Å`, `Fnat=0.82`). Note that 4-chip `v6e-4` `mol1-rank` on only 8 designs took `377.8 s` because 4 independent workers each warm PJRT for only 2 designs/chip; multi-chip sharding shines on `≥ 32`-design campaigns.
+- **\*Apple Silicon `colabfold-metal` caveat:** Upstream `sokrypton/colabfold-metal` (`f44d58d1` and `6891dfd`) stores intermediate tensors in IEEE FP16 (`half`, `--exact` unsupported). While confidence ranking remains strong (`Spearman ρ = 0.922`, top-2 `Mol1_i_pTM = 0.908`), the 4-chain WT1 pMHC diffusion coordinates exhibit FP16 numerical drift (`Epitope_RMSD = 11.9–13.5 Å`), which TurboCraft2's `interface_v1` gate properly catches and flags (`pose_mismatch=8`). For strict structural pose gating on multi-chain pMHC complexes, run `mol1-rank` on CUDA or Cloud TPU (pass `--rescore` if re-running on CUDA/TPU against a folder previously scored on Metal, because the Mol-1 cache digest does not encode backend identity).
 
 ---
 
-## 8. Methodology, Implementation Notes & Historical Studies
+## 11. Empirical Trajectory Early Exit (`default: safe`) & Methodology
 
-### Frozen Stack-Epoch Standard & Split-Canary Host Qualification
+### Stacked Early-Exit Throughput (`v1.3.0` Engine × Frozen `v1` Replay)
 
-All official benchmarks are executed by [`benchmarks/suite.py`](https://github.com/cytokineking/TurboCraft2/blob/v1.1.1/benchmarks/suite.py), persisted as raw JSON provenance under [`benchmarks/ledger/`](https://github.com/cytokineking/TurboCraft2/tree/v1.1.1/benchmarks/ledger), and rendered directly to SVG by [`benchmarks/plot.py`](https://github.com/cytokineking/TurboCraft2/blob/v1.1.1/benchmarks/plot.py):
+All kernel benchmarks in Sections 1–9 run under `--core benchmark` (`early_exit="off"`). On top of those pure kernel gains, TurboCraft2's default **`--early-exit safe`** (or **`balanced`**) reclaims dead-end GPU/TPU/Metal hours calibrated across **`36,313` trajectories** (full specification in [early_exit.md](early_exit.md)):
 
-- **Locked CUDA 13 Runtime Stack (`cuda13-jax0.11.2-cueq0.14.0-e1`):** One non-editable, dependencies-only Python 3.12 virtualenv shared across detached git worktrees (`b972681`, `v1.0.0`, `v1.0.1`, `v1.0.2`, `v1.0.3`, `v1.1.1`), enforcing exact versions `jax==0.11.2`, `jaxlib==0.11.2`, `jax-cuda13-plugin==0.11.2`, `jax-cuda13-pjrt==0.11.2`, `cuequivariance==0.14.0`, `cuequivariance-jax==0.14.0`, `cuequivariance-ops-cu13==0.14.0`, and `cuequivariance-ops-jax-cu13==0.14.0` on NVIDIA R580+ CUDA 13 drivers.
-- **4-Cache Hermetic Isolation:** Every cold invocation runs inside a fresh temporary isolation root pinning separate `XDG_CACHE_HOME`, `JAX_COMPILATION_CACHE_DIR`, `TRITON_CACHE_DIR`, and `CUDA_CACHE_PATH` directories and stripping `BC2_*`, `JAX_*`, `XLA_FLAGS`, `PYTHONOPTIMIZE`, and editable import finders.
-- **Operational Timing Definitions:** "First trajectory" (`ttfd_s`) is measured on a monotonic wall clock from subprocess launch to the trajectory-2 header marker (or campaign-done marker on 1-trajectory runs). "Warm throughput" averages the remaining cycles (`T2..TN`). Campaign peak GPU memory is sampled externally at 50 ms intervals across the process tree via `pynvml`; capacity curves report JAX allocator peak alongside sampled process peak. On `H100 PCIe`, the SKU bucket filename contains `300w` from the initial classification bucket while hardware telemetry recorded `310 W` default and `350 W` active power limit identically across all arms.
-- **Split-Canary Host Qualification:** Each single-arm host ran a 6-metric Canary probe against the frozen `v1.0.0` (`2ddb1e2`) anchor (`small_179` grad/val + `medium_457` grad, GPU latency & compile time; `GREEN` within `|ln ratio| ≤ 0.03` GPU / `≤ 0.05` compile, `AMBER` within `|ln ratio| ≤ 0.08` GPU (`-7.7%` to `+8.3%`) / `≤ 0.15` compile (`-13.9%` to `+16.2%`), `RED` abort beyond):
-  - **`v1.1.1` (Single-Arm Split-Canary):** `A100 PCIe` qualified **6/6 `GREEN`** (`0.9947×–1.0064×` GPU; `1.0110×–1.0475×` compile). `H100 PCIe` (`5/6` GREEN: `3/3` GPU `0.9796×–1.0112×`, one compile `0.9295× [faster]`), `RTX PRO 6000` (`4/6` GREEN: `0.9569× [faster] / 1.0021× / 1.0030×` GPU; `1.0039×–1.0777×` compile), and `L40 48GB` (`3/3` GPU GREEN `0.9934×–1.0284×`; `1.0736×–1.1439×` compile) qualified `AMBER`.
-  - **`v1.0.3` (Single-Arm Split-Canary):** `L40 48GB` (ECC enabled, `44.99 GiB` usable) qualified **6/6 `GREEN`** (`1.0130× / 1.0108× / 0.9966×` GPU; `1.0170× / 0.9693× / 1.0462×` compile). `RTX PRO 6000` (`5/6` GREEN: `0.9486× [faster] / 0.9941× / 0.9931×` GPU; `1.0024×–1.0394×` compile), `H100 PCIe` (`5/6` GREEN: `1.0125× / 1.0023× / 1.0123×` GPU; `0.9375× [faster] / 1.0339× / 1.0124×` compile), and `A100 PCIe` (`300 W` Threadripper PRO 5955WX, `4/6` GREEN: `0.9957× / 0.9938× / 0.9980×` GPU within `0.6%`; `1.0148×–1.1231×` compile) qualified `AMBER`.
-  - **`v1.0.2` (Single-Arm Split-Canary):** All four NVIDIA GPUs qualified `AMBER` overall with 12/12 GPU latency probes `GREEN` (`≤ 2.5%` max drift) and one compile probe in the AMBER band per card (`0.9425×–1.0919×`).
-  - **`v1.0.1`:** `RTX PRO 6000`, `A100 PCIe`, and `L40` paired `v1.0.0`/`v1.0.1` on the same host (retrospective GPU ratios `0.9853×–1.0070×`); `H100 PCIe` gated `AMBER` (`1.0035×–1.0350×` GPU, `0.9061×` small grad compile).
-- **140-Round Integrity & Derived Metadata Note:** Every campaign verifies `1_Trajectories/<design>/losses.csv` (`50 screen / 25 refine / 45 anneal / 5 harden / 15 mutate`, strict `1..N` integer round indices), exact `2_Refolded/!_Refolded.csv` candidate counts, and ordered `design_hash` sequences across versions. Note that the stored `v1.0.2` JSONs recorded derived `grad_padded_len` and `auto_unchunked_eligible` metadata using the pre-`v1.0.2` binder-only formula (`179 / 483 / 643 / 771 / 1027`), whereas `v1.0.3` JSONs record the exact complex-aligned padded lengths (`192 / 480 / 640 / 768 / 1024`).
+![TurboCraft2 early-exit compute funnel showing 82.1% baseline unsuccessful GPU hours, reclaimed safe and balanced compute, and fixed-budget campaign odds](../.assets/turbocraft2_early_exit_funnel_light.svg)
 
-### What Each Release Changed (Implementation Summary)
+| Workload (RTX PRO 6000 `v1.3.0` vs. Paired `b972681`, Warm Steady-State) | Pure Kernels (`off`) | `+ safe` *(default)* | `+ balanced` | Early-Exit Basis |
+| --- | ---: | ---: | ---: | --- |
+| **`PD-L1 + VHH` (warm steady-state)** *(warm rate / 2t wall)* | `4.23×` / `4.76×` (`80.2 /hr`) | **`4.93×` / `5.55×`** (`93.5 /hr`) | **`5.22×` / `5.87×`** (`98.9 /hr`) | `1,843`-traj full-trace `VHH` (`164/164` safe & balanced) |
+| **`PD-L1 + VHH` (1st-run cold)** *(2nd-traj rate)* | `3.52×` (`66.7 /hr`) | **`4.11×`** (`77.8 /hr`) | **`4.34×`** (`82.3 /hr`) | `1,843`-traj full-trace `VHH` (`164/164` safe & balanced) |
+| **`PD-L1` varlen** (`[60–100 aa]`, warm rate) | `2.87×` (`82.2 /hr`) | **`3.00×`** (`86.0 /hr`) | **`3.24×`** (`92.6 /hr`) | `17,524`-traj historical non-FT `binder` (`598/598` safe, `0` elite lost) |
+| **`PD-L1 + scFv`** (`338–342 aa`, warm rate) | `2.57×` (`30.8 /hr`) | **`2.79×`** (`33.3 /hr`) | **`2.89×`** (`34.5 /hr`) | `608`-traj full-trace `scFv` (`101/101` safe, `100/101` balanced) |
+| **`IL-2R` receptor** (`457 aa`, warm rate) | `2.54×` (`20.6 /hr`) | **`2.65×`** (`21.5 /hr`) | **`2.86×`** (`23.2 /hr`) | `17,524`-traj historical non-FT `binder` (`598/598` safe, `0` elite lost) |
+| **`PD-L1` fixed** (`179 aa`, warm rate) | `1.95×` (`126.2 /hr`) | **`2.04×`** (`132.0 /hr`) | **`2.20×`** (`142.1 /hr`) | `17,524`-traj historical non-FT `binder` (`598/598` safe, `0` elite lost) |
 
-- **`v1.0.0`:** Core NVIDIA CUDA fused-kernel acceleration (`cuEquivariance` Flash Triangle Attention, PG4 Triangle Multiplication, compiled inner loops) and `workers_per_gpu="auto"` defaulting to `1` when `fast_kernels=true`.
-- **`v1.0.1`:** Rolled-recycle `jax.lax.scan` on CUDA validation (`num_recycle >= 2`; design gradient path keeps `scan_recycles=False`), background validation precompilation, fixed-batch `jax.vmap` ProteinMPNN sampling, asynchronous gradient steps, and `turbocraft2 warmup`.
-- **`v1.0.2` (NVIDIA CUDA):**
-  - **Fused Pallas Triton BF16 LayerNorm (`bindcraft/_pallas_cuda.py`):** Single-pass FP32 centered-variance forward kernel for power-of-2 channel widths (`64 / 128 / 256 / 512`), saving `(mean, rstd)` on differentiable calls, paired with a Pallas Triton `dx` backward kernel and split pure-JAX FP32 parameter reductions (`dscale`/`doffset`) that XLA dead-code-eliminates when differentiating sequence inputs only. Controlled via **`BC2_CUDA_LN_IMPL=pallas|stock`** (default `pallas`).
-  - **Complex-Aligned Padding & Layout (`bindcraft/af2.py`, `bindcraft/_accel_cuda.py`):** `pad_design_chains` aligns total complex length to `length_bucket_size` (`32`), improving `N % 8` alignment for `cuEquivariance` Flash Triangle Attention and sharing buckets across variable binder lengths.
-  - **No-Remat Intermediate Recycles (`bindcraft/af2.py`):** Disables checkpoint rematerialization (`effective_remat = False`) on no-grad intermediate recycle passes (`intermediate_recycle=True`) while keeping outer Evoformer checkpointing on the final gradient pass.
-  - **Dead-Dropout Bypass & Post-Transpose TriMul Bias:** Statically skips inactive `ThreeFry` dropout RNG when dropout is disabled, and folds PG4 TriMul bias after transpose.
-  - **State-Cascaded Early-Exit Validation (`bindcraft/MPNN_stage.py`):** Under multi-state production filters, evaluates the primary state first and exits early when mandatory filters or provable ensemble bounds fail before folding secondary states (inactive under relaxed benchmark filters).
-  - **TriMul & GEMM defaults kept from prior engineering ablations:** `--xla_gpu_enable_triton_gemm=false` remains default; PG4 TriMul remains default (`BC2_CUDA_TRI_MUL_IMPL=pg4`, with `cueq` and validation-only `val_cueq` available as opt-ins).
-- **`v1.0.3` (NVIDIA CUDA — Memory Policy, `cuda_async` Pooling & Consumer GPU Unlocks):**
-  - **100% Upstream BindCraft2 Math Preserved:** Zero edits to `bindcraft/loss.py`, `bindcraft/filters.py`, `bindcraft/sequence_optimization.py`, `bindcraft/trajectory.py`, or `bindcraft/design_workers.py`. The entire `bindcraft/` diff vs. `v1.0.2` is restricted to 5 runtime/memory/scheduling modules (`__init__.py`, `_accel_cuda.py`, `af/alphafold/model/mapping.py`, `af2.py`, `campaign.py`).
-  - **Native `cuda_async` Pooling & Lazy Release Threshold (`bindcraft/__init__.py`, `bindcraft/_accel_cuda.py`):** Defaults native Linux NVIDIA CUDA hosts to `XLA_PYTHON_CLIENT_ALLOCATOR=cuda_async` alongside `XLA_PYTHON_CLIENT_PREALLOCATE=false`, eliminating BFC multi-region fragmentation and pool bloat (`-20%` to `-57%` NVML across capacity rungs and campaigns, unlocking `1,280 aa` on `L40 48GB`). Inside AF2 workers, lazily raises `CU_MEMPOOL_ATTR_RELEASE_THRESHOLD` to the worker's safe VRAM budget (disable via `BC2_CUDA_ASYNC_RELEASE_THRESHOLD=0`) while keeping parent launchers near `0.4 GiB` and respecting co-tenant VRAM. Export `XLA_PYTHON_CLIENT_ALLOCATOR=default` before launch to opt out on restricted vGPU/MIG/pre-R460 hosts.
-  - **Recalibrated Unchunked Tiers & `predict()` OOM Ladder (`bindcraft/_accel_cuda.py`, `bindcraft/af2.py`):** Splits design (`CUDA_UNCHUNKED_TIERS_GIB`: `480 aa` at `11.25 GiB`, `640 aa` at `17.0 GiB`, `768 aa` at `22.0 GiB`, `1,024 aa` at `42.0 GiB`) and inference (`CUDA_INFERENCE_UNCHUNKED_TIERS_GIB`: `512 aa` at `8.0 GiB`, `640 aa` at `10.5 GiB`, `768 aa` at `14.5 GiB`, `1,024 aa` at `22.0 GiB`) tiers so 16–24 GB consumer GPUs and 48–80 GB server GPUs run unchunked when physical VRAM fits, backed by `predict()`'s OOM fallback ladder (`full → 256 → 128 → 64`) and thread-safe learned-subbatch reconciliation.
-  - **Self-Attention Subbatch Aliasing Fix (`bindcraft/af/alphafold/model/mapping.py`):** Preserves `q_data is m_data` object identity when `sharded_apply` slices identical self-attention inputs so subbatched paths dispatch identically to full paths.
-  - **Tiered Background Compilation & Bucket Deduplication (`bindcraft/campaign.py`):** Lowers the background-compile VRAM gate below `18 GiB` in size-tiered steps (`≥ 11.5 GiB` for `≤ 320 aa` validation warmup, `≥ 16.0 GiB` for `≤ 320 aa` next-bucket and `≤ 640 aa` validation warmup, `≥ 28.0 GiB` for `> 320 aa` next-bucket, `≥ 40.0 GiB` for `> 640 aa`) and deduplicates padded binder-length buckets across variable-length trajectories, cutting cold campaign wall time by up to `109.7 s` (`1.28×`) on 24 GB GPUs and `33.4 s` (`1.12×`) on 16 GB GPUs.
-  - **Batched `jax.vmap` Trajectory Moonshot (Investigated & Closed NO-GO):** Evaluated single-process `B=2` / `B=4` `jax.vmap(sequence_gradients)` on RTX PRO 6000 and 24–48 GB VRAM budgets (`0.80×–1.00×` aggregate throughput because single-trajectory fused kernels already saturate GPU compute) and explicitly declined to ship it.
-- **`v1.1.0` (Native Mol-1 Co-Folding Validation & Ranking):** Added orthogonal Mol-1 validation (`--mol1`, `turbocraft2 mol1-rank`) via native `cf-af3` (`colabfold-cuda` / `colabfold-metal`) with cached target-only MSAs, modality-aware templates, and a `2.5 Å` pose-RMSD gate (AF2 design/validation kernels unchanged from `v1.0.3`).
-- **`v1.1.1` (Pipeline Latency, Scoring JITs, Background MPNN & Higher Unchunked Tiers):**
-  - **Cached prediction fast-path (`bindcraft/af2.py`):** Short-circuits `resolve_subbatch_size()` at `<= 384 aa` and caches per-shape defaults in `predict()`, eliminating repeated synchronous `nvidia-smi` subprocess queries under `cuda_async` (`−93%` calls on `PD-L1`, cutting `179 aa` validation latency `8%–11%` across all four server GPUs).
-  - **Isolated scoring & gather JITs (`bindcraft/filters.py`, `bindcraft/af2.py`, `bindcraft/MPNN_stage.py`):** Jitted `anchored_interface_tm_scores` / `_interface_pdae_summary` (removing intermediate device sync), jitted `_LazyMetricsDict._gather_1d/_gather_2d`, and restricted `best_reachable_ensemble` to active bounded filters (`−212` cold compiles on variable-length `PD-L1`, `0.0` real-AF2 diff, leaving `loss.py` and `sequence_optimization.py` untouched).
-  - **Pure-abstract background ProteinMPNN precompilation (`bindcraft/proteinmpnn.py`, `bindcraft/campaign.py`):** Compiles existing 32-aa MPNN signatures via `jax.ShapeDtypeStruct` + `.lower().compile()` in the background scheduler without mutating RNG keys or changing seeded decoding order (including LRU-eviction re-queue and fully-held peptide padding alignment).
-  - **Higher auto-unchunked VRAM tiers & complex-aligned worker buckets (`bindcraft/_accel_cuda.py`, `bindcraft/design_workers.py`):** Qualified `(32.0, 896)`, `(33.5, 960)`, and `(64.0, 1280)` grad tiers plus `(64.0, 1280)` inference tier in full resident campaigns (`48 GB L40S` `896/960 aa`: `−11% to −12%` wall, `−6.8 to −7.6 GiB` NVML; `96 GB RTX PRO 6000` `1,280 aa`: `−14%` wall, `−12.8 GiB` NVML, `0` fallbacks), and aligned multi-worker length partitioning to complex length.
-  - **Pallas LN & PG4 TriMul kernel audit:** Verified both shipped defaults win warm `grad` (`−3.3% to −9.9%`), warm `val` (`−6.1% to −10.4%`), and cold compile (`−36% to −41%`) on TC2's 32-aligned padded shapes (`192/480/640`) with `0.988–0.996` 48-layer Evoformer `grad_cos` vs. FP32, so both remain enabled.
+Active 7-modality full-trace replay (`114` campaigns, `5,523` trajectories, `695` winners, `283` elite `i_pTM ≥ 0.80`): **`safe`** reclaims **`8.46%`** of GPU-hours with **`695/695`** winners, **`283/283`** elite, and **`97/97`** `#1` retained (**`+9.2%`** accepted & elite hits/GPU-hr); **`balanced`** reclaims **`12.47%`** with **`693/695`** winners, **`282/283`** elite, and **`97/97`** `#1` retained (**`+13.9%`** accepted / **`+13.8%`** elite hits/GPU-hr). Fixed-budget odds (`2,000` paired draws) rise **`68.3% → 70.5% → 71.4%`** (`≥ 1` hit) and **`38.4% → 39.6% → 40.4%`** (`≥ 1` elite).
 
-### Historical `v1.0.0` Engineering Studies (Pre-Epoch Archive, Outside `benchmarks/ledger/`)
+### Frozen Stack-Epoch Standard & `v1.3.0` Implementation Summary
 
-The two reference tables below come from historical `v1.0.0` engineering studies on separate hosts (`H100 SXM5` and `L40S 48GB`, distinct from Epoch-1's `H100 PCIe` and `L40 48GB`) and are retained here as design rationale for the `workers_per_gpu=1` default and the CUDA BF16 query-chunking safety guard:
+- **Locked Epochs:** CUDA 13 (`cuda13-jax0.11.2-cueq0.14.0-e1`: `jax==0.11.2`, `cuequivariance==0.14.0`), Cloud TPU (`tpu-jax0.11.2-libtpu0.0.48.1-e1`: `jax[tpu]==0.11.2`, `libtpu==0.0.48.1`), Apple Silicon Metal (`metal-jax0.11.2-metaljax0.11.9-fbc7-e2`: `jax==0.11.2`, `metaljax==0.11.9+fbc7`).
+- **4-Cache Hermetic Isolation & Pairing:** Every cold run isolates `XDG_CACHE_HOME`, `JAX_COMPILATION_CACHE_DIR`, `TRITON_CACHE_DIR`, and `CUDA_CACHE_PATH`, verifies strict 140-round `losses.csv` counts (`50/25/45/5/15`), and verifies ordered 1:1 `design_hash` pairing across arms.
+- **What `v1.3.0` Changed:**
+  - **CUDA Wave 1–4:** Default-on BF16 weight residency (`BC2_BF16_WEIGHT_RESIDENCY=1`), fused cuBLAS/Pallas transitions (`BC2_CUDA_FUSED_TRANSITION=auto`), Hopper SM90 cuDNN triangle attention (`BC2_CUDA_SM90_CUDNN_TRI_ATTN=auto`), and batched candidate validation (`BC2_CUDA_VAL_BATCH_SIZE=auto`).
+  - **Cloud TPU & TPU Mol-1:** Default-on `BC2_TPU_REMAT_POLICY=auto` (`save_pallas`) and `BC2_TPU_LN_IMPL=pallas` (`centered`), TPU `warmup` + persistent XLA cache, 4-chip VFIO host orchestration, and native `bindcraft._mol1_tpu` + `colabfold-cpp`.
+  - **Apple Silicon Metal `fbc7`:** `metaljax 0.11.9+fbc7` (`caps=0x3ff`), fused Metal 4 NAX Flash attention & PG4+LN TriMul, automatic `T=4` batched small-complex design, and `1,536/1,664 aa` capacity.
+  - **Mol-1 `interface_v1` Pose Gate:** Epitope-aligned (`< 10 Å` N/CA/C/O fit) `Mol1_iB_RMSD`, `Mol1_Fnat`, and `Mol1_Epitope_RMSD` with sparse-interface `unverified_pose` protection.
+- **Automated Verification (`v1.3.0`):** Curated CPU pytest (`134` passed, `0` failed across 13 domain suites; full pre-prune qualification suite also passed `1,063+` CPU, `182/182` live Apple M5 Max Metal GPU, `108/108` `v5e-1` / `123/123` `v6e-4` / `108/108` `v5p-8` Cloud TPU, and `72/72` RTX 5080 / `72/72` RTX 4090 Consumer CUDA tests), plus live Server CUDA `--qualify-cuda` PASS across all 5 server GPUs (on Blackwell SM120, 4 CPU-vs-GPU float-tolerance sub-checks differed at ~1 FP16/BF16 ULP and pass 100% on CPU).
+- **Historical `v1.0.0` Engineering Rationale (Pre-Epoch Archive):** Multi-worker GPU saturation sweeps (`H100 SXM5` / `RTX PRO 6000`) confirmed `k=1` already saturates fused kernels (`0.92×–1.00×` scaling at `2×–4×` VRAM for `k=2..4`), grounding the `workers_per_gpu=1` default; and the 48-layer FP32 Evoformer oracle (`N=275/276`) established that upstream CUDA BF16 query-chunking degrades gradient cosine to `0.54–0.82` (vs. `0.993–0.995` for `cuEquivariance` Flash), grounding the `BC2_ALLOW_CUDA_CHUNKED_ATTENTION` safety guard.
 
-#### Multi-Worker GPU Saturation (`v1.0.0` Barrier-Synchronized Sweeps)
-
-| GPU (Historical `v1.0.0`) | Workload | Workers (`k`) | Overlap | Aggregate Throughput | Scaling vs. `k=1` | Per-Worker Median Step | Peak VRAM (`nvidia-smi`) |
-| --- | --- | --- | --- | --- | --- | --- | --- |
-| **H100 SXM5 80GB** | Small (`179 aa`, 15 s) | `k=1` | `100.00%` | **`4.285 steps/s`** (`65` steps) | **`1.00×`** | `233.3 ms` | — |
-| **H100 SXM5 80GB** | Small (`179 aa`, 15 s) | `k=2` | `99.94%` | `4.242 steps/s` (`64` steps) | `0.99×` | `470.5 / 469.9 ms` | — |
-| **RTX PRO 6000** | Small (`179 aa`, 30 s) | `k=1` | `100.00%` | **`4.657 steps/s`** (`140` steps) | **`1.00×`** | `214.4 ms` | **`2.26 GiB`** |
-| **RTX PRO 6000** | Small (`179 aa`, 30 s) | `k=2` | `99.92%` | `4.639 steps/s` (`140` steps) | `1.00×` | `432.8 ms` | `4.51 GiB` (`2.0×`) |
-| **RTX PRO 6000** | Small (`179 aa`, 30 s) | `k=4` | `99.96%` | `4.645 steps/s` (`140` steps) | `1.00×` | `861.3 ms` | `9.02 GiB` (`4.0×`) |
-| **RTX PRO 6000** | Medium (`457 aa`, 30 s) | `k=1` | `100.00%` | **`0.559 steps/s`** (`17` steps) | **`1.00×`** | `1,787.5 ms` | **`9.55 GiB`** |
-| **RTX PRO 6000** | Medium (`457 aa`, 30 s) | `k=2` | `99.94%` | `0.513 steps/s` (`16` steps) | `0.92×` (`-8%`) | `3,894.9 ms` | `19.10 GiB` (`2.0×`) |
-
-Accordingly, `workers_per_gpu="auto"` defaults to **`1`** when `fast_kernels=true` (`7` when `fast_kernels=false`), delivering **`99.7 traj/hr` at `4.42 GiB`** (`v1.1.1`) vs. upstream 6-worker's **`49.5 traj/hr` at `37.17 GiB`** on the paired `PD-L1` default-worker benchmark in Section 3.
-
-#### Cross-Architecture FP32 Oracle & `bf16_chunked(256)` Guard (`v1.0.0`, `N=275/276`)
-
-On a 48-layer FP32 Evoformer oracle at `N=275` (`N=276` on Blackwell), upstream's query-chunked BF16 fallback (`_attend_chunked`, chunk size `256`) showed `19%–24%` single-representation error and `0.54–0.82` gradient cosine similarity across all four CUDA architectures, while `cuEquivariance` Flash Triangle Attention stayed at `0.993–0.995` cosine:
-
-| Platform (`Arch`, Historical `v1.0.0`) | `bf16_stock` (`single_rel` / `gcos vs. FP32`) | Upstream `bf16_chunked(256)` (`single_rel` / `gcos vs. FP32`) | **TurboCraft2 `cuEq` Flash** (`single_rel` / `gcos vs. FP32`) |
-| --- | --- | --- | --- |
-| **A100 80GB** (`SM 8.0`) | `0.00990` / `0.99391` | `0.18993` / **`0.82465`** | **`0.00953` / `0.99456`** |
-| **L40S 48GB** (`SM 8.9`) | `0.00993` / `0.99450` | `0.23983` / **`0.54426`** | **`0.00956` / `0.99498`** |
-| **H100 80GB** (`SM 9.0`) | `0.01665` / `0.99170` | `0.19088` / **`0.81368`** | **`0.01626` / `0.99288`** |
-| **RTX PRO 6000** (`SM 12.0`) | `0.01678` / `0.99249` | `0.24148` / **`0.54612`** | **`0.01683` / `0.99311`** |
-| **Apple M5 Max Metal** *(vs. `bf16_stock`, not FP32 oracle)* | `0.00000` / `1.00000` (ref) | `0.00000` / `0.99975` (close agreement) | NAX Flash (unchunked `N <= 1024`) |
-
-Accordingly, TurboCraft2 refuses silent fallback into CUDA BF16 query-chunked attention above `256` residues unless explicitly opted in via `BC2_ALLOW_CUDA_CHUNKED_ATTENTION=1` or `--set attention_backend=chunked` (emitting a one-time `RuntimeWarning`).
-
-### Automated Verification Coverage (`v1.1.1`)
-
-- **All 4 Server NVIDIA CUDA 13 GPUs (`RTX PRO 6000`, `H100 PCIe`, `A100 PCIe`, `L40 48GB`):** `bindcraft.selfcheck.report('cuda13', shipped_only=True, check_backend=True)` PASS, `--qualify-cuda` (cuEq attention + default PG4 selftest) PASS, and `100%` 1:1 `design_hash` pairing (`4/4` Hero + `3/3` Antibody + `3/3` per card) recorded in every canonical `v1.1.1` ledger JSON.
-- **Physical Consumer 16 GB (`RTX 5080`) & 24 GB (`RTX 4090`) GPUs (`v1.0.3`):** `10/10` passing campaign pairs `design_hash`-paired, `7/7` cold-vs-reload self-paired, `0` new OOMs, and `6` `OOM → PASS` unlocks recorded in [`benchmarks/ledger/supplemental/consumer_16gb_24gb_v103.json`](https://github.com/cytokineking/TurboCraft2/blob/v1.1.1/benchmarks/ledger/supplemental/consumer_16gb_24gb_v103.json).
-- **Automated Test Suites (`v1.1.1`):** `363 passed, 21 skipped, 0 failed` (`JAX_PLATFORMS=cpu pytest`), and `94 passed, 0 failed` live in-process CUDA 13 pytest on RTX PRO 6000 (`native cuda_async`).
-
----
-
-## 9. Reproducing Benchmarks & Switching Kernels
-
-### Reproducing the Official Epoch-Ledger Suite
-
-To preserve Split-Canary host qualification and 1:1 `design_hash` pairing in a scratch directory, copy the frozen `b972681` and `v1.0.0` reference ledgers into the scratch directory before running a single-arm reproduction:
+### Reproducing Benchmarks & Opt-Out Controls
 
 ```bash
-# 1. Seed a scratch ledger with the frozen upstream (b972681) and Canary anchor (v1.0.0) JSONs
-EPOCH="cuda13-jax0.11.2-cueq0.14.0-e1"
-mkdir -p "/tmp/tc2_repro_ledger/epochs/${EPOCH}"
-cp -R "benchmarks/ledger/epochs/${EPOCH}/b972681" "/tmp/tc2_repro_ledger/epochs/${EPOCH}/"
-cp -R "benchmarks/ledger/epochs/${EPOCH}/v1.0.0"  "/tmp/tc2_repro_ledger/epochs/${EPOCH}/"
-
-# 2. Run the core Epoch-1 tiers for v1.1.1 (add --hero-extras for pdl1_vhh, pdl1_auto_workers, and pdl1_fast_off;
-#    pdl1_scfv, il2r_vhh, and consumer 16/24 GB suites live in benchmarks/ledger/supplemental/)
+# Reproduce paired b972681 vs v1.3.0 on NVIDIA CUDA
 python -m benchmarks.suite \
-  --arms v1.1.1=v1.1.1 \
-  --tiers canary,micro,campaign,capacity \
-  --abort-on-red \
+  --arms b972681=b972681,v1.3.0=v1.3.0 \
+  --tiers micro,campaign,capacity \
   --qualify-cuda \
   --ledger-dir /tmp/tc2_repro_ledger \
   --params-dir /path/to/alphafold_params
 
-# 3. Regenerate all 16 light/dark SVGs and Markdown summary from benchmarks/ledger/
+# Reproduce single-arm v1.3.0 on Google Cloud TPU or Apple Silicon Metal
+python -m benchmarks.suite \
+  --arms v1.3.0=v1.3.0 \
+  --tiers micro,campaign,capacity \
+  --ledger-dir /tmp/tc2_repro_ledger \
+  --params-dir /path/to/alphafold_params
+
+# Regenerate all 24 light/dark SVGs and Markdown summary from benchmarks/ledger/
 python -m benchmarks.plot --ledger-dir benchmarks/ledger --out-dir docs/.assets --emit-markdown
+
+# Opt out of all accelerated kernels on any platform (CUDA / TPU / Metal)
+turbocraft2 design examples/pdl1.json --core benchmark --set fast_kernels=false
+# Equivalent env var: BC2_FAST_KERNELS=0
+# Cloud TPU portable baseline opt-out: BC2_TPU_REMAT_POLICY=block BC2_TPU_LN_IMPL=stock
+# CUDA allocator opt-out (restricted vGPU/MIG): XLA_PYTHON_CLIENT_ALLOCATOR=default
 ```
-
-### Toggling Accelerated Kernels, Allocator & Pre-Compiling with `warmup`
-
-```bash
-# Pre-compile a campaign's executables once into the persistent cache
-turbocraft2 warmup examples/pdl1.json
-
-# Accelerated default (fast_kernels=true, cuda_async on native Linux CUDA)
-turbocraft2 design examples/il2_receptor.json --core benchmark --set 'project_folder=results/il2r_fast'
-
-# Baseline kernels & legacy worker policy (fast_kernels=false)
-turbocraft2 design examples/il2_receptor.json --core benchmark --set fast_kernels=false --set 'project_folder=results/il2r_base'
-# Equivalent environment variable: BC2_FAST_KERNELS=0
-
-# Optional pre-import CUDA allocator opt-out (for restricted vGPU/MIG/pre-R460 hosts or small-target micro-latency)
-XLA_PYTHON_CLIENT_ALLOCATOR=default turbocraft2 design examples/pdl1.json
-
-# Optional CUDA LayerNorm fallback (default: pallas)
-BC2_CUDA_LN_IMPL=stock turbocraft2 design examples/pdl1.json
-```
-
-- On Apple Silicon Macs, Metal backend compatibility helpers remain active when `fast_kernels=false`.
-- `design_hash` stays canonical across `fast_kernels=true|false` so `--core benchmark` A/B runs and `resume: true` campaigns pair 1:1, while settings and checkpoint sizes are recorded in `campaign_metadata.json`.
-- For additional GPU worker and memory settings, see [GPU and memory controls](installation.md#gpu-and-memory-controls).
-
----
-
-## 10. Campaign Throughput: Empirical Trajectory Early Exit (`v1.2.0`, Default `safe`)
-
-All kernel and pipeline benchmarks in Sections 1–9 run under `--core benchmark`, which explicitly sets `early_exit: "off"` so every trajectory executes all 140 rounds losslessly. On top of those measured `2.34×–3.30×` lossless engine gains, `v1.2.0` enables empirical trajectory early exit (**`--early-exit safe`**) by default (full specification in [early_exit.md](early_exit.md)).
-
-![TurboCraft2 v1.2.0 early-exit compute funnel showing 82.1% baseline unsuccessful GPU hours, reclaimed safe and balanced compute, and fixed-budget campaign odds](../.assets/turbocraft2_early_exit_funnel_light.svg)
-
-### Stacked Projected Throughput (RTX PRO 6000 Engine × Frozen `v1` Early Exit)
-
-| Workload (RTX PRO 6000) | Lossless Engine (`off`) | `+ safe` *(default)* | `+ balanced` | Early-Exit Basis |
-| --- | ---: | ---: | ---: | --- |
-| **`PD-L1 + VHH`** *(warm rate)* | `3.30×` (`62.3 /hr`) | **`3.85×`** (`72.7 /hr`) | **`4.08×`** (`76.9 /hr`) | `1,843`-traj full-trace `VHH` (`164/164` safe & balanced) |
-| **`PD-L1` varlen** (`[60–100 aa]`) | `3.05×` | **`3.18×`** | **`3.43×`** | `17,524`-traj historical non-FT `binder` (`598/598` safe, `0` elite lost) |
-| **`PD-L1 + scFv`** (`338–342 aa`) | `2.34×` | **`2.54×`** | **`2.63×`** | `608`-traj full-trace `scFv` (`101/101` safe, `100/101` balanced) |
-| **`IL-2R` receptor** (`457 aa`) | `2.58×` | **`2.70×`** | **`2.90×`** | `17,524`-traj historical non-FT `binder` (`598/598` safe, `0` elite lost) |
-
-### Active-Corpus Modeled Compute Replay (`v1` Frozen Policy)
-
-Replaying the frozen `v1` policy (with all `v1` eligibility bypasses active) over the common active 7-modality full-trace corpus (`114` campaigns, `5,523` trajectories, `695` winners, `283` elite `i_pTM ≥ 0.80`, `21` targets):
-
-| Metric (Active 7-modality corpus, `5,523` trajectories) | `off` | `safe` *(default)* | `balanced` |
-| --- | ---: | ---: | ---: |
-| Trajectories pruned early | `0.0%` | **`21.3%`** | **`28.3%`** |
-| Modeled GPU-hours (stage + refold sum) | `127.85 h` | **`117.04 h`** | **`111.91 h`** |
-| Modeled compute saved | — | **`8.46%`** | **`12.47%`** |
-| Accepted designs retained | `695 / 695` | **`695 / 695`** (`0.00%` loss) | **`693 / 695`** (`0.29%` loss) |
-| Elite `i_pTM ≥ 0.80` designs retained | `283 / 283` | **`283 / 283`** (`100%`) | **`282 / 283`** (`99.6%`) |
-| Actual `rank == 1` (`i_pDAE`) campaigns retained | `97 / 97` | **`97 / 97`** | **`97 / 97`** |
-| Projected accepted designs / GPU-hour | `5.44 /hr` | **`5.94 /hr` (`+9.2%`)** | **`6.19 /hr` (`+13.9%`)** |
-| Projected elite (`≥ 0.80`) designs / GPU-hour | `2.21 /hr` | **`2.42 /hr` (`+9.2%`)** | **`2.52 /hr` (`+13.8%`)** |
-
-- **Model scope:** Modeled GPU-hours sum recorded stage durations and candidate reprediction times, prorate `screen` duration at intra-screen checkpoints (`M35`/`M40`), and charge one speculative asynchronous gradient step (`k+1`). Full-process launch and XLA compilation are amortized across long campaigns and not part of per-trajectory stage sums.
-- **Sensitivity checks:** Restricting to the `109` strictly `v1`-eligible campaigns (`5,299` trajectories, `650` winners) yields `8.77%` safe (`650/650`, `+9.6%` hits/hr) and `12.93%` balanced (`648/650`, `+14.5%` hits/hr). Excluding the single Wave 1 L4 campaign (`113` RTX 5090 campaigns, `5,475` trajectories) yields `8.41%` safe and `12.23%` balanced.
-- **Fixed-budget resampling (`2,000` paired draws, seed `42`, `20` average baseline attempts/campaign across `114` active campaigns):** Reinvesting pruned compute lifts mean `P(≥ 1 accepted design)` from **`68.3%` (`off`) → `70.5%` (`safe`) → `71.4%` (`balanced`)**, and `P(≥ 1 elite i_pTM ≥ 0.80)` from **`38.4%` (`off`) → `39.6%` (`safe`) → `40.4%` (`balanced`)**.
-- Full per-modality tables, early-to-final `Spearman ρ` correlation, target-grouped cross-validation (`400/401` safe / `394/401` balanced across `21` targets), and the `30,566`-trajectory historical boundary-gate cross-check live in **[early_exit.md](early_exit.md)**.

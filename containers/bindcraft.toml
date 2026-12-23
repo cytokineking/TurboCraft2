@@ -2,7 +2,7 @@
 # the squashfs built from containers/Dockerfile, mount the trees holding the settings files and the
 # output folder, and launch with
 #   srun --environment=/path/to/bindcraft.toml bindcraft design settings.json
-image = "/path/to/bindcraft.sqsh"
+image = "/path/to/turbocraft2.sqsh"
 mounts = [
     "/scratch/your-user:/scratch/your-user",
     "/projects/your-group:/projects/your-group",

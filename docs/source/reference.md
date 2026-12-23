@@ -32,7 +32,7 @@ Each layer overrides the ones above it in the table. A target therefore wins ove
 
 ### Every setting at its default
 
-`settings/core/reference.json` in your BindCraft2 repo is the catalogue of all 239 settings BC2 reads, each written at its default. `null` there means off or unset, not zero. **This file is never loaded**; it is documentation only. Change a default for every campaign in `settings/core/default.json` in your BindCraft2 repo, and change one campaign in its own JSON or with `--set`.
+`settings/core/reference.json` in your BindCraft2 repo is the catalogue of all 257 settings TurboCraft2 reads, each written at its default. `null` there means off or unset, not zero. **This file is never loaded**; it is documentation only. Change a default for every campaign in `settings/core/default.json` in your BindCraft2 repo, and change one campaign in its own JSON or with `--set`.
 
 ### Paths
 
@@ -485,11 +485,17 @@ A sweep needs `max_trajectories`, divides its budget between arms, and disables 
 | `design_workers` | Unset | Cap total workers across the allocation. |
 | `gpu_ids` | All visible | Select a subset of visible GPUs. |
 | `worker_launch_stagger` | 0 seconds | Space worker starts to reduce startup pressure. |
-| `mol1` | false | Run orthogonal `cf-af3` Mol-1 co-folding validation and ranking (enabled by `--mol1`). |
+| `early_exit` | `safe` (`off` in `benchmark` core) | Calibrated empirical trajectory early exit (`safe`, `balanced`, `shadow`, or `off`). See [Early Exit](early_exit.md). |
+| `mol1` | false | Run orthogonal Mol-1 co-folding validation and ranking via `cf-af3` (CUDA/Metal) or `bindcraft._mol1_tpu` (Cloud TPU), enabled by `--mol1`. |
 | `mol1_max_rmsd` | `2.5` Å | Maximum epitope-aligned binder interface backbone RMSD (`Mol1_iB_RMSD`) for the Mol-1 pose gate; `≤ 0` disables. See [Mol-1 validation](outputs.md#mol-1-validation). |
 | `mol1_pose_gate` | true | Enable the Mol-1 interface pose gate (`Mol1_iB_RMSD ≤ mol1_max_rmsd`, `Mol1_Fnat ≥ 0.50`, `Mol1_Epitope_RMSD ≤ 2.5 Å`). False (or `--no-pose-gate`) disables pose gating while keeping the steric clash veto. |
 | `mol1_recycles`, `mol1_samples`, `mol1_steps`, `mol1_seed` | 19, 5, 200, 101 | Mol-1 trunk recycles (`N+1` passes), mean-aggregated diffusion samples, diffusion steps and seed. |
 | `mol1_msa`, `mol1_msa_server` | true, default | Cache target-only ColabFold MSAs per campaign; false runs offline template-only mode. |
+| `mol1_inline` | `auto` | Inline Mol-1 scoring policy during campaigns: `auto` (inline on single-worker CUDA/Metal when headroom permits, deferred on tight VRAM/multi-worker/VFIO TPU), `true`, or `false` (always defer to post-worker catch-up). |
+| `mol1_binary`, `mol1_weights_dir` | `""`, `""` | Explicit path overrides for the `cf-af3` binary (`CF_AF3_BIN`) and Mol-1 weight directory (`LOCALFOLD_WEIGHTS_DIR`, default `~/.cache/localfold`). |
+| `mol1_no_fp8` | false | Disable FP8 quantization in `cf-af3` (CUDA/Metal). |
+| `mol1_no_target_template`, `mol1_no_binder_template` | false, false | Disable Slot-0 target or Slot-1 CDR-stripped framework templates during Mol-1 co-folding. |
+| `mol1_score_detargets` | false | Also co-fold and score negative (`objective: "detarget"`) states with Mol-1. |
 
 Worker packing is limited by GPU memory, host memory and the campaign's attempt budget; sweep fan-out uses the budget of one arm. A trajectory-only run uses one worker per GPU. Lengths can be divided among workers, so faster length groups can appear more often in results. See [execution and environment overrides](installation.md#gpu-and-memory-controls) for scheduling, caches and GPU visibility.
 
