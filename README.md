@@ -89,7 +89,7 @@ turbocraft2 mol1-rank results/pdl1 --table candidates --top 50 --no-msa
 ```
 
 - **Target-only MSA + modality-aware templates:** Caches one target-only ColabFold MSA per campaign (`≥ 15 aa`, never sending binders; `--no-msa` for offline, `--msa-server URL` for custom MMseqs2) alongside structural templates (Slot 0 target; Slot 1 CDR-stripped framework for `VHH`/`scFv`/`Fab`/`ARP`; AF3 JSON `bondedAtomPairs` for `cyclic_peptide`).
-- **Full Mol-1 defaults & pose gate:** Runs 20 trunk passes (`recycles=19`) × 5 mean-aggregated samples (~13–16 s/design at 401 aa on RTX PRO 6000), ranking inside `3_Ranked/!_Ranked.csv` (preserving `BC2_Rank`) by interface `Mol1_i_pTM` with a `2.5 Å` target-aligned binder Cα RMSD gate (`--max-rmsd`).
+- **Full Mol-1 defaults & interface pose gate:** Runs 20 trunk passes (`recycles=19`) × 5 mean-aggregated samples (~13–16 s/design at 401 aa on RTX PRO 6000), ranking inside `3_Ranked/!_Ranked.csv` (preserving `BC2_Rank`) by `Mol1_i_pTM`. Poses are verified against the BindCraft2 complex by fitting backbone atoms (`N, CA, C, O`) on the reference target epitope (`< 10 Å` heavy-atom) and requiring binder interface backbone RMSD `Mol1_iB_RMSD ≤ 2.5 Å` (`< 8 Å` binder patch; tunable via `--max-rmsd`), native contact recall `Mol1_Fnat ≥ 0.50` (`< 5 Å` heavy-atom pairs), and epitope backbone RMSD `Mol1_Epitope_RMSD ≤ 2.5 Å` (`--no-pose-gate` disables the gate; see [Mol-1 validation](docs/source/outputs.md#mol-1-validation)).
 - **VRAM-safe execution:** Scores inline right after acceptance when single-worker VRAM headroom permits (with `--memory` capping), automatically handing off tight or multi-worker GPUs to post-worker catch-up after JAX exits.
 
 ---

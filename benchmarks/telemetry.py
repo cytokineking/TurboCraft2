@@ -855,6 +855,7 @@ def make_hermetic_env(
     env["PYTHONNOUSERSITE"] = "1"
     env["PYTHONHASHSEED"] = "0"
     env["PYTHONPATH"] = os.path.realpath(repo_dir)
+    env["TC2_BENCH_HARNESS_DIR"] = os.path.realpath(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
     if params_dir:
         env["BINDCRAFT_AF2_PARAMS"] = os.path.realpath(params_dir)
     env["HOME"] = home_dir

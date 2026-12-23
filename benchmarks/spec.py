@@ -12,6 +12,7 @@ from typing import Any
 # Canonical Stack Epochs (immutable dependency locks per hardware backend)
 CUDA13_EPOCH_ID = "cuda13-jax0.11.2-cueq0.14.0-e1"
 METAL_EPOCH_ID = "metal-jax0.11.2-metaljax0.11.9-e1"
+METAL_FBC7_EPOCH_ID = "metal-jax0.11.2-metaljax0.11.9-fbc7-e2"
 TPU_EPOCH_ID = "tpu-jax0.11.2-libtpu0.0.48.1-e1"
 
 # Immutable reference commits for Epoch 1
@@ -188,17 +189,18 @@ CAMPAIGN_CASES: tuple[CampaignCaseSpec, ...] = (
         seq_candidates=2,
         workers_per_gpu=1,
         expected_lengths=(70, 70),
+        extra_relaxed_sets=("min_receptor_chains_contacted_final=0",),
     ),
     # Hero-GPU-only supplemental validation & policy checks
     CampaignCaseSpec(
         name="pdl1_vhh",
-        label="PD-L1 VHH Multimer-Val (Hero)",
+        label="PD-L1 VHH Multimer-Val (242/244 aa)",
         example_relpath="examples/pdl1_vhh.json",
         binder_lengths=None,
         n_trajs=2,
         seq_candidates=4,
         workers_per_gpu=1,
-        hero_only=True,
+        hero_only=False,
         extra_relaxed_sets=(
             "min_scaffold_sequence_retained_final=0",
             "min_monomer_plddt_final=0",
@@ -253,6 +255,12 @@ CAPACITY_RUNGS: tuple[CapacityRungSpec, ...] = (
     CapacityRungSpec(1024, "hIL2R", 637),
     CapacityRungSpec(1152, "hIL2R", 765),
     CapacityRungSpec(1280, "hIL2R", 893),
+    CapacityRungSpec(1408, "hIL2R", 1021),
+    CapacityRungSpec(1536, "hIL2R", 1149),
+    CapacityRungSpec(1664, "hIL2R", 1277),
+    CapacityRungSpec(1792, "hIL2R", 1405),
+    CapacityRungSpec(1920, "hIL2R", 1533),
+    CapacityRungSpec(2048, "hIL2R", 1661),
 )
 
 
@@ -272,7 +280,6 @@ BASE_RELAXED_FILTER_SETS: tuple[str, ...] = (
     "min_iptm_mutate=0",
     "min_iptm_final=0",
     "confidence_floor=0",
-    "min_receptor_chains_contacted_final=0",
     "betasheet_reopt_trigger=1.0",
     "filters.Unbound_Binder_pLDDT.threshold=0",
     "filters.Unbound_Binder_pLDDT.higher=true",

@@ -26,16 +26,19 @@ from bindcraft._mol1 import (
     DEFAULT_MOL1_TIMEOUT_SECONDS,
     Mol1StateResult,
     aggregate_design_mol1_results,
+    is_tpu_mol1_target,
     load_cached_mol1_job,
     preflight_mol1,
     resolve_mol1_config,
     resolve_mol1_weights_dir,
+    run_mol1_batch_tpu,
     run_mol1_job,
 )
 from bindcraft.design_workers import selected_design_gpus, visible_design_gpus
 from bindcraft._mol1_inputs import (
     DEFAULT_COLABFOLD_MSA_SERVER,
     DEFAULT_MSA_TIMEOUT_SECONDS,
+    _msa_cache_path,
     build_mol1_job_spec,
     campaign_target_entries,
     fetch_colabfold_target_msas,
@@ -90,6 +93,18 @@ def _count_row_statuses(rows: list[dict]) -> dict[str, int]:
 
 def _parse_gpu_devices(gpus_arg: str = "") -> list[str | None]:
     raw = (gpus_arg or "").strip()
+    if is_tpu_mol1_target():
+        from bindcraft import _tpu
+
+        parent_chips = [tok.strip() for tok in os.environ.get("BINDCRAFT_TPU_PARENT_CHIPS", "").split(",") if tok.strip()]
+        chips = parent_chips or _tpu.visible_tpu_chips()
+        if not chips:
+            return [None]
+        selector = raw or os.environ.get("BINDCRAFT_TPU_IDS", os.environ.get("BINDCRAFT_GPU_IDS", ""))
+        selected, missing = _tpu.resolve_tpu_chip_selection(chips, selector)
+        if missing:
+            raise ValueError(f"requested TPU chips {missing} are not visible to this process")
+        return list(selected) or [None]
     cvd_tokens = _visible_cuda_device_tokens()
     if cvd_tokens is not None and not cvd_tokens:
         if raw:
@@ -165,6 +180,7 @@ def score_designs_mol1(
     samples: int | None = None,
     steps: int | None = None,
     seed: int | None = None,
+    pose_gate: bool | None = None,
     max_rmsd: float | None = None,
     use_msa: bool | None = None,
     msa_server: str = "",
@@ -178,8 +194,9 @@ def score_designs_mol1(
     gpu_devices: list[str | None] | None = None,
     memory_gb: int | None = None,
     quiet: bool = False,
+    cache_only_rows: list[dict] | None = None,
 ) -> tuple[dict[str, dict[str, str]], dict[str, int]]:
-    """Run Mol-1 co-folding for the given design rows and return `(updates_by_design, status_counts)`."""
+    """Run Mol-1 co-folding (with cached target MSAs and structural templates) for the given design rows."""
     cfg = resolve_mol1_config(
         settings,
         binary=binary,
@@ -188,6 +205,7 @@ def score_designs_mol1(
         samples=samples,
         steps=steps,
         seed=seed,
+        pose_gate=pose_gate,
         max_rmsd=max_rmsd,
         use_msa=use_msa,
         msa_server=msa_server,
@@ -204,6 +222,7 @@ def score_designs_mol1(
         "mol1_samples": cfg.samples,
         "mol1_steps": cfg.steps,
         "mol1_seed": cfg.seed,
+        "mol1_pose_gate": cfg.pose_gate,
         "mol1_max_rmsd": cfg.max_rmsd,
         "mol1_msa": cfg.use_msa,
         "mol1_msa_server": cfg.msa_server,
@@ -275,12 +294,12 @@ def score_designs_mol1(
                 (design, state_name, is_detarget, ref_cif, binder_seq_fallback, t_entry, t_seqs, b_seqs)
             )
 
-    # 1b. Fetch and cache target-only MSAs ONCE per campaign (never sending binder sequences).
+    # 1b. Fetch and cache target-only MSAs ONCE per campaign.
     target_msa_by_seq: dict[str, str] = {}
+    resolved_server = resolve_mol1_msa_server(cfg.msa_server, settings) if cfg.use_msa else ""
     if cfg.use_msa and prepared_states:
         unique_target_seqs = list(dict.fromkeys(seq for item in prepared_states for seq in item[6]))
         if unique_target_seqs:
-            resolved_server = resolve_mol1_msa_server(cfg.msa_server, settings)
             target_msa_by_seq, _msa_warnings = fetch_colabfold_target_msas(
                 unique_target_seqs,
                 msa_dir,
@@ -289,7 +308,7 @@ def score_designs_mol1(
                 quiet=quiet,
             )
 
-    # 2. Build specs, reuse valid cached results (allowing zero-binary offline `--max-rmsd` re-gating),
+    # 2. Build specs, reuse valid cached results (re-evaluated under current pose gate),
     #    and run uncached jobs across GPU device(s) — 1 concurrent cf-af3 per GPU.
     devices = list(dict.fromkeys(gpu_devices)) if gpu_devices else [None]
     total_jobs = len(prepared_states)
@@ -303,13 +322,17 @@ def score_designs_mol1(
             return
         iptm_s = f"{res.i_ptm:.3f}" if res.i_ptm is not None else "n/a"
         rmsd_s = f"{res.pose_rmsd:.2f}A" if res.pose_rmsd is not None else "n/a"
+        iface_s = ""
+        if res.ib_rmsd is not None and res.fnat is not None:
+            re_s = f"{res.epitope_rmsd:.2f}A" if res.epitope_rmsd is not None else "n/a"
+            iface_s = f" iB_RMSD={res.ib_rmsd:.2f}A R_E={re_s} Fnat={res.fnat:.2f}"
         tag = " [cached]" if cached else (f" [gpu={device}]" if len(devices) > 1 and device is not None else "")
         extra = f" ({res.error})" if res.error and res.status in ("deferred", "failed") else ""
         with progress_lock:
             done_counter[0] += 1
             print(
                 f"  mol1 [{done_counter[0]}/{total_jobs}]{tag} {label}: "
-                f"status={res.status} i_pTM={iptm_s} pose_RMSD={rmsd_s}{extra}",
+                f"status={res.status} i_pTM={iptm_s}{iface_s} pose_RMSD={rmsd_s}{extra}",
                 flush=True,
             )
 
@@ -317,10 +340,12 @@ def score_designs_mol1(
         design, state_name, is_detarget, ref_cif, binder_seq_fallback, t_entry, t_seqs, b_seqs = item
         ordered_names = design_meta[design][0]
         label = f"{design}:{state_name}" if state_name and len(ordered_names) > 1 else design
+        spec_state_name = "" if len(ordered_names) <= 1 else state_name
+
         try:
             spec = build_mol1_job_spec(
                 design=design,
-                state_name="" if len(ordered_names) <= 1 else state_name,
+                state_name=spec_state_name,
                 is_detarget=is_detarget,
                 reference_cif=ref_cif,
                 binder_sequence_fallback=binder_seq_fallback,
@@ -358,7 +383,14 @@ def score_designs_mol1(
                     print(f"  mol1: note: {w}", flush=True)
 
         if not rescore:
-            cached_res = load_cached_mol1_job(spec, mol1_dir, cfg.max_rmsd, min_samples=cfg.samples)
+            cached_res = load_cached_mol1_job(
+                spec,
+                mol1_dir,
+                cfg.max_rmsd,
+                pose_gate=cfg.pose_gate,
+                min_samples=cfg.samples,
+                seed=cfg.seed,
+            )
             if cached_res is not None:
                 state_results_by_design[design][state_name] = cached_res
                 _log_result(label, cached_res, cached=True)
@@ -381,6 +413,7 @@ def score_designs_mol1(
                 steps=cfg.steps,
                 seed=cfg.seed,
                 max_rmsd=cfg.max_rmsd,
+                pose_gate=cfg.pose_gate,
                 no_fp8=cfg.no_fp8,
                 weights_dir=resolved_weights,
                 rescore=rescore,
@@ -391,7 +424,56 @@ def score_designs_mol1(
             _log_result(label, res, device=device)
             return design, state_name, res
 
-        if len(devices) <= 1 or len(uncached_jobs) <= 1:
+        is_tpu_mol1 = is_tpu_mol1_target()
+        if is_tpu_mol1 and len(uncached_jobs) > 1:
+            # Sort by total sequence length so each chip's persistent --batch runner maximizes XLA shape reuse.
+            ordered_jobs = sorted(uncached_jobs, key=lambda job: sum(len(s) for s in job[3].all_sequences))
+            weights_file = os.path.join(resolved_weights, "mol1.int8.bin.zst") if resolved_weights else ""
+            weights_ready = bool(weights_file and os.path.isfile(weights_file))
+            if len(devices) > 1 and not weights_ready:
+                first_design, first_state, first_res = _run_spec(ordered_jobs[0], devices[0])
+                state_results_by_design[first_design][first_state] = first_res
+                ordered_jobs = ordered_jobs[1:]
+
+            def _run_tpu_batch(chunk: list[tuple[str, str, str, object]], chip: str | None) -> list[tuple[str, str, Mol1StateResult]]:
+                if not chunk:
+                    return []
+                batch_results = run_mol1_batch_tpu(
+                    [job[3] for job in chunk],
+                    mol1_dir,
+                    binary=str(resolved_bin),
+                    recycles=cfg.recycles,
+                    samples=cfg.samples,
+                    steps=cfg.steps,
+                    seed=cfg.seed,
+                    max_rmsd=cfg.max_rmsd,
+                    pose_gate=cfg.pose_gate,
+                    no_fp8=cfg.no_fp8,
+                    weights_dir=resolved_weights,
+                    rescore=rescore,
+                    timeout_seconds=timeout_seconds,
+                    tpu_chip=chip,
+                    memory_gb=memory_gb,
+                )
+                out: list[tuple[str, str, Mol1StateResult]] = []
+                for (design, state_name, label, _spec), res in zip(chunk, batch_results):
+                    _log_result(label, res, device=chip)
+                    out.append((design, state_name, res))
+                return out
+
+            if len(devices) <= 1 or len(ordered_jobs) <= 1:
+                for design, state_name, res in _run_tpu_batch(ordered_jobs, devices[0]):
+                    state_results_by_design[design][state_name] = res
+            else:
+                n_devs = len(devices)
+                # Contiguous length-sorted slices keep identical-length jobs on the same chip.
+                chunk_size = (len(ordered_jobs) + n_devs - 1) // n_devs
+                shards = [ordered_jobs[i * chunk_size : (i + 1) * chunk_size] for i in range(n_devs)]
+                with concurrent.futures.ThreadPoolExecutor(max_workers=n_devs) as pool:
+                    for fut in [pool.submit(_run_tpu_batch, shard, dev) for dev, shard in zip(devices, shards) if shard]:
+                        for design, state_name, res in fut.result():
+                            state_results_by_design[design][state_name] = res
+        elif len(devices) <= 1 or len(uncached_jobs) <= 1:
             device = devices[0]
             for job in uncached_jobs:
                 design, state_name, res = _run_spec(job, device)
@@ -433,6 +515,96 @@ def score_designs_mol1(
         status = cols["Mol1_Status"]
         counts[status] = counts.get(status, 0) + 1
 
+    # 4. Re-gate any unselected already-scored rows from compatible caches so partial runs (e.g. `--top N`)
+    #    never leave stale statuses from a different pose-gate policy mixed into the ranked table.
+    if cache_only_rows and os.path.isdir(mol1_dir):
+        disk_msa_by_seq = dict(target_msa_by_seq)
+        for row in cache_only_rows:
+            design = str(row.get("design") or "").strip()
+            if not design or design in updates_by_design:
+                continue
+            ordered_names, by_name, detargets = _ordered_targets_for_row(row, target_entries)
+            positive_names = [n for n in ordered_names if n not in detargets] or list(ordered_names)
+            cifs_by_state = find_design_state_cifs(
+                stage_dir, design, [n for n in ordered_names if n], table=table
+            )
+            binder_seq_fallback = str(row.get("Binder_Sequence") or "")
+            cached_states: dict[str, Mol1StateResult] = {}
+            all_pos_cached = True
+            for state_name in ordered_names:
+                is_detarget = state_name in detargets
+                if is_detarget and not cfg.score_detargets:
+                    continue
+                ref_cif = cifs_by_state.get(state_name) or (
+                    next(iter(cifs_by_state.values())) if len(ordered_names) == 1 and cifs_by_state else ""
+                )
+                t_entry = target_entry_for_state(state_name, by_name, target_entries)
+                try:
+                    t_seqs, b_seqs = resolve_job_sequences(
+                        design=design,
+                        reference_cif=ref_cif,
+                        binder_sequence_fallback=binder_seq_fallback,
+                        target_entry=t_entry,
+                        project_folder=project_folder,
+                    )
+                except Exception:
+                    if not is_detarget:
+                        all_pos_cached = False
+                        break
+                    continue
+                if cfg.use_msa:
+                    for t_seq in t_seqs:
+                        norm_seq = t_seq.strip().upper()
+                        if norm_seq and norm_seq not in disk_msa_by_seq:
+                            cpath = _msa_cache_path(norm_seq, resolved_server, msa_dir)
+                            if os.path.isfile(cpath):
+                                disk_msa_by_seq[norm_seq] = cpath
+                spec_state_name = "" if len(ordered_names) <= 1 else state_name
+                try:
+                    spec = build_mol1_job_spec(
+                        design=design,
+                        state_name=spec_state_name,
+                        is_detarget=is_detarget,
+                        reference_cif=ref_cif,
+                        binder_sequence_fallback=binder_seq_fallback,
+                        target_entry=t_entry,
+                        settings=settings,
+                        templates_dir=templates_dir,
+                        project_folder=project_folder,
+                        recycles=cfg.recycles,
+                        samples=cfg.samples,
+                        steps=cfg.steps,
+                        seed=cfg.seed,
+                        no_target_template=cfg.no_target_template,
+                        no_binder_template=cfg.no_binder_template,
+                        no_fp8=cfg.no_fp8,
+                        target_msa_by_seq=disk_msa_by_seq if cfg.use_msa else None,
+                        msa_dir=msa_dir,
+                        precomputed_sequences=(t_seqs, b_seqs),
+                    )
+                except Exception:
+                    if not is_detarget:
+                        all_pos_cached = False
+                        break
+                    continue
+                cached_res = load_cached_mol1_job(
+                    spec,
+                    mol1_dir,
+                    cfg.max_rmsd,
+                    pose_gate=cfg.pose_gate,
+                    min_samples=cfg.samples,
+                    seed=cfg.seed,
+                )
+                if cached_res is not None:
+                    cached_states[state_name] = cached_res
+                elif not is_detarget:
+                    all_pos_cached = False
+                    break
+            if all_pos_cached and all(name in cached_states for name in positive_names):
+                updates_by_design[design] = aggregate_design_mol1_results(
+                    cached_states, ordered_names, detargets
+                )
+
     return updates_by_design, counts
 
 
@@ -450,6 +622,7 @@ def score_campaign_mol1(
     samples: int | None = None,
     steps: int | None = None,
     seed: int | None = None,
+    pose_gate: bool | None = None,
     max_rmsd: float | None = None,
     use_msa: bool | None = None,
     msa_server: str = "",
@@ -494,6 +667,15 @@ def score_campaign_mol1(
     if not selected:
         return write_path, rows, _count_row_statuses(rows)
 
+    cache_only_rows: list[dict] = []
+    if only_designs is None and not only_deferred:
+        selected_names = {str(r.get("design") or "") for r in selected}
+        cache_only_rows = [
+            r for r in rows
+            if str(r.get("design") or "") not in selected_names
+            and str(r.get("Mol1_Status") or "").strip().lower() in ("ok", "unverified_pose", "pose_mismatch", "clash")
+        ]
+
     devices = gpu_devices if gpu_devices is not None else _parse_gpu_devices(gpus)
     updates_by_design, scored_counts = score_designs_mol1(
         project_folder,
@@ -507,6 +689,7 @@ def score_campaign_mol1(
         samples=samples,
         steps=steps,
         seed=seed,
+        pose_gate=pose_gate,
         max_rmsd=max_rmsd,
         use_msa=use_msa,
         msa_server=msa_server,
@@ -519,6 +702,7 @@ def score_campaign_mol1(
         gpu_devices=devices,
         memory_gb=memory_gb,
         quiet=quiet,
+        cache_only_rows=cache_only_rows,
     )
 
     all_failed = (
@@ -584,11 +768,14 @@ def _print_ranked_summary(out_path: str, ranked_rows: list[dict], counts: dict[s
         bc2_rank = str(row.get("BC2_Rank") or "")
         status = str(row.get("Mol1_Status") or "unscored")
         iptm = str(row.get("Mol1_i_pTM") or "-")
+        ib_rmsd = str(row.get("Mol1_iB_RMSD") or "")
+        fnat = str(row.get("Mol1_Fnat") or "")
         rmsd = str(row.get("Mol1_Pose_RMSD") or "-")
         ipdae = str(row.get(RANKING_METRIC) or "-")
+        iface_part = f" iB_RMSD={ib_rmsd:<6} Fnat={fnat:<5}" if (ib_rmsd or fnat) else ""
         print(
             f"{rank:>4} (BC2 #{bc2_rank:>3})  {design:<34} status={status:<15} "
-            f"Mol1_i_pTM={iptm:<7} Pose_RMSD={rmsd:<6} i_pDAE={ipdae}",
+            f"Mol1_i_pTM={iptm:<7}{iface_part} Pose_RMSD={rmsd:<6} i_pDAE={ipdae}",
             flush=True,
         )
     print(out_path, flush=True)
@@ -600,7 +787,7 @@ def main(arguments: list[str] | None = None) -> None:
         prog="turbocraft2 mol1-rank",
         description=(
             "Validate and rank TurboCraft2/BindCraft2 designs with native cf-af3 Mol-1 co-folding "
-            "(cached target-only MSA + structural templates, mean-of-samples interface ipTM + target-aligned pose-RMSD gate)"
+            "(cached target-only MSA + structural templates, mean-of-samples interface ipTM + epitope-aligned interface pose gate)"
         ),
     )
     parser.add_argument(
@@ -649,7 +836,14 @@ def main(arguments: list[str] | None = None) -> None:
         "--max-rmsd",
         type=float,
         default=None,
-        help=f"target-aligned binder CA RMSD disqualification ceiling in Angstrom (<=0 disables; default: {DEFAULT_MOL1_MAX_RMSD})",
+        help=f"maximum epitope-aligned binder interface backbone RMSD in Angstrom (<=0 disables pose gate; default: {DEFAULT_MOL1_MAX_RMSD})",
+    )
+    parser.add_argument(
+        "--no-pose-gate",
+        dest="pose_gate",
+        action="store_false",
+        default=None,
+        help="disable the Mol-1 interface pose gate (retains steric clash veto)",
     )
     parser.add_argument(
         "--no-msa",
@@ -688,30 +882,25 @@ def main(arguments: list[str] | None = None) -> None:
         if not folders:
             raise ValueError(f"no campaign folder found at {parsed.target!r}")
 
-        cli_overrides = {
-            k: v
-            for k, v in (
-                ("mol1_binary", parsed.binary or None),
-                ("mol1_weights_dir", parsed.weights_dir or None),
-                ("mol1_recycles", parsed.recycles),
-                ("mol1_samples", parsed.samples),
-                ("mol1_steps", parsed.steps),
-                ("mol1_seed", parsed.seed),
-                ("mol1_max_rmsd", parsed.max_rmsd),
-                ("mol1_msa", parsed.use_msa),
-                ("mol1_msa_server", parsed.msa_server or None),
-                ("mol1_no_target_template", parsed.no_target_template),
-                ("mol1_no_binder_template", parsed.no_binder_template),
-                ("mol1_no_fp8", parsed.no_fp8),
-                ("mol1_score_detargets", parsed.score_detargets),
-            )
-            if v is not None
-        }
-        # Validate merged campaign settings + CLI overrides eagerly; `cf-af3` binary preflight
-        # runs inside `score_designs_mol1` only when uncached jobs exist (so offline `--max-rmsd`
-        # re-gating works on cached campaigns without `cf-af3` installed).
+        # Validate merged campaign settings + CLI overrides eagerly.
         for folder in folders:
-            resolve_mol1_config({**load_campaign_settings(folder), **cli_overrides})
+            resolve_mol1_config(
+                load_campaign_settings(folder),
+                binary=parsed.binary,
+                weights_dir=parsed.weights_dir,
+                recycles=parsed.recycles,
+                samples=parsed.samples,
+                steps=parsed.steps,
+                seed=parsed.seed,
+                pose_gate=parsed.pose_gate,
+                max_rmsd=parsed.max_rmsd,
+                use_msa=parsed.use_msa,
+                msa_server=parsed.msa_server,
+                no_target_template=parsed.no_target_template,
+                no_binder_template=parsed.no_binder_template,
+                no_fp8=parsed.no_fp8,
+                score_detargets=parsed.score_detargets,
+            )
 
         scored_any = False
         total_failed = 0
@@ -726,6 +915,7 @@ def main(arguments: list[str] | None = None) -> None:
                 samples=parsed.samples,
                 steps=parsed.steps,
                 seed=parsed.seed,
+                pose_gate=parsed.pose_gate,
                 max_rmsd=parsed.max_rmsd,
                 use_msa=parsed.use_msa,
                 msa_server=parsed.msa_server,

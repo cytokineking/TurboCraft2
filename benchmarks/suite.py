@@ -69,8 +69,10 @@ from benchmarks.spec import (
     EXPECTED_DEFAULT_STAGE_ROUNDS,
     EXPECTED_DEFAULT_TOTAL_ROUNDS,
     METAL_EPOCH_ID,
+    METAL_FBC7_EPOCH_ID,
     MICRO_CASES,
     TPU_EPOCH_ID,
+    UPSTREAM_PARENT_SHA,
     UPSTREAM_PARENT_VERSION,
     CampaignCaseSpec,
     CapacityRungSpec,
@@ -135,23 +137,49 @@ except Exception:
     pass
 import bindcraft.cli as _bc_cli
 _jax_cache_events = {}
+_jax_listener_registered = False
+def _register_jax_cache_listener():
+    global _jax_listener_registered
+    if _jax_listener_registered:
+        return
+    try:
+        import jax.monitoring as _jm
+        _jm.register_event_listener(
+            lambda name: _jax_cache_events.__setitem__(name, _jax_cache_events.get(name, 0) + 1)
+            if "compilation_cache" in name
+            else None
+        )
+        _jax_listener_registered = True
+    except Exception:
+        pass
+def _is_tpu_preinit():
+    if "jax" in sys.modules or "BINDCRAFT_WORKER_ID" in os.environ:
+        return False
+    try:
+        import bindcraft._tpu as _bc_tpu
+        return bool(_bc_tpu.tpu_requested())
+    except Exception:
+        return False
 _orig_ucc = getattr(_bc_cli, "use_campaign_compile_cache", None)
 if callable(_orig_ucc):
     def _traced_ucc(*args, **kwargs):
         res = _orig_ucc(*args, **kwargs)
         if _event_log and _detailed:
             _event_module["install_observers"](_event_log, background=True)
-        try:
-            import jax.monitoring as _jm
-            _jm.register_event_listener(
-                lambda name: _jax_cache_events.__setitem__(name, _jax_cache_events.get(name, 0) + 1)
-                if "compilation_cache" in name
-                else None
-            )
-        except Exception:
-            pass
+        if not _is_tpu_preinit():
+            _register_jax_cache_listener()
         return res
     _bc_cli.use_campaign_compile_cache = _traced_ucc
+_orig_pinned_env = getattr(_bc_cli, "_pinned_env", None)
+if callable(_orig_pinned_env):
+    from contextlib import contextmanager as _cm
+    @_cm
+    def _traced_pinned_env(updates):
+        with _orig_pinned_env(updates):
+            if os.environ.get("JAX_PLATFORMS", "").strip().lower() != "cpu":
+                _register_jax_cache_listener()
+            yield
+    _bc_cli._pinned_env = _traced_pinned_env
 atexit.register(
     lambda: print("TC2_JAX_CACHE_EVENTS:" + _json.dumps(_jax_cache_events, sort_keys=True), flush=True)
     if _jax_cache_events
@@ -226,8 +254,17 @@ if _event_log:
 # Authoritative ExecutedGraphRecord extraction, integrity gate, and TPU provenance helper
 # injected into isolated child scripts (reusing benchmarks.telemetry for env/weights/provenance).
 _EXECUTABLE_INSPECT_SNIPPET = r"""
+import importlib.util as _ilu
 import math as _math
-from benchmarks import telemetry as _telemetry
+import os as _os
+_harness_dir = _os.environ.get("TC2_BENCH_HARNESS_DIR") or globals().get("_repo") or ""
+_telem_path = _os.path.join(_harness_dir, "benchmarks", "telemetry.py") if _harness_dir else ""
+if _telem_path and _os.path.isfile(_telem_path):
+    _tspec = _ilu.spec_from_file_location("_tc2_harness_telemetry", _telem_path)
+    _telemetry = _ilu.module_from_spec(_tspec)
+    _tspec.loader.exec_module(_telemetry)
+else:
+    from benchmarks import telemetry as _telemetry
 
 def _child_provenance(params_dir):
     import importlib.metadata as _md
@@ -353,23 +390,24 @@ def _extract_execution_info(model, mode):
         "executed_subbatch_size": raw_record.get("executed_subbatch_size"),
     }
 
-def _validate_probe_integrity(mode, exec_info, output_summary, timings=None):
+def _validate_probe_integrity(mode, exec_info, output_summary, timings=None, *, require_exec_record=True):
     errors = []
-    exec_be = exec_info.get("executed_attention_backend")
-    if not exec_be or str(exec_be).strip().lower() in ("unknown", "none"):
-        errors.append(f"missing executed_attention_backend (got {exec_be!r})")
-    mem = exec_info.get("memory_analysis") or {}
-    if not mem or ("total_bytes" not in mem and "claimed_bytes" not in mem):
-        errors.append("missing memory_analysis")
-    else:
-        _mem_tot = int(mem.get("total_bytes") if mem.get("total_bytes") is not None else (mem.get("claimed_bytes") or 0))
-        _mem_peak = int(mem.get("peak_memory_in_bytes") or 0)
-        _mem_temp = int(mem.get("temp_size_in_bytes") or 0)
-        if _mem_tot <= 0 and _mem_peak <= 0 and _mem_temp <= 0:
-            errors.append("memory_analysis has zero/missing required bytes (peak/temp/total <= 0)")
-    hlo = exec_info.get("hlo_routing") or {}
-    if not hlo or not hlo.get("hlo_available"):
-        errors.append("missing hlo_routing")
+    if require_exec_record:
+        exec_be = exec_info.get("executed_attention_backend")
+        if not exec_be or str(exec_be).strip().lower() in ("unknown", "none"):
+            errors.append(f"missing executed_attention_backend (got {exec_be!r})")
+        mem = exec_info.get("memory_analysis") or {}
+        if not mem or ("total_bytes" not in mem and "claimed_bytes" not in mem):
+            errors.append("missing memory_analysis")
+        else:
+            _mem_tot = int(mem.get("total_bytes") if mem.get("total_bytes") is not None else (mem.get("claimed_bytes") or 0))
+            _mem_peak = int(mem.get("peak_memory_in_bytes") or 0)
+            _mem_temp = int(mem.get("temp_size_in_bytes") or 0)
+            if _mem_tot <= 0 and _mem_peak <= 0 and _mem_temp <= 0:
+                errors.append("memory_analysis has zero/missing required bytes (peak/temp/total <= 0)")
+        hlo = exec_info.get("hlo_routing") or {}
+        if not hlo or not hlo.get("hlo_available"):
+            errors.append("missing hlo_routing")
     out_sum = output_summary or {}
     if out_sum.get("error"):
         errors.append(f"output_summary error: {out_sum['error']}")
@@ -738,6 +776,7 @@ integrity_errors = _validate_probe_integrity(
     exec_info,
     output_summary,
     timings={"cold_total_s": cold_total_s, "warm_median_ms": med_ms},
+    require_exec_record=bool(cfg.get("require_exec_record", True)),
 )
 prov = _child_provenance(cfg["params_dir"])
 
@@ -920,6 +959,7 @@ integrity_errors = _validate_probe_integrity(
     exec_info,
     output_summary,
     timings={"cold_total_s": cold_total_s, "warm_grad_ms": warm_grad_med_ms},
+    require_exec_record=bool(cfg.get("require_exec_record", True)),
 )
 fallback_occurred = bool(fallback_history and any(
     isinstance(ev, dict) and ev.get("event") in ("fallback_to_chunked", "runtime_oom_fallback_to_chunked")
@@ -1323,6 +1363,11 @@ def _arm_supports_fast_kernels(repo_dir: str) -> bool:
 def _arm_supports_warmup(repo_dir: str) -> bool:
     cli_py = Path(repo_dir) / "bindcraft" / "cli.py"
     return cli_py.is_file() and "'warmup'" in cli_py.read_text(encoding="utf-8", errors="ignore")
+
+
+def _arm_has_exec_records(repo_dir: str) -> bool:
+    af2_py = Path(repo_dir) / "bindcraft" / "af2.py"
+    return af2_py.is_file() and "last_executed_grad_record" in af2_py.read_text(encoding="utf-8", errors="ignore")
 
 
 def _git_rev_parse(repo_dir: str, ref: str) -> str:
@@ -2003,6 +2048,7 @@ def run_micro_probe(
             "timed_reps": case.timed_reps,
             "scratch_dir": iso_dir,
             "fast_kernels": fast_kernels if arm_supports_fk else None,
+            "require_exec_record": _arm_has_exec_records(repo_dir),
         }
         res = _run_monitored_subprocess(
             cmd=[py_bin, "-c", MICRO_CHILD_SCRIPT, json.dumps(cfg)],
@@ -2309,16 +2355,31 @@ def run_tier2_campaigns(
             out[case.name] = {"ok": False, "integrity_errors": [f"missing example {example_path}"]}
             continue
 
-        print(f"[TIER2:{arm_label}] {case.name} ({case.n_trajs}t, sc={case.seq_candidates}, w={case.workers_per_gpu}) ...", flush=True)
+        eff_fk = case.fast_kernels_override if case.fast_kernels_override is not None else fast_kernels_default
+        # On Metal T>1 batched design (fast_kernels=True), scale short fixed-length campaigns
+        # to at least 4 trajectories (2 full T=2 batches) so warm throughput measures a full warm batch.
+        eff_n_trajs = case.n_trajs
+        eff_expected_lengths = case.expected_lengths
+        if (
+            backend == "metal"
+            and eff_fk is not False
+            and case.name in ("pdl1_fixed", "il2r_medium", "pdl1_vhh")
+            and eff_n_trajs < 4
+        ):
+            eff_n_trajs = 4
+            if case.expected_lengths and len(set(case.expected_lengths)) == 1:
+                eff_expected_lengths = (case.expected_lengths[0],) * eff_n_trajs
+
+        print(f"[TIER2:{arm_label}] {case.name} ({eff_n_trajs}t, sc={case.seq_candidates}, w={case.workers_per_gpu}) ...", flush=True)
         iso_cold = tempfile.mkdtemp(prefix=f"camp_{arm_label}_{case.name}_cold_", dir=work_root)
         try:
             proj_cold = os.path.join(iso_cold, "proj_cold")
-            eff_fk = case.fast_kernels_override if case.fast_kernels_override is not None else fast_kernels_default
             cli_args = build_campaign_cli_args(
                 example_path=example_path,
                 proj_dir=proj_cold,
                 case=case,
                 arm_supports_fast_kernels=arm_supports_fk,
+                n_trajs_override=eff_n_trajs,
                 fast_kernels=eff_fk,
             )
             cold_res = _run_single_campaign_invocation(
@@ -2332,9 +2393,9 @@ def run_tier2_campaigns(
                 arm_label=arm_label,
                 case_tag=f"{case.name}_cold",
                 workers_per_gpu=case.workers_per_gpu,
-                expected_n_trajs=case.n_trajs,
+                expected_n_trajs=eff_n_trajs,
                 expected_seq_candidates=case.seq_candidates,
-                expected_lengths=case.expected_lengths,
+                expected_lengths=eff_expected_lengths,
                 gpu_index=gpu_index,
                 cuda_visible_devices=cuda_visible_devices,
                 extra_env=extra_env,
@@ -2563,6 +2624,7 @@ def run_tier3_capacity(
                 "params_dir": os.path.realpath(params_dir),
                 "scratch_dir": iso_dir,
                 "fast_kernels": fast_kernels if arm_supports_fk else None,
+                "require_exec_record": _arm_has_exec_records(repo_dir),
             }
             res = _run_monitored_subprocess(
                 cmd=[py_bin, "-c", CAPACITY_CHILD_SCRIPT, json.dumps(cfg)],
@@ -2667,7 +2729,7 @@ def run_cuda_qualification(
             cmd=[
                 py_bin,
                 "-c",
-                _IMPORT_GUARD_PREAMBLE + "\nfrom bindcraft.selfcheck import report\nraise SystemExit(report('cuda13', shipped_only=True, check_backend=True))\n",
+                _IMPORT_GUARD_PREAMBLE + "\nimport importlib.util as _iu\n_cu_acc = 'cuda13' if _iu.find_spec('jax_plugins.xla_cuda13') else 'cuda12'\nfrom bindcraft.selfcheck import report\nraise SystemExit(report(_cu_acc, shipped_only=True, check_backend=True))\n",
             ],
             cwd=repo_dir,
             env=env,
@@ -2821,8 +2883,10 @@ def main(argv: list[str] | None = None) -> int:
     sku = telemetry["hardware_sku"]
     gpu_index = int(telemetry.get("gpu_index", 0))
     pinned_cuda_vis = telemetry.get("pinned_cuda_visible_devices") if backend == "cuda" else args.cuda_visible_devices
+    _mj_ver = str((telemetry.get("packages") or {}).get("metaljax") or "")
+    _default_metal_epoch = METAL_FBC7_EPOCH_ID if "fbc7" in _mj_ver.lower() else METAL_EPOCH_ID
     epoch_id = args.epoch_id or (
-        METAL_EPOCH_ID if backend == "metal" else (TPU_EPOCH_ID if backend == "tpu" else CUDA13_EPOCH_ID)
+        _default_metal_epoch if backend == "metal" else (TPU_EPOCH_ID if backend == "tpu" else CUDA13_EPOCH_ID)
     )
     preflight = check_host_preflight(telemetry, expected_epoch=epoch_id)
     git_dirty = _git_is_dirty(repo_dir)
@@ -2885,7 +2949,7 @@ def main(argv: list[str] | None = None) -> int:
     work_root = tempfile.mkdtemp(prefix="tc2_bench_work_")
     wt_root = tempfile.mkdtemp(prefix="tc2_bench_wt_")
     requested_wt_specs = list(arm_specs)
-    if "canary" in tiers and backend != "metal" and not any(lbl == CANARY_ANCHOR_VERSION for lbl, _ in requested_wt_specs):
+    if "canary" in tiers and backend == "cuda" and not any(lbl == CANARY_ANCHOR_VERSION for lbl, _ in requested_wt_specs):
         requested_wt_specs.insert(0, (CANARY_ANCHOR_VERSION, CANARY_ANCHOR_SHA))
 
     worktrees: list[tuple[str, str, str]] = []
@@ -2894,6 +2958,18 @@ def main(argv: list[str] | None = None) -> int:
     try:
         worktrees = _create_worktrees(repo_dir, requested_wt_specs, wt_root)
         wt_by_label = {lbl: (sha, path) for lbl, sha, path in worktrees}
+        if UPSTREAM_PARENT_VERSION in wt_by_label:
+            _p_sha = wt_by_label[UPSTREAM_PARENT_VERSION][0]
+            if not _p_sha.startswith(UPSTREAM_PARENT_SHA[:12]):
+                raise RuntimeError(
+                    f"Parent arm {UPSTREAM_PARENT_VERSION!r} resolved to {_p_sha}, expected {UPSTREAM_PARENT_SHA}"
+                )
+        if CANARY_ANCHOR_VERSION in wt_by_label:
+            _c_sha = wt_by_label[CANARY_ANCHOR_VERSION][0]
+            if not _c_sha.startswith(CANARY_ANCHOR_SHA[:12]):
+                raise RuntimeError(
+                    f"Canary anchor {CANARY_ANCHOR_VERSION!r} resolved to {_c_sha}, expected {CANARY_ANCHOR_SHA}"
+                )
 
         # 0. Optional real-CUDA qualification on the latest candidate arm
         qual_result: dict[str, Any] | None = None
@@ -2915,7 +2991,7 @@ def main(argv: list[str] | None = None) -> int:
         # 1. Optional Canary host-qualification gate against frozen epoch anchor (v1.0.0)
         canary_gate: dict[str, Any] | None = None
         canary_raw_probes: dict[str, Any] | None = None
-        if "canary" in tiers and backend != "metal":
+        if "canary" in tiers and backend == "cuda":
             c_sha, c_path = wt_by_label[CANARY_ANCHOR_VERSION]
             if not c_sha.startswith(CANARY_ANCHOR_SHA[:12]):
                 raise RuntimeError(f"Canary anchor {CANARY_ANCHOR_VERSION} resolved to {c_sha}, expected {CANARY_ANCHOR_SHA}")

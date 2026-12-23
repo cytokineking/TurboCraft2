@@ -865,6 +865,10 @@ def _compare_loss_parity(runs_a: list[dict[str, Any]], runs_b: list[dict[str, An
                 all_cos = _vector_cosine(arr_a["all_grad"], arr_b["all_grad"])
         if (design_cos is not None and not math.isfinite(design_cos)) or (all_cos is not None and not math.isfinite(all_cos)):
             return {"status": "mismatch", "reason": "nonfinite_grad_vector"}
+        if arr_a and arr_b and design_cos is None and all_cos is None:
+            return {"status": "unavailable", "reason": "missing_grad_arrays"}
+        if gn_rel is None and design_gn_rel is None and design_cos is None:
+            return {"status": "unavailable", "reason": "missing_grad_evidence"}
         parity_ok = (
             abs_diff <= max(1e-2, 5e-2 * abs(ma))
             and (gn_rel is None or gn_rel <= 0.10)
@@ -958,6 +962,8 @@ def _compare_loss_parity(runs_a: list[dict[str, Any]], runs_b: list[dict[str, An
                 "ok": elem_max <= metric_tol,
             }
 
+    if not any(by_state_diffs.values()) and not array_diffs:
+        return {"status": "unavailable", "reason": "no_shared_val_metrics"}
     if nonfinite_seen:
         return {
             "status": "mismatch",

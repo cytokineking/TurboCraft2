@@ -208,17 +208,18 @@ else
 fi
 mol1_installed=0
 if [[ $install_mol1 == 1 ]]; then
-  if [[ $accelerator == rocm || $accelerator == tpu ]]; then
-    echo "turbocraft2: skipping Mol-1 cf-af3 build on $accelerator (requires NVIDIA CUDA or Apple Silicon Metal)"
+  if [[ $accelerator == rocm ]]; then
+    echo "turbocraft2: skipping Mol-1 cf-af3 build on $accelerator (requires NVIDIA CUDA, Apple Silicon Metal, or Google Cloud TPU)"
   else
-    mol1_args=()
+    mol1_args=(scripts/install_mol1.sh)
+    if [[ $accelerator == tpu ]]; then mol1_args+=(--tpu "--python=$python"); fi
     if [[ $fetch_weights == 0 ]]; then mol1_args+=(--no-fetch-weights); fi
-    echo "turbocraft2: building native cf-af3 for Mol-1 validation (opt out with --no-mol1)"
-    if bash scripts/install_mol1.sh "${mol1_args[@]}"; then
+    echo "turbocraft2: building Mol-1 cf-af3 backend (opt out with --no-mol1)"
+    if bash "${mol1_args[@]}"; then
       mol1_installed=1
     else
-      echo "turbocraft2: warning: Mol-1 (cf-af3) build did not complete here (e.g. GPU-less login node or missing nvcc/Xcode SDK); core TurboCraft2 is ready." >&2
-      echo "  Run 'bash scripts/install_mol1.sh' on a GPU node (or pass '--archs=\"80 89 90 120\"' on a login node) to enable '--mol1'." >&2
+      echo "turbocraft2: warning: Mol-1 (cf-af3) build did not complete here (e.g. GPU-less login node or missing nvcc/Xcode SDK/g++); core TurboCraft2 is ready." >&2
+      echo "  Run 'bash scripts/install_mol1.sh' on a GPU/TPU node (or pass '--tpu' / '--archs=\"80 89 90 120\"') to enable '--mol1'." >&2
     fi
   fi
 fi

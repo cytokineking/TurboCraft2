@@ -15,7 +15,7 @@ ACCELERATOR_MODULES = {
     'rocm': ('jax_plugins.xla_rocm',),
     'oneapi': ('jax_plugins.xla_oneapi',),
     'metal': ('jaxlib', 'metaljax', 'jax_plugins.metal', 'psutil'),
-    'tpu': ('jaxlib', 'libtpu'),
+    'tpu': ('jaxlib', 'libtpu', 'zstandard'),
 }
 
 def module_present(name: str) -> bool:

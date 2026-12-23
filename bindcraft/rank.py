@@ -23,7 +23,7 @@ LOWER_IS_BETTER_METRICS = frozenset(('i_pAE', 'i_pAE_detarget', 'i_pTM_detarget'
                                      'Target_Crop_Length', 'Termini_Distance', 'Binder_Hydrophobic_Fraction', 'Binder_Cysteines',
                                      'All_Atom_Clashes', 'Binder_Mass_kDa', 'Exposed_Loop_Fraction', 'Protease_Site_Score',
                                      'Interface_Hydrophobicity', 'Interface_Loop_Fraction', 'Target_RMSD',
-                                     'BC2_Rank', 'Mol1_i_pAE_min', 'Mol1_Pose_RMSD', 'Mol1_has_clash'))
+                                     'BC2_Rank', 'Mol1_i_pAE_min', 'Mol1_Pose_RMSD', 'Mol1_iB_RMSD', 'Mol1_Epitope_RMSD', 'Mol1_has_clash'))
 
 MODALITY_METRICS = {
  'every campaign': {'i_pDAE': 'interface pDAE, how well the two sides agree on the pose (the default)',
@@ -86,8 +86,13 @@ MODALITY_METRICS = {
                                        'Interface_<AA>_Count': 'one count per amino acid at the interface, e.g. Interface_W_Count'},
  'Mol-1 orthogonal validation': {'Mol1_i_pTM': 'mean Mol-1 target-binder interface ipTM across diffusion samples',
                                  'Mol1_Best_i_pTM': 'best-sample Mol-1 target-binder interface ipTM',
-                                 'Mol1_Pose_RMSD': 'target-aligned binder CA RMSD (Angstrom) between BC2 and Mol-1',
-                                 'Mol1_Pose_Pass': '1 when Mol1_Pose_RMSD passes the max-RMSD gate, else 0',
+                                 'Mol1_iB_RMSD': 'epitope-aligned binder interface backbone (N,CA,C,O) RMSD (Angstrom) between BC2 and Mol-1',
+                                 'Mol1_Epitope_RMSD': 'target epitope backbone (N,CA,C,O) RMSD (Angstrom) after epitope fit',
+                                 'Mol1_Fnat': 'fraction of reference target-binder heavy-atom (<5 A) residue contacts recovered by Mol-1',
+                                 'Mol1_Contact_Precision': 'fraction of Mol-1 target-binder heavy-atom (<5 A) contacts present in BC2 reference (min across engaged copies)',
+                                 'Mol1_Ref_Contacts': 'BC2 reference target-binder heavy-atom (<5 A) contact pairs (min across engaged copies)',
+                                 'Mol1_Pose_RMSD': 'global target-aligned binder CA RMSD (Angstrom) between BC2 and Mol-1 (diagnostic)',
+                                 'Mol1_Pose_Pass': '1 when pose gate passes or is disabled, 0 on mismatch, blank if unverified/targetless (Mol1_Status is authoritative)',
                                  'Mol1_i_pAE_min': 'mean minimum cross-interface Mol-1 PAE (Angstrom)',
                                  'Mol1_Binder_pLDDT': 'mean Mol-1 binder pLDDT normalized to 0-1',
                                  'Mol1_pTM': 'mean Mol-1 whole-complex pTM',

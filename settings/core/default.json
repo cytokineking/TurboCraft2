@@ -124,6 +124,7 @@
   "mol1_samples": 5,
   "mol1_steps": 200,
   "mol1_seed": 101,
+  "mol1_pose_gate": true,
   "mol1_max_rmsd": 2.5,
   "mol1_msa": true,
   "mol1_msa_server": "",

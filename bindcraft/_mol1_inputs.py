@@ -57,6 +57,8 @@ THREE_TO_ONE: dict[str, str] = {
     "SEP": "S", "TPO": "T", "PTR": "Y",
 }
 BACKBONE_ATOMS = frozenset(("N", "CA", "C"))
+BACKBONE_FIT_ATOMS = ("N", "CA", "C", "O")
+_BACKBONE_FIT_INDEX = {name: idx for idx, name in enumerate(BACKBONE_FIT_ATOMS)}
 _EPITOPE_SUFFIX_RE = re.compile(r"^(?P<base>.+)_epitope_(?P<idx>\d+)$")
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -69,8 +71,12 @@ class ChainStructure:
     chain_id: str
     sequence: str
     res_ids: tuple[int, ...]
-    ca_coords: np.ndarray  # shape (L, 3), float64, read-only
-    ca_mask: np.ndarray    # shape (L,), bool, read-only
+    ca_coords: np.ndarray      # shape (L, 3), float64, read-only
+    ca_mask: np.ndarray        # shape (L,), bool, read-only
+    bb_coords: np.ndarray      # shape (L, 4, 3), float64, read-only (N, CA, C, O)
+    bb_mask: np.ndarray        # shape (L, 4), bool, read-only
+    heavy_coords: np.ndarray   # shape (M, 3), float64, read-only (non-H finite atoms)
+    heavy_res_idx: np.ndarray  # shape (M,), int32, read-only (0-based residue index)
 
 
 @dataclass(frozen=True)
@@ -91,6 +97,7 @@ class Mol1JobSpec:
     a3m_paths: tuple[str, ...] = ()
     target_a3m_paths: tuple[str, ...] = ()
     msa_active: bool = False
+    binder_copies: int = 1
     warnings: tuple[str, ...] = ()
 
     @property
@@ -176,9 +183,23 @@ def read_bindcraft_cif_stamp(path: str) -> dict[str, str]:
         return {}
 
 
+def _is_hydrogen_atom(atom_name: str, element: str) -> bool:
+    elem = element.strip().upper()
+    if elem in (".", "?"):
+        elem = ""
+    if elem:
+        return elem in ("H", "D", "T")
+    name = atom_name.strip().upper()
+    if not name:
+        return False
+    return name[0] in ("H", "D") or (len(name) >= 2 and name[0].isdigit() and name[1] in ("H", "D"))
+
+
 @functools.lru_cache(maxsize=64)
 def _read_structure_chains_cached(abs_path: str, _mtime_ns: int, _size: int) -> tuple[tuple[str, ChainStructure], ...]:
     atom_array = _read_atom_array(abs_path)
+    all_coords = np.asarray(atom_array.coord, dtype=np.float64)
+    has_element = hasattr(atom_array, "element") and atom_array.element is not None
     chain_order: list[str] = []
     per_chain_residues: dict[str, dict[tuple[int, str], dict]] = {}
     for idx in range(atom_array.array_length()):
@@ -190,16 +211,22 @@ def _read_structure_chains_cached(abs_path: str, _mtime_ns: int, _size: int) -> 
         res_id = int(atom_array.res_id[idx])
         ins_code = str(atom_array.ins_code[idx]).strip()
         atom_name = str(atom_array.atom_name[idx]).strip()
+        element = str(atom_array.element[idx]).strip() if has_element else ""
         if chain_id not in per_chain_residues:
             chain_order.append(chain_id)
             per_chain_residues[chain_id] = {}
         entry = per_chain_residues[chain_id].setdefault(
             (res_id, ins_code),
-            {"aa": aa, "atoms": set(), "ca": None},
+            {"aa": aa, "atoms": set(), "bb": [None, None, None, None], "heavy": {}},
         )
         entry["atoms"].add(atom_name)
-        if atom_name == "CA":
-            entry["ca"] = np.asarray(atom_array.coord[idx], dtype=np.float64)
+        coord = all_coords[idx]
+        is_finite = bool(np.all(np.isfinite(coord)))
+        bb_idx = _BACKBONE_FIT_INDEX.get(atom_name)
+        if bb_idx is not None and is_finite:
+            entry["bb"][bb_idx] = coord
+        if is_finite and not _is_hydrogen_atom(atom_name, element):
+            entry["heavy"][atom_name] = coord
 
     items: list[tuple[str, ChainStructure]] = []
     for chain_id in chain_order:
@@ -212,14 +239,30 @@ def _read_structure_chains_cached(abs_path: str, _mtime_ns: int, _size: int) -> 
             continue
         seq = "".join(info["aa"] for _, info in residues)
         res_ids = tuple(int(r) for r, _ in residues)
-        ca_coords = np.zeros((len(residues), 3), dtype=np.float64)
-        ca_mask = np.zeros((len(residues),), dtype=bool)
+        n_res = len(residues)
+        bb_coords = np.zeros((n_res, 4, 3), dtype=np.float64)
+        bb_mask = np.zeros((n_res, 4), dtype=bool)
+        heavy_coord_list: list[np.ndarray] = []
+        heavy_res_list: list[int] = []
         for pos, (_, info) in enumerate(residues):
-            if info["ca"] is not None and np.all(np.isfinite(info["ca"])):
-                ca_coords[pos] = info["ca"]
-                ca_mask[pos] = True
-        ca_coords.setflags(write=False)
-        ca_mask.setflags(write=False)
+            bb_list = info["bb"]
+            for a_idx in range(4):
+                if bb_list[a_idx] is not None:
+                    bb_coords[pos, a_idx] = bb_list[a_idx]
+                    bb_mask[pos, a_idx] = True
+            for h_coord in info["heavy"].values():
+                heavy_coord_list.append(h_coord)
+                heavy_res_list.append(pos)
+        ca_coords = bb_coords[:, 1].copy()
+        ca_mask = bb_mask[:, 1].copy()
+        if heavy_coord_list:
+            heavy_coords = np.asarray(heavy_coord_list, dtype=np.float64)
+            heavy_res_idx = np.asarray(heavy_res_list, dtype=np.int32)
+        else:
+            heavy_coords = np.zeros((0, 3), dtype=np.float64)
+            heavy_res_idx = np.zeros((0,), dtype=np.int32)
+        for arr in (ca_coords, ca_mask, bb_coords, bb_mask, heavy_coords, heavy_res_idx):
+            arr.setflags(write=False)
         items.append(
             (
                 chain_id,
@@ -229,6 +272,10 @@ def _read_structure_chains_cached(abs_path: str, _mtime_ns: int, _size: int) -> 
                     res_ids=res_ids,
                     ca_coords=ca_coords,
                     ca_mask=ca_mask,
+                    bb_coords=bb_coords,
+                    bb_mask=bb_mask,
+                    heavy_coords=heavy_coords,
+                    heavy_res_idx=heavy_res_idx,
                 ),
             )
         )
@@ -1246,6 +1293,12 @@ def build_mol1_job_spec(
         no_fp8=no_fp8,
     )
 
+    raw_copies = settings.get("copies")
+    try:
+        binder_copies = max(1, int(raw_copies)) if raw_copies is not None else 1
+    except (TypeError, ValueError):
+        binder_copies = 1
+
     return Mol1JobSpec(
         design=design,
         state_name=state_name,
@@ -1263,5 +1316,6 @@ def build_mol1_job_spec(
         a3m_paths=a3m_paths,
         target_a3m_paths=target_fetched_a3ms if msa_active else (),
         msa_active=msa_active,
+        binder_copies=binder_copies,
         warnings=tuple(notes),
     )

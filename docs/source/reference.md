@@ -485,6 +485,11 @@ A sweep needs `max_trajectories`, divides its budget between arms, and disables 
 | `design_workers` | Unset | Cap total workers across the allocation. |
 | `gpu_ids` | All visible | Select a subset of visible GPUs. |
 | `worker_launch_stagger` | 0 seconds | Space worker starts to reduce startup pressure. |
+| `mol1` | false | Run orthogonal `cf-af3` Mol-1 co-folding validation and ranking (enabled by `--mol1`). |
+| `mol1_max_rmsd` | `2.5` Å | Maximum epitope-aligned binder interface backbone RMSD (`Mol1_iB_RMSD`) for the Mol-1 pose gate; `≤ 0` disables. See [Mol-1 validation](outputs.md#mol-1-validation). |
+| `mol1_pose_gate` | true | Enable the Mol-1 interface pose gate (`Mol1_iB_RMSD ≤ mol1_max_rmsd`, `Mol1_Fnat ≥ 0.50`, `Mol1_Epitope_RMSD ≤ 2.5 Å`). False (or `--no-pose-gate`) disables pose gating while keeping the steric clash veto. |
+| `mol1_recycles`, `mol1_samples`, `mol1_steps`, `mol1_seed` | 19, 5, 200, 101 | Mol-1 trunk recycles (`N+1` passes), mean-aggregated diffusion samples, diffusion steps and seed. |
+| `mol1_msa`, `mol1_msa_server` | true, default | Cache target-only ColabFold MSAs per campaign; false runs offline template-only mode. |
 
 Worker packing is limited by GPU memory, host memory and the campaign's attempt budget; sweep fan-out uses the budget of one arm. A trajectory-only run uses one worker per GPU. Lengths can be divided among workers, so faster length groups can appear more often in results. See [execution and environment overrides](installation.md#gpu-and-memory-controls) for scheduling, caches and GPU visibility.
 

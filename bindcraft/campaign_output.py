@@ -94,7 +94,7 @@ def is_recorded_reading(value) -> bool:
     return isinstance(value, float) or (getattr(value, 'ndim', None) == 0 and getattr(value, 'dtype', None) is not None and value.dtype.kind == 'f')
 
 DESIGN_IDENTITY_COLUMNS = ('rank', 'BC2_Rank', 'trajectory', 'design', 'length', 'outcome')
-LEADING_CONFIDENCE_COLUMNS = ('Mol1_i_pTM', 'Mol1_Best_i_pTM', 'Mol1_Pose_RMSD', 'Mol1_Pose_Pass', 'Mol1_Status', RANKING_METRIC, 'i_pTM', 'pLDDT', 'pTM', 'i_pAE', 'Unbound_Binder_pLDDT', 'Target_pLDDT')
+LEADING_CONFIDENCE_COLUMNS = ('Mol1_i_pTM', 'Mol1_Best_i_pTM', 'Mol1_iB_RMSD', 'Mol1_Fnat', 'Mol1_Epitope_RMSD', 'Mol1_Pose_RMSD', 'Mol1_Pose_Pass', 'Mol1_Status', RANKING_METRIC, 'i_pTM', 'pLDDT', 'pTM', 'i_pAE', 'Unbound_Binder_pLDDT', 'Target_pLDDT')
 SEQUENCE_COLUMNS = ('Binder_Sequence', 'Interface_Binder_Residues', 'Interface_Target_Residues')
 TRAILING_METADATA_COLUMNS = ('Timing', 'failed_filters', 'hash', 'phase', 'round', 'terminated', 'autotuned', TARGET_NAME_COLUMN, TARGET_WEIGHT_COLUMN, 'settings_core', 'settings_modality', 'settings_property', 'settings_target', 'settings_overrides')
 

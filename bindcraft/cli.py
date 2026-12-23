@@ -22,7 +22,7 @@ USAGE = '\n'.join(('usage: bindcraft design <settings.json> [--core NAME] [--mod
                    '       bindcraft warmup <settings.json> [--core NAME] [--modality NAME[,NAME]] [--set KEY=VALUE]...',
                    '       bindcraft score <design.cif> [--binder CHAINS] [--target CHAINS] [--hotspots SPANS]',
                    '       bindcraft rank <campaign folder> [--on METRIC] [--list]',
-                   '       bindcraft mol1-rank <campaign folder> [--table accepted|candidates] [--top N] [--max-rmsd 2.5] [--no-msa] [--msa-server URL]',
+                   '       bindcraft mol1-rank <campaign folder> [--table accepted|candidates] [--top N] [--max-rmsd 2.5] [--no-pose-gate] [--no-msa] [--msa-server URL]',
                    '       bindcraft filter <campaign folder> [--where METRIC>=VALUE]... [--filters FILE] [--list]',
                    '       bindcraft campaign_output [<campaign folder> ...]',
                    '       bindcraft archive|unarchive <campaign folder>',
@@ -424,15 +424,22 @@ def _cli_tpu_chip_plan(settings_path: str, assignments: list[str] = ()) -> tuple
     if not _tpu.tpu_requested():
         return [], None
     chips = _tpu.visible_tpu_chips()
-    if len(chips) < 2:
+    if not chips:
         return [], None
     settings = _resolve_cli_settings(settings_path, assignments)
+    mol1_enabled = bool(settings.get('mol1'))
+    if len(chips) < 2 and not mol1_enabled:
+        return [], None
     selector = os.environ.get('BINDCRAFT_TPU_IDS', os.environ.get('BINDCRAFT_GPU_IDS', settings.get('gpu_ids')))
     selected, missing = _tpu.resolve_tpu_chip_selection(chips, selector)
     if missing:
         raise ValueError(f'requested TPU chips {missing} are not visible to this process')
     if not selected:
         return [], None
+    # Cloud TPU /dev/vfio/<n> is single-process exclusive: keep the parent CPU-only even for
+    # 1-chip --mol1 runs so the AF2 worker exits and releases the chip before Mol-1 catch-up.
+    if mol1_enabled:
+        return (selected if settings.get('auto_multi_gpu', True) else selected[:1]), None
     if not settings.get('auto_multi_gpu', True):
         return [], selected[0]
     if len(selected) < 2:
@@ -483,7 +490,7 @@ def design(settings_path: str, assignments: list[str]=(), metadata_path: str | N
             raise SystemExit(2)
     else:
         from bindcraft import _tpu
-        if 'BINDCRAFT_WORKER_ID' not in os.environ and _tpu.tpu_requested() and len(_tpu.visible_tpu_chips()) >= 2:
+        if 'BINDCRAFT_WORKER_ID' not in os.environ and _tpu.tpu_requested():
             try:
                 preinit_fanout, preinit_single = _cli_tpu_chip_plan(settings_path, assignments)
             except ValueError as refusal:

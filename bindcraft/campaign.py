@@ -1256,8 +1256,17 @@ def _score_newly_accepted_mol1(project_folder: str, accepted_names: list[str], s
     """Run optional inline Mol-1 validation on newly committed accepted designs without blocking BC2 acceptance."""
     if not accepted_names or not settings.get('mol1'):
         return
+    from bindcraft import _accel_tpu, _tpu
     from bindcraft._mol1 import inline_mol1_memory_cap_gb, live_cuda_free_gib, live_metal_headroom_gib, resolve_mol1_inline_mode, should_run_inline_mol1
     from bindcraft._mol1_inputs import DEFAULT_MSA_INLINE_TIMEOUT_SECONDS
+    is_tpu = bool(_accel_tpu.is_tpu_backend() or os.environ.get('BINDCRAFT_TPU_PARENT_CHIPS', '').strip() or _tpu.tpu_requested())
+    if is_tpu:
+        _allow_tpu, reason = should_run_inline_mol1(settings, is_tpu=True)
+        print(f'mol1 inline deferred for {len(accepted_names)} accepted design(s) ({reason})', flush=True)
+        update_accepted_design_metrics(project_folder, {d: {'Mol1_Status': 'deferred'} for d in accepted_names})
+        if catchup_queue is not None:
+            catchup_queue.enqueue(accepted_names)
+        return
     inline_mode = resolve_mol1_inline_mode(settings)
     gpu_shared = _is_gpu_shared()
     if inline_mode == 'never' or (inline_mode == 'auto' and gpu_shared):
@@ -1315,21 +1324,37 @@ def _finalize_campaign_mol1(project_folder: str, settings: dict, *, workers_exit
     """Catch up any deferred Mol-1 designs at campaign close, refresh summary.csv, and print a coverage summary."""
     if not settings.get('mol1'):
         return
+    from bindcraft import _tpu
     from bindcraft.mol1_rank import _count_row_statuses, score_campaign_mol1
+    parent_tpu_chips = [tok.strip() for tok in os.environ.get('BINDCRAFT_TPU_PARENT_CHIPS', '').split(',') if tok.strip()]
+    is_tpu = bool(parent_tpu_chips or _tpu.tpu_requested())
     if not workers_exited:
         try:
             jax.clear_caches()
         except Exception:
             pass
         gc.collect()
-        if _apple.is_metal_backend():
+        if is_tpu:
+            pass
+        elif _apple.is_metal_backend():
             _apple.maybe_clear_metal_cache(force=True)
         else:
             from bindcraft import _accel_cuda
             if _accel_cuda.is_cuda_backend():
                 _accel_cuda.trim_cuda_async_mempool()
-    if _apple.is_metal_backend():
-        allowed_gpus: list[str | None] = [None]
+    if is_tpu:
+        chips = parent_tpu_chips or _tpu.visible_tpu_chips()
+        if parent_tpu_chips and os.environ.get('BINDCRAFT_TPU_PARENT_RESOLVED', '').strip() == '1':
+            allowed_gpus: list[str | None] = list(parent_tpu_chips)
+        else:
+            selector = os.environ.get('BINDCRAFT_TPU_IDS', os.environ.get('BINDCRAFT_GPU_IDS', settings.get('gpu_ids')))
+            try:
+                selected, _missing = _tpu.resolve_tpu_chip_selection(chips, selector) if chips else ([], [])
+                allowed_gpus = list(selected) if selected else (list(chips) or [None])
+            except ValueError:
+                allowed_gpus = list(chips) or [None]
+    elif _apple.is_metal_backend():
+        allowed_gpus = [None]
     else:
         try:
             selected = selected_design_gpus(os.environ.get('BINDCRAFT_GPU_IDS', settings.get('gpu_ids')))

@@ -2,7 +2,7 @@
 
 [Reference Documentation](reference.md) · [Installation and running](installation.md) · [Examples](examples.md) · README (in your BindCraft2 repo's top level)
 
-[Files](#files) · [Table conventions](#reading-the-tables) · [Measurements](#measurements) · [Trajectory viewers](#trajectory-records-and-viewers) · [Ranking and filtering](#ranking-and-refiltering) · [Sweeps](#sweeps)
+[Files](#files) · [Table conventions](#reading-the-tables) · [Measurements](#measurements) · [Mol-1 validation](#mol-1-validation) · [Trajectory viewers](#trajectory-records-and-viewers) · [Ranking and filtering](#ranking-and-refiltering) · [Sweeps](#sweeps)
 
 Open `3_Ranked/!_Ranked.csv` first, then inspect the corresponding structures. Acceptance means the configured computational checks passed. It does not establish affinity, specificity or experimental stability. If nothing has been accepted, inspect `2_Refolded/!_Refolded.csv` for failed filters, then `1_Trajectories/!_Trajectories.csv` for attempts stopped before redesign.
 
@@ -188,6 +188,39 @@ Use `filters.<metric>.params` to change a measurement's definition. Changing a c
 | `Interface_<X>_Count` | `cutoff=4.0` |
 
 Distance parameters use Å; sequence separations and terminal lengths count residues. `epitope_cutoff` defines the protected target neighbourhood; `interface_residues` explicitly fixes the moving interface for an RMSD comparison. Domain parameters match the settings reference. Humanization parameters choose the sequence panel and its relative contributions. `terminus` selects `n`, `c` or `both`; the named terminal metrics already select the appropriate choice. Amino-acid count names select their one-letter residue; a custom `amino_acid` parameter can override that selection.
+
+## Mol-1 validation
+
+When `--mol1` or `turbocraft2 mol1-rank` runs, Mol-1 co-folds each design against each positive target state (mean-aggregated across `mol1_samples`, default 5) and checks whether the top predicted complex reproduces the BindCraft2 reference binding interface.
+
+### How Mol-1 poses are calculated
+
+Interface sets are defined strictly from the **reference** BindCraft2 complex using minimum inter-residue heavy-atom (non-hydrogen) distances `d_ref(i, j)` between target residue `i` and binder residue `j`:
+
+- **Target epitope (`E`):** target residues within `10.0 Å` of the binder.
+- **Binder interface (`B`):** binder residues within `8.0 Å` of the target.
+- **Native contacts (`C_ref`):** `(i, j)` residue pairs within `5.0 Å`.
+
+The predicted complex is Kabsch-aligned onto the reference using backbone atoms (`N, CA, C, O`) of **`E` alone**, and that rigid transform is applied to the binder without refitting. All metrics are computed in this epitope frame:
+
+| Column | Definition / gate criterion |
+| --- | --- |
+| `Mol1_iB_RMSD` | Backbone (`N, CA, C, O`) RMSD over binder interface `B` in the epitope-aligned frame (Å). Gate: `≤ mol1_max_rmsd` (default `2.5 Å`, `--max-rmsd`). |
+| `Mol1_Fnat` | Fraction of reference `< 5.0 Å` heavy-atom residue-pair contacts retained in the prediction. Gate: `≥ 0.50`. |
+| `Mol1_Epitope_RMSD` | Backbone (`N, CA, C, O`) RMSD over target epitope `E` after alignment (Å). Gate: `≤ 2.5 Å`. |
+| `Mol1_Contact_Precision` | Fraction of predicted `< 5.0 Å` target–binder contacts present in `C_ref` (diagnostic; minimum across engaged copies for multi-copy binders). |
+| `Mol1_Ref_Contacts` | Count of reference `< 5.0 Å` contact pairs `|C_ref|` (diagnostic; minimum across engaged copies for multi-copy binders). |
+| `Mol1_Pose_RMSD` | Global target-aligned binder Cα RMSD (Å, diagnostic only; not used for gating). |
+| `Mol1_Pose_Pass`, `Mol1_Status` | `Mol1_Pose_Pass` is `1` (pass or gate disabled), `0` (mismatch), or blank (unverified, targetless, or failed), and can be `1` alongside a clash. `Mol1_Status` (`ok`, `unverified_pose`, `pose_mismatch`, `clash`, `deferred`, `failed`) is authoritative; steric clashes (`Mol1_has_clash=1`) veto independently. |
+
+**Modality and edge-case rules:**
+
+- **Minimum support:** Interfaces with fewer than `6` reference contacts, fewer than `3` contacting residues on either side, or a degenerate/collinear epitope fit return `unverified_pose` rather than certifying a pose from sparse contacts.
+- **Multi-chain targets and binders (scFv/Fab):** Target epitopes are fitted jointly; VH and VL binder interfaces are evaluated together in that shared epitope frame (excluding intra-binder contacts).
+- **Multi-copy binders and homomers:** Each reference-engaged binder copy must pass (reporting worst-copy RMSDs and minimum `Fnat`, `Contact_Precision`, and `Ref_Contacts`; returns `unverified_pose` if no single copy reaches minimum support). Identical homomer chains use one consistent chain assignment across all metrics (`unverified_pose` if symmetry exceeds the exact search budget without a passing match while predicted target–binder contacts remain; detached binders return `pose_mismatch`).
+- **Peptides and targetless oligomers:** Backbone `N/CA/C/O` requires no Cβ atoms (supporting Gly-rich and cyclic peptides without cyclic register shifts). Targetless oligomers bypass the target–binder pose gate.
+- **Knobs:** Tune the interface RMSD ceiling with `--max-rmsd` (`mol1_max_rmsd`, default `2.5 Å`; `≤ 0` disables) or disable the pose gate with `--no-pose-gate` (`mol1_pose_gate: false`). Steric clash vetoing stays active. Changing pose gate settings reuses cached Mol-1 folds without rerunning inference.
+- **Ranking tiers:** `3_Ranked/!_Ranked.csv` orders `ok` (by `Mol1_i_pTM`) above `unverified_pose`, above `pose_mismatch`/`clash`, above `deferred`/`failed`/unscored.
 
 ## Trajectory records and viewers
 

@@ -760,9 +760,15 @@ def launch_design_workers(plan: list[dict], log_directory: str, worker_command: 
             log_file.close()
 
 def dispatch_design_workers(settings: dict, log_directory: str, residue_count: int | None=None, worker_command: list[str] | None=None, project_folders: tuple[str, ...]=(), worker_arguments: tuple[str, ...]=(), trajectory_budget: int | None=None, report_close: bool=True) -> int | None:
-    if running_as_design_worker() or not settings.get('auto_multi_gpu', True):
+    parent_tpu_cpu_only = bool(os.environ.get('BINDCRAFT_TPU_PARENT_CHIPS', '').strip())
+    if running_as_design_worker() or (not settings.get('auto_multi_gpu', True) and not parent_tpu_cpu_only):
         return None
     plan = plan_design_workers(settings, residue_count, trajectory_budget)
+    if not plan and parent_tpu_cpu_only and settings.get('mol1'):
+        # Keep the CPU-only TPU parent off VFIO even when auto_multi_gpu=False by running 1 child worker.
+        chips = visible_design_tpus()
+        if chips:
+            plan = [{'tpu': chips[0], 'card': chips[0], 'residue_count': residue_count, 'lengths': ()}]
     if trajectory_budget and len(plan) >= trajectory_budget:
         print(f'campaign fan-out held to {len(plan)} design worker(s) by a budget of {trajectory_budget} trajectories: a worker beyond the budget claims none', flush=True)
     if not plan:
@@ -770,8 +776,7 @@ def dispatch_design_workers(settings: dict, log_directory: str, residue_count: i
     is_tpu_plan = all(worker.get('tpu') is not None for worker in plan)
     if is_tpu_plan:
         visible_tpus = visible_design_tpus()
-        parent_cpu_only = bool(os.environ.get('BINDCRAFT_TPU_PARENT_CHIPS', '').strip())
-        if len(plan) == 1 and not parent_cpu_only and (not visible_tpus or plan[0]['tpu'] == visible_tpus[0]):
+        if len(plan) == 1 and not parent_tpu_cpu_only and not settings.get('mol1') and (not visible_tpus or plan[0]['tpu'] == visible_tpus[0]):
             return None
     else:
         visible = visible_design_gpus()

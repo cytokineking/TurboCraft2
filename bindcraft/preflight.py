@@ -149,8 +149,6 @@ def tpu_backend_problems(design_settings: BinderDesignSettings) -> list[str]:
     problems = []
     if design_settings.settings.get('use_cueq'):
         problems.append('use_cueq is not supported on Google Cloud TPU; set use_cueq=false')
-    if design_settings.settings.get('mol1'):
-        problems.append('mol1 (native cf-af3) is CUDA/Metal-only and not yet supported on Google Cloud TPU; run with mol1=false on TPU and run post-hoc "turbocraft2 mol1-rank <folder>" on a GPU host')
     attn_backend = str(design_settings.settings.get('attention_backend', 'auto') or 'auto').strip().lower()
     if attn_backend == 'cudnn':
         problems.append('attention_backend="cudnn" is CUDA-only and not supported on Google Cloud TPU; use "auto", "pallas", "xla", "chunked", or "stock"')
@@ -159,8 +157,6 @@ def tpu_backend_problems(design_settings: BinderDesignSettings) -> list[str]:
 def mol1_problems(design_settings: BinderDesignSettings) -> list[str]:
     if not design_settings.settings.get('mol1'):
         return []
-    if _is_target_tpu_backend():
-        return []  # reported cleanly by tpu_backend_problems()
     from bindcraft._mol1 import preflight_mol1
     try:
         preflight_mol1(design_settings.settings)
