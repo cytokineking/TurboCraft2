@@ -6,7 +6,7 @@ import jax.numpy as jnp
 from dataclasses import replace
 from jax import Array
 from bindcraft.protein import AMINO_ACIDS, Protein, ProteinStates, ResidueFlags, has_residue_flag, parse_residue_length_choices, selected_chain_names, structure_chain_labels, structure_chain_names, structure_source_description, superposed_on_reference_target, target_chain_name, target_fit_quality
-from bindcraft.af2 import campaign_length_bucket, padded_prediction_complex, padded_prediction_length
+from bindcraft.af2 import DEFAULT_LENGTH_BUCKET, campaign_length_bucket, padded_prediction_complex, padded_prediction_length
 from bindcraft.design_identity import target_conformation_fingerprint
 from bindcraft.loss import DesignLoss, build_design_losses, induced_fit_binder_alone_losses, induced_fit_hinge_names, sampled_loss_weights
 from bindcraft.sequence_optimization import OMITTED_AMINO_ACID_LOGIT
@@ -192,8 +192,10 @@ def initialize_design_trajectory(design_settings: BinderDesignSettings, key: Arr
     multi_chain_binders = (design_settings.binder_chains,) if design_settings.binder.copies > 1 else ()  #for oligomers
     target_chain = design_settings.settings.get('target_chain', 'target')
     protein_states: ProteinStates = {name: {**binder, target_chain_name(target_chain, name): protein} for name, protein in targets.items()} or {'seed': dict(binder)}
-    #bucket length, for multi-domain domain splits
-    bucket_length = padded_prediction_length(len(next(iter(binder.values()))), campaign_length_bucket(design_settings.settings))
+    # Keep multi-domain split boundaries anchored to DEFAULT_LENGTH_BUCKET (or explicit setting),
+    # never shifting domain sizes when TC2_METAL_LENGTH_BUCKET_SIZE changes padding cadence.
+    domain_bucket_size = int(design_settings.settings.get('length_bucket_size') or DEFAULT_LENGTH_BUCKET)
+    bucket_length = padded_prediction_length(len(next(iter(binder.values()))), domain_bucket_size)
     losses = build_design_losses(design_settings.settings, {target.name: target.weight for target in design_settings.targets}, bucket_length, trajectory_seed)
     if induced_fit_hinge_names(losses):
         if len(targets) != 1:

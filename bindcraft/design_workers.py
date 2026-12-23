@@ -3,6 +3,7 @@
 # SPDX-License-Identifier: LicenseRef-BindCraft2-SAL AND LicenseRef-AriaxBio-SAL-1.0
 import ctypes
 import json
+import math
 import os
 import signal
 import subprocess
@@ -10,6 +11,7 @@ import sys
 import threading
 import time
 import tempfile
+from collections.abc import Mapping
 
 DESIGN_ACTIVATION_BYTES_PER_RESIDUE_PAIR = 38000
 DESIGN_MODEL_RESIDENT_GB = 3.4
@@ -26,6 +28,7 @@ MAXIMUM_WORKERS_PER_GPU = 8
 AUTOMATIC_WORKERS_PER_GPU = 1
 LEGACY_AUTOMATIC_WORKERS_PER_GPU = 7
 TRAJECTORY_ONLY_WORKERS_PER_GPU = 1
+METAL_GPU_DEVICE_ID = 'metal:0'
 CUDA_UUID_BYTES = 16
 
 def running_as_design_worker() -> bool:
@@ -110,14 +113,226 @@ def design_workers_per_gpu(settings: dict, free_gb: float, residue_count: int | 
 
 HOST_MEMORY_PER_WORKER_GB = 4.0
 
+def _env_positive_int(env: Mapping[str, str], name: str) -> int | None:
+    raw = str(env.get(name, '')).strip()
+    if not raw:
+        return None
+    val = int(raw)
+    return val if val > 0 else None
+
+def _metal_backend_selected() -> bool:
+    from bindcraft import _apple
+    return _apple.metal_requested()
+
+def _total_and_available_ram_gib() -> tuple[float | None, float | None]:
+    if sys.platform == 'darwin':
+        try:
+            from bindcraft import _metal_memory_policy as mem_policy
+            snap = mem_policy.query_unified_memory()
+            if snap.total_bytes > 0:
+                avail_bytes = max(0, snap.total_bytes - snap.claimed_bytes)
+                return float(snap.total_bytes) / float(1 << 30), float(avail_bytes) / float(1 << 30)
+        except Exception:
+            pass
+    try:
+        import psutil
+        vm = psutil.virtual_memory()
+        total_gib = float(vm.total) / float(1 << 30)
+        avail_gib = float(min(int(vm.available), int(vm.total))) / float(1 << 30)
+        return total_gib, avail_gib
+    except Exception:
+        pass
+    total_gib: float | None = None
+    avail_gib: float | None = None
+    if sys.platform == 'darwin':
+        try:
+            out = subprocess.run(['sysctl', '-n', 'hw.memsize'], capture_output=True, text=True, timeout=5, check=True).stdout.strip()
+            total_gib = float(int(out)) / float(1 << 30)
+        except (OSError, ValueError, subprocess.SubprocessError):
+            total_gib = None
+        return total_gib, avail_gib
+    try:
+        with open('/proc/meminfo') as meminfo:
+            for line in meminfo:
+                if line.startswith('MemTotal:'):
+                    total_gib = float(int(line.split()[1])) / float(1 << 20)
+                elif line.startswith('MemAvailable:'):
+                    avail_gib = float(int(line.split()[1])) / float(1 << 20)
+    except (OSError, ValueError):
+        pass
+    return total_gib, avail_gib
+
+def _metal_budget_decision(
+    worker_count: int,
+    *,
+    system_ram_gib: float | None=None,
+    available_ram_gib: float | None=None,
+    env: Mapping[str, str] | None=None,
+):
+    from bindcraft import _metal_memory_policy as mem_policy
+
+    environ = os.environ if env is None else env
+    planner_env = {k: str(v) for k, v in environ.items() if k != 'METALJAX_MEM_BUDGET_MB'}
+    workers = max(1, int(worker_count))
+    if system_ram_gib is not None or available_ram_gib is not None:
+        if system_ram_gib is None:
+            total_gib, queried_avail = _total_and_available_ram_gib()
+            if total_gib is None:
+                return None
+            avail_gib = queried_avail if available_ram_gib is None else float(available_ram_gib)
+        else:
+            total_gib = float(system_ram_gib)
+            avail_gib = total_gib if available_ram_gib is None else float(available_ram_gib)
+        if not math.isfinite(total_gib) or total_gib <= 0.0:
+            return None
+        eff_avail = min(max(0.0, avail_gib), total_gib)
+        total_bytes = int(total_gib * (1 << 30))
+        claimed_bytes = max(0, total_bytes - int(eff_avail * (1 << 30)))
+        snapshot = mem_policy.UnifiedMemorySnapshot(
+            total_bytes=total_bytes,
+            free_bytes=int(eff_avail * (1 << 30)),
+            speculative_bytes=0,
+            active_bytes=0,
+            inactive_bytes=0,
+            wired_bytes=claimed_bytes,
+            purgeable_bytes=0,
+            file_backed_bytes=0,
+            anonymous_bytes=0,
+            compressor_bytes=0,
+            claimed_bytes=claimed_bytes,
+            reclaimable_bytes=0,
+            pressure_level=1,
+            source='planner_override',
+        )
+        self_fp = 0
+    else:
+        snapshot = None
+        self_fp = None
+    decision = mem_policy.compute_memory_budget(
+        snapshot,
+        env=planner_env,
+        self_footprint_bytes=self_fp,
+        worker_count=workers,
+        include_cbuf_env=False,
+    )
+    if decision.snapshot.total_bytes <= 0:
+        return None
+    return decision
+
+def _metal_usable_memory_mb(
+    total_gib: float | None,
+    available_gib: float | None,
+    env: Mapping[str, str],
+) -> int | None:
+    if total_gib is None or not math.isfinite(total_gib) or total_gib <= 0.0:
+        return None
+    decision = _metal_budget_decision(1, system_ram_gib=total_gib, available_ram_gib=available_gib, env=env)
+    if decision is None:
+        return None
+    usable_mb = decision.budget_bytes // (1 << 20)
+    explicit_budget = _env_positive_int(env, 'METALJAX_MEM_BUDGET_MB')
+    if explicit_budget is not None:
+        usable_mb = min(usable_mb, explicit_budget)
+    return max(0, int(usable_mb))
+
+def partition_metal_memory_budget_mb(
+    worker_count: int,
+    *,
+    system_ram_gib: float | None=None,
+    available_ram_gib: float | None=None,
+    env: Mapping[str, str] | None=None,
+) -> int:
+    """Partition reclaim-aware Apple Silicon unified memory across concurrent Metal workers via _metal_memory_policy."""
+    environ = os.environ if env is None else env
+    workers = max(1, int(worker_count))
+    explicit_budget = _env_positive_int(environ, 'METALJAX_MEM_BUDGET_MB')
+    decision = _metal_budget_decision(
+        workers,
+        system_ram_gib=system_ram_gib,
+        available_ram_gib=available_ram_gib,
+        env=environ,
+    )
+    if decision is None:
+        usable_mb = explicit_budget if explicit_budget is not None else 256 * workers
+        return max(256, usable_mb // workers)
+    budget_mb = decision.budget_bytes // (1 << 20)
+    if explicit_budget is not None:
+        budget_mb = min(budget_mb, max(256, explicit_budget // workers))
+    return max(256, int(budget_mb))
+
+def resolve_metal_worker_count(
+    settings: dict,
+    residue_count: int | None=None,
+    *,
+    trajectory_budget: int | None=None,
+    system_ram_gib: float | None=None,
+    available_ram_gib: float | None=None,
+    variable_length: bool | None=None,
+    env: Mapping[str, str] | None=None,
+) -> int:
+    """Choose concurrent Metal design worker count for Apple Silicon unified memory.
+
+    Automatic Metal execution is frozen at 1 worker because a single worker with
+    fused TurboCraft2 kernels saturates GPU compute without duplicating JIT
+    compiles or unified-memory footprints. Explicit ``workers_per_gpu=N`` still
+    opts in, capped by unified-memory safety guards and ``TC2_METAL_MAX_WORKERS``.
+    """
+    del variable_length
+    from bindcraft.settings import resolve_fast_kernels
+    environ = os.environ if env is None else env
+    requested = str(environ.get('BINDCRAFT_WORKERS_PER_GPU', settings.get('workers_per_gpu', 'auto'))).strip().lower() or 'auto'
+    raw_metal_max = str(environ.get('TC2_METAL_MAX_WORKERS', '')).strip()
+    env_metal_max = int(raw_metal_max) if raw_metal_max else None
+    if requested == 'auto' or requested == '1' or (env_metal_max is not None and env_metal_max <= 1):
+        return 1
+    if trajectory_budget is not None and int(trajectory_budget) < 2:
+        return 1
+    design_worker_limit = _env_positive_int(environ, 'BINDCRAFT_DESIGN_WORKERS') or (int(settings['design_workers']) if settings.get('design_workers') else None)
+    if design_worker_limit == 1:
+        return 1
+
+    if system_ram_gib is None:
+        total_gib, queried_avail = _total_and_available_ram_gib()
+        avail_gib = queried_avail if available_ram_gib is None else available_ram_gib
+    else:
+        total_gib = float(system_ram_gib)
+        avail_gib = total_gib if available_ram_gib is None else float(available_ram_gib)
+
+    workers = max(1, int(requested))
+    if env_metal_max is not None:
+        workers = min(workers, env_metal_max)
+
+    env_global_max = _env_positive_int(environ, 'BINDCRAFT_MAX_WORKERS_PER_GPU')
+    setting_max = int(settings['max_workers_per_gpu']) if settings.get('max_workers_per_gpu') else None
+    global_max = env_global_max if env_global_max is not None else setting_max
+    if global_max is not None:
+        workers = min(workers, max(1, global_max))
+    if design_worker_limit is not None:
+        workers = min(workers, design_worker_limit)
+    if trajectory_budget is not None:
+        workers = min(workers, max(1, int(trajectory_budget)))
+
+    if total_gib is not None and residue_count and int(residue_count) > 0:
+        usable_mb = _metal_usable_memory_mb(total_gib, avail_gib, environ)
+        if usable_mb is not None:
+            fast_kernels = resolve_fast_kernels(settings)
+            est_gb = estimate_design_memory_gb(int(residue_count), fast_kernels=fast_kernels)
+            if est_gb > 0:
+                workers = min(workers, int((usable_mb / 1024.0) // est_gb))
+    return max(1, workers)
+
 def available_host_memory_gb() -> float:
     try:
         for line in open('/proc/meminfo'):
             if line.startswith('MemAvailable:'):
                 return int(line.split()[1]) / 1e6
     except OSError:
+        pass
+    try:
+        import psutil
+        return float(psutil.virtual_memory().available) / 1e9
+    except Exception:
         return 0.0
-    return 0.0
 
 def host_memory_worker_ceiling(gpu_count: int) -> int:
     available_gb = available_host_memory_gb()
@@ -201,6 +416,18 @@ def worker_residue_count(settings: dict, worker: dict, residue_count: int | None
 
 def plan_design_workers(settings: dict, residue_count: int | None=None, trajectory_budget: int | None=None) -> list[dict]:
     gpus = selected_design_gpus(os.environ.get('BINDCRAFT_GPU_IDS', settings.get('gpu_ids')))
+    if not gpus and _metal_backend_selected():
+        count = resolve_metal_worker_count(settings, residue_count, trajectory_budget=trajectory_budget)
+        plan = [{'gpu': METAL_GPU_DEVICE_ID, 'card': 0, 'memory_fraction': 0.0, 'backend': 'metal'} for _ in range(count)]
+        plan = assign_worker_length_buckets(plan, campaign_length_buckets(settings))
+        for worker in plan:
+            worker['residue_count'] = worker_residue_count(settings, worker, residue_count)
+        budget_mb = partition_metal_memory_budget_mb(len(plan)) if (len(plan) >= 2 or os.environ.get('METALJAX_MEM_BUDGET_MB', '').strip()) else None
+        for worker in plan:
+            worker['metal_worker_count'] = len(plan)
+            if budget_mb is not None:
+                worker['metal_budget_mb'] = budget_mb
+        return plan
     gpu_memory = design_gpu_memory_gb()
     worker_limit = int(os.environ.get('BINDCRAFT_DESIGN_WORKERS', settings.get('design_workers') or 0))
     plan = []
@@ -303,58 +530,151 @@ def report_campaign_close(project_folders: tuple[str, ...], requested_designs: i
         metric = ranking_metric or ('Mol1_i_pTM' if has_mol1_scores(read_metric_rows(accepted_table(project_folder))) else RANKING_METRIC)
         print(campaign_closed(accepted_design_count, trajectory_count, metric), flush=True)
 
+class _WorkerLaunchTerminated(BaseException):
+
+    def __init__(self, signum: int) -> None:
+        super().__init__(f'received signal {signum}')
+        self.signum = int(signum)
+
+
+def _signal_worker_group(process: subprocess.Popen, session_pids: set[int], sig: int) -> None:
+    if process.pid in session_pids:
+        try:
+            os.killpg(process.pid, sig)
+            return
+        except OSError:
+            pass
+    try:
+        if sig == signal.SIGTERM:
+            process.terminate()
+        else:
+            process.kill()
+    except OSError:
+        pass
+
+
+def _stop_worker_processes(
+    processes: list[subprocess.Popen],
+    session_pids: set[int],
+    sigterm_sent: set[int],
+    grace_seconds: float=5.0,
+) -> None:
+    for process in processes:
+        if process.poll() is None and process.pid not in sigterm_sent:
+            sigterm_sent.add(process.pid)
+            _signal_worker_group(process, session_pids, signal.SIGTERM)
+    deadline = time.monotonic() + grace_seconds
+    for process in processes:
+        if process.poll() is not None:
+            continue
+        remaining = max(0.0, deadline - time.monotonic())
+        try:
+            process.wait(timeout=remaining)
+        except subprocess.TimeoutExpired:
+            _signal_worker_group(process, session_pids, signal.SIGKILL)
+            try:
+                process.wait(timeout=5.0)
+            except subprocess.TimeoutExpired:
+                pass
+
+
 def launch_design_workers(plan: list[dict], log_directory: str, worker_command: list[str], launch_stagger_seconds: float=0.0, project_folders: tuple[str, ...]=(), requested_designs: int=0, max_trajectories: int | None=None, report_close: bool=True) -> int:
     os.makedirs(log_directory, exist_ok=True)
-    processes, log_files, relays, console = [], [], [], TrajectoryOrderedConsole()
+    processes, session_pids, sigterm_sent, log_files, relays, console = [], set(), set(), [], [], TrajectoryOrderedConsole()
     workers_on_card, launch_order = {}, []
     for worker_index, worker in enumerate(plan):
         rung = workers_on_card[worker['gpu']] = workers_on_card.get(worker['gpu'], -1) + 1
         launch_order.append((rung, worker_index, worker))
+    prev_handlers: dict[int, object] = {}
+    term_signum: list[int] = []
+    install_signals = threading.current_thread() is threading.main_thread()
+    if install_signals:
+        def _handle_term_signal(signum: int, _frame) -> None:
+            first = not term_signum
+            if first:
+                term_signum.append(int(signum))
+            for proc in list(processes):
+                if proc.poll() is None and proc.pid not in sigterm_sent:
+                    sigterm_sent.add(proc.pid)
+                    _signal_worker_group(proc, session_pids, signal.SIGTERM)
+            if first:
+                raise _WorkerLaunchTerminated(signum)
+
+        for sig in (signal.SIGTERM, getattr(signal, 'SIGHUP', None)):
+            if sig is None:
+                continue
+            prev_handlers[sig] = signal.getsignal(sig)
+            signal.signal(sig, _handle_term_signal)
     launched_rung = 0
     try:
-        for rung, worker_index, worker in sorted(launch_order):
-            if rung != launched_rung and launch_stagger_seconds:
-                time.sleep(launch_stagger_seconds)
-            launched_rung = rung
-            gpu_shared = '1' if workers_on_card.get(worker['gpu'], 0) >= 1 else '0'
-            environment = {**os.environ, 'CUDA_VISIBLE_DEVICES': worker['gpu'], 'BINDCRAFT_WORKER_ID': str(worker_index), 'BINDCRAFT_WORKER_COUNT': str(len(plan)), 'BINDCRAFT_GPU_SHARED': gpu_shared}
-            if worker.get('memory_fraction'):
-                environment['XLA_PYTHON_CLIENT_MEM_FRACTION'] = str(worker['memory_fraction'])
-            if worker.get('lengths'):
-                environment['BINDCRAFT_BINDER_LENGTHS'] = ','.join(str(length) for length in worker['lengths'])
-            if worker.get('cpus'):
-                environment['BINDCRAFT_WORKER_CPUS'] = ','.join(str(cpu) for cpu in worker['cpus'])
-            log_file = open(os.path.join(log_directory, f'{os.getpid()}_worker_{worker_index:02d}_gpu_{worker["card"]}.log'), 'a', buffering=1)
-            log_files.append(log_file)
-            process = subprocess.Popen(worker_command, env=environment, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1)
-            processes.append(process)
-            relay = threading.Thread(target=supervise_design_worker, args=(process, log_file, console, worker_index), daemon=True)
-            relay.start()
-            relays.append(relay)
-            print(f'worker={worker_index} gpu={worker["card"]} log={log_file.name}', flush=True)
-        for relay in relays:
-            relay.join()
-        exit_codes = [process.wait() for process in processes]
-        lost = sum(1 for exit_code in exit_codes if exit_code)
-        if lost:
-            console.aside(f'campaign closed {lost} of {len(exit_codes)} design worker(s) short: their trajectories are abandoned, and each is named above with its log')
-        if project_folders:
-            from bindcraft.campaign_output import campaign_folders, rank_accepted_designs, write_campaign_summary
-            expanded_folders = tuple(folder for root_folder in project_folders for folder in campaign_folders(root_folder))
-            for folder in expanded_folders:
-                rank_accepted_designs(folder)
-                write_campaign_summary(folder)
-        else:
-            expanded_folders = ()
-        if report_close:
-            report_campaign_close(expanded_folders or project_folders, requested_designs, max_trajectories)
-        return campaign_exit_status(exit_codes)
+        try:
+            for rung, worker_index, worker in sorted(launch_order):
+                if rung != launched_rung and launch_stagger_seconds:
+                    time.sleep(launch_stagger_seconds)
+                launched_rung = rung
+                gpu_shared = '1' if workers_on_card.get(worker['gpu'], 0) >= 1 else '0'
+                is_metal_worker = worker.get('backend') == 'metal'
+                environment = {**os.environ, 'BINDCRAFT_WORKER_ID': str(worker_index), 'BINDCRAFT_WORKER_COUNT': str(len(plan)), 'BINDCRAFT_GPU_SHARED': gpu_shared}
+                if is_metal_worker:
+                    from bindcraft import _metal_memory_policy as mem_policy
+                    mem_policy.strip_auto_mlx_cbuf_env(environment)
+                    worker_res = worker.get('residue_count') or None
+                    if worker_res:
+                        try:
+                            cbuf_updates = mem_policy.resolve_cbuf_env(env=environment, residue_count=int(worker_res))
+                        except ValueError:
+                            cbuf_updates = mem_policy.resolve_cbuf_env(env=environment, profile=mem_policy.DEFAULT_CBUF_PROFILE)
+                        if cbuf_updates:
+                            environment.update(cbuf_updates)
+                            environment[mem_policy.AUTO_MLX_CBUF_ENV] = '1'
+                            environment[mem_policy.AUTO_MLX_CBUF_KEYS_ENV] = ','.join(sorted(cbuf_updates))
+                    environment['TC2_METAL_WORKER_COUNT'] = str(worker.get('metal_worker_count', len(plan)))
+                    if worker.get('metal_budget_mb'):
+                        environment['METALJAX_MEM_BUDGET_MB'] = str(int(worker['metal_budget_mb']))
+                else:
+                    environment['CUDA_VISIBLE_DEVICES'] = worker['gpu']
+                if worker.get('memory_fraction'):
+                    environment['XLA_PYTHON_CLIENT_MEM_FRACTION'] = str(worker['memory_fraction'])
+                if worker.get('lengths'):
+                    environment['BINDCRAFT_BINDER_LENGTHS'] = ','.join(str(length) for length in worker['lengths'])
+                if worker.get('cpus'):
+                    environment['BINDCRAFT_WORKER_CPUS'] = ','.join(str(cpu) for cpu in worker['cpus'])
+                log_file = open(os.path.join(log_directory, f'{os.getpid()}_worker_{worker_index:02d}_gpu_{worker["card"]}.log'), 'a', buffering=1)
+                log_files.append(log_file)
+                process = subprocess.Popen(worker_command, env=environment, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1, start_new_session=is_metal_worker)
+                processes.append(process)
+                if is_metal_worker:
+                    session_pids.add(process.pid)
+                relay = threading.Thread(target=supervise_design_worker, args=(process, log_file, console, worker_index), daemon=True)
+                relay.start()
+                relays.append(relay)
+                print(f'worker={worker_index} gpu={worker["card"]} log={log_file.name}', flush=True)
+            for relay in relays:
+                relay.join()
+            exit_codes = [process.wait() for process in processes]
+            lost = sum(1 for exit_code in exit_codes if exit_code)
+            if lost:
+                console.aside(f'campaign closed {lost} of {len(exit_codes)} design worker(s) short: their trajectories are abandoned, and each is named above with its log')
+            if project_folders:
+                from bindcraft.campaign_output import campaign_folders, rank_accepted_designs, write_campaign_summary
+                expanded_folders = tuple(folder for root_folder in project_folders for folder in campaign_folders(root_folder))
+                for folder in expanded_folders:
+                    rank_accepted_designs(folder)
+                    write_campaign_summary(folder)
+            else:
+                expanded_folders = ()
+            if report_close:
+                report_campaign_close(expanded_folders or project_folders, requested_designs, max_trajectories)
+            return campaign_exit_status(exit_codes)
+        except _WorkerLaunchTerminated as exc:
+            return 128 + exc.signum
     finally:
-        for process in processes:
-            if process.poll() is None:
-                process.terminate()
-        for process in processes:
-            process.wait()
+        _stop_worker_processes(processes, session_pids, sigterm_sent)
+        for sig, prev in prev_handlers.items():
+            try:
+                signal.signal(sig, prev)
+            except (OSError, ValueError):
+                pass
         for log_file in log_files:
             log_file.close()
 
@@ -383,8 +703,12 @@ def dispatch_design_workers(settings: dict, log_directory: str, residue_count: i
         worker_command = [sys.executable, '-u', '-m', 'bindcraft.cli', 'design', worker_settings_path, *worker_arguments]
     from bindcraft.settings import resolve_fast_kernels
     fast_kernels = resolve_fast_kernels(settings)
-    memory_note = f' at {estimate_design_memory_gb(residue_count, fast_kernels=fast_kernels):.1f} GB each' if residue_count and (not any(worker.get('lengths') for worker in plan)) else ''
-    print(f"campaign fan-out: {len(plan)} design workers on GPUs {','.join(str(worker['card']) for worker in plan)}{memory_note}", flush=True)
+    if plan[0].get('backend') == 'metal':
+        budget_note = f" (budget {plan[0]['metal_budget_mb'] / 1024:.1f} GiB each)" if plan[0].get('metal_budget_mb') else ''
+        print(f'campaign fan-out: {len(plan)} design workers on Apple Silicon Metal{budget_note}', flush=True)
+    else:
+        memory_note = f' at {estimate_design_memory_gb(residue_count, fast_kernels=fast_kernels):.1f} GB each' if residue_count and (not any(worker.get('lengths') for worker in plan)) else ''
+        print(f"campaign fan-out: {len(plan)} design workers on GPUs {','.join(str(worker['card']) for worker in plan)}{memory_note}", flush=True)
     for worker_index, worker in enumerate(plan):
         if worker.get('lengths'):
             print(f"worker={worker_index} gpu={worker['card']} draws {len(worker['lengths'])} binder lengths from {min(worker['lengths'])} to {max(worker['lengths'])}, folded at {worker['residue_count']} padded residues at {estimate_design_memory_gb(worker['residue_count'], fast_kernels=fast_kernels):.1f} GB", flush=True)

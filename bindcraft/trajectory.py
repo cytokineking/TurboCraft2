@@ -131,6 +131,7 @@ def _first_iptm_scalar(predictions: StructurePredictions):
 
 def run_gradient_design_stage(protein_states: ProteinStates, design_model: DifferentiableProteinPredictor, losses: dict[str, DesignLoss], sequence_optimizer: SequenceOptimizer, design_schedule: DesignSchedule, record_sequence_update: Callable[[int, StructurePredictions], None] | None=None, select_best_round: bool=True, select_filtered_round: Callable[[ProteinStates, StructurePredictions], bool] | None=None, reference_predictions: StructurePredictions | None=None, first_sequence_update: int=0, refresh_reference_predictions: Callable[[ProteinStates, int, SequenceOptimizer], StructurePredictions | None] | None=None, early_exit_checkpoints: tuple[tuple[int, float], ...]=(), early_exit_outcome: dict | None=None, shadow_checkpoint_steps: tuple[int, ...]=(), shadow_checkpoint_values: dict[int, float | None] | None=None) -> tuple[ProteinStates, StructurePredictions | None]:
     from bindcraft.af import accel
+    from bindcraft.early_exit import should_evaluate_early_exit_synchronously
     accumulated_gradients: dict[str, list[Array]] = {}
     predictions = None
     sequence_updates = first_sequence_update
@@ -195,6 +196,7 @@ def run_gradient_design_stage(protein_states: ProteinStates, design_model: Diffe
 
     async_pipeline = (
         accel.fast_kernels_enabled()
+        and not should_evaluate_early_exit_synchronously()
         and select_filtered_round is None
         and refresh_reference_predictions is None
         and (record_sequence_update is None or getattr(record_sequence_update, 'is_async_scalar_only', False))
@@ -221,8 +223,14 @@ def run_gradient_design_stage(protein_states: ProteinStates, design_model: Diffe
 
     def _consume_pending(item) -> str:
         nonlocal best_design_loss, best_protein_states, best_predictions, measured_predictions
-        p_states_before, p_active_states, p_active_losses, p_preds, p_graph_loss, p_update_num, _rb = item
-        loss_val = float(p_graph_loss)
+        p_states_before, p_active_states, p_active_losses, p_preds, p_graph_loss, p_update_num, _rb, p_update_valid = item
+        if p_update_valid is not None:
+            raw_loss, raw_valid = jax.device_get((p_graph_loss, p_update_valid))
+            loss_val = float(raw_loss)
+            update_ok = bool(raw_valid)
+        else:
+            loss_val = float(p_graph_loss)
+            update_ok = True
         if not math.isfinite(loss_val):
             try:
                 loss_val = float(weighted_design_loss(p_active_losses, p_active_states, {**p_preds, **(reference_predictions or {})}))
@@ -234,6 +242,8 @@ def run_gradient_design_stage(protein_states: ProteinStates, design_model: Diffe
         measured_predictions = p_preds
         if select_best_round and (best_design_loss is None or loss_val < best_design_loss):
             best_design_loss, best_protein_states, best_predictions = (loss_val, p_states_before, p_preds)
+        if not update_ok:
+            return 'nan_grad'
         if p_update_num is not None and record_sequence_update is not None:
             record_sequence_update(p_update_num, p_preds)
         if p_update_num is not None and _check_early_exit(p_update_num, p_preds):
@@ -260,16 +270,18 @@ def run_gradient_design_stage(protein_states: ProteinStates, design_model: Diffe
             for name, chain_gradient in chain_gradients.items():
                 accumulated_gradients.setdefault(name, []).append(chain_gradient)
             step_update_num = None
+            step_update_valid = None
             if design_schedule.should_update_sequence(active_protein_states, predictions, accumulated_gradients):
                 protein_states = transfer_binder_sequences(protein_states, sequence_optimizer.update_sequence(active_protein_states, accumulated_gradients))
+                step_update_valid = getattr(sequence_optimizer, 'last_update_valid', None)
                 accumulated_gradients = {}
                 design_schedule.record_sequence_update()
                 sequence_updates += 1
                 step_update_num = sequence_updates
             if pending is not None:
                 prev_status = _consume_pending(pending)
-                if prev_status == 'nan':
-                    # Step k-1 was non-finite: roll back speculative step k & step k-1's update identically to sync break.
+                if prev_status in ('nan', 'nan_grad'):
+                    # Step k-1 had non-finite loss or gradient: roll back speculative step k & step k-1's update identically to sync break.
                     protein_states = pending[0]
                     _restore_rollback(pending[6])
                     pending = None
@@ -277,7 +289,7 @@ def run_gradient_design_stage(protein_states: ProteinStates, design_model: Diffe
                 if prev_status == 'early_exit':
                     pending = None
                     break
-            pending = (step_protein_states, active_protein_states, active_losses, predictions, graph_design_loss, step_update_num, step_rollback)
+            pending = (step_protein_states, active_protein_states, active_losses, predictions, graph_design_loss, step_update_num, step_rollback, step_update_valid)
             continue
         design_loss = float(graph_design_loss)
         if not math.isfinite(design_loss):
@@ -296,7 +308,23 @@ def run_gradient_design_stage(protein_states: ProteinStates, design_model: Diffe
         for name, chain_gradient in chain_gradients.items():
             accumulated_gradients.setdefault(name, []).append(chain_gradient)
         if design_schedule.should_update_sequence(active_protein_states, predictions, accumulated_gradients):
-            protein_states = transfer_binder_sequences(protein_states, sequence_optimizer.update_sequence(active_protein_states, accumulated_gradients))
+            rb_has_opt_count = hasattr(sequence_optimizer, 'sequence_update_count')
+            rb_opt_count = sequence_optimizer.sequence_update_count if rb_has_opt_count else None
+            rb_has_opt_state = hasattr(sequence_optimizer, 'optimizer_state')
+            rb_opt_state = sequence_optimizer.optimizer_state if rb_has_opt_state else None
+            rb_has_sched = hasattr(design_schedule, 'completed_sequence_updates')
+            rb_sched_updates = design_schedule.completed_sequence_updates if rb_has_sched else None
+            candidate_states = transfer_binder_sequences(protein_states, sequence_optimizer.update_sequence(active_protein_states, accumulated_gradients))
+            update_valid = getattr(sequence_optimizer, 'last_update_valid', None)
+            if update_valid is not None and not bool(update_valid):
+                if rb_has_opt_count:
+                    sequence_optimizer.sequence_update_count = rb_opt_count
+                if rb_has_opt_state:
+                    sequence_optimizer.optimizer_state = rb_opt_state
+                if rb_has_sched:
+                    design_schedule.completed_sequence_updates = rb_sched_updates
+                break
+            protein_states = candidate_states
             accumulated_gradients = {}
             design_schedule.record_sequence_update()
             sequence_updates += 1
@@ -307,7 +335,7 @@ def run_gradient_design_stage(protein_states: ProteinStates, design_model: Diffe
             if refresh_reference_predictions is not None:
                 reference_predictions = refresh_reference_predictions(protein_states, sequence_updates, sequence_optimizer) or reference_predictions
     if pending is not None:
-        if _consume_pending(pending) == 'nan':
+        if _consume_pending(pending) in ('nan', 'nan_grad'):
             protein_states = pending[0]
             _restore_rollback(pending[6])
     if shadow_checkpoint_steps and shadow_checkpoint_values is not None:

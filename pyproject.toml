@@ -40,11 +40,12 @@ cuda13 = [
 ]
 rocm = ["jax[rocm7-local]>=0.11,<0.12"]
 # Native Apple Silicon Metal support: Darwin >= 25.6 (macOS 26.6.2+, vendored MLX minos 26.6.2;
-# M5 NAX) uses metaljax 0.11.9+fbc4; Darwin 23.0-25.5 (macOS 14-15 and 26.0-26.5) uses 0.11.9+fbc3.
+# M5 NAX + fbc7 super-kernels & T-batched FFI) uses metaljax 0.11.9+fbc7;
+# Darwin 23.0-25.5 (macOS 14-15 and 26.0-26.5) uses 0.11.9+fbc3.
 metal = [
     "jax==0.11.2",
     "jaxlib==0.11.2",
-    "metaljax @ https://github.com/cytokineking/metaljax/releases/download/v0.11.9-fbc4/metaljax-0.11.9+fbc4-py3-none-macosx_26_0_arm64.whl#sha256=e45aff4fdac2be642ee2cec71fec61c1fc3a5ee043bd944c432cbc851f565bc7 ; sys_platform == 'darwin' and platform_machine == 'arm64' and platform_release >= '25.6'",
+    "metaljax @ https://github.com/cytokineking/metaljax/releases/download/v0.11.9-fbc7/metaljax-0.11.9+fbc7-py3-none-macosx_26_0_arm64.whl#sha256=5ba7a7d206b23899cfd8d6d79859540e4517749c06ced1a96a0756c30b27a957 ; sys_platform == 'darwin' and platform_machine == 'arm64' and platform_release >= '25.6'",
     "metaljax @ https://github.com/cytokineking/metaljax/releases/download/v0.11.9-fbc3/metaljax-0.11.9+fbc3-py3-none-macosx_14_0_arm64.whl#sha256=0fa13c5def15e89024c624b81f5537492d269c6cb209602a5ba1e00baf25faa2 ; sys_platform == 'darwin' and platform_machine == 'arm64' and platform_release >= '23' and platform_release < '25.6'",
     "psutil>=7,<8",
 ]

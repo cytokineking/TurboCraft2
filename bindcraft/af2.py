@@ -7,6 +7,7 @@ import threading
 import time
 import hashlib
 import os
+from collections import OrderedDict
 from collections.abc import MutableMapping
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -19,6 +20,7 @@ from bindcraft import _apple
 from bindcraft.af.alphafold.common import confidence, residue_constants
 from bindcraft.af.alphafold.model import config as af_config, data as af_data, model as af_model, modules as af_modules, prng as af_prng
 from bindcraft.af import accel
+from bindcraft.model_weights import load_alphafold_model_parameters
 from bindcraft.prediction import DifferentiableProteinPredictor, CompiledModelCache, residue_chain_ids, concatenate_chain_arrays, collect_shared_chains, split_residue_arrays_by_chain
 from bindcraft.loss import DesignLoss, chain_residue_slices, frozen_interface_arguments, renamed_loss_name, renamed_state_losses
 from bindcraft.sequence_optimization import sequence_features_from_logits
@@ -114,9 +116,81 @@ def prepare_design_sequence_features(sequence: Array, flags: Array, softmax_weig
     return sequence_features, sequence_profile
 
 DEFAULT_LENGTH_BUCKET = 32
+METAL_DEFAULT_LENGTH_BUCKET = DEFAULT_LENGTH_BUCKET
+METAL_ALIGN4_LENGTH_BUCKET = 4
+METAL_FIXED_LENGTH_BUCKET = METAL_DEFAULT_LENGTH_BUCKET  # Flip to METAL_ALIGN4_LENGTH_BUCKET after N=180 Metal verification.
+METAL_SMALL_LENGTH_BUCKET = 8
+METAL_SMALL_FIXED_MAX_LEN = 256
+_STATIC_PACK_CACHE_MAX_SIZE = 4
+
+def _settings_variable_length(settings: dict) -> bool:
+    if settings.get('idr_crop_count') or settings.get('crop_fasta_sequence'):
+        return True
+    edits = str(settings.get('scaffold_edits') or '')
+    if '(' in edits and (',' in edits or '-' in edits):
+        import re as _re
+        if _re.search(r'\([^)]*[,-][^)]*\)', edits):
+            return True
+    raw_lengths = settings.get('binder_lengths')
+    if raw_lengths is None:
+        return False
+    try:
+        from bindcraft.settings import resolve_binder_lengths
+        resolved = resolve_binder_lengths(raw_lengths)
+        return len(set(resolved)) > 1
+    except (TypeError, ValueError):
+        return False
+
+def metal_length_bucket_size(
+    real_len: int | None = None,
+    *,
+    variable_length: bool = False,
+    base_bucket_size: int = METAL_DEFAULT_LENGTH_BUCKET,
+) -> int:
+    """Resolve padding bucket size on Metal, controlled by TC2_METAL_LENGTH_BUCKET_SIZE.
+
+    Supported env values:
+      - Positive integer (e.g. '1', '4', '8', '16', '32'): explicit bucket size override.
+      - 'align4' / 'align_4': METAL_ALIGN4_LENGTH_BUCKET (4) for fixed-length complexes
+                              (preserves bf16x4 TriMul/Flash alignment while cutting padding),
+                              base_bucket_size for variable-length.
+      - 'tight' / 'exact': 1 for fixed-length complexes, base_bucket_size for variable-length.
+      - 'auto': METAL_SMALL_LENGTH_BUCKET for fixed-length <= METAL_SMALL_FIXED_MAX_LEN,
+                base_bucket_size otherwise (preserving variable-length bucket reuse).
+      - Unset / empty: METAL_FIXED_LENGTH_BUCKET for fixed-length when base == default,
+                       otherwise base_bucket_size.
+    """
+    base = max(1, int(base_bucket_size))
+    raw = os.environ.get('TC2_METAL_LENGTH_BUCKET_SIZE', '').strip().lower()
+    if not raw:
+        if not variable_length and base == METAL_DEFAULT_LENGTH_BUCKET:
+            return METAL_FIXED_LENGTH_BUCKET
+        return base
+    if raw in ('align4', 'align_4'):
+        return base if variable_length else METAL_ALIGN4_LENGTH_BUCKET
+    if raw in ('tight', 'exact'):
+        return base if variable_length else 1
+    if raw == 'auto':
+        if variable_length:
+            return base
+        if real_len is not None and int(real_len) <= METAL_SMALL_FIXED_MAX_LEN:
+            return METAL_SMALL_LENGTH_BUCKET
+        return base
+    try:
+        parsed = int(raw)
+        if parsed >= 1:
+            return parsed
+    except ValueError:
+        pass
+    return base
 
 def campaign_length_bucket(settings: dict) -> int:
-    return int(settings.get('length_bucket_size') or DEFAULT_LENGTH_BUCKET)
+    explicit = settings.get('length_bucket_size')
+    if explicit:
+        return int(explicit)
+    if _apple.is_metal_backend():
+        return metal_length_bucket_size(variable_length=_settings_variable_length(settings))
+    return DEFAULT_LENGTH_BUCKET
 
 def padded_prediction_length(residue_count: int, bucket_size: int=DEFAULT_LENGTH_BUCKET) -> int:
     return -(-residue_count // bucket_size) * bucket_size
@@ -712,6 +786,41 @@ SUBBATCH_RESIDUE_THRESHOLD = 384
 LARGE_COMPLEX_SUBBATCH_SIZE = 256
 SUBBATCH_LADDER = (None, 256, 128, 64, 32)
 
+from bindcraft._accel_metal import (
+    METAL_GRAD_UNCHUNKED_TIERS_FBC6_GIB,
+    METAL_GRAD_UNCHUNKED_TIERS_GIB,
+    METAL_VAL_UNCHUNKED_TIERS_FBC6_GIB,
+    METAL_VAL_UNCHUNKED_TIERS_GIB,
+)
+
+def metal_unchunked_max_len(fast_kernels: bool=True, *, is_inference: bool=False, ceiling_gib: float | None=None) -> int:
+    """Return unchunked residue ceiling on Metal (delegates to ``_accel_metal`` single source of truth)."""
+    from bindcraft import _accel_metal
+    return _accel_metal.metal_unchunked_max_len(
+        fast_kernels=fast_kernels,
+        is_inference=is_inference,
+        ceiling_gib=ceiling_gib,
+    )
+
+def _maybe_clear_metal_cache() -> None:
+    if _apple.is_metal_backend():
+        _apple.maybe_clear_metal_cache(force=True)
+
+def _is_cacheable_static_arrays(arrays) -> bool:
+    return all(isinstance(arr, jax.Array) and not isinstance(arr, jax.core.Tracer) for arr in arrays)
+
+def _lru_cache_get(cache: OrderedDict, key):
+    if key not in cache:
+        return None
+    cache.move_to_end(key)
+    return cache[key]
+
+def _lru_cache_set(cache: OrderedDict, key, value, max_size: int=_STATIC_PACK_CACHE_MAX_SIZE) -> None:
+    cache[key] = value
+    cache.move_to_end(key)
+    while len(cache) > max_size:
+        cache.popitem(last=False)
+
 def resolve_subbatch_size(residue_count: int, subbatch_size: int | None | str='auto', *, fast_kernels: bool=True, attention_backend: str | None=None, is_inference: bool=False) -> int | None:
     if subbatch_size != 'auto':
         return subbatch_size
@@ -720,8 +829,7 @@ def resolve_subbatch_size(residue_count: int, subbatch_size: int | None | str='a
     if _apple.is_metal_backend():
         if attention_backend == 'stock':
             return LARGE_COMPLEX_SUBBATCH_SIZE
-        from bindcraft import _accel_metal
-        max_unchunked = _accel_metal.metal_unchunked_max_len(fast_kernels)
+        max_unchunked = metal_unchunked_max_len(fast_kernels=fast_kernels, is_inference=is_inference)
         return LARGE_COMPLEX_SUBBATCH_SIZE if residue_count > max_unchunked else None
     if fast_kernels and attention_backend not in (ATTENTION_FALLBACK_BACKEND, 'stock'):
         from bindcraft import _accel_cuda
@@ -753,10 +861,11 @@ class _CompiledPredictionEntry:
 
 
 class AlphaFoldDesignModel(DifferentiableProteinPredictor):
-    def __init__(self, presets: str | tuple[str, ...]='model_1_ptm', data_dir: str | None=None, key: Array | None=None, max_cache_size: int=8, models: tuple[str, ...] | None=None, num_recycle: int=1, cyclic_offset_mode: str='direction', subbatch_size: int | None | str='auto', length_bucket_size: int=DEFAULT_LENGTH_BUCKET, attention_backend: str='auto', use_cueq: bool=False, use_remat: bool=True, dropout: bool=True, multi_chain_binders: tuple[tuple[str, ...], ...]=(), target_pad_length: int=0, target_flexibility: float=0.0, large_complex_initialization: bool=False, amino_acid_bias: dict[str, float] | None=None, fast_kernels: bool | None=None, is_validation: bool=False):
+    def __init__(self, presets: str | tuple[str, ...]='model_1_ptm', data_dir: str | None=None, key: Array | None=None, max_cache_size: int=8, models: tuple[str, ...] | None=None, num_recycle: int=1, cyclic_offset_mode: str='direction', subbatch_size: int | None | str='auto', length_bucket_size: int=DEFAULT_LENGTH_BUCKET, attention_backend: str='auto', use_cueq: bool=False, use_remat: bool=True, dropout: bool=True, multi_chain_binders: tuple[tuple[str, ...], ...]=(), target_pad_length: int=0, target_flexibility: float=0.0, large_complex_initialization: bool=False, amino_acid_bias: dict[str, float] | None=None, fast_kernels: bool | None=None, is_validation: bool=False, variable_length: bool | None=None):
         from bindcraft.settings import resolve_fast_kernels
         self.fast_kernels = resolve_fast_kernels({'fast_kernels': True if fast_kernels is None else bool(fast_kernels)})
         self.is_validation = bool(is_validation)
+        self.variable_length = bool(target_pad_length) if variable_length is None else (bool(variable_length) or bool(target_pad_length))
         if _apple.is_metal_backend():
             from bindcraft import _accel_metal
             _accel_metal.enable_metal_threefry(self.fast_kernels)
@@ -772,14 +881,23 @@ class AlphaFoldDesignModel(DifferentiableProteinPredictor):
         self.presets = (presets,) if isinstance(presets, str) else tuple(presets)
         self.models = self.presets if models is None else tuple(models)
         self._cpu_key_device = None
-        if self.fast_kernels and not _apple.is_metal_backend():
-            from bindcraft import _accel_cuda
-            if _accel_cuda.is_cuda_backend():
+        if self.fast_kernels:
+            if _apple.is_metal_backend():
                 try:
-                    if len(jax.devices()) == 1:
-                        self._cpu_key_device = jax.devices('cpu')[0]
+                    if len(jax.devices('metal')) == 1:
+                        cpu_devices = jax.devices('cpu')
+                        if cpu_devices:
+                            self._cpu_key_device = cpu_devices[0]
                 except Exception:
                     self._cpu_key_device = None
+            else:
+                from bindcraft import _accel_cuda
+                if _accel_cuda.is_cuda_backend():
+                    try:
+                        if len(jax.devices()) == 1:
+                            self._cpu_key_device = jax.devices('cpu')[0]
+                    except Exception:
+                        self._cpu_key_device = None
         self.key = jax.random.PRNGKey(0) if key is None else key
         self.dropout = dropout
         #for the desperation autotuner only
@@ -809,9 +927,14 @@ class AlphaFoldDesignModel(DifferentiableProteinPredictor):
             self.model_families[model_name] = model_family
             self.model_family_models.setdefault(model_family, model_name)
             self._alphafold_runner(model_family, resolve_subbatch_size(4, self.subbatch_size, fast_kernels=self.fast_kernels, attention_backend=self.attention_backend))
-            model_parameters = af_data.get_model_haiku_params(model_name=model_name, data_dir=data_dir, fuse=True) if data_dir else None
-            if model_parameters is None:
-                raise ValueError(f'no AlphaFold parameters for {model_name!r} in data_dir {data_dir!r}; run "bindcraft fetch-weights" to download them')
+        loaded_parameters = load_alphafold_model_parameters(
+            self.presets,
+            data_dir,
+            fuse=True,
+            loader=af_data.get_model_haiku_params,
+        )
+        for model_name in self.presets:
+            model_parameters = loaded_parameters[model_name]
             self.model_parameters[model_name] = model_parameters
             p_leaves, p_treedef = jax.tree_util.tree_flatten(model_parameters)
             self._param_tree_sigs[model_name] = (p_treedef, tuple((getattr(leaf, 'shape', None), str(getattr(leaf, 'dtype', type(leaf)))) for leaf in p_leaves))
@@ -819,6 +942,8 @@ class AlphaFoldDesignModel(DifferentiableProteinPredictor):
         self.gradient_compile_cache = CompiledModelCache(max_cache_size)
         self.prediction_executables = CompiledModelCache(max_cache_size)
         self._compiled_grad_exec_keys = CompiledModelCache(max_cache_size * 4)
+        self._grad_static_pack_cache: OrderedDict = OrderedDict()
+        self._pred_static_pack_cache: OrderedDict = OrderedDict()
         self.shape_attention_backend: dict = {}
         self.shape_subbatch_size: dict = {}
         self.prediction_shape_subbatch: dict = {}
@@ -1095,9 +1220,207 @@ class AlphaFoldDesignModel(DifferentiableProteinPredictor):
         )
         return padded_prediction_length(designed_total + non_designed_total, bucket)
 
+    def _effective_length_bucket_size(self, real_len: int | None=None) -> int:
+        if _apple.is_metal_backend() and (
+            os.environ.get('TC2_METAL_LENGTH_BUCKET_SIZE', '').strip()
+            or METAL_FIXED_LENGTH_BUCKET != METAL_DEFAULT_LENGTH_BUCKET
+        ):
+            varlen = getattr(self, 'variable_length', None)
+            if varlen is None:
+                varlen = bool(self.target_pad_length)
+            return metal_length_bucket_size(real_len, variable_length=bool(varlen), base_bucket_size=self.length_bucket_size)
+        return self.length_bucket_size
+
+    def _pack_prediction_inputs(self, protein_complex: dict[str, Protein], model: str, bucket_size: int):
+        chain_names = tuple(sorted(protein_complex))
+        true_lengths = tuple(len(protein_complex[name]) for name in chain_names)
+        raw_static_arrays = tuple(
+            arr
+            for name in chain_names
+            for arr in (protein_complex[name].atoms, protein_complex[name].atom_mask, protein_complex[name].flags, protein_complex[name].residue_index)
+        )
+        cacheable = _is_cacheable_static_arrays(raw_static_arrays)
+        model_family_kind = self.model_families[model][0]
+        pack_key = (model_family_kind, bucket_size, self.target_pad_length, self.multi_chain_binders, chain_names, true_lengths, tuple(id(a) for a in raw_static_arrays)) if cacheable else None
+        lock = getattr(self, '_state_lock', None)
+        cache = self.__dict__.setdefault('_pred_static_pack_cache', OrderedDict()) if lock is None else None
+        entry = None
+        if cacheable:
+            if lock is not None:
+                with lock:
+                    cache = self.__dict__.setdefault('_pred_static_pack_cache', OrderedDict())
+                    entry = _lru_cache_get(cache, pack_key)
+            else:
+                entry = _lru_cache_get(cache, pack_key)
+        if entry is not None:
+            chain_lengths, residue_count, padded_residue_count, padding_length, atoms, atom_mask, flags, residue_index, asym_id, entity_id, interface_asym_id, seq_mask, seq_cache, _strong_refs = entry
+            padded_seqs = []
+            for name, chain_length in zip(chain_names, chain_lengths):
+                raw_seq = protein_complex[name].sequence
+                cached_seq = seq_cache.get(name) if lock is None else None
+                if lock is not None:
+                    with lock:
+                        cached_seq = seq_cache.get(name)
+                if cached_seq is not None and raw_seq is cached_seq[0]:
+                    padded_seqs.append(cached_seq[1])
+                else:
+                    pad_amt = chain_length - int(raw_seq.shape[0])
+                    padded_seq = jnp.pad(raw_seq, [[0, pad_amt], [0, 0]]) if pad_amt > 0 else raw_seq
+                    if isinstance(raw_seq, jax.Array) and not isinstance(raw_seq, jax.core.Tracer):
+                        if lock is not None:
+                            with lock:
+                                seq_cache[name] = (raw_seq, padded_seq)
+                        else:
+                            seq_cache[name] = (raw_seq, padded_seq)
+                    padded_seqs.append(padded_seq)
+            sequence = padded_seqs[0] if len(padded_seqs) == 1 else jnp.concatenate(padded_seqs, axis=0)
+            if padding_length:
+                sequence = jnp.pad(sequence, [[0, padding_length], [0, 0]])
+            return chain_names, true_lengths, chain_lengths, residue_count, padded_residue_count, sequence, atoms, atom_mask, flags, residue_index, asym_id, entity_id, interface_asym_id, seq_mask
+        padded_complex = padded_prediction_complex(protein_complex, bucket_size, self.target_pad_length) if self.target_pad_length else protein_complex
+        chain_lengths = tuple(len(padded_complex[name]) for name in chain_names)
+        residue_count = sum(chain_lengths)
+        padded_residue_count = padded_prediction_length(residue_count, bucket_size)
+        padding_length = padded_residue_count - residue_count
+        chain_arrays = concatenate_chain_arrays(chain_names, padded_complex, 'sequence', 'atoms', 'atom_mask', 'flags', 'residue_index')
+        sequence, atoms, atom_mask, flags, residue_index = chain_arrays['sequence'], chain_arrays['atoms'], chain_arrays['atom_mask'], chain_arrays['flags'], chain_arrays['residue_index']
+        asym_id = residue_chain_ids(chain_lengths)
+        entity_id = residue_entity_ids(chain_names, chain_lengths, self.multi_chain_binders)
+        interface_asym_id = interface_asym_ids(chain_names, chain_lengths)
+        seq_mask = real_residue_weights(flags)
+        if model_family_kind == 'monomer' and len(chain_names) > 1:
+            residue_index = monomer_chain_break_indices(chain_lengths, residue_index, seq_mask)
+        if padding_length:
+            sequence = jnp.pad(sequence, [[0, padding_length], [0, 0]])
+            atoms = jnp.pad(atoms, [[0, padding_length], [0, 0], [0, 0]])
+            atom_mask = jnp.pad(atom_mask, [[0, padding_length], [0, 0]])
+            flags = jnp.pad(flags, [0, padding_length])
+            residue_index = jnp.pad(residue_index, [0, padding_length])
+            asym_id = jnp.pad(asym_id, [0, padding_length], constant_values=len(chain_names))
+            entity_id = jnp.pad(entity_id, [0, padding_length], constant_values=len(chain_names))
+            interface_asym_id = jnp.pad(interface_asym_id, [0, padding_length], constant_values=len(chain_names))
+            seq_mask = jnp.pad(seq_mask, [0, padding_length])
+        if cacheable:
+            seq_cache = {
+                name: (protein_complex[name].sequence, padded_complex[name].sequence)
+                for name in chain_names
+                if isinstance(protein_complex[name].sequence, jax.Array) and not isinstance(protein_complex[name].sequence, jax.core.Tracer)
+            }
+            new_entry = (chain_lengths, residue_count, padded_residue_count, padding_length, atoms, atom_mask, flags, residue_index, asym_id, entity_id, interface_asym_id, seq_mask, seq_cache, raw_static_arrays)
+            if lock is not None:
+                with lock:
+                    cache = self.__dict__.setdefault('_pred_static_pack_cache', OrderedDict())
+                    _lru_cache_set(cache, pack_key, new_entry)
+            else:
+                _lru_cache_set(cache, pack_key, new_entry)
+        return chain_names, true_lengths, chain_lengths, residue_count, padded_residue_count, sequence, atoms, atom_mask, flags, residue_index, asym_id, entity_id, interface_asym_id, seq_mask
+
+    def _pack_gradient_inputs(self, protein_states: ProteinStates, bucket_size: int):
+        state_names = canonical_state_names(protein_states)
+        chain_names = canonical_chain_names(protein_states, state_names)
+        renamed_states = renamed_protein_states(protein_states, state_names, chain_names)
+        raw_shape_parts = []
+        raw_static_arrays = []
+        raw_shared_sequences: dict[str, Array] = {}
+        for s_name in sorted(renamed_states):
+            comp = renamed_states[s_name]
+            c_names = tuple(sorted(comp))
+            raw_shape_parts.append((s_name, c_names, tuple(len(comp[c]) for c in c_names)))
+            for c in c_names:
+                p = comp[c]
+                raw_static_arrays.extend((p.atoms, p.atom_mask, p.flags, p.residue_index))
+        for comp in renamed_states.values():
+            for c, p in comp.items():
+                raw_shared_sequences.setdefault(c, p.sequence)
+        raw_static_tuple = tuple(raw_static_arrays)
+        cacheable = _is_cacheable_static_arrays(raw_static_tuple)
+        pack_key = (bucket_size, self.target_pad_length, tuple(raw_shape_parts), tuple(id(a) for a in raw_static_tuple)) if cacheable else None
+        lock = getattr(self, '_state_lock', None)
+        cache = self.__dict__.setdefault('_grad_static_pack_cache', OrderedDict()) if lock is None else None
+        entry = None
+        if cacheable:
+            if lock is not None:
+                with lock:
+                    cache = self.__dict__.setdefault('_grad_static_pack_cache', OrderedDict())
+                    entry = _lru_cache_get(cache, pack_key)
+            else:
+                entry = _lru_cache_get(cache, pack_key)
+        if entry is not None:
+            complex_shapes, shared_chain_names, shared_chain_lengths, padded_static_chains, state_templates, seq_cache, _strong_refs = entry
+            sequences: dict[str, Array] = {}
+            for name in shared_chain_names:
+                raw_seq = raw_shared_sequences[name]
+                if lock is not None:
+                    with lock:
+                        cached_seq = seq_cache.get(name)
+                else:
+                    cached_seq = seq_cache.get(name)
+                if cached_seq is not None and raw_seq is cached_seq[0]:
+                    sequences[name] = cached_seq[1]
+                else:
+                    pad_amt = shared_chain_lengths[name] - int(raw_seq.shape[0])
+                    padded_seq = jnp.pad(raw_seq, ((0, pad_amt), (0, 0))) if pad_amt > 0 else raw_seq
+                    if isinstance(raw_seq, jax.Array) and not isinstance(raw_seq, jax.core.Tracer):
+                        if lock is not None:
+                            with lock:
+                                seq_cache[name] = (raw_seq, padded_seq)
+                        else:
+                            seq_cache[name] = (raw_seq, padded_seq)
+                    sequences[name] = padded_seq
+            shared_chains = {name: Protein(sequence=sequences[name], **padded_static_chains[name]) for name in shared_chain_names}
+            return state_names, chain_names, complex_shapes, shared_chain_names, shared_chains, sequences, state_templates
+        padded_states = pad_design_chains(renamed_states, bucket_size, self.target_pad_length)
+        complex_shapes = protein_state_shapes(padded_states)
+        shared_chain_names, shared_chains = collect_shared_chains(padded_states)
+        sequences = {name: shared_chains[name].sequence for name in shared_chain_names}
+        state_templates = {state_name: concatenate_chain_arrays(state_chain_names, padded_states[state_name], 'atoms', 'atom_mask', 'flags', 'residue_index') for state_name, state_chain_names, _ in complex_shapes}
+        if cacheable:
+            shared_chain_lengths = {name: len(shared_chains[name]) for name in shared_chain_names}
+            padded_static_chains = {
+                name: {
+                    'atoms': shared_chains[name].atoms,
+                    'atom_mask': shared_chains[name].atom_mask,
+                    'flags': shared_chains[name].flags,
+                    'residue_index': shared_chains[name].residue_index,
+                }
+                for name in shared_chain_names
+            }
+            seq_cache = {
+                name: (raw_shared_sequences[name], sequences[name])
+                for name in shared_chain_names
+                if isinstance(raw_shared_sequences[name], jax.Array) and not isinstance(raw_shared_sequences[name], jax.core.Tracer)
+            }
+            new_entry = (complex_shapes, shared_chain_names, shared_chain_lengths, padded_static_chains, state_templates, seq_cache, raw_static_tuple)
+            if lock is not None:
+                with lock:
+                    cache = self.__dict__.setdefault('_grad_static_pack_cache', OrderedDict())
+                    _lru_cache_set(cache, pack_key, new_entry)
+            else:
+                _lru_cache_set(cache, pack_key, new_entry)
+        return state_names, chain_names, complex_shapes, shared_chain_names, shared_chains, sequences, state_templates
+
+    @staticmethod
+    def _grad_loss_signature(losses: dict[str, DesignLoss]) -> tuple:
+        return tuple((name, losses[name].function, losses[name].required_states) for name in sorted(losses))
+
+    def _grad_state_subbatch_sizes(self, complex_shapes: tuple, attention_backend: str, subbatch_size: int | None | str) -> tuple:
+        return tuple(
+            (state_name, resolve_subbatch_size(sum(chain_lengths), subbatch_size, fast_kernels=self.fast_kernels, attention_backend=attention_backend))
+            for state_name, _, chain_lengths in complex_shapes
+        )
+
+    def _grad_compile_cache_key(self, model_family: tuple, complex_shapes: tuple, reference_shapes: tuple, losses: dict[str, DesignLoss], attention_backend: str, subbatch_size: int | None | str, *, num_recycle: int, target_flexibility: float, large_complex_initialization: bool) -> tuple:
+        loss_signature = self._grad_loss_signature(losses)
+        state_subbatch_sizes = self._grad_state_subbatch_sizes(complex_shapes, attention_backend, subbatch_size)
+        return (model_family, complex_shapes, reference_shapes, loss_signature, state_subbatch_sizes, self.multi_chain_binders, num_recycle, target_flexibility, large_complex_initialization, attention_backend, self.fast_kernels)
+
+    def _grad_exec_marker_key(self, grad_compile_key: tuple, model: str, gradient_arguments: tuple) -> tuple:
+        return (grad_compile_key, _args_signature(self._param_tree_sigs.get(model), gradient_arguments[1:]))
+
     def prediction_padded_length(self, protein_complex: dict[str, Protein]) -> int:
-        padded_complex = padded_prediction_complex(protein_complex, self.length_bucket_size, self.target_pad_length) if self.target_pad_length else protein_complex
-        return padded_prediction_length(sum(len(p) for p in padded_complex.values()), self.length_bucket_size)
+        bucket_size = self._effective_length_bucket_size(sum(len(p) for p in protein_complex.values()))
+        padded_complex = padded_prediction_complex(protein_complex, bucket_size, self.target_pad_length) if self.target_pad_length else protein_complex
+        return padded_prediction_length(sum(len(p) for p in padded_complex.values()), bucket_size)
 
     def prediction_state_lengths(self, protein_states: ProteinStates) -> tuple[int, ...]:
         return tuple(self.prediction_padded_length(protein_states[name]) for name in sorted(protein_states))
@@ -1124,31 +1447,8 @@ class AlphaFoldDesignModel(DifferentiableProteinPredictor):
             effective_dropout = self.dropout if dropout is None else bool(dropout)
             static_no_dropout = self._static_no_dropout(effective_dropout)
             call_key = self._device_call_key(compile_only)
-        chain_names = tuple(sorted(protein_complex))
-        true_lengths = tuple(len(protein_complex[name]) for name in chain_names)
-        padded_complex = padded_prediction_complex(protein_complex, self.length_bucket_size, self.target_pad_length) if self.target_pad_length else protein_complex
-        chain_lengths = tuple(len(padded_complex[name]) for name in chain_names)
-        residue_count = sum(chain_lengths)
-        padded_residue_count = padded_prediction_length(residue_count, self.length_bucket_size)
-        padding_length = padded_residue_count - residue_count
-        chain_arrays = concatenate_chain_arrays(chain_names, padded_complex, 'sequence', 'atoms', 'atom_mask', 'flags', 'residue_index')
-        sequence, atoms, atom_mask, flags, residue_index = chain_arrays['sequence'], chain_arrays['atoms'], chain_arrays['atom_mask'], chain_arrays['flags'], chain_arrays['residue_index']
-        asym_id = residue_chain_ids(chain_lengths)
-        entity_id = residue_entity_ids(chain_names, chain_lengths, self.multi_chain_binders)
-        interface_asym_id = interface_asym_ids(chain_names, chain_lengths)
-        seq_mask = real_residue_weights(flags)
-        if self.model_families[model][0] == 'monomer' and len(chain_names) > 1:
-            residue_index = monomer_chain_break_indices(chain_lengths, residue_index, seq_mask)
-        if padding_length:
-            sequence = jnp.pad(sequence, [[0, padding_length], [0, 0]])
-            atoms = jnp.pad(atoms, [[0, padding_length], [0, 0], [0, 0]])
-            atom_mask = jnp.pad(atom_mask, [[0, padding_length], [0, 0]])
-            flags = jnp.pad(flags, [0, padding_length])
-            residue_index = jnp.pad(residue_index, [0, padding_length])
-            asym_id = jnp.pad(asym_id, [0, padding_length], constant_values=len(chain_names))
-            entity_id = jnp.pad(entity_id, [0, padding_length], constant_values=len(chain_names))
-            interface_asym_id = jnp.pad(interface_asym_id, [0, padding_length], constant_values=len(chain_names))
-            seq_mask = jnp.pad(seq_mask, [0, padding_length])
+        bucket_size = self._effective_length_bucket_size(sum(len(p) for p in protein_complex.values()))
+        chain_names, true_lengths, chain_lengths, residue_count, padded_residue_count, sequence, atoms, atom_mask, flags, residue_index, asym_id, entity_id, interface_asym_id, seq_mask = self._pack_prediction_inputs(protein_complex, model, bucket_size)
         prediction_arguments = (self.model_parameters[model], call_key, sequence, atoms, atom_mask, residue_index, asym_id, entity_id, interface_asym_id, seq_mask, flags, jnp.asarray(effective_dropout), jnp.asarray(softmax_weight), jnp.asarray(one_hot_weight), jnp.asarray(temperature), jnp.asarray(logit_scale))
         pred_base_key = self._prediction_base_shape_key(model, padded_residue_count, num_recycle=num_recycle, target_flexibility=target_flexibility, large_complex_initialization=large_complex_initialization, static_no_dropout=static_no_dropout)
         arg_sig = _args_signature(self._param_tree_sigs.get(model), prediction_arguments[1:])
@@ -1243,6 +1543,7 @@ class AlphaFoldDesignModel(DifferentiableProteinPredictor):
                         if not candidate_subbatches:
                             assert last_oom is not None
                             raise last_oom
+                        _maybe_clear_metal_cache()
                         print(
                             f'{padded_residue_count} padded residues ran out of memory predicting at subbatch size '
                             f'{failed_entry.subbatch}; retrying with narrower subbatch size {candidate_subbatches[0]}',
@@ -1315,6 +1616,7 @@ class AlphaFoldDesignModel(DifferentiableProteinPredictor):
                             positions = mask = metrics = None
                             last_oom = predict_failure
                             if idx + 1 < len(candidate_subbatches):
+                                _maybe_clear_metal_cache()
                                 print(
                                     f'{padded_residue_count} padded residues ran out of memory predicting at subbatch size '
                                     f'{candidate_subbatch}; retrying with narrower subbatch size {candidate_subbatches[idx + 1]}',
@@ -1376,6 +1678,7 @@ class AlphaFoldDesignModel(DifferentiableProteinPredictor):
                 if not is_out_of_memory(compile_failure):
                     raise
                 last_compile_oom = compile_failure
+                _maybe_clear_metal_cache()
                 print(f'{residue_total} padded residues ran out of memory compiling at subbatch size {subbatch_size}; trying a narrower shard', flush=True)
                 continue
             claimed = executable_claimed_bytes(executable)
@@ -1406,10 +1709,9 @@ class AlphaFoldDesignModel(DifferentiableProteinPredictor):
         num_recycle = self.num_recycle if num_recycle is None else num_recycle
         target_flexibility = self.target_flexibility if target_flexibility is None else target_flexibility
         large_complex_initialization = self.large_complex_initialization if large_complex_initialization is None else large_complex_initialization
-        loss_signature = tuple((name, losses[name].function, losses[name].required_states) for name in sorted(losses))
         attention_backend = attention_backend or self.attention_backend
-        state_subbatch_sizes = tuple((state_name, resolve_subbatch_size(sum(chain_lengths), subbatch_size, fast_kernels=self.fast_kernels, attention_backend=attention_backend)) for state_name, _, chain_lengths in complex_shapes)
-        cache_key = model_family, complex_shapes, reference_shapes, loss_signature, state_subbatch_sizes, self.multi_chain_binders, num_recycle, target_flexibility, large_complex_initialization, attention_backend, self.fast_kernels
+        state_subbatch_sizes = self._grad_state_subbatch_sizes(complex_shapes, attention_backend, subbatch_size)
+        cache_key = self._grad_compile_cache_key(model_family, complex_shapes, reference_shapes, losses, attention_backend, subbatch_size, num_recycle=num_recycle, target_flexibility=target_flexibility, large_complex_initialization=large_complex_initialization)
         with self._state_lock:
             compiled_gradient = self.gradient_compile_cache.get(cache_key)
         if compiled_gradient is None:
@@ -1485,22 +1787,22 @@ class AlphaFoldDesignModel(DifferentiableProteinPredictor):
             dropout = self.dropout
             call_key = self._device_call_key(compile_only)
         _, original_shared_chains = collect_shared_chains(protein_states)
-        state_names = canonical_state_names(protein_states)
-        chain_names = canonical_chain_names(protein_states, state_names)
-        padded_states = pad_design_chains(renamed_protein_states(protein_states, state_names, chain_names), self.length_bucket_size, self.target_pad_length)
+        max_raw_state_len = max((sum(len(p) for p in comp.values()) for comp in protein_states.values()), default=0)
+        bucket_size = self._effective_length_bucket_size(max_raw_state_len)
+        state_names, chain_names, complex_shapes, shared_chain_names, shared_chains, sequences, state_templates = self._pack_gradient_inputs(protein_states, bucket_size)
         metric_source_names = {renamed_loss_name(name, state_names): name for name in losses}
         losses = renamed_state_losses(losses, state_names)
         state_source_names = {canonical: name for name, canonical in state_names.items()}
         chain_source_names = {canonical: name for name, canonical in chain_names.items()}
-        complex_shapes = protein_state_shapes(padded_states)
-        shared_chain_names, shared_chains = collect_shared_chains(padded_states)
-        sequences = {name: shared_chains[name].sequence for name in shared_chain_names}
-        state_templates = {state_name: concatenate_chain_arrays(state_chain_names, padded_states[state_name], 'atoms', 'atom_mask', 'flags', 'residue_index') for state_name, state_chain_names, _ in complex_shapes}
-        reference_states = {state_names.get(state, state): {chain_names.get(name, name): protein.padded_to(len(shared_chains[chain_names.get(name, name)])) for name, protein in prediction.protein_complex.items() if chain_names.get(name, name) in shared_chains} for state, prediction in (reference_predictions or {}).items()}
-        reference_states = {state: protein_complex for state, protein_complex in reference_states.items() if protein_complex}
-        reference_shapes = protein_state_shapes(reference_states)
-        reference_confidence = {state_names.get(state, state): prediction for state, prediction in (reference_predictions or {}).items()}
-        reference_templates = {state_name: {**concatenate_chain_arrays(state_chain_names, reference_states[state_name], 'atoms', 'atom_mask', 'flags', 'residue_index'), 'plddt': reference_state_confidence(reference_confidence[state_name], chain_names, shared_chains, state_chain_names)} for state_name, state_chain_names, _ in reference_shapes}
+        if reference_predictions:
+            reference_states = {state_names.get(state, state): {chain_names.get(name, name): protein.padded_to(len(shared_chains[chain_names.get(name, name)])) for name, protein in prediction.protein_complex.items() if chain_names.get(name, name) in shared_chains} for state, prediction in reference_predictions.items()}
+            reference_states = {state: protein_complex for state, protein_complex in reference_states.items() if protein_complex}
+            reference_shapes = protein_state_shapes(reference_states)
+            reference_confidence = {state_names.get(state, state): prediction for state, prediction in reference_predictions.items()}
+            reference_templates = {state_name: {**concatenate_chain_arrays(state_chain_names, reference_states[state_name], 'atoms', 'atom_mask', 'flags', 'residue_index'), 'plddt': reference_state_confidence(reference_confidence[state_name], chain_names, shared_chains, state_chain_names)} for state_name, state_chain_names, _ in reference_shapes}
+        else:
+            reference_shapes = ()
+            reference_templates = {}
         weights = {name: jnp.asarray(entry.weight, dtype=jnp.float32) for name, entry in losses.items()}
         frozen_interfaces = frozen_interface_arguments(losses, shared_chains)
         shape_signature = (self.model_families[model], complex_shapes, reference_shapes, self.multi_chain_binders, num_recycle, target_flexibility, large_complex_initialization, self.fast_kernels)
@@ -1511,19 +1813,27 @@ class AlphaFoldDesignModel(DifferentiableProteinPredictor):
             cached_subbatch = self.shape_subbatch_size.get(shape_signature)
         attention_backend = cached_backend if cached_backend is not None else self.attention_backend
         subbatch_size = cached_subbatch if cached_backend is not None else self.subbatch_ladder(residue_total, attention_backend)[0]
+        model_family = self.model_families[model]
+        grad_compile_key = self._grad_compile_cache_key(model_family, complex_shapes, reference_shapes, losses, attention_backend, subbatch_size, num_recycle=num_recycle, target_flexibility=target_flexibility, large_complex_initialization=large_complex_initialization)
+        with self._state_lock:
+            has_grad_compile_entry = self.gradient_compile_cache.get(grad_compile_key) is not None
         compiled_sequence_gradients = self._compiled_sequence_gradients(model, complex_shapes, reference_shapes, losses, attention_backend, subbatch_size, num_recycle=num_recycle, target_flexibility=target_flexibility, large_complex_initialization=large_complex_initialization)
         gradient_arguments = (self.model_parameters[model], call_key, sequences, state_templates, reference_templates, weights, frozen_interfaces, jnp.asarray(dropout), jnp.asarray(softmax_weight), jnp.asarray(one_hot_weight), jnp.asarray(temperature), jnp.asarray(logit_scale))
-        loss_sig = tuple(sorted((name, entry.function) for name, entry in losses.items()))
-        grad_exec_key = (shape_signature, loss_sig, _args_signature(self._param_tree_sigs.get(model), gradient_arguments[1:]))
+        grad_exec_key = self._grad_exec_marker_key(grad_compile_key, model, gradient_arguments)
         with self._state_lock:
-            grad_already_compiled = cached_backend is not None and self._compiled_grad_exec_keys.get(grad_exec_key) is not None
+            grad_already_compiled = cached_backend is not None and has_grad_compile_entry and self._compiled_grad_exec_keys.get(grad_exec_key) is not None
         compile_ready = grad_already_compiled
         if not grad_already_compiled:
             with self._shape_lock(('grad', shape_signature)):
                 with self._state_lock:
                     cached_backend = self.shape_attention_backend.get(shape_signature)
                     cached_subbatch = self.shape_subbatch_size.get(shape_signature)
-                    grad_already_compiled = cached_backend is not None and self._compiled_grad_exec_keys.get(grad_exec_key) is not None
+                    if cached_backend is not None:
+                        grad_compile_key = self._grad_compile_cache_key(model_family, complex_shapes, reference_shapes, losses, cached_backend, cached_subbatch, num_recycle=num_recycle, target_flexibility=target_flexibility, large_complex_initialization=large_complex_initialization)
+                        grad_exec_key = self._grad_exec_marker_key(grad_compile_key, model, gradient_arguments)
+                        grad_already_compiled = self.gradient_compile_cache.get(grad_compile_key) is not None and self._compiled_grad_exec_keys.get(grad_exec_key) is not None
+                    else:
+                        grad_already_compiled = False
                 if grad_already_compiled:
                     attention_backend = cached_backend
                     subbatch_size = cached_subbatch
@@ -1544,6 +1854,8 @@ class AlphaFoldDesignModel(DifferentiableProteinPredictor):
                     with one_worker_compiles((shape_signature, tuple(sorted(losses))), compile_blocking) as compiling:
                         if compiling:
                             compiled_sequence_gradients, attention_backend, subbatch_size = self._widest_shard_that_fits(model, complex_shapes, reference_shapes, losses, gradient_arguments, shape_signature, attention_backend, residue_total, max_state_residues, num_recycle=num_recycle, target_flexibility=target_flexibility, large_complex_initialization=large_complex_initialization)
+                            grad_compile_key = self._grad_compile_cache_key(model_family, complex_shapes, reference_shapes, losses, attention_backend, subbatch_size, num_recycle=num_recycle, target_flexibility=target_flexibility, large_complex_initialization=large_complex_initialization)
+                            grad_exec_key = self._grad_exec_marker_key(grad_compile_key, model, gradient_arguments)
                             with self._state_lock:
                                 self.shape_attention_backend[shape_signature] = attention_backend
                                 self.shape_subbatch_size[shape_signature] = subbatch_size
@@ -1575,6 +1887,7 @@ class AlphaFoldDesignModel(DifferentiableProteinPredictor):
                 subbatch_size,
             )
             for candidate_subbatch in narrower_subbatches:
+                _maybe_clear_metal_cache()
                 print(
                     f'{residue_total} padded residues ran out of memory executing at subbatch size '
                     f'{subbatch_size}; retrying with narrower subbatch size {candidate_subbatch}',
@@ -1599,6 +1912,8 @@ class AlphaFoldDesignModel(DifferentiableProteinPredictor):
                     continue
                 compiled_sequence_gradients = candidate_compiled
                 subbatch_size = candidate_subbatch
+                grad_compile_key = self._grad_compile_cache_key(model_family, complex_shapes, reference_shapes, losses, attention_backend, subbatch_size, num_recycle=num_recycle, target_flexibility=target_flexibility, large_complex_initialization=large_complex_initialization)
+                grad_exec_key = self._grad_exec_marker_key(grad_compile_key, model, gradient_arguments)
                 with self._state_lock:
                     self.shape_attention_backend[shape_signature] = attention_backend
                     self.shape_subbatch_size[shape_signature] = subbatch_size
@@ -1612,6 +1927,7 @@ class AlphaFoldDesignModel(DifferentiableProteinPredictor):
             if not recovered:
                 if attention_backend == ATTENTION_FALLBACK_BACKEND:
                     raise last_oom
+                _maybe_clear_metal_cache()
                 chunked_subbatch = resolve_subbatch_size(residue_total, self.subbatch_size, fast_kernels=self.fast_kernels, attention_backend=ATTENTION_FALLBACK_BACKEND)
                 compiled_sequence_gradients = self._fall_back_to_chunked(model, complex_shapes, reference_shapes, losses, gradient_arguments, shape_signature, residue_total, chunked_subbatch, 'ran out of memory despite fitting the check', max_state_residues, num_recycle=num_recycle, target_flexibility=target_flexibility, large_complex_initialization=large_complex_initialization)
                 try:
@@ -1621,6 +1937,8 @@ class AlphaFoldDesignModel(DifferentiableProteinPredictor):
                     if is_cuda_graph_launch_error(fallback_failure):
                         raise RuntimeError(_format_cuda_graph_launch_diagnostic(fallback_failure)) from fallback_failure
                     raise
+                grad_compile_key = self._grad_compile_cache_key(model_family, complex_shapes, reference_shapes, losses, ATTENTION_FALLBACK_BACKEND, chunked_subbatch, num_recycle=num_recycle, target_flexibility=target_flexibility, large_complex_initialization=large_complex_initialization)
+                grad_exec_key = self._grad_exec_marker_key(grad_compile_key, model, gradient_arguments)
                 with self._state_lock:
                     self.shape_attention_backend[shape_signature] = ATTENTION_FALLBACK_BACKEND
                     self.shape_subbatch_size[shape_signature] = chunked_subbatch

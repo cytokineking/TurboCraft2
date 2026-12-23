@@ -29,8 +29,9 @@ def update_shared_sequences(protein_states: ProteinStates, updated_chains: dict[
     return {state_name: {chain_name: protein.replace(sequence=updated_chains[chain_name].sequence) if chain_name in updated_chains else protein for chain_name, protein in protein_complex.items()} for state_name, protein_complex in protein_states.items()}
 
 class CompiledModelCache:
-    def __init__(self, max_size: int):
+    def __init__(self, max_size: int, *, clear_metal_on_evict: bool = False):
         self.max_size = max_size
+        self.clear_metal_on_evict = bool(clear_metal_on_evict)
         self.compiled_functions: OrderedDict = OrderedDict()
 
     def get(self, key):
@@ -44,10 +45,10 @@ class CompiledModelCache:
         self.compiled_functions.move_to_end(key)
         if len(self.compiled_functions) > self.max_size:
             self.compiled_functions.popitem(last=False)
-            from bindcraft._apple import is_metal_backend
-            if is_metal_backend():
-                from bindcraft._accel_metal import clear_metal_cache
-                clear_metal_cache()
+            if self.clear_metal_on_evict:
+                from bindcraft._apple import is_metal_backend, maybe_clear_metal_cache
+                if is_metal_backend():
+                    maybe_clear_metal_cache(force=False)
 
 def residue_chain_ids(chain_lengths: tuple[int, ...]) -> Array:
     return jnp.concatenate([jnp.full((chain_length,), chain_index, dtype=jnp.int32) for chain_index, chain_length in enumerate(chain_lengths)])

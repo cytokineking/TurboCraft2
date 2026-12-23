@@ -8,22 +8,23 @@ Importing this module never imports or initializes JAX.
 """
 from __future__ import annotations
 
-from decimal import Decimal, InvalidOperation, ROUND_CEILING
 import importlib.util
 import os
 import platform
-import re
 import sys
 import warnings
 
-_MIB = 1 << 20
-_GIB = 1 << 30
+from . import _metal_memory_policy as _policy
+
 _JAX_SELECTORS = ("jax_xla_backend", "jax_platform_name", "jax_platforms")
 
 _configured = False
 _requested = False
 _budget_bytes: int | None = None
 _system_ceiling_bytes: int | None = None
+_global_system_ceiling_bytes: int | None = None
+_worker_count: int = 1
+_cbuf_env: dict[str, str] = {}
 _summary = ""
 
 
@@ -50,69 +51,40 @@ def _jax_choice() -> str:
     return ""
 
 
-def _env_integer(name: str) -> int | None:
-    raw = os.environ.get(name, "").strip()
-    if not raw:
-        return None
-    if not re.fullmatch(r"[+-]?[0-9]+", raw):
-        raise ValueError(f"{name} must be an integer (MiB for memory limits); got {raw!r}.")
-    return int(raw)
-
-
-def _configure_governor() -> tuple[dict[str, str], int, str]:
-    import psutil
-
-    vm = psutil.virtual_memory()
-    total = int(vm.total)
-    available = min(int(vm.available), total)
-    raw = os.environ.get("BINDCRAFT_METAL_RESERVE_GIB", "16" if total >= 64 * _GIB else "8")
+def _configure_governor_decision() -> tuple[dict[str, str], _policy.MemoryBudgetDecision, str]:
+    decision = _policy.compute_memory_budget(include_cbuf_env=False)
+    env = dict(decision.env)
     try:
-        reserve_gib = Decimal(raw)
-    except InvalidOperation as exc:
-        raise ValueError("BINDCRAFT_METAL_RESERVE_GIB must be finite and nonnegative.") from exc
-    if not reserve_gib.is_finite() or reserve_gib < 0:
-        raise ValueError("BINDCRAFT_METAL_RESERVE_GIB must be finite and nonnegative.")
-    reserve = int((reserve_gib * _GIB).to_integral_value(rounding=ROUND_CEILING))
-    automatic_mb = max(256, (available - reserve) // _MIB)
-    system_mb = max(automatic_mb, (total - reserve) // _MIB)
-    free_mb = max(0, (reserve + _MIB - 1) // _MIB)
+        cbuf_updates = _policy.resolve_cbuf_env(env=os.environ)
+    except ValueError as exc:
+        warnings.warn(
+            f"{exc} Falling back to TC2_METAL_CBUF_PROFILE={_policy.DEFAULT_CBUF_PROFILE!r}.",
+            RuntimeWarning,
+        )
+        cbuf_updates = _policy.resolve_cbuf_env(env=os.environ, profile=_policy.DEFAULT_CBUF_PROFILE)
+    env.update(cbuf_updates)
+    if cbuf_updates:
+        env[_policy.AUTO_MLX_CBUF_ENV] = "1"
+        env[_policy.AUTO_MLX_CBUF_KEYS_ENV] = ",".join(sorted(cbuf_updates))
+    eff_ops = env.get("MLX_MAX_OPS_PER_BUFFER") or os.environ.get("MLX_MAX_OPS_PER_BUFFER", "?")
+    eff_mb = env.get("MLX_MAX_MB_PER_BUFFER") or os.environ.get("MLX_MAX_MB_PER_BUFFER", "?")
+    summary = f"{decision.summary[:-1]}; cbuf {eff_ops}ops/{eff_mb}MiB."
+    return env, decision, summary
 
-    explicit_sys = _env_integer("METALJAX_MEM_SYS_MB")
-    if explicit_sys is not None and explicit_sys > 0:
-        system_mb = min(system_mb, explicit_sys)
-    explicit_budget = _env_integer("METALJAX_MEM_BUDGET_MB")
-    if explicit_budget is not None and explicit_budget > 0:
-        budget_mb = min(system_mb, explicit_budget)
-        effective_ceiling_mb = budget_mb
-    else:
-        budget_mb = min(automatic_mb, system_mb)
-        effective_ceiling_mb = system_mb
-    explicit_floor = _env_integer("METALJAX_MEM_FREE_FLOOR_MB")
-    if explicit_floor is not None:
-        free_mb = max(free_mb, explicit_floor)
 
-    env = {
-        "METALJAX_MEM_GOVERNOR": os.environ.get("METALJAX_MEM_GOVERNOR", "1"),
-        "METALJAX_MEM_BUDGET_MB": str(budget_mb),
-        "METALJAX_MEM_SYS_MB": str(system_mb),
-        "METALJAX_MEM_FREE_FLOOR_MB": str(free_mb),
-    }
-    summary = (
-        f"Metal memory: reserve {reserve / _GIB:g} GiB; budget {budget_mb / 1024:.2f} GiB "
-        f"(available {available / _GIB:.2f} / {total / _GIB:.1f} GiB); "
-        f"system ceiling {system_mb / 1024:.2f} GiB; free floor {free_mb / 1024:.2f} GiB."
-    )
-    return env, budget_mb * _MIB, effective_ceiling_mb * _MIB, summary
+def _configure_governor() -> tuple[dict[str, str], int, int, str]:
+    env, decision, summary = _configure_governor_decision()
+    return env, decision.budget_bytes, decision.effective_ceiling_bytes, summary
 
 
 def configure_before_jax() -> None:
-    """Select Metal and configure its memory governor before JAX initializes.
+    """Select Metal and configure its memory governor and command-buffer cadence before JAX initializes.
 
     Note: Automatic selection sets JAX_PLATFORMS='metal,cpu' so JAX retains a
     local CPU device for host callbacks (e.g. jax.debug.callback). If you set
     JAX_PLATFORMS explicitly, include ',cpu' (e.g. JAX_PLATFORMS='metal,cpu').
     """
-    global _configured, _requested, _budget_bytes, _system_ceiling_bytes, _summary
+    global _configured, _requested, _budget_bytes, _system_ceiling_bytes, _global_system_ceiling_bytes, _worker_count, _cbuf_env, _summary
     if _configured:
         return
     choice = _jax_choice()
@@ -125,20 +97,39 @@ def configure_before_jax() -> None:
         _configured = True
         return
     try:
-        env, budget, ceiling, summary = _configure_governor()
+        env, decision, summary = _configure_governor_decision()
+        budget = decision.budget_bytes
+        ceiling = decision.effective_ceiling_bytes
+        global_ceiling = decision.system_ceiling_bytes
     except Exception as exc:
         warnings.warn(
             f"Metal memory governor configuration failed ({exc}); using metaljax defaults.",
             RuntimeWarning,
         )
-        env, budget, ceiling, summary = {}, None, None, ""
+        env, budget, ceiling, global_ceiling, summary = {}, None, None, None, ""
     if automatic:
         env["JAX_PLATFORMS"] = "metal,cpu"
         jax = sys.modules.get("jax")
         if jax is not None:
             jax.config.update("jax_platforms", "metal,cpu")
     os.environ.update(env)
-    _requested, _budget_bytes, _system_ceiling_bytes, _summary = True, budget, ceiling, summary
+    _requested, _budget_bytes, _system_ceiling_bytes, _global_system_ceiling_bytes, _summary = (
+        True,
+        budget,
+        ceiling,
+        global_ceiling,
+        summary,
+    )
+    try:
+        raw_wc = os.environ.get("TC2_METAL_WORKER_COUNT", "").strip()
+        _worker_count = max(1, int(raw_wc)) if raw_wc else 1
+    except ValueError:
+        _worker_count = 1
+    _cbuf_env = {
+        k: os.environ[k]
+        for k in ("MLX_MAX_OPS_PER_BUFFER", "MLX_MAX_MB_PER_BUFFER")
+        if k in os.environ
+    }
     _configured = True
 
 
@@ -175,9 +166,43 @@ def memory_budget_bytes() -> int | None:
 
 
 def system_memory_ceiling_bytes() -> int | None:
-    """Deterministic unified-memory ceiling (total - reserve, or explicit budget) for chunking policy."""
+    """Deterministic per-worker unified-memory ceiling (working-set cap / reserve / worker share, or explicit budget) for chunking policy."""
     return _system_ceiling_bytes if _system_ceiling_bytes is not None else _budget_bytes
+
+
+def global_system_memory_ceiling_bytes() -> int | None:
+    """Machine-wide unified-memory ceiling (never worker-partitioned) for comparing against system claimed bytes."""
+    return _global_system_ceiling_bytes
 
 
 def memory_policy_summary() -> str:
     return _summary
+
+
+def metal_worker_count() -> int:
+    return _worker_count
+
+
+def metal_cbuf_env() -> dict[str, str]:
+    return dict(_cbuf_env)
+
+
+def clear_metal_cache() -> bool:
+    """Release unreferenced MLX buffer pool entries if Metal is already loaded."""
+    return _policy.clear_metal_cache()
+
+
+def maybe_clear_metal_cache(
+    force: bool = False,
+    pressure_threshold: float = _policy.DEFAULT_CACHE_PRESSURE_THRESHOLD,
+    *,
+    max_cache_bytes: int | None = None,
+) -> bool:
+    """Pressure-gated MLX cache clear using this process's active governor budget."""
+    return _policy.maybe_clear_metal_cache(
+        force=force,
+        pressure_threshold=pressure_threshold,
+        max_cache_bytes=max_cache_bytes,
+        budget_bytes=memory_budget_bytes(),
+        system_ceiling_bytes=global_system_memory_ceiling_bytes(),
+    )

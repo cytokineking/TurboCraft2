@@ -44,6 +44,13 @@ def should_skip_dropout(rate, global_config, use_dropout) -> bool:
   return False
 
 
+def safe_split(safe_key, num_keys=2, *, skip: bool = False):
+  """Split a SafeKey, or return no-op placeholders when dropout is statically off."""
+  if skip or safe_key is None:
+    return (safe_key,) + (None,) * (num_keys - 1)
+  return safe_key.split(num_keys)
+
+
 def safe_dropout(*, tensor, safe_key, rate):
   """Applies dropout to a tensor."""
   keep_rate = 1.0 - rate

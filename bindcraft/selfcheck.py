@@ -4,6 +4,7 @@
 import importlib.metadata
 import importlib.util
 import platform
+import re
 import sys
 from bindcraft.model_weights import missing_model_weights, missing_shipped_weights, model_weights
 
@@ -51,7 +52,8 @@ def _metal_installation_problems() -> tuple[str, ...]:
         mj_ver = importlib.metadata.version('metaljax')
     except importlib.metadata.PackageNotFoundError:
         mj_ver = ''
-    if mj_ver and '+fbc4' in mj_ver:
+    fbc_match = re.search(r'\+fbc([0-9]+)(?![0-9])', mj_ver, re.IGNORECASE) if mj_ver else None
+    if fbc_match and int(fbc_match.group(1)) >= 4:
         if _darwin_major() < 25:
             problems.append(f'metaljax {mj_ver} requires macOS 26+ (Darwin >= 25); install 0.11.9+fbc3 on macOS 14-15')
         else:

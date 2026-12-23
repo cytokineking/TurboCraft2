@@ -303,8 +303,12 @@ class EmbeddingsAndEvoformer(hk.Module):
     batch = dict(batch)
     dtype = jnp.bfloat16 if gc.bfloat16 else jnp.float32
 
+    skip_all_dropout = (
+        prng.should_skip_dropout(None, gc, batch["use_dropout"])
+        and not hk.running_init()
+    )
     if safe_key is None:
-      safe_key = prng.SafeKey(hk.next_rng_key())
+      safe_key = None if skip_all_dropout else prng.SafeKey(hk.next_rng_key())
 
     output = {}
     with utils.bfloat16_context():
@@ -361,7 +365,7 @@ class EmbeddingsAndEvoformer(hk.Module):
         multichain_mask = batch['asym_id'][:, None] == batch['asym_id'][None, :]
         multichain_mask = jnp.where(batch["mask_template_interchain"], multichain_mask, True)
 
-        safe_key, safe_subkey = safe_key.split()
+        safe_key, safe_subkey = prng.safe_split(safe_key, skip=skip_all_dropout)
         template_act = template_module(
             query_embedding=pair_activations,
             template_batch=template_batch,
@@ -386,7 +390,7 @@ class EmbeddingsAndEvoformer(hk.Module):
 
       def extra_evoformer_fn(x):
         act, safe_key = x
-        safe_key, safe_subkey = safe_key.split()
+        safe_key, safe_subkey = prng.safe_split(safe_key, skip=skip_all_dropout)
         extra_evoformer_output = extra_evoformer_iteration(
             activations=act,
             masks=extra_masks,
@@ -397,9 +401,9 @@ class EmbeddingsAndEvoformer(hk.Module):
       if gc.use_remat:
         extra_evoformer_fn = hk.remat(extra_evoformer_fn)
 
-      safe_key, safe_subkey = safe_key.split()
+      safe_key, safe_subkey = prng.safe_split(safe_key, skip=skip_all_dropout)
       extra_evoformer_stack = layer_stack.layer_stack(
-          c.extra_msa_stack_num_block)(
+          c.extra_msa_stack_num_block, use_rng=not skip_all_dropout)(
               extra_evoformer_fn)
       extra_evoformer_output, safe_key = extra_evoformer_stack(
           (extra_evoformer_input, safe_subkey))
@@ -425,7 +429,7 @@ class EmbeddingsAndEvoformer(hk.Module):
     
       def evoformer_fn(x):
         act, safe_key = x
-        safe_key, safe_subkey = safe_key.split()
+        safe_key, safe_subkey = prng.safe_split(safe_key, skip=skip_all_dropout)
         evoformer_output = evoformer_iteration(
             activations=act,
             masks=evoformer_masks,
@@ -436,8 +440,9 @@ class EmbeddingsAndEvoformer(hk.Module):
       if gc.use_remat:
         evoformer_fn = hk.remat(evoformer_fn)
 
-      safe_key, safe_subkey = safe_key.split()
-      evoformer_stack = layer_stack.layer_stack(c.evoformer_num_block)(
+      safe_key, safe_subkey = prng.safe_split(safe_key, skip=skip_all_dropout)
+      evoformer_stack = layer_stack.layer_stack(
+          c.evoformer_num_block, use_rng=not skip_all_dropout)(
           evoformer_fn)
 
       def run_evoformer(evoformer_input):
@@ -504,8 +509,12 @@ class TemplateEmbedding(hk.Module):
       An embedding of size [num_res, num_res, num_channels]
     """
     c = self.config
+    skip_all_dropout = (
+        prng.should_skip_dropout(None, self.global_config, use_dropout)
+        and not hk.running_init()
+    )
     if safe_key is None:
-      safe_key = prng.SafeKey(hk.next_rng_key())
+      safe_key = None if skip_all_dropout else prng.SafeKey(hk.next_rng_key())
 
     num_templates = template_batch['template_aatype'].shape[0]
     num_res, _, query_num_channels = query_embedding.shape
@@ -513,7 +522,7 @@ class TemplateEmbedding(hk.Module):
     # Embed each template separately.
     template_embedder = SingleTemplateEmbedding(self.config, self.global_config)
     def partial_template_embedder(template_batch, unsafe_key):
-      safe_key = prng.SafeKey(unsafe_key)
+      safe_key = None if unsafe_key is None else prng.SafeKey(unsafe_key)
       return template_embedder(query_embedding,
                                template_batch,
                                padding_mask_2d,
@@ -521,14 +530,18 @@ class TemplateEmbedding(hk.Module):
                                use_dropout,
                                safe_key)
 
-    safe_key, unsafe_key = safe_key.split()
-    unsafe_keys = jax.random.split(unsafe_key._key, num_templates)
+    safe_key, unsafe_key = prng.safe_split(safe_key, skip=skip_all_dropout)
+    if skip_all_dropout or unsafe_key is None:
+      unsafe_keys = None
+    else:
+      unsafe_keys = jax.random.split(unsafe_key._key, num_templates)
 
     def scan_fn(carry, x):
       return carry + partial_template_embedder(*x), None
 
     scan_init = jnp.zeros((num_res, num_res, c.num_channels), dtype=query_embedding.dtype)
-    summed_template_embeddings, _ = hk.scan(scan_fn, scan_init, (template_batch, unsafe_keys))
+    summed_template_embeddings, _ = hk.scan(
+        scan_fn, scan_init, (template_batch, unsafe_keys))
 
     embedding = summed_template_embeddings / num_templates
     embedding = jax.nn.relu(embedding)
@@ -656,10 +669,15 @@ class SingleTemplateEmbedding(hk.Module):
     template_iteration = TemplateEmbeddingIteration(
         c.template_pair_stack, gc, name='template_embedding_iteration')
 
+    skip_all_dropout = (
+        prng.should_skip_dropout(None, gc, use_dropout)
+        and not hk.running_init()
+    )
+
     def template_iteration_fn(x):
       act, safe_key = x
 
-      safe_key, safe_subkey = safe_key.split()
+      safe_key, safe_subkey = prng.safe_split(safe_key, skip=skip_all_dropout)
       act = template_iteration(
           act=act,
           pair_mask=padding_mask_2d,
@@ -670,9 +688,9 @@ class SingleTemplateEmbedding(hk.Module):
     if gc.use_remat:
       template_iteration_fn = hk.remat(template_iteration_fn)
 
-    safe_key, safe_subkey = safe_key.split()
+    safe_key, safe_subkey = prng.safe_split(safe_key, skip=skip_all_dropout)
     template_stack = layer_stack.layer_stack(
-        c.template_pair_stack.num_block)(
+        c.template_pair_stack.num_block, use_rng=not skip_all_dropout)(
             template_iteration_fn)
     act, safe_key = template_stack((act, safe_subkey))
 
@@ -707,16 +725,62 @@ class TemplateEmbeddingIteration(hk.Module):
     c = self.config
     gc = self.global_config
 
+    skip_all_dropout = (
+        prng.should_skip_dropout(None, gc, use_dropout)
+        and not hk.running_init()
+    )
     if safe_key is None:
-      safe_key = prng.SafeKey(hk.next_rng_key())
+      safe_key = None if skip_all_dropout else prng.SafeKey(hk.next_rng_key())
 
     dropout_wrapper_fn = functools.partial(
         modules.dropout_wrapper,
         use_dropout=use_dropout,
         global_config=gc)
 
-    safe_key, *sub_keys = safe_key.split(20)
+    safe_key, *sub_keys = prng.safe_split(safe_key, 20, skip=skip_all_dropout)
     sub_keys = iter(sub_keys)
+
+    use_res_ln = False
+    if (
+        skip_all_dropout
+        and bool(gc.get('fast_kernels', True))
+        and accel.fast_kernels_enabled()
+        and act.ndim == 3
+        and act.dtype == jnp.bfloat16
+        and not bool(gc.get('use_cueq', False))
+    ):
+      from bindcraft import _apple
+      if _apple.is_metal_backend():
+        from bindcraft import _accel_metal
+        use_res_ln = _accel_metal.evo_post_op_enabled()
+
+    if use_res_ln:
+      next(sub_keys)
+      act, pending_delta = modules.TriangleMultiplication(
+          c.triangle_multiplication_outgoing, gc,
+          name='triangle_multiplication_outgoing')(
+              act, pair_mask, pre_delta=None, return_updated_act=True)
+      next(sub_keys)
+      act, pending_delta = modules.TriangleMultiplication(
+          c.triangle_multiplication_incoming, gc,
+          name='triangle_multiplication_incoming')(
+              act, pair_mask, pre_delta=pending_delta, return_updated_act=True)
+      next(sub_keys)
+      act, pending_delta = modules.TriangleAttention(
+          c.triangle_attention_starting_node, gc,
+          name='triangle_attention_starting_node')(
+              act, pair_mask, pre_delta=pending_delta, return_updated_act=True)
+      next(sub_keys)
+      act, pending_delta = modules.TriangleAttention(
+          c.triangle_attention_ending_node, gc,
+          name='triangle_attention_ending_node')(
+              act, pair_mask, pre_delta=pending_delta, return_updated_act=True)
+      next(sub_keys)
+      pt_mod = modules.Transition(c.pair_transition, gc, name='pair_transition')
+      act, pt_delta = pt_mod(
+          act, pair_mask, pre_delta=pending_delta, return_updated_act=True)
+      act = act + pt_delta
+      return act
 
     act = dropout_wrapper_fn(
         modules.TriangleMultiplication(c.triangle_multiplication_outgoing, gc,

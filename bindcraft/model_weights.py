@@ -4,6 +4,8 @@ import sys
 import tarfile
 import urllib.error
 import urllib.request
+from collections.abc import Callable, Iterable
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from pathlib import Path
 
 MPNN_WEIGHT_VARIANTS = {'neutral': 'weights_neutral', 'negative': 'weights_negative', 'positive': 'weights_positive'}
@@ -11,6 +13,8 @@ DEFAULT_MPNN_MODEL = 'v_48_020'
 DEFAULT_MPNN_VARIANT = 'negative'
 CAMPAIGN_MODELS = tuple(f'model_{index}_multimer_v3' for index in range(1, 6)) + ('model_1_ptm', 'model_2_ptm')
 MPNN_CHECKPOINT_FLOOR, ALPHAFOLD_CHECKPOINT_FLOOR = 1 << 20, 100 << 20
+DEFAULT_WEIGHT_LOAD_WORKERS = 4
+RAW_NPZ_ROLLING_WINDOW = 2
 ALPHAFOLD_PARAMETER_URL = 'https://storage.googleapis.com/alphafold/alphafold_params_2022-12-06.tar'
 ALPHAFOLD_PARAMETER_GIGABYTES = 5.3
 SHIPPED_WEIGHTS = Path(__file__).resolve().parent / 'weights'
@@ -86,6 +90,107 @@ def download_alphafold_parameters(destination: Path) -> str:
     else:
         staging.rename(destination)
     return str(destination)
+
+def _read_alphafold_npz_raw(parameters: str, model_name: str) -> dict | None:
+    import numpy as np
+
+    path = alphafold_parameter_file(parameters, model_name)
+    if path is None:
+        return None
+    with np.load(path, allow_pickle=False) as archive:
+        return {key: archive[key] for key in archive.files}
+
+def load_alphafold_model_parameters(
+    models: Iterable[str],
+    data_dir: str | None,
+    *,
+    fuse: bool = True,
+    max_workers: int = DEFAULT_WEIGHT_LOAD_WORKERS,
+    loader: Callable[..., object] | None = None,
+) -> dict[str, object]:
+    """Load AlphaFold Haiku parameters for `models` using bounded parallel `.npz` I/O.
+
+    Preserves deterministic input dict order and raises the earliest failing model's error.
+    When using the default AlphaFold loader, disk read + zlib decompression runs across
+    up to `min(max_workers, len(unique_models))` threads while Haiku/JAX tree assembly
+    runs sequentially on the calling thread to avoid concurrent device queue contention.
+    """
+    model_names = tuple(models)
+    if not model_names:
+        return {}
+    if not data_dir:
+        raise ValueError(f'no AlphaFold parameters for {model_names[0]!r} in data_dir {data_dir!r}; run "bindcraft fetch-weights" to download them')
+
+    from bindcraft.af.alphafold.model import data as af_data, utils as af_utils
+
+    raw_loader = af_data.get_model_haiku_params if loader is None else loader
+    use_raw_npz = (
+        getattr(raw_loader, '__module__', None) == 'bindcraft.af.alphafold.model.data'
+        and getattr(raw_loader, '__qualname__', None) == 'get_model_haiku_params'
+    )
+
+    def _missing(model_name: str) -> ValueError:
+        return ValueError(f'no AlphaFold parameters for {model_name!r} in data_dir {data_dir!r}; run "bindcraft fetch-weights" to download them')
+
+    def _load_raw(model_name: str):
+        raw = _read_alphafold_npz_raw(data_dir, model_name)
+        if raw is None:
+            raise _missing(model_name)
+        return raw
+
+    def _load_via_callable(model_name: str):
+        params = raw_loader(model_name=model_name, data_dir=data_dir, fuse=fuse)
+        if params is None:
+            raise _missing(model_name)
+        return params
+
+    unique_names = tuple(dict.fromkeys(model_names))
+    worker_count = min(max(1, int(max_workers)), len(unique_names))
+    loaded_by_name: dict[str, object] = {}
+
+    if worker_count <= 1:
+        for name in unique_names:
+            if use_raw_npz:
+                raw = _load_raw(name)
+                loaded_by_name[name] = af_utils.flat_params_to_haiku(raw, fuse=fuse)
+                del raw
+            else:
+                loaded_by_name[name] = _load_via_callable(name)
+    else:
+        errors: dict[str, Exception] = {}
+        worker_fn = _load_raw if use_raw_npz else _load_via_callable
+        window = min(worker_count, RAW_NPZ_ROLLING_WINDOW) if use_raw_npz else worker_count
+        pending_iter = iter(unique_names)
+        with ThreadPoolExecutor(max_workers=window) as executor:
+            in_flight = {}
+            for _ in range(window):
+                next_name = next(pending_iter, None)
+                if next_name is None:
+                    break
+                in_flight[executor.submit(worker_fn, next_name)] = next_name
+            while in_flight:
+                done, _ = wait(in_flight, return_when=FIRST_COMPLETED)
+                while done:
+                    future = done.pop()
+                    name = in_flight.pop(future)
+                    try:
+                        result = future.result()
+                        if use_raw_npz:
+                            loaded_by_name[name] = af_utils.flat_params_to_haiku(result, fuse=fuse)
+                            del result
+                        else:
+                            loaded_by_name[name] = result
+                    except Exception as exc:
+                        errors[name] = exc
+                    del future
+                    next_name = next(pending_iter, None)
+                    if next_name is not None:
+                        in_flight[executor.submit(worker_fn, next_name)] = next_name
+        for name in unique_names:
+            if name in errors:
+                raise errors[name]
+
+    return {name: loaded_by_name[name] for name in model_names}
 
 def model_weights(download: bool=True) -> tuple[str, str]:
     os.environ['BINDCRAFT_MPNN_WEIGHTS'] = redesign_weights = proteinmpnn_weights()

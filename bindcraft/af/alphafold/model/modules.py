@@ -63,10 +63,66 @@ def dropout_wrapper(module,
     output_act = input_act
 
   gc = global_config
+  dropout_rate = getattr(module.config, 'dropout_rate', 0.0)
+  skip_drop = prng.should_skip_dropout(dropout_rate, gc, use_dropout)
+
+  if not skip_drop and bool(gc.get('fast_kernels', True)) and accel.fast_kernels_enabled():
+    from bindcraft import _apple
+    if _apple.is_metal_backend() and input_act.ndim == 3 and input_act.dtype == jnp.bfloat16:
+      from bindcraft import _accel_metal
+      if _accel_metal.evo_post_op_enabled():
+        if module.config.shared_dropout:
+          broadcast_dim = 0 if module.config.orientation == 'per_row' else 1
+        else:
+          broadcast_dim = None
+        bcast_mode = _accel_metal.dropout_bcast_mode(broadcast_dim)
+        eff_rate = jnp.where(
+            use_dropout, module.config.dropout_rate, 0.0
+        ).astype(jnp.float32).reshape((1,))
+        if (
+            isinstance(module, TriangleMultiplication)
+            and not kwargs
+            and not bool(gc.get('use_cueq', False))
+        ):
+          fused_out = module(
+              input_act,
+              mask,
+              fused_gate_post_op=(output_act, safe_key, eff_rate, bcast_mode),
+          )
+          if getattr(safe_key, '_used', False):
+            return fused_out
+          residual = fused_out
+        else:
+          residual = module(input_act, mask, **kwargs)
+        if (
+            residual.ndim == 3
+            and residual.shape == output_act.shape
+            and residual.dtype == output_act.dtype
+        ):
+          raw_key = _accel_metal.raw_rng_key_u32(
+              safe_key.get() if hasattr(safe_key, 'get') else safe_key
+          )
+          zeros_bias = jnp.zeros((int(residual.shape[-1]),), dtype=residual.dtype)
+          _accel_metal.record_kernel_dispatch('evo_fused_drop_res_add')
+          return _accel_metal.metal_fused_drop_res_add(
+              output_act,
+              residual,
+              zeros_bias,
+              raw_key,
+              eff_rate,
+              bcast_mode=bcast_mode,
+              has_bias=False,
+          )
+        return output_act + apply_dropout(
+            tensor=residual,
+            safe_key=safe_key,
+            rate=jnp.where(use_dropout, module.config.dropout_rate, 0),
+            broadcast_dim=broadcast_dim,
+        )
+
   residual = module(input_act, mask, **kwargs)
 
-  dropout_rate = getattr(module.config, 'dropout_rate', 0.0)
-  if not prng.should_skip_dropout(dropout_rate, gc, use_dropout):
+  if not skip_drop:
     if module.config.shared_dropout:
       if module.config.orientation == 'per_row':
         broadcast_dim = 0
@@ -201,11 +257,15 @@ class TemplatePairStack(hk.Module):
       Updated pair_act, shape [N_res, N_res, c_t].
     """
 
-    if safe_key is None:
-      safe_key = prng.SafeKey(hk.next_rng_key())
-
     gc = self.global_config
     c = self.config
+    skip_all_dropout = (
+        prng.should_skip_dropout(None, gc, use_dropout)
+        and not hk.running_init()
+    )
+
+    if safe_key is None:
+      safe_key = None if skip_all_dropout else prng.SafeKey(hk.next_rng_key())
 
     if not c.num_block:
       return pair_act
@@ -217,7 +277,7 @@ class TemplatePairStack(hk.Module):
       dropout_wrapper_fn = functools.partial(
           dropout_wrapper, global_config=gc, use_dropout=use_dropout)
 
-      safe_key, *sub_keys = safe_key.split(6)
+      safe_key, *sub_keys = prng.safe_split(safe_key, 6, skip=skip_all_dropout)
       sub_keys = iter(sub_keys)
 
       pair_act = dropout_wrapper_fn(
@@ -255,7 +315,8 @@ class TemplatePairStack(hk.Module):
     if gc.use_remat:
       block = hk.remat(block)
 
-    res_stack = layer_stack.layer_stack(c.num_block)(block)
+    res_stack = layer_stack.layer_stack(
+        c.num_block, use_rng=not skip_all_dropout)(block)
     pair_act, safe_key = res_stack((pair_act, safe_key))
     return pair_act
 
@@ -272,7 +333,7 @@ class Transition(hk.Module):
     self.config = config
     self.global_config = global_config
 
-  def __call__(self, act, mask):
+  def __call__(self, act, mask, *, pre_delta=None, return_updated_act=False):
     """Builds Transition module.
 
     Arguments:
@@ -280,23 +341,34 @@ class Transition(hk.Module):
       mask: A tensor denoting the mask of size [batch_size, N_res].
 
     Returns:
-      A float32 tensor of size [batch_size, N_res, N_channel].
+      A float32 tensor of size [batch_size, N_res, N_channel] (or
+      ``(updated_act, delta)`` when ``return_updated_act=True``).
     """
     _, _, nc = act.shape
     if self.global_config.get('fast_kernels', True):
-      fast = accel.fast_transition_forward(self, act, mask)
-      if fast is not None:
-        return fast
+      if pre_delta is not None or return_updated_act:
+        from bindcraft import _apple
+        if _apple.is_metal_backend() and accel.fast_kernels_enabled():
+          from bindcraft import _accel_metal
+          fast = _accel_metal.metal_transition_forward(
+              self, act, mask, pre_delta=pre_delta, return_updated_act=return_updated_act
+          )
+          if fast is not None:
+            return fast
+      else:
+        fast = accel.fast_transition_forward(self, act, mask)
+        if fast is not None:
+          return fast
 
+    updated_act = act if pre_delta is None else (act + pre_delta)
     num_intermediate = int(nc * self.config.num_intermediate_factor)
-    mask = jnp.expand_dims(mask, axis=-1)
 
     act = common_modules.LayerNorm(
         axis=[-1],
         create_scale=True,
         create_offset=True,
         name='input_layer_norm')(
-            act)
+            updated_act)
 
     transition_module = hk.Sequential([
         common_modules.Linear(
@@ -316,7 +388,7 @@ class Transition(hk.Module):
         nonbatched_args=[],
         low_memory=self.global_config.subbatch_size is not None)
 
-    return act
+    return (updated_act, act) if return_updated_act else act
 
 
 def glorot_uniform():
@@ -328,12 +400,13 @@ def glorot_uniform():
 class Attention(hk.Module):
   """Multihead attention."""
 
-  def __init__(self, config, global_config, output_dim, name='attention'):
+  def __init__(self, config, global_config, output_dim, name='attention', role=None):
     super().__init__(name=name)
 
     self.config = config
     self.global_config = global_config
     self.output_dim = output_dim
+    self.role = role
 
   def __call__(self, q_data, m_data, bias, nonbatched_bias=None):
     """Builds Attention module.
@@ -349,7 +422,7 @@ class Attention(hk.Module):
       A float32 tensor of shape [batch_size, N_queries, output_dim].
     """
     if self.global_config.get('fast_kernels', True):
-      fast = accel.fast_attention_forward(self, q_data, m_data, bias, nonbatched_bias)
+      fast = accel.fast_attention_forward(self, q_data, m_data, bias, nonbatched_bias, role=self.role)
       if fast is not None:
         return fast
     # Sensible default for when the config keys are missing
@@ -571,7 +644,7 @@ class MSARowAttentionWithPairBias(hk.Module):
     nonbatched_bias = jnp.einsum('qkc,ch->hqk', pair_act, weights)
 
     attn_mod = Attention(
-        c, self.global_config, msa_act.shape[-1])
+        c, self.global_config, msa_act.shape[-1], role='msa_row')
     msa_act = mapping.inference_subbatch(
         attn_mod,
         self.global_config.subbatch_size,
@@ -611,6 +684,63 @@ class MSAColumnAttention(hk.Module):
     assert len(msa_mask.shape) == 2
     assert c.orientation == 'per_column'
 
+    if (
+        not hk.running_init()
+        and msa_act.shape[0] == 1
+        and bool(self.global_config.get('fast_kernels', True))
+        and accel.fast_kernels_enabled()
+    ):
+      # Exact N_seq == 1 collapse: softmax([logit], axis=-1) == [1.0] identically
+      # for every finite logit (including masked -1e9 clipped to -1e8), with zero
+      # gradient w.r.t. query_w, key_w, and bias. Skip swapaxes + Q/K projections +
+      # attention softmax while preserving AF2 Haiku parameter names on apply().
+      key_dim = c.get('key_dim', int(msa_act.shape[-1]))
+      value_dim = c.get('value_dim', int(msa_act.shape[-1]))
+      num_head = c.num_head
+      assert key_dim % num_head == 0
+      assert value_dim % num_head == 0
+      value_dim_per_head = value_dim // num_head
+      n_res = int(msa_act.shape[1])
+      c_m = int(msa_act.shape[2])
+
+      norm_act = common_modules.LayerNorm(
+          axis=[-1], create_scale=True, create_offset=True, name='query_norm')(
+              msa_act)
+      x_2d = norm_act.reshape((n_res, c_m))
+      init = (hk.initializers.Constant(0.0)
+              if self.global_config.zero_init else glorot_uniform())
+      v_2d_shape = (c_m, num_head * value_dim_per_head)
+      with hk.experimental.name_scope('attention'):
+        v_weights = hk.get_parameter(
+            'value_w', shape=(c_m, num_head, value_dim_per_head),
+            dtype=norm_act.dtype, init=glorot_uniform())
+        if c.gating:
+          gating_weights = hk.get_parameter(
+              'gating_w', shape=(c_m, num_head, value_dim_per_head),
+              dtype=norm_act.dtype, init=hk.initializers.Constant(0.0))
+          gating_bias = hk.get_parameter(
+              'gating_b', shape=(num_head, value_dim_per_head),
+              dtype=norm_act.dtype, init=hk.initializers.Constant(1.0))
+          vg_w = jnp.concatenate(
+              [v_weights.reshape(v_2d_shape), gating_weights.reshape(v_2d_shape)],
+              axis=1)
+          v, g = jnp.split(jnp.matmul(x_2d, vg_w), 2, axis=-1)
+          weighted_avg = v * jax.nn.sigmoid(g + gating_bias.reshape((-1,)))
+        else:
+          weighted_avg = jnp.matmul(x_2d, v_weights.reshape(v_2d_shape))
+        o_weights = hk.get_parameter(
+            'output_w', shape=(num_head, value_dim_per_head, c_m),
+            dtype=norm_act.dtype, init=init)
+        o_bias = hk.get_parameter(
+            'output_b', shape=(c_m,),
+            dtype=norm_act.dtype, init=hk.initializers.Constant(0.0))
+        out = jnp.matmul(
+            weighted_avg,
+            o_weights.reshape((num_head * value_dim_per_head, c_m))) + o_bias
+      from bindcraft._metal_dispatch_policy import record_kernel_dispatch
+      record_kernel_dispatch('msacol_nseq1_collapse')
+      return out.reshape((1, n_res, c_m))
+
     msa_act = jnp.swapaxes(msa_act, -2, -3)
     msa_mask = jnp.swapaxes(msa_mask, -1, -2)
 
@@ -622,7 +752,7 @@ class MSAColumnAttention(hk.Module):
             msa_act)
 
     attn_mod = Attention(
-        c, self.global_config, msa_act.shape[-1])
+        c, self.global_config, msa_act.shape[-1], role='msa_col')
     msa_act = mapping.inference_subbatch(
         attn_mod,
         self.global_config.subbatch_size,
@@ -664,6 +794,62 @@ class MSAColumnGlobalAttention(hk.Module):
     assert len(msa_mask.shape) == 2
     assert c.orientation == 'per_column'
 
+    if (
+        not hk.running_init()
+        and msa_act.shape[0] == 1
+        and bool(self.global_config.get('fast_kernels', True))
+        and accel.fast_kernels_enabled()
+    ):
+      # Exact N_seq == 1 collapse for GlobalAttention: softmax([logit], axis=-1) == [1.0]
+      # identically with zero gradient w.r.t. query_w, key_w, and mask/bias.
+      key_dim = c.get('key_dim', int(msa_act.shape[-1]))
+      value_dim = c.get('value_dim', int(msa_act.shape[-1]))
+      num_head = c.num_head
+      assert key_dim % num_head == 0
+      assert value_dim % num_head == 0
+      value_dim_per_head = value_dim // num_head
+      n_res = int(msa_act.shape[1])
+      c_m = int(msa_act.shape[2])
+
+      norm_act = common_modules.LayerNorm(
+          axis=[-1], create_scale=True, create_offset=True, name='query_norm')(
+              msa_act)
+      x_2d = norm_act.reshape((n_res, c_m))
+      init = (hk.initializers.Constant(0.0)
+              if self.global_config.zero_init else glorot_uniform())
+      with hk.experimental.name_scope('attention'):
+        v_weights = hk.get_parameter(
+            'value_w', shape=(c_m, value_dim_per_head),
+            dtype=norm_act.dtype, init=glorot_uniform())
+        v = jnp.matmul(x_2d, v_weights)  # [N_res, vd]
+        o_weights = hk.get_parameter(
+            'output_w', shape=(num_head, value_dim_per_head, c_m),
+            dtype=norm_act.dtype, init=init)
+        o_bias = hk.get_parameter(
+            'output_b', shape=(c_m,),
+            dtype=norm_act.dtype, init=hk.initializers.Constant(0.0))
+        if c.gating:
+          gating_weights = hk.get_parameter(
+              'gating_w', shape=(c_m, num_head, value_dim_per_head),
+              dtype=norm_act.dtype, init=hk.initializers.Constant(0.0))
+          gating_bias = hk.get_parameter(
+              'gating_b', shape=(num_head, value_dim_per_head),
+              dtype=norm_act.dtype, init=hk.initializers.Constant(1.0))
+          gate_values = jax.nn.sigmoid(
+              jnp.matmul(
+                  x_2d, gating_weights.reshape((c_m, num_head * value_dim_per_head))
+              ).reshape((n_res, num_head, value_dim_per_head))
+              + gating_bias)
+          weighted_avg = v[:, None, :] * gate_values
+          out = jnp.matmul(
+              weighted_avg.reshape((n_res, num_head * value_dim_per_head)),
+              o_weights.reshape((num_head * value_dim_per_head, c_m))) + o_bias
+        else:
+          out = jnp.einsum('qc,hco->qo', v, o_weights) + o_bias
+      from bindcraft._metal_dispatch_policy import record_kernel_dispatch
+      record_kernel_dispatch('msacol_global_nseq1_collapse')
+      return out.reshape((1, n_res, c_m))
+
     msa_act = jnp.swapaxes(msa_act, -2, -3)
     msa_mask = jnp.swapaxes(msa_mask, -1, -2)
 
@@ -703,7 +889,7 @@ class TriangleAttention(hk.Module):
     self.config = config
     self.global_config = global_config
 
-  def __call__(self, pair_act, pair_mask):
+  def __call__(self, pair_act, pair_mask, *, pre_delta=None, return_updated_act=False):
     """Builds TriangleAttention module.
 
     Arguments:
@@ -711,7 +897,8 @@ class TriangleAttention(hk.Module):
       pair_mask: [N_res, N_res] mask of non-padded regions in the tensor.
 
     Returns:
-      Update to pair_act, shape [N_res, N_res, c_z].
+      Update to pair_act, shape [N_res, N_res, c_z] (or ``(updated_pair_act, delta)``
+      when ``return_updated_act=True``).
     """
     c = self.config
 
@@ -719,16 +906,52 @@ class TriangleAttention(hk.Module):
     assert len(pair_mask.shape) == 2
     assert c.orientation in ['per_row', 'per_column']
 
-    if c.orientation == 'per_column':
-      pair_act = jnp.swapaxes(pair_act, -2, -3)
-      pair_mask = jnp.swapaxes(pair_mask, -1, -2)
+    updated_pair_act = pair_act
+    normed_pair_act = None
+    if pre_delta is not None:
+      use_res_ln = (
+          bool(self.global_config.get('fast_kernels', True))
+          and accel.fast_kernels_enabled()
+          and pair_act.dtype == jnp.bfloat16
+      )
+      if use_res_ln:
+        from bindcraft import _apple
+        if _apple.is_metal_backend():
+          from bindcraft import _accel_metal
+          if _accel_metal.evo_post_op_enabled():
+            with hk.experimental.name_scope('query_norm'):
+              ln_scale = hk.get_parameter(
+                  'scale', (int(pair_act.shape[-1]),), jnp.float32,
+                  init=hk.initializers.Constant(1.0))
+              ln_offset = hk.get_parameter(
+                  'offset', (int(pair_act.shape[-1]),), jnp.float32,
+                  init=hk.initializers.Constant(0.0))
+            updated_pair_act, normed_pair_act = _accel_metal.metal_fused_res_ln(
+                pair_act, pre_delta, ln_scale, ln_offset,
+                jnp.asarray([1e-5], dtype=jnp.float32))
+            _accel_metal.record_kernel_dispatch('evo_fused_res_ln')
+      if normed_pair_act is None:
+        updated_pair_act = pair_act + pre_delta
 
-    bias = (1e9 * (pair_mask - 1.))[:, None, None, :]
-    assert len(bias.shape) == 4
+    if normed_pair_act is not None:
+      pair_act = normed_pair_act
+      if c.orientation == 'per_column':
+        pair_act = jnp.swapaxes(pair_act, -2, -3)
+        pair_mask = jnp.swapaxes(pair_mask, -1, -2)
+      bias = (1e9 * (pair_mask - 1.))[:, None, None, :]
+      assert len(bias.shape) == 4
+    else:
+      pair_act = updated_pair_act
+      if c.orientation == 'per_column':
+        pair_act = jnp.swapaxes(pair_act, -2, -3)
+        pair_mask = jnp.swapaxes(pair_mask, -1, -2)
 
-    pair_act = common_modules.LayerNorm(
-        axis=[-1], create_scale=True, create_offset=True, name='query_norm')(
-            pair_act)
+      bias = (1e9 * (pair_mask - 1.))[:, None, None, :]
+      assert len(bias.shape) == 4
+
+      pair_act = common_modules.LayerNorm(
+          axis=[-1], create_scale=True, create_offset=True, name='query_norm')(
+              pair_act)
 
     init_factor = 1. / jnp.sqrt(int(pair_act.shape[-1]))
     weights = hk.get_parameter(
@@ -739,7 +962,7 @@ class TriangleAttention(hk.Module):
     nonbatched_bias = jnp.einsum('qkc,ch->hqk', pair_act, weights)
 
     attn_mod = Attention(
-        c, self.global_config, pair_act.shape[-1])
+        c, self.global_config, pair_act.shape[-1], role='tri_attn')
     pair_act = mapping.inference_subbatch(
         attn_mod,
         self.global_config.subbatch_size,
@@ -750,7 +973,7 @@ class TriangleAttention(hk.Module):
     if c.orientation == 'per_column':
       pair_act = jnp.swapaxes(pair_act, -2, -3)
 
-    return pair_act
+    return (updated_pair_act, pair_act) if return_updated_act else pair_act
 
 
 class MaskedMsaHead(hk.Module):
@@ -948,24 +1171,42 @@ class TriangleMultiplication(hk.Module):
     self.config = config
     self.global_config = global_config
 
-  def __call__(self, left_act, left_mask):
+  def __call__(self, left_act, left_mask, *, pre_delta=None, return_updated_act=False, fused_gate_post_op=None):
     """Builds TriangleMultiplication module.
     Arguments:
       left_act: Pair activations, shape [N_res, N_res, c_z]
       left_mask: Pair mask, shape [N_res, N_res].
     Returns:
-      Outputs, same shape/type as left_act.
+      Outputs, same shape/type as left_act (or ``(updated_left_act, delta)`` when
+      ``return_updated_act=True``).
     """
 
     if self.global_config.get('fast_kernels', True):
-      fast = accel.fast_tri_mul_forward(self, left_act, left_mask)
-      if fast is not None:
-        return fast
+      if pre_delta is not None or return_updated_act or fused_gate_post_op is not None:
+        from bindcraft import _apple
+        if _apple.is_metal_backend() and accel.fast_kernels_enabled():
+          from bindcraft import _accel_metal
+          fast = _accel_metal.metal_tri_mul_forward(
+              self,
+              left_act,
+              left_mask,
+              pre_delta=pre_delta,
+              return_updated_act=return_updated_act,
+              fused_gate_post_op=fused_gate_post_op,
+          )
+          if fast is not None:
+            return fast
+      else:
+        fast = accel.fast_tri_mul_forward(self, left_act, left_mask)
+        if fast is not None:
+          return fast
 
+    updated_left_act = left_act if pre_delta is None else (left_act + pre_delta)
     if self.config.fuse_projection_weights:
-      return self._fused_triangle_multiplication(left_act, left_mask)
+      delta = self._fused_triangle_multiplication(updated_left_act, left_mask)
     else:
-      return self._triangle_multiplication(left_act, left_mask)
+      delta = self._triangle_multiplication(updated_left_act, left_mask)
+    return (updated_left_act, delta) if return_updated_act else delta
 
   @hk.transparent
   def _triangle_multiplication(self, left_act, left_mask):
@@ -978,6 +1219,8 @@ class TriangleMultiplication(hk.Module):
     act = common_modules.LayerNorm(axis=[-1], create_scale=True, create_offset=True,
                        name='layer_norm_input')(left_act)
     input_act = act
+    output_channel = int(input_act.shape[-1])
+    c_mid = int(c.num_intermediate_channel)
 
     left_projection = common_modules.Linear(
         c.num_intermediate_channel,
@@ -1018,8 +1261,6 @@ class TriangleMultiplication(hk.Module):
         create_offset=True,
         name='center_layer_norm')(
             act)
-
-    output_channel = int(input_act.shape[-1])
 
     act = common_modules.Linear(
         output_channel,
@@ -1082,6 +1323,8 @@ class TriangleMultiplication(hk.Module):
       return self._cueq_triangle_multiplication(left_act, left_mask)
 
     left_act = _layer_norm(axis=-1, name='left_norm_input')(left_act)
+    output_channel = int(left_act.shape[-1])
+    c_mid = int(c.num_intermediate_channel)
 
     # Both left and right projections are fused into projection.
     projection = common_modules.Linear(
@@ -1101,8 +1344,6 @@ class TriangleMultiplication(hk.Module):
     act = jnp.einsum(c.equation, left_proj_act, right_proj_act)
 
     act = _layer_norm(axis=-1, name='center_norm')(act)
-
-    output_channel = int(left_act.shape[-1])
 
     act = common_modules.Linear(
         output_channel,
@@ -1332,9 +1573,13 @@ class EvoformerIteration(hk.Module):
     gc = self.global_config
 
     msa_act, pair_act = activations['msa'], activations['pair']
+    skip_all_dropout = (
+        prng.should_skip_dropout(None, gc, use_dropout)
+        and not hk.running_init()
+    )
 
     if safe_key is None:
-      safe_key = prng.SafeKey(hk.next_rng_key())
+      safe_key = None if skip_all_dropout else prng.SafeKey(hk.next_rng_key())
 
     msa_mask, pair_mask = masks['msa'], masks['pair']
 
@@ -1343,9 +1588,24 @@ class EvoformerIteration(hk.Module):
         global_config=gc,
         use_dropout=use_dropout)
 
-    safe_key, *sub_keys = safe_key.split(10)
+    safe_key, *sub_keys = prng.safe_split(safe_key, 10, skip=skip_all_dropout)
     sub_keys = iter(sub_keys)
 
+    use_res_ln = False
+    if (
+        skip_all_dropout
+        and bool(gc.get('fast_kernels', True))
+        and accel.fast_kernels_enabled()
+        and pair_act.ndim == 3
+        and pair_act.dtype == jnp.bfloat16
+        and not bool(gc.get('use_cueq', False))
+    ):
+      from bindcraft import _apple
+      if _apple.is_metal_backend():
+        from bindcraft import _accel_metal
+        use_res_ln = _accel_metal.evo_post_op_enabled()
+
+    pending_pair_delta = None
     if self.is_extra_msa and gc.get('empty_extra_msa', False) and not hk.running_init():
       # Mathematically identical specialization when extra_msa_mask == 0 everywhere:
       # skip dead MSA attention/transition while preserving exact RNG advancement and
@@ -1376,7 +1636,10 @@ class EvoformerIteration(hk.Module):
             safe_key=opm_key,
             rate=jnp.where(use_dropout, c.outer_product_mean.dropout_rate, 0),
             broadcast_dim=opm_broadcast)
-      pair_act = pair_act + opm_residual
+      if use_res_ln:
+        pending_pair_delta = opm_residual
+      else:
+        pair_act = pair_act + opm_residual
     else:
       outer_module = OuterProductMean(
           config=c.outer_product_mean,
@@ -1384,12 +1647,16 @@ class EvoformerIteration(hk.Module):
           num_output_channel=int(pair_act.shape[-1]),
           name='outer_product_mean')
       if c.outer_product_mean.first:
-        pair_act = dropout_wrapper_fn(
-            outer_module,
-            msa_act,
-            msa_mask,
-            safe_key=next(sub_keys),
-            output_act=pair_act)
+        if use_res_ln:
+          next(sub_keys)
+          pending_pair_delta = outer_module(msa_act, msa_mask)
+        else:
+          pair_act = dropout_wrapper_fn(
+              outer_module,
+              msa_act,
+              msa_mask,
+              safe_key=next(sub_keys),
+              output_act=pair_act)
 
       msa_act = dropout_wrapper_fn(
           MSARowAttentionWithPairBias(
@@ -1398,7 +1665,7 @@ class EvoformerIteration(hk.Module):
           msa_act,
           msa_mask,
           safe_key=next(sub_keys),
-          pair_act=pair_act)
+          pair_act=pair_act if pending_pair_delta is None else (pair_act + pending_pair_delta))
 
       if not self.is_extra_msa:
         attn_mod = MSAColumnAttention(
@@ -1419,44 +1686,75 @@ class EvoformerIteration(hk.Module):
           safe_key=next(sub_keys))
 
       if not c.outer_product_mean.first:
-        pair_act = dropout_wrapper_fn(
-            outer_module,
-            msa_act,
-            msa_mask,
-            safe_key=next(sub_keys),
-            output_act=pair_act)
+        if use_res_ln:
+          next(sub_keys)
+          pending_pair_delta = outer_module(msa_act, msa_mask)
+        else:
+          pair_act = dropout_wrapper_fn(
+              outer_module,
+              msa_act,
+              msa_mask,
+              safe_key=next(sub_keys),
+              output_act=pair_act)
 
-    pair_act = dropout_wrapper_fn(
-        TriangleMultiplication(c.triangle_multiplication_outgoing, gc,
-                               name='triangle_multiplication_outgoing'),
-        pair_act,
-        pair_mask,
-        safe_key=next(sub_keys))
-    pair_act = dropout_wrapper_fn(
-        TriangleMultiplication(c.triangle_multiplication_incoming, gc,
-                               name='triangle_multiplication_incoming'),
-        pair_act,
-        pair_mask,
-        safe_key=next(sub_keys))
+    if use_res_ln:
+      next(sub_keys)
+      pair_act, pending_pair_delta = TriangleMultiplication(
+          c.triangle_multiplication_outgoing, gc,
+          name='triangle_multiplication_outgoing')(
+              pair_act, pair_mask, pre_delta=pending_pair_delta, return_updated_act=True)
+      next(sub_keys)
+      pair_act, pending_pair_delta = TriangleMultiplication(
+          c.triangle_multiplication_incoming, gc,
+          name='triangle_multiplication_incoming')(
+              pair_act, pair_mask, pre_delta=pending_pair_delta, return_updated_act=True)
+      next(sub_keys)
+      pair_act, pending_pair_delta = TriangleAttention(
+          c.triangle_attention_starting_node, gc,
+          name='triangle_attention_starting_node')(
+              pair_act, pair_mask, pre_delta=pending_pair_delta, return_updated_act=True)
+      next(sub_keys)
+      pair_act, pending_pair_delta = TriangleAttention(
+          c.triangle_attention_ending_node, gc,
+          name='triangle_attention_ending_node')(
+              pair_act, pair_mask, pre_delta=pending_pair_delta, return_updated_act=True)
+      next(sub_keys)
+      pt_mod = Transition(c.pair_transition, gc, name='pair_transition')
+      pair_act, pt_delta = pt_mod(
+          pair_act, pair_mask, pre_delta=pending_pair_delta, return_updated_act=True)
+      pair_act = pair_act + pt_delta
+    else:
+      pair_act = dropout_wrapper_fn(
+          TriangleMultiplication(c.triangle_multiplication_outgoing, gc,
+                                 name='triangle_multiplication_outgoing'),
+          pair_act,
+          pair_mask,
+          safe_key=next(sub_keys))
+      pair_act = dropout_wrapper_fn(
+          TriangleMultiplication(c.triangle_multiplication_incoming, gc,
+                                 name='triangle_multiplication_incoming'),
+          pair_act,
+          pair_mask,
+          safe_key=next(sub_keys))
 
-    pair_act = dropout_wrapper_fn(
-        TriangleAttention(c.triangle_attention_starting_node, gc,
-                          name='triangle_attention_starting_node'),
-        pair_act,
-        pair_mask,
-        safe_key=next(sub_keys))
-    pair_act = dropout_wrapper_fn(
-        TriangleAttention(c.triangle_attention_ending_node, gc,
-                          name='triangle_attention_ending_node'),
-        pair_act,
-        pair_mask,
-        safe_key=next(sub_keys))
+      pair_act = dropout_wrapper_fn(
+          TriangleAttention(c.triangle_attention_starting_node, gc,
+                            name='triangle_attention_starting_node'),
+          pair_act,
+          pair_mask,
+          safe_key=next(sub_keys))
+      pair_act = dropout_wrapper_fn(
+          TriangleAttention(c.triangle_attention_ending_node, gc,
+                            name='triangle_attention_ending_node'),
+          pair_act,
+          pair_mask,
+          safe_key=next(sub_keys))
 
-    pair_act = dropout_wrapper_fn(
-        Transition(c.pair_transition, gc, name='pair_transition'),
-        pair_act,
-        pair_mask,
-        safe_key=next(sub_keys))
+      pair_act = dropout_wrapper_fn(
+          Transition(c.pair_transition, gc, name='pair_transition'),
+          pair_act,
+          pair_mask,
+          safe_key=next(sub_keys))
 
     return {'msa': msa_act, 'pair': pair_act}
 
@@ -1478,9 +1776,13 @@ class EmbeddingsAndEvoformer(hk.Module):
     c = self.config
     gc = self.global_config
     dtype = jnp.bfloat16 if gc.bfloat16 else jnp.float32
+    skip_all_dropout = (
+        prng.should_skip_dropout(None, gc, batch.get('use_dropout', False))
+        and not hk.running_init()
+    )
 
     if safe_key is None:
-      safe_key = prng.SafeKey(hk.next_rng_key())
+      safe_key = None if skip_all_dropout else prng.SafeKey(hk.next_rng_key())
     
     with utils.bfloat16_context():
 
@@ -1589,7 +1891,7 @@ class EmbeddingsAndEvoformer(hk.Module):
                                                        is_extra_msa=True, name='extra_msa_stack')
         def extra_msa_stack_fn(x):
           act, safe_key = x
-          safe_key, safe_subkey = safe_key.split()
+          safe_key, safe_subkey = prng.safe_split(safe_key, 2, skip=skip_all_dropout)
           extra_evoformer_output = extra_msa_stack_iteration(
               activations=act,
               masks={'msa': batch['extra_msa_mask'].astype(dtype),
@@ -1598,7 +1900,8 @@ class EmbeddingsAndEvoformer(hk.Module):
               use_dropout=batch["use_dropout"])
           return (extra_evoformer_output, safe_key)
         if gc.use_remat: extra_msa_stack_fn = hk.remat(extra_msa_stack_fn)
-        extra_msa_stack = layer_stack.layer_stack(c.extra_msa_stack_num_block)(extra_msa_stack_fn)
+        extra_msa_stack = layer_stack.layer_stack(
+            c.extra_msa_stack_num_block, use_rng=not skip_all_dropout)(extra_msa_stack_fn)
         extra_msa_output, safe_key = extra_msa_stack((extra_msa_stack_input, safe_key))
         pair_activations = extra_msa_output['pair']
 
@@ -1656,7 +1959,7 @@ class EmbeddingsAndEvoformer(hk.Module):
         evoformer_iteration = EvoformerIteration(c.evoformer, gc, is_extra_msa=False, name='evoformer_iteration')
         def evoformer_fn(x):
           act, safe_key = x
-          safe_key, safe_subkey = safe_key.split()
+          safe_key, safe_subkey = prng.safe_split(safe_key, 2, skip=skip_all_dropout)
           evoformer_output = evoformer_iteration(
               activations=act,
               masks=evoformer_masks,
@@ -1664,7 +1967,8 @@ class EmbeddingsAndEvoformer(hk.Module):
               use_dropout=batch["use_dropout"])
           return (evoformer_output, safe_key)
         if gc.use_remat: evoformer_fn = hk.remat(evoformer_fn)
-        evoformer_stack = layer_stack.layer_stack(c.evoformer_num_block)(evoformer_fn)
+        evoformer_stack = layer_stack.layer_stack(
+            c.evoformer_num_block, use_rng=not skip_all_dropout)(evoformer_fn)
         evoformer_output, safe_key = evoformer_stack((evoformer_input, safe_key))
         msa_activations = evoformer_output['msa']
         pair_activations = evoformer_output['pair']
@@ -1829,6 +2133,8 @@ class TemplateEmbedding(hk.Module):
     """
 
     num_templates = template_batch['template_mask'].shape[0]
+    if not hk.running_init() and num_templates == 0:
+      return jnp.zeros_like(query_embedding)
     num_channels = (self.config.template_pair_stack
                     .triangle_attention_ending_node.value_dim)
     num_res = query_embedding.shape[0]

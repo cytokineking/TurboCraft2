@@ -3,10 +3,12 @@
 """Host hardware telemetry, preflight gates, 4-cache hermetic isolation, and 50ms PID-scoped NVML polling."""
 from __future__ import annotations
 
+import ctypes
 import hashlib
 import json
 import os
 import platform
+import re
 import shutil
 import subprocess
 import sys
@@ -64,7 +66,289 @@ POLLUTED_ENV_KEYS: tuple[str, ...] = (
     "BINDCRAFT_WORKER_CPUS",
     "BINDCRAFT_WORKERS_PER_GPU",
     "BINDCRAFT_BINDER_LENGTHS",
+    "BINDCRAFT_METAL_RESERVE_GIB",
 )
+
+# Env prefixes stripped by make_hermetic_env unless explicitly passed via extra_env
+SANITIZED_ENV_PREFIXES: tuple[str, ...] = (
+    "BC2_",
+    "TC2_",
+    "JAX_",
+    "METALJAX_",
+    "MLX_",
+)
+
+# Env prefixes recorded in telemetry provenance snapshots
+METAL_PROVENANCE_ENV_PREFIXES: tuple[str, ...] = (
+    "METALJAX_",
+    "MLX_",
+    "TC2_METAL_",
+    "BC2_METAL_",
+)
+METAL_PROVENANCE_ENV_KEYS: tuple[str, ...] = (
+    "BC2_FAST_KERNELS",
+    "BINDCRAFT_METAL_RESERVE_GIB",
+)
+
+
+def collect_env_overrides(env: dict[str, str] | None = None) -> dict[str, str]:
+    """Return sorted active Metal/MLX/TC2_METAL environment overrides without mutating env."""
+    src = os.environ if env is None else env
+    return {
+        k: str(v)
+        for k, v in sorted(src.items())
+        if k in METAL_PROVENANCE_ENV_KEYS or k.startswith(METAL_PROVENANCE_ENV_PREFIXES)
+    }
+
+
+def _metal_plugin_static_provenance(py_bin: str) -> dict[str, Any]:
+    """Locate and SHA-256 hash installed libmetal_pjrt_native.dylib WITHOUT initializing Metal."""
+    out: dict[str, Any] = {
+        "metal_plugin_path": None,
+        "metal_plugin_sha256": None,
+    }
+    override = os.environ.get("METALJAX_PLUGIN_PATH", "").strip()
+    cand_path: str | None = override if (override and os.path.isfile(override)) else None
+    if cand_path is None:
+        probe = _run_text([
+            py_bin,
+            "-c",
+            (
+                "import importlib.util, os; "
+                "s = importlib.util.find_spec('metaljax'); "
+                "p = os.path.join(os.path.dirname(s.origin), 'lib', 'libmetal_pjrt_native.dylib') "
+                "if (s and s.origin) else ''; "
+                "print(p if os.path.isfile(p) else '')"
+            ),
+        ], timeout=10.0)
+        if probe:
+            cand_path = probe
+    if cand_path and os.path.isfile(cand_path):
+        out["metal_plugin_path"] = os.path.realpath(cand_path)
+        try:
+            out["metal_plugin_sha256"] = sha256_file(cand_path)
+        except OSError:
+            pass
+    return out
+
+
+# Darwin proc_pid_rusage(RUSAGE_INFO_V4) layout from macOS SDK <sys/resource.h>
+_RUSAGE_INFO_V4 = 4
+_DARWIN_LIBSYSTEM = None
+_DARWIN_RUSAGE_LOCK = threading.Lock()
+
+
+class _DarwinRUsageInfoV4(ctypes.Structure):
+    _fields_ = [
+        ("ri_uuid", ctypes.c_uint8 * 16),
+        ("ri_user_time", ctypes.c_uint64),
+        ("ri_system_time", ctypes.c_uint64),
+        ("ri_pkg_idle_wkups", ctypes.c_uint64),
+        ("ri_interrupt_wkups", ctypes.c_uint64),
+        ("ri_pageins", ctypes.c_uint64),
+        ("ri_wired_size", ctypes.c_uint64),
+        ("ri_resident_size", ctypes.c_uint64),
+        ("ri_phys_footprint", ctypes.c_uint64),
+        ("ri_proc_start_abstime", ctypes.c_uint64),
+        ("ri_proc_exit_abstime", ctypes.c_uint64),
+        ("ri_child_user_time", ctypes.c_uint64),
+        ("ri_child_system_time", ctypes.c_uint64),
+        ("ri_child_pkg_idle_wkups", ctypes.c_uint64),
+        ("ri_child_interrupt_wkups", ctypes.c_uint64),
+        ("ri_child_pageins", ctypes.c_uint64),
+        ("ri_child_elapsed_abstime", ctypes.c_uint64),
+        ("ri_diskio_bytesread", ctypes.c_uint64),
+        ("ri_diskio_byteswritten", ctypes.c_uint64),
+        ("ri_cpu_time_qos_default", ctypes.c_uint64),
+        ("ri_cpu_time_qos_maintenance", ctypes.c_uint64),
+        ("ri_cpu_time_qos_background", ctypes.c_uint64),
+        ("ri_cpu_time_qos_utility", ctypes.c_uint64),
+        ("ri_cpu_time_qos_legacy", ctypes.c_uint64),
+        ("ri_cpu_time_qos_user_initiated", ctypes.c_uint64),
+        ("ri_cpu_time_qos_user_interactive", ctypes.c_uint64),
+        ("ri_billed_system_time", ctypes.c_uint64),
+        ("ri_serviced_system_time", ctypes.c_uint64),
+        ("ri_logical_writes", ctypes.c_uint64),
+        ("ri_lifetime_max_phys_footprint", ctypes.c_uint64),
+        ("ri_instructions", ctypes.c_uint64),
+        ("ri_cycles", ctypes.c_uint64),
+        ("ri_billed_energy", ctypes.c_uint64),
+        ("ri_serviced_energy", ctypes.c_uint64),
+        ("ri_interval_max_phys_footprint", ctypes.c_uint64),
+        ("ri_runnable_time", ctypes.c_uint64),
+    ]
+
+
+def _get_darwin_libsystem():
+    global _DARWIN_LIBSYSTEM
+    if sys.platform != "darwin":
+        return None
+    with _DARWIN_RUSAGE_LOCK:
+        if _DARWIN_LIBSYSTEM is None:
+            lib = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
+            fn = lib.proc_pid_rusage
+            fn.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_void_p]
+            fn.restype = ctypes.c_int
+            _DARWIN_LIBSYSTEM = lib
+        return _DARWIN_LIBSYSTEM
+
+
+def sample_darwin_pid_rusage(pid: int) -> dict[str, int] | None:
+    """Return physical footprint & RSS bytes for `pid` via proc_pid_rusage(RUSAGE_INFO_V4)."""
+    if sys.platform != "darwin":
+        return None
+    try:
+        lib = _get_darwin_libsystem()
+        if lib is None:
+            return None
+        info = _DarwinRUsageInfoV4()
+        rc = lib.proc_pid_rusage(int(pid), _RUSAGE_INFO_V4, ctypes.byref(info))
+        if rc != 0:
+            return None
+        return {
+            "phys_footprint_bytes": int(info.ri_phys_footprint),
+            "lifetime_max_phys_footprint_bytes": int(info.ri_lifetime_max_phys_footprint),
+            "resident_size_bytes": int(info.ri_resident_size),
+            "wired_size_bytes": int(info.ri_wired_size),
+        }
+    except (OSError, AttributeError, ValueError):
+        return None
+
+
+def parse_vm_stat_pageouts(text: str | None) -> int | None:
+    """Parse cumulative `Pageouts:` counter from macOS `vm_stat` output."""
+    if not text:
+        return None
+    m = re.search(r"^\s*Pageouts:\s*([0-9]+)\.", text, re.MULTILINE)
+    if not m:
+        return None
+    try:
+        return int(m.group(1))
+    except ValueError:
+        return None
+
+
+def read_macos_pageouts() -> int | None:
+    """Read current cumulative macOS `vm_stat` Pageouts counter."""
+    if sys.platform != "darwin":
+        return None
+    return parse_vm_stat_pageouts(_run_text(["vm_stat"], timeout=2.0))
+
+
+def parse_metaljax_timing(output: str) -> dict[str, Any] | None:
+    """Parse `METALJAX_TIMING=1` lines across summary, fbc4, and fbc6 formats.
+
+    Supports:
+      - Legacy summary: `dispatches=... cbufs=...(+empty ...) gpu_busy_ms=...(sum ...) ...`
+      - fbc4 per-call: `[metaljax-timing] <fn>: lock=... tape=... run=... eval=...`
+      - fbc6 per-call: `[metaljax-timing] <fn>: ... disp=... cbufs=... gpu_busy_ms=... gpu_idle_ms=... foot_mb=... peak_foot_mb=...`
+    """
+    if not output:
+        return None
+    line_re = re.compile(
+        r"dispatches=(?P<dispatches>\d+)\s+"
+        r"cbufs=(?P<cbufs>\d+)\(\+empty\s+(?P<empty_cbufs>\d+)\)\s+"
+        r"gpu_busy_ms=(?P<gpu_busy_ms>[0-9.]+)\(sum\s+(?P<gpu_busy_sum_ms>[0-9.]+)\)\s+"
+        r"gpu_idle_ms=(?P<gpu_idle_ms>[0-9.]+)\s+"
+        r"gap_ms=(?P<gap_ms>[0-9.]+)\s+"
+        r"queue_ms=(?P<queue_ms>[0-9.]+)\s+"
+        r"wall_ms=(?P<wall_ms>[0-9.]+)"
+        r"(?:\s+pending=(?P<pending>\d+))?"
+        r"(?:\s+slice_update_donated=(?P<slice_update_donated>\d+))?"
+        r"(?:\s+slice_update_copied=(?P<slice_update_copied>\d+))?"
+    )
+    entries: list[dict[str, Any]] = []
+    for m in line_re.finditer(output):
+        busy = float(m.group("gpu_busy_ms"))
+        idle = float(m.group("gpu_idle_ms"))
+        wall = float(m.group("wall_ms"))
+        denom = busy + idle
+        item: dict[str, Any] = {
+            "dispatches": int(m.group("dispatches")),
+            "cbufs": int(m.group("cbufs")),
+            "empty_cbufs": int(m.group("empty_cbufs")),
+            "gpu_busy_ms": busy,
+            "gpu_busy_sum_ms": float(m.group("gpu_busy_sum_ms")),
+            "gpu_idle_ms": idle,
+            "gap_ms": float(m.group("gap_ms")),
+            "queue_ms": float(m.group("queue_ms")),
+            "wall_ms": wall,
+            "gpu_busy_pct": round((busy / denom) * 100.0, 2) if denom > 0 else None,
+        }
+        for opt_k in ("pending", "slice_update_donated", "slice_update_copied"):
+            raw = m.group(opt_k)
+            if raw is not None:
+                item[opt_k] = int(raw)
+        entries.append(item)
+
+    prefix_re = re.compile(r"\[metaljax-timing\]\s+(?P<fn>[^:\s]+):\s*(?P<rest>.+)")
+    kv_re = re.compile(r"(?P<key>[A-Za-z_][A-Za-z0-9_]*)=(?P<val>[-+]?[0-9]+(?:\.[0-9]+)?)(?:ms|mb|mib)?\b", re.IGNORECASE)
+    int_keys = frozenset({"disp", "dispatches", "cbufs", "empty_cbufs", "pending", "slice_update_donated", "slice_update_copied"})
+    fbc6_markers = frozenset({"disp", "dispatches", "cbufs", "gpu_busy_ms", "gpu_idle_ms", "foot_mb", "peak_foot_mb"})
+    call_entries: list[dict[str, Any]] = []
+    for line in output.splitlines():
+        pm = prefix_re.search(line)
+        if not pm:
+            continue
+        kvs = list(kv_re.finditer(pm.group("rest")))
+        if not kvs:
+            continue
+        call_item: dict[str, Any] = {"fn": pm.group("fn")}
+        seen_keys: set[str] = set()
+        for km in kvs:
+            k = km.group("key").lower()
+            raw_v = km.group("val")
+            seen_keys.add(k)
+            if k in int_keys and "." not in raw_v:
+                parsed_v: int | float = int(raw_v)
+            else:
+                parsed_v = float(raw_v)
+            call_item[k] = parsed_v
+            if k == "disp":
+                call_item["dispatches"] = int(parsed_v)
+        call_item["format"] = "fbc6" if (seen_keys & fbc6_markers) else "fbc4"
+        busy_c = call_item.get("gpu_busy_ms")
+        idle_c = call_item.get("gpu_idle_ms")
+        if busy_c is not None and idle_c is not None:
+            denom_c = float(busy_c) + float(idle_c)
+            call_item["gpu_busy_pct"] = round((float(busy_c) / denom_c) * 100.0, 2) if denom_c > 0 else None
+        call_entries.append(call_item)
+
+    if not entries and not call_entries:
+        return None
+    if not entries:
+        return {
+            "last": call_entries[-1],
+            "count": len(call_entries),
+            "entries": call_entries,
+            "format": call_entries[-1]["format"],
+        }
+
+    per_step_re = re.compile(
+        r"per_step:\s*dispatches=(?P<dispatches>[0-9.]+)\s+"
+        r"cbufs=(?P<cbufs>[0-9.]+)\s+"
+        r"gpu_busy_ms=(?P<gpu_busy_ms>[0-9.]+)\s+"
+        r"gpu_idle_ms=(?P<gpu_idle_ms>[0-9.]+)\s+"
+        r"wall_ms=(?P<wall_ms>[0-9.]+)"
+    )
+    per_step_matches = list(per_step_re.finditer(output))
+    result: dict[str, Any] = {
+        "last": entries[-1],
+        "count": len(entries),
+        "entries": entries,
+    }
+    if call_entries:
+        result["call_entries"] = call_entries
+    if per_step_matches:
+        pm = per_step_matches[-1]
+        result["per_step"] = {
+            "dispatches": float(pm.group("dispatches")),
+            "cbufs": float(pm.group("cbufs")),
+            "gpu_busy_ms": float(pm.group("gpu_busy_ms")),
+            "gpu_idle_ms": float(pm.group("gpu_idle_ms")),
+            "wall_ms": float(pm.group("wall_ms")),
+        }
+    return result
 
 
 def _safe_float(val: str | None) -> float | None:
@@ -185,6 +469,10 @@ def collect_host_telemetry(
         info["apple_chip"] = info["cpu_model"]
         info["macos_version"] = platform.mac_ver()[0]
         info["backend"] = "metal" if "metaljax" in info["packages"] else "cpu"
+        info["ambient_metal_env_overrides"] = collect_env_overrides()
+        if info["backend"] == "metal":
+            info.update(_metal_plugin_static_provenance(target_py))
+            info["metal_plugin_caps"] = None  # Populated inside child after Metal init (never probes GPU here)
     else:
         fields = [
             "index", "name", "uuid", "pci.bus_id", "pci.device_id", "memory.total",
@@ -262,8 +550,9 @@ def check_host_preflight(telemetry: dict[str, Any], *, expected_epoch: str = "")
                     issues.append(f"Epoch {expected_epoch!r} requires {pkg}==0.11.2, got {pkgs.get(pkg)!r}")
         if "metaljax0.11.9" in expected_epoch:
             mj = str(pkgs.get("metaljax") or "")
-            if mj not in ("0.11.9", "0.11.9+fbc3", "0.11.9+fbc4"):
-                issues.append(f"Epoch {expected_epoch!r} requires metaljax in (0.11.9, 0.11.9+fbc3, 0.11.9+fbc4), got {pkgs.get('metaljax')!r}")
+            allowed_mj = ("0.11.9", "0.11.9+fbc3", "0.11.9+fbc4", "0.11.9+fbc6", "0.11.9+fbc7")
+            if mj not in allowed_mj:
+                issues.append(f"Epoch {expected_epoch!r} requires metaljax in {allowed_mj}, got {pkgs.get('metaljax')!r}")
 
     if backend == "cuda":
         p_lim = telemetry.get("power_limit_w")
@@ -312,7 +601,7 @@ def make_hermetic_env(
 
     env = os.environ.copy()
     for k in list(env.keys()):
-        if k in POLLUTED_ENV_KEYS or k.startswith(("BC2_", "JAX_")):
+        if k in POLLUTED_ENV_KEYS or k.startswith(SANITIZED_ENV_PREFIXES):
             env.pop(k, None)
 
     env["PYTHONNOUSERSITE"] = "1"
@@ -415,7 +704,9 @@ class GpuTelemetryMonitor:
     """50 ms PID-scoped NVML peak VRAM + clock/power/thermal telemetry monitor.
 
     Uses zero-fork `pynvml` + `/proc` descendant walks on Linux (falling back to `nvidia-smi`
-    if `pynvml` is absent). On macOS, samples host RSS cleanly. Keeps PID and board peaks
+    if `pynvml` is absent). On macOS, samples unified physical memory (`ri_phys_footprint` and
+    `ri_lifetime_max_phys_footprint`) + resident size via zero-fork `proc_pid_rusage(RUSAGE_INFO_V4)`
+    plus `vm_stat` pageout deltas before/after the child run. Keeps PID and board peaks
     explicitly separate (never silently substituting board peak into PID peak).
     Call `summary()` AFTER exiting the `with` context manager so the sampler thread has joined.
     """
@@ -434,6 +725,12 @@ class GpuTelemetryMonitor:
         self.peak_pid_mib: float = 0.0
         self.pid_samples_seen: int = 0
         self.peak_host_rss_mib: float = 0.0
+        self.peak_phys_footprint_sampled_bytes: int = 0
+        self.peak_phys_footprint_lifetime_bytes: int = 0
+        self.macos_pageouts_before: int | None = None
+        self.macos_pageouts_after: int | None = None
+        self._darwin_desc_poll_counter: int = 0
+        self._cached_darwin_tree: set[int] = set()
         self.sm_clocks_mhz: list[float] = []
         self.power_draws_w: list[float] = []
         self.temps_c: list[float] = []
@@ -444,11 +741,16 @@ class GpuTelemetryMonitor:
     def set_root_pid(self, pid: int) -> None:
         with self._lock:
             self._root_pid = int(pid)
+            self._cached_darwin_tree = {int(pid)}
 
     def _init_backend(self) -> bool:
         if sys.platform == "darwin":
-            self.instrument = "darwin_ps_rss_250ms"
-            self.interval_s = max(self.interval_s, 0.25)
+            if _get_darwin_libsystem() is not None:
+                self.instrument = "darwin_rusage_v4_100ms"
+                self.interval_s = max(self.interval_s, 0.10)
+            else:
+                self.instrument = "darwin_ps_rss_250ms"
+                self.interval_s = max(self.interval_s, 0.25)
             return True
         for mod_name in ("pynvml", "nvidia_smi"):
             try:
@@ -471,6 +773,37 @@ class GpuTelemetryMonitor:
     def _poll_once(self, poll_slow_stats: bool) -> None:
         with self._lock:
             root_pid = self._root_pid
+
+        if self.instrument == "darwin_rusage_v4_100ms":
+            if root_pid is not None:
+                # Refresh descendant tree via ps every ~1s to stay low-overhead while capturing forked workers
+                if not self._cached_darwin_tree or (self._darwin_desc_poll_counter % 10 == 0):
+                    self._cached_darwin_tree = _descendant_pids(root_pid)
+                self._darwin_desc_poll_counter += 1
+                tree = self._cached_darwin_tree
+                sum_phys = 0
+                sum_rss = 0
+                max_life = 0
+                any_hit = False
+                for p in tree:
+                    ru = sample_darwin_pid_rusage(p)
+                    if ru is None:
+                        continue
+                    any_hit = True
+                    sum_phys += ru["phys_footprint_bytes"]
+                    sum_rss += ru["resident_size_bytes"]
+                    if ru["lifetime_max_phys_footprint_bytes"] > max_life:
+                        max_life = ru["lifetime_max_phys_footprint_bytes"]
+                if any_hit:
+                    if sum_phys > self.peak_phys_footprint_sampled_bytes:
+                        self.peak_phys_footprint_sampled_bytes = sum_phys
+                    if max_life > self.peak_phys_footprint_lifetime_bytes:
+                        self.peak_phys_footprint_lifetime_bytes = max_life
+                    rss_mib = float(sum_rss) / (1024.0 ** 2)
+                    if rss_mib > self.peak_host_rss_mib:
+                        self.peak_host_rss_mib = rss_mib
+                    self.sample_count += 1
+            return
 
         if self.instrument == "darwin_ps_rss_250ms":
             if root_pid is not None:
@@ -580,6 +913,8 @@ class GpuTelemetryMonitor:
             self._stop.wait(self.interval_s)
 
     def __enter__(self) -> "GpuTelemetryMonitor":
+        if sys.platform == "darwin":
+            self.macos_pageouts_before = read_macos_pageouts()
         if self._init_backend():
             self._poll_once(poll_slow_stats=True)
             self.baseline_board_mib = self.peak_board_mib
@@ -591,6 +926,8 @@ class GpuTelemetryMonitor:
         self._stop.set()
         if self._thread is not None:
             self._thread.join(timeout=3.0)
+        if sys.platform == "darwin":
+            self.macos_pageouts_after = read_macos_pageouts()
         if self._nvml is not None:
             try:
                 self._nvml.nvmlShutdown()
@@ -628,6 +965,13 @@ class GpuTelemetryMonitor:
             peak_source = "none"
             eff_peak_gib = None
 
+        peak_phys_bytes = max(self.peak_phys_footprint_sampled_bytes, self.peak_phys_footprint_lifetime_bytes)
+        pageouts_delta = (
+            max(0, self.macos_pageouts_after - self.macos_pageouts_before)
+            if (self.macos_pageouts_before is not None and self.macos_pageouts_after is not None)
+            else None
+        )
+
         return {
             "instrument": self.instrument,
             "sample_count": self.sample_count,
@@ -638,6 +982,20 @@ class GpuTelemetryMonitor:
             "peak_pid_gib": round(self.peak_pid_mib / 1024.0, 3) if self.pid_samples_seen > 0 else None,
             "effective_peak_gib": eff_peak_gib,
             "peak_host_rss_gib": round(self.peak_host_rss_mib / 1024.0, 3) if self.peak_host_rss_mib > 0 else None,
+            "peak_phys_footprint_gib": round(peak_phys_bytes / (1024.0 ** 3), 3) if peak_phys_bytes > 0 else None,
+            "peak_phys_footprint_sampled_gib": (
+                round(self.peak_phys_footprint_sampled_bytes / (1024.0 ** 3), 3)
+                if self.peak_phys_footprint_sampled_bytes > 0
+                else None
+            ),
+            "peak_phys_footprint_lifetime_gib": (
+                round(self.peak_phys_footprint_lifetime_bytes / (1024.0 ** 3), 3)
+                if self.peak_phys_footprint_lifetime_bytes > 0
+                else None
+            ),
+            "macos_pageouts_before": self.macos_pageouts_before,
+            "macos_pageouts_after": self.macos_pageouts_after,
+            "macos_pageouts_delta": pageouts_delta,
             "sm_clock_mhz_p50": _pct(self.sm_clocks_mhz, 0.50),
             "sm_clock_mhz_p95": _pct(self.sm_clocks_mhz, 0.95),
             "power_draw_w_p50": _pct(self.power_draws_w, 0.50),

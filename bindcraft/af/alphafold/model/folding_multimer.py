@@ -220,10 +220,12 @@ class InvariantPointAttention(hk.Module):
 
   def __call__(
       self,
-      inputs_1d: jnp.ndarray,
+      inputs_1d: Optional[jnp.ndarray],
       inputs_2d: jnp.ndarray,
-      mask: jnp.ndarray,
-      rigid: geometry.Rigid3Array,
+      mask: Optional[jnp.ndarray],
+      rigid: Optional[geometry.Rigid3Array],
+      attention_2d_bias: Optional[jnp.ndarray] = None,
+      only_attention_2d_bias: bool = False,
       ) -> jnp.ndarray:
     """Compute geometric aware attention.
 
@@ -253,6 +255,9 @@ class InvariantPointAttention(hk.Module):
     """
 
     num_head = self.config.num_head
+    if only_attention_2d_bias:
+      return common_modules.Linear(
+          num_head, name='attention_2d')(inputs_2d)
 
     attn_logits = 0.
 
@@ -305,9 +310,10 @@ class InvariantPointAttention(hk.Module):
     q_scalar *= scalar_weights
     attn_logits += jnp.einsum('qhc,khc->qkh', q_scalar, k_scalar)
 
-    attention_2d = common_modules.Linear(
-        num_head, name='attention_2d')(inputs_2d)
-    attn_logits += attention_2d
+    if attention_2d_bias is None:
+      attention_2d_bias = common_modules.Linear(
+          num_head, name='attention_2d')(inputs_2d)
+    attn_logits += attention_2d_bias
 
     mask_2d = mask * jnp.swapaxes(mask, -1, -2)
     attn_logits -= 1e5 * (1. - mask_2d[..., None])
@@ -387,23 +393,43 @@ class FoldIteration(hk.Module):
     super().__init__(name=name)
     self.config = config
     self.global_config = global_config
+    self._ipa_module: Optional[InvariantPointAttention] = None
 
   def __call__(
       self,
-      activations: Mapping[str, Any],
-      aatype: jnp.ndarray,
-      sequence_mask: jnp.ndarray,
+      activations: Optional[Mapping[str, Any]],
+      aatype: Optional[jnp.ndarray],
+      sequence_mask: Optional[jnp.ndarray],
       update_rigid: bool,
-      initial_act: jnp.ndarray,
-      use_dropout: bool,
+      initial_act: Optional[jnp.ndarray],
+      use_dropout: Any,
       safe_key: Optional[prng.SafeKey] = None,
       static_feat_2d: Optional[jnp.ndarray] = None,
-  ) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+      *,
+      attention_2d_bias: Optional[jnp.ndarray] = None,
+      only_attention_2d_bias: bool = False,
+      compute_sidechain: bool = True,
+  ) -> Any:
 
     c = self.config
+    if self._ipa_module is None:
+      self._ipa_module = InvariantPointAttention(self.config, self.global_config)
+    attention_module = self._ipa_module
+    if only_attention_2d_bias:
+      return attention_module(
+          inputs_1d=None,
+          inputs_2d=static_feat_2d,
+          mask=None,
+          rigid=None,
+          only_attention_2d_bias=True)
+
+    skip_all_dropout = (
+        prng.should_skip_dropout(getattr(c, 'dropout', 0.0), self.global_config, use_dropout)
+        and not hk.running_init()
+    )
 
     if safe_key is None:
-      safe_key = prng.SafeKey(hk.next_rng_key())
+      safe_key = None if skip_all_dropout else prng.SafeKey(hk.next_rng_key())
 
     def safe_dropout_fn(tensor, safe_key):
       if prng.should_skip_dropout(getattr(c, 'dropout', 0.0), self.global_config, use_dropout):
@@ -416,16 +442,15 @@ class FoldIteration(hk.Module):
     rigid = activations['rigid']
 
     act = activations['act']
-    attention_module = InvariantPointAttention(
-        self.config, self.global_config)
     # Attention
     act += attention_module(
         inputs_1d=act,
         inputs_2d=static_feat_2d,
         mask=sequence_mask,
-        rigid=rigid)
+        rigid=rigid,
+        attention_2d_bias=attention_2d_bias)
 
-    safe_key, *sub_keys = safe_key.split(3)
+    safe_key, *sub_keys = prng.safe_split(safe_key, 3, skip=skip_all_dropout)
     sub_keys = iter(sub_keys)
     act = safe_dropout_fn(act, next(sub_keys))
     act = common_modules.LayerNorm(
@@ -461,10 +486,10 @@ class FoldIteration(hk.Module):
               act)
       rigid = rigid @ rigid_update
 
-    sc = MultiRigidSidechain(c.sidechain, self.global_config)(
-        rigid.scale_translation(c.position_scale), [act, initial_act], aatype)
-
-    outputs = {'rigid': rigid, 'sc': sc}
+    outputs: Dict[str, Any] = {'rigid': rigid}
+    if compute_sidechain:
+      outputs['sc'] = MultiRigidSidechain(c.sidechain, self.global_config)(
+          rigid.scale_translation(c.position_scale), [act, initial_act], aatype)
 
     rotation = rigid.rotation #jax.tree_util.tree_map(jax.lax.stop_gradient, rigid.rotation)
     rigid = geometry.Rigid3Array(rotation, rigid.translation)
@@ -480,7 +505,7 @@ def generate_monomer_rigids(representations: Mapping[str, jnp.ndarray],
                             batch: Mapping[str, jnp.ndarray],
                             config: ml_collections.ConfigDict,
                             global_config: ml_collections.ConfigDict,
-                            safe_key: prng.SafeKey
+                            safe_key: Optional[prng.SafeKey]
                             ) -> Dict[str, Any]:
   """Generate predicted Rigid's for a single chain.
 
@@ -539,21 +564,94 @@ def generate_monomer_rigids(representations: Mapping[str, jnp.ndarray],
       name='pair_layer_norm')(
           representations['pair'])
 
-  outputs = []
-  def fold_iter(act, key):
-      act, out = fold_iteration(
-          act,
-          initial_act=initial_act,
-          static_feat_2d=act_2d,
-          aatype=batch['aatype'],
-          safe_key=prng.SafeKey(key),
-          sequence_mask=sequence_mask,
-          update_rigid=True,
-          use_dropout=batch["use_dropout"])
-      return act, out
+  use_dropout = batch.get('use_dropout', False)
+  skip_all_dropout = (
+      prng.should_skip_dropout(getattr(c, 'dropout', 0.0), global_config, use_dropout)
+      and not hk.running_init()
+  )
+  final_only_sc_cfg = c.get('final_iter_sidechain_only', None)
+  final_iter_sidechain_only = (
+      bool(global_config.get('fast_kernels', False))
+      if final_only_sc_cfg is None
+      else bool(final_only_sc_cfg)
+  ) and not hk.running_init()
+  hoist_bias_cfg = c.get('hoist_ipa_pair_bias', None)
+  hoist_ipa_pair_bias = (
+      bool(global_config.get('fast_kernels', False))
+      if hoist_bias_cfg is None
+      else bool(hoist_bias_cfg)
+  ) and not hk.running_init()
 
-  keys = jax.random.split(safe_key.get(), c.num_layer)
-  activations, output = hk.scan(fold_iter, activations, keys)
+  attention_2d_bias = (
+      fold_iteration(
+          None,
+          aatype=None,
+          sequence_mask=None,
+          update_rigid=False,
+          initial_act=None,
+          use_dropout=use_dropout,
+          safe_key=None,
+          static_feat_2d=act_2d,
+          only_attention_2d_bias=True)
+      if hoist_ipa_pair_bias
+      else None
+  )
+
+  def _run_iter(act, key, *, compute_sidechain: bool):
+    return fold_iteration(
+        act,
+        initial_act=initial_act,
+        static_feat_2d=act_2d,
+        aatype=batch['aatype'],
+        safe_key=None if key is None else prng.SafeKey(key),
+        sequence_mask=sequence_mask,
+        update_rigid=True,
+        use_dropout=use_dropout,
+        attention_2d_bias=attention_2d_bias,
+        compute_sidechain=compute_sidechain)
+
+  def _scan_fn(fn, init_carry, xs, length: int):
+    if skip_all_dropout:
+      return jax.lax.scan(fn, init_carry, xs, length=length)
+    return hk.scan(fn, init_carry, xs, length=length)
+
+  if skip_all_dropout:
+    keys = None
+  else:
+    if safe_key is None:
+      safe_key = prng.SafeKey(hk.next_rng_key())
+    keys = jax.random.split(safe_key.get(), c.num_layer)
+
+  if final_iter_sidechain_only:
+    num_head_layers = c.num_layer - 1
+    head_keys = None if keys is None else keys[:-1]
+    final_key = None if keys is None else keys[-1]
+    if num_head_layers > 0:
+      def fold_iter_no_sc(act, key):
+        return _run_iter(act, key, compute_sidechain=False)
+      activations, head_outputs = _scan_fn(
+          fold_iter_no_sc, activations, head_keys, length=num_head_layers)
+    else:
+      head_outputs = None
+    activations, final_output = _run_iter(
+        activations, final_key, compute_sidechain=True)
+    if head_outputs is not None:
+      all_rigids = jax.tree_util.tree_map(
+          lambda h, l: jnp.concatenate([h, l[None]], axis=0),
+          head_outputs['rigid'],
+          final_output['rigid'])
+    else:
+      all_rigids = jax.tree_util.tree_map(
+          lambda l: l[None], final_output['rigid'])
+    output = {
+        'rigid': all_rigids,
+        'sc': jax.tree_util.tree_map(lambda x: x[None], final_output['sc']),
+    }
+  else:
+    def fold_iter(act, key):
+      return _run_iter(act, key, compute_sidechain=True)
+    activations, output = _scan_fn(
+        fold_iter, activations, keys, length=c.num_layer)
   output['act'] = activations['act']
   return output
 
@@ -580,8 +678,15 @@ class StructureModule(hk.Module):
     c = self.config
     ret = {}
 
+    skip_all_dropout = (
+        prng.should_skip_dropout(
+            getattr(c, 'dropout', 0.0),
+            self.global_config,
+            batch.get('use_dropout', False))
+        and not hk.running_init()
+    )
     if safe_key is None:
-      safe_key = prng.SafeKey(hk.next_rng_key())
+      safe_key = None if skip_all_dropout else prng.SafeKey(hk.next_rng_key())
 
     output = generate_monomer_rigids(
         representations=representations,

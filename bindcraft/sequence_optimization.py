@@ -79,6 +79,7 @@ class GradientSequenceOptimizer(SequenceOptimizer):
         self.logit_scale = jnp.asarray(logit_scale)
         self.optimizer_state = None
         self.sequence_update_count = 0
+        self.last_update_valid = None
         self.multi_chain_binders = multi_chain_binders
         self.combine_state_gradients = combine_state_gradients
         self.designed_chain_cache: dict[tuple[str, ...], tuple[str, ...]] = {}
@@ -121,16 +122,21 @@ class GradientSequenceOptimizer(SequenceOptimizer):
                 name: jnp.where(design_masks[name][:, None], chain_gradients[name].astype(jnp.float32), 0.0)
                 for name in designed_chain_names
             }
-            normalized_gradient = normalize_sequence_gradient(
-                jnp.concatenate([masked_chain_gradients[name] for name in designed_chain_names], axis=0)
+            combined_masked_gradient = jnp.concatenate(
+                [masked_chain_gradients[name] for name in designed_chain_names], axis=0
             )
+            grad_finite = jnp.all(jnp.isfinite(combined_masked_gradient))
+            safe_combined_gradient = jnp.where(
+                grad_finite, combined_masked_gradient, jnp.zeros_like(combined_masked_gradient)
+            )
+            normalized_gradient = normalize_sequence_gradient(safe_combined_gradient)
             normalized_gradient = normalized_gradient * (1.0 - softmax_weight + softmax_weight * temperature)
             scaled_chain_gradients = {
                 name: chain_arrays['flat']
                 for name, chain_arrays in split_residue_arrays_by_chain(designed_chain_names, chain_lengths, flat=normalized_gradient).items()
             }
-            updates, new_optimizer_state = gradient_transform.update(scaled_chain_gradients, optimizer_state, sequence_logits)
-            updated_sequences = {
+            updates, candidate_optimizer_state = gradient_transform.update(scaled_chain_gradients, optimizer_state, sequence_logits)
+            candidate_sequences = {
                 name: jnp.where(
                     omitted_amino_acid_mask(sequence_logits[name]),
                     OMITTED_AMINO_ACID_LOGIT,
@@ -138,7 +144,24 @@ class GradientSequenceOptimizer(SequenceOptimizer):
                 ).astype(dtype_map[name])
                 for name in designed_chain_names
             }
-            return updated_sequences, new_optimizer_state
+            seq_finite_checks = [jnp.all(jnp.isfinite(candidate_sequences[name])) for name in designed_chain_names]
+            opt_finite_checks = [
+                jnp.all(jnp.isfinite(leaf))
+                for leaf in jax.tree_util.tree_leaves(candidate_optimizer_state)
+                if hasattr(leaf, 'dtype') and jnp.issubdtype(leaf.dtype, jnp.inexact)
+            ]
+            update_finite = jnp.all(jnp.stack(seq_finite_checks + opt_finite_checks))
+            step_valid = grad_finite & update_finite
+            updated_sequences = {
+                name: jnp.where(step_valid, candidate_sequences[name], sequence_logits[name].astype(dtype_map[name]))
+                for name in designed_chain_names
+            }
+            new_optimizer_state = jax.tree_util.tree_map(
+                lambda new_leaf, old_leaf: jnp.where(step_valid, new_leaf, old_leaf),
+                candidate_optimizer_state,
+                optimizer_state,
+            )
+            return updated_sequences, new_optimizer_state, step_valid
 
         if use_shared_cache:
             with _MODULE_COMPILED_UPDATE_LOCK:
@@ -160,6 +183,7 @@ class GradientSequenceOptimizer(SequenceOptimizer):
             designed_chain_names = tuple(name for name in chain_names if bool(has_residue_flag(shared_chains[name].flags, ResidueFlags.DESIGN).any()))
             self.designed_chain_cache[chain_names] = designed_chain_names
         if not designed_chain_names:
+            self.last_update_valid = None
             self.sequence_update_count += 1
             return protein_states
         sequence_logits = {name: shared_chains[name].sequence.astype(jnp.float32) for name in designed_chain_names}
@@ -180,7 +204,7 @@ class GradientSequenceOptimizer(SequenceOptimizer):
         from bindcraft.af import accel
         if accel.fast_kernels_enabled():
             step_fn = self._get_compiled_update_fn(designed_chain_names, chain_lengths, seq_dtypes, self.multi_chain_binders)
-            updated_sequences, self.optimizer_state = step_fn(
+            updated_sequences, self.optimizer_state, step_valid = step_fn(
                 sequence_logits, stacked_gradients, design_masks, self.optimizer_state, softmax_weight, temperature
             )
         else:
@@ -193,16 +217,21 @@ class GradientSequenceOptimizer(SequenceOptimizer):
                 name: jnp.where(design_masks[name][:, None], chain_gradients[name].astype(jnp.float32), 0.0)
                 for name in designed_chain_names
             }
-            normalized_gradient = normalize_sequence_gradient(
-                jnp.concatenate([masked_chain_gradients[name] for name in designed_chain_names], axis=0)
+            combined_masked_gradient = jnp.concatenate(
+                [masked_chain_gradients[name] for name in designed_chain_names], axis=0
             )
+            grad_finite = jnp.all(jnp.isfinite(combined_masked_gradient))
+            safe_combined_gradient = jnp.where(
+                grad_finite, combined_masked_gradient, jnp.zeros_like(combined_masked_gradient)
+            )
+            normalized_gradient = normalize_sequence_gradient(safe_combined_gradient)
             normalized_gradient = normalized_gradient * (1.0 - softmax_weight + softmax_weight * temperature)
             scaled_chain_gradients = {
                 name: chain_arrays['flat']
                 for name, chain_arrays in split_residue_arrays_by_chain(designed_chain_names, chain_lengths, flat=normalized_gradient).items()
             }
-            updates, self.optimizer_state = self.gradient_transform.update(scaled_chain_gradients, self.optimizer_state, sequence_logits)
-            updated_sequences = {
+            updates, candidate_optimizer_state = self.gradient_transform.update(scaled_chain_gradients, self.optimizer_state, sequence_logits)
+            candidate_sequences = {
                 name: jnp.where(
                     omitted_amino_acid_mask(sequence_logits[name]),
                     OMITTED_AMINO_ACID_LOGIT,
@@ -210,6 +239,24 @@ class GradientSequenceOptimizer(SequenceOptimizer):
                 ).astype(shared_chains[name].sequence.dtype)
                 for name in designed_chain_names
             }
+            seq_finite_checks = [jnp.all(jnp.isfinite(candidate_sequences[name])) for name in designed_chain_names]
+            opt_finite_checks = [
+                jnp.all(jnp.isfinite(leaf))
+                for leaf in jax.tree_util.tree_leaves(candidate_optimizer_state)
+                if hasattr(leaf, 'dtype') and jnp.issubdtype(leaf.dtype, jnp.inexact)
+            ]
+            update_finite = jnp.all(jnp.stack(seq_finite_checks + opt_finite_checks))
+            step_valid = grad_finite & update_finite
+            updated_sequences = {
+                name: jnp.where(step_valid, candidate_sequences[name], shared_chains[name].sequence)
+                for name in designed_chain_names
+            }
+            self.optimizer_state = jax.tree_util.tree_map(
+                lambda new_leaf, old_leaf: jnp.where(step_valid, new_leaf, old_leaf),
+                candidate_optimizer_state,
+                self.optimizer_state,
+            )
+        self.last_update_valid = step_valid
         self.sequence_update_count += 1
         updated_chains = {name: shared_chains[name].replace(sequence=updated_sequences[name]) for name in designed_chain_names}
         return update_shared_sequences(protein_states, updated_chains)

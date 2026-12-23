@@ -34,8 +34,22 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 """
 
+import os
+
 import jax
 import jax.numpy as jnp
+
+_GAP_EPS = 1e-6
+
+
+def _align_impl() -> str:
+    """Return active 4x4 symmetric eigensolver backend ('eigh' default, or 'jacobi')."""
+    raw = os.environ.get("TC2_METAL_ALIGN_IMPL", "eigh").strip().lower() or "eigh"
+    if raw not in ("eigh", "jacobi"):
+        raise ValueError(
+            f"Unsupported TC2_METAL_ALIGN_IMPL={raw!r}; expected 'eigh' or 'jacobi'."
+        )
+    return raw
 
 
 def _matmul(left, right):
@@ -63,30 +77,50 @@ def _jacobi4(matrix):
     return jnp.diagonal(diagonal, axis1=-2, axis2=-1), vectors
 
 
+def _leading_eig(matrix):
+    """Return eigenvalues, eigenvectors, leading value, and leading unit vector."""
+    if _align_impl() == "jacobi":
+        values, vectors = _jacobi4(matrix)
+        index = jnp.argmax(values, axis=-1)
+        leading_vec = jnp.take_along_axis(vectors, index[..., None, None], axis=-1)[..., 0]
+        leading_val = jnp.take_along_axis(values, index[..., None], axis=-1)
+        return values, vectors, leading_val, leading_vec
+
+    # Native eigh returns eigenvalues in ascending order (4.13x faster on M5 Max).
+    # Upcast reduced-precision inputs because LAPACK/MLX eigh operates on f32/f64.
+    orig_dtype = matrix.dtype
+    work = matrix.astype(jnp.float32) if orig_dtype in (jnp.bfloat16, jnp.float16) else matrix
+    values, vectors = jnp.linalg.eigh(work)
+    if work.dtype != orig_dtype:
+        values = values.astype(orig_dtype)
+        vectors = vectors.astype(orig_dtype)
+    return values, vectors, values[..., -1:], vectors[..., -1]
+
+
 @jax.custom_jvp
 def largest_eigenvector(matrix):
     """Return a unit leading eigenvector of a symmetric (..., 4, 4) matrix.
 
-    A repeated leading eigenvalue has no unique eigenvector or derivative.
-    Choose the first maximum and use zero derivative within its exactly
-    repeated eigenspace. Small nonzero gaps remain unregularized, as in eigh;
-    gradients near a degenerate optimum are consequently ill-conditioned.
+    Uses native ``jnp.linalg.eigh`` by default (or cyclic Jacobi when
+    ``TC2_METAL_ALIGN_IMPL=jacobi``) while preserving a custom JVP that only
+    differentiates the leading eigenvector via ``max_val - other_vals``.
+    Because Davenport K-matrices for proper SO(3) rotations always have a
+    triply degenerate minor eigenspace ``[1, -1/3, -1/3, -1/3]``, stock
+    ``eigh`` VJP divides by zero and emits NaNs; masking ``|gap| > 1e-6``
+    keeps forward and reverse-mode derivatives finite everywhere.
     """
-    values, vectors = _jacobi4(matrix)
-    index = jnp.argmax(values, axis=-1)
-    return jnp.take_along_axis(vectors, index[..., None, None], axis=-1)[..., 0]
+    _, _, _, vector = _leading_eig(matrix)
+    return vector
 
 
 @largest_eigenvector.defjvp
 def _largest_eigenvector_jvp(primals, tangents):
     (matrix,), (tangent,) = primals, tangents
-    values, vectors = _jacobi4(matrix)
-    index = jnp.argmax(values, axis=-1)
-    vector = jnp.take_along_axis(vectors, index[..., None, None], axis=-1)[..., 0]
-    value = jnp.take_along_axis(values, index[..., None], axis=-1)
+    values, vectors, value, vector = _leading_eig(matrix)
     gap = value - values
-    valid = gap != 0
-    inverse_gap = jnp.where(valid, 1 / jnp.where(valid, gap, 1), 0)
+    valid = jnp.abs(gap) > _GAP_EPS
+    safe_gap = jnp.where(valid, gap, jnp.ones_like(gap))
+    inverse_gap = jnp.where(valid, 1.0 / safe_gap, jnp.zeros_like(gap))
     projected = _matmul(_matmul(vectors.swapaxes(-1, -2), tangent), vector[..., None])[..., 0]
     derivative = _matmul(vectors, (inverse_gap * projected)[..., None])[..., 0]
     return vector, derivative

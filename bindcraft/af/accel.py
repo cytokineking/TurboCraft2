@@ -61,11 +61,14 @@ def fast_kernels_context(enabled: bool):
         _FAST_KERNELS_CTX.reset(token)
 
 
-def fast_attention_forward(attn_module, q_data, m_data, bias, nonbatched_bias=None):
+def fast_attention_forward(attn_module, q_data, m_data, bias, nonbatched_bias=None, *, role: str | None = None):
     if not fast_kernels_enabled():
         return None
     if _apple.is_metal_backend():
         from bindcraft import _accel_metal
+        eff_role = role if role is not None else getattr(attn_module, 'role', None)
+        if eff_role is not None:
+            return _accel_metal.metal_attention_forward(attn_module, q_data, m_data, bias, nonbatched_bias, role=eff_role)
         return _accel_metal.metal_attention_forward(attn_module, q_data, m_data, bias, nonbatched_bias)
     from bindcraft import _accel_cuda
     if _accel_cuda.is_cuda_backend():
@@ -88,7 +91,14 @@ def fast_tri_mul_forward(tm_module, left_act, left_mask):
 def fast_transition_forward(trans_module, act, mask):
     if not fast_kernels_enabled():
         return None
-    if not (_apple.is_metal_backend() or jax.default_backend().lower() in ('gpu', 'cuda')):
+    if _apple.is_metal_backend():
+        from bindcraft import _accel_metal
+        metal_out = _accel_metal.metal_transition_forward(trans_module, act, mask)
+        if metal_out is not None:
+            return metal_out
+        from bindcraft import _accel_cuda
+        return _accel_cuda.flat_transition_forward(trans_module, act, mask)
+    if jax.default_backend().lower() not in ('gpu', 'cuda'):
         return None
     from bindcraft import _accel_cuda
     return _accel_cuda.flat_transition_forward(trans_module, act, mask)
@@ -294,3 +304,88 @@ def fused_triangle_multiplicative_update(activations, mask, parameters, outgoing
         p_out_weight=out_projection['weights'].T, p_out_bias=out_projection['bias'],
         g_out_weight=gating['weights'].T, g_out_bias=gating['bias'])
     return jnp.asarray(updated).astype(original_dtype)
+
+
+def metal_execution_report(
+    *,
+    fast_kernels: bool = True,
+    attention_backend: str | None = None,
+) -> dict:
+    """Return executed Metal kernel labels and active capability flags.
+
+    Distinguishes the requested/policy attention backend token (e.g. ``'chunked'``)
+    from the kernel actually executed on Metal (``'metal_nax_flash'``,
+    ``'metal_chunked'``, or ``'stock'``).
+    """
+    if not _apple.is_metal_backend():
+        return {'backend': jax.default_backend().lower(), 'is_metal': False}
+    from bindcraft import _accel_metal
+
+    summary = _accel_metal.metal_runtime_summary(fast_kernels=fast_kernels)
+    plugin = summary.get('plugin') or {}
+    policy = str(attention_backend if attention_backend is not None else supported_attention_backend('auto'))
+    fk = bool(summary.get('fast_kernels', False))
+    raw_flash = str(summary.get('flash_triangle_attention') or 'portable')
+    if policy == 'stock':
+        exec_attn = 'stock'
+        flash_mode = 'stock'
+        qkvg_active = False
+    elif fk and raw_flash.startswith('nax'):
+        exec_attn = 'metal_nax_flash'
+        flash_mode = raw_flash
+        qkvg_active = '_qkvg' in raw_flash
+    elif fk and 'simdgroup' in raw_flash:
+        exec_attn = 'metal_simdgroup_flash'
+        flash_mode = raw_flash
+        qkvg_active = '_qkvg' in raw_flash
+    elif policy == 'chunked':
+        exec_attn = 'metal_chunked'
+        flash_mode = raw_flash if fk else 'stock'
+        qkvg_active = False
+    else:
+        exec_attn = policy
+        flash_mode = raw_flash if fk else 'stock'
+        qkvg_active = False
+    tri_mul_impl = str(summary.get('tri_mul_impl') or 'stock')
+    return {
+        'backend': 'metal',
+        'is_metal': True,
+        'policy_attention_backend': policy,
+        'executed_attention_backend': exec_attn,
+        'tri_mul_mode': tri_mul_impl,
+        'simdgroup_flash_available': bool(summary.get('simdgroup_flash_available', False)),
+        'align_impl': summary.get('align_impl'),
+        'active_kernels': summary.get('active_kernels'),
+        'dispatch_policy': summary.get('dispatch_policy'),
+        'metal_kernels_active': {
+            'flash': flash_mode,
+            'qkvg': bool(qkvg_active),
+            'pg4': bool(tri_mul_impl in ('metal_pg4', 'metal_pg4_ln')),
+            'tri_mul_fused_ln': bool(tri_mul_impl == 'metal_pg4_ln'),
+            'pair_transition_nax': bool(summary.get('pair_transition_nax', False)),
+            'native_batched_ffi': bool(summary.get('native_batched_ffi', False)),
+            'tri_mul_impl': tri_mul_impl,
+            'haiku_ln': bool(summary.get('haiku_layernorm_ffi', False)),
+            'threefry': bool(summary.get('threefry_ffi', False)),
+            'caps': plugin.get('caps'),
+            'dylib_sha256': plugin.get('sha256'),
+            'plugin_version': plugin.get('version'),
+        },
+    }
+
+
+def executed_attention_backend_name(
+    policy_backend: str | None,
+    *,
+    fast_kernels: bool = True,
+) -> str:
+    """Map a policy attention backend token to the executed kernel label on Metal."""
+    policy = str(policy_backend or 'unknown')
+    if not _apple.is_metal_backend():
+        return policy
+    return str(
+        metal_execution_report(
+            fast_kernels=fast_kernels,
+            attention_backend=policy,
+        )['executed_attention_backend']
+    )

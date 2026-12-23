@@ -69,11 +69,13 @@ class _LayerStack(hk.Module):
   def __init__(self,
                count: int,
                unroll: int,
-               name: Optional[str] = None):
+               name: Optional[str] = None,
+               use_rng: bool = True):
     """Iterate a function `f` `count` times, with non-shared parameters."""
     super().__init__(name=name)
     self._count = count
     self._unroll = unroll
+    self._use_rng = bool(use_rng)
 
   def __call__(self, x, *args_ys):
     count = self._count
@@ -149,10 +151,15 @@ class _LayerStack(hk.Module):
               out_x, z = self._call_wrapped(carry.x, *scanned.args_ys)
         return LayerStackCarry(x=out_x, rng=rng), z
 
-      carry = LayerStackCarry(x=x, rng=hk.maybe_next_rng_key())
+      carry = LayerStackCarry(
+          x=x, rng=hk.maybe_next_rng_key() if self._use_rng else None)
       scanned = LayerStackScanned(i=jnp.arange(count, dtype=jnp.int32),
                                   args_ys=args_ys)
 
+      # Always use hk.scan (never raw jax.lax.scan): hk.remat and nested Haiku
+      # modules inside `layer` require hk.scan's internal_state threading and
+      # push_jax_trace_level() to avoid leaking uint32[2] RNG tracers.
+      # When self._use_rng is False, carry.rng is None so per-layer splits are skipped.
       carry, zs = hk.scan(
           layer, carry, scanned, length=count, unroll=self._unroll)
       return carry.x, zs
@@ -171,8 +178,9 @@ class _LayerStackNoState(_LayerStack):
                f: WrappedFn,
                count: int,
                unroll: int,
-               name: Optional[str] = None):
-    super().__init__(count=count, unroll=unroll, name=name)
+               name: Optional[str] = None,
+               use_rng: bool = True):
+    super().__init__(count=count, unroll=unroll, name=name, use_rng=use_rng)
     _check_no_varargs(f)
     self._f = f
 
@@ -194,8 +202,9 @@ class _LayerStackWithState(_LayerStack):
                f: WrappedFn,
                count: int,
                unroll: int,
-               name: Optional[str] = None):
-    super().__init__(count=count, unroll=unroll, name=name)
+               name: Optional[str] = None,
+               use_rng: bool = True):
+    super().__init__(count=count, unroll=unroll, name=name, use_rng=use_rng)
     self._f = f
 
   @hk.transparent
@@ -206,7 +215,8 @@ class _LayerStackWithState(_LayerStack):
 def layer_stack(num_layers: int,
                 with_state=False,
                 unroll: int = 1,
-                name: Optional[str] = None):
+                name: Optional[str] = None,
+                use_rng: bool = True):
   """Utility to wrap a Haiku function and recursively apply it to an input.
 
   A function is valid if it uses only explicit position parameters, and
@@ -257,13 +267,13 @@ def layer_stack(num_layers: int,
         for ys in args:
           assert ys.shape[0] == num_layers
         return _LayerStackWithState(
-            f, num_layers, unroll=unroll, name=name)(x, *args)
+            f, num_layers, unroll=unroll, name=name, use_rng=use_rng)(x, *args)
     else:
       _check_no_varargs(f)
       @functools.wraps(f)
       def wrapped(*args):
         ret = _LayerStackNoState(
-            f, num_layers, unroll=unroll, name=name)(args, None)[0]
+            f, num_layers, unroll=unroll, name=name, use_rng=use_rng)(args, None)[0]
         if len(args) == 1:
           # If the function takes a single argument, we must also return a
           # single value, and not a tuple of length 1.

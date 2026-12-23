@@ -150,9 +150,9 @@ if macos_major < 14:
 darwin_parts = [int(p) for p in platform.release().split(".") if p.isdigit()]
 darwin_ver = tuple((darwin_parts + [0, 0])[:2])
 if darwin_ver >= (25, 6):
-    wheel_hint = "metaljax 0.11.9+fbc4 (macOS 26.6.2+, vendored MLX minos 26.6.2)"
+    wheel_hint = "metaljax 0.11.9+fbc7 (macOS 26.6.2+, vendored MLX minos 26.6.2)"
     if tuple((ver_parts + [0, 0, 0])[:3]) < (26, 6, 2):
-        sys.exit(f"turbocraft2: detected macOS {platform.mac_ver()[0]} (Darwin {platform.release()}); metaljax 0.11.9+fbc4 requires macOS 26.6.2 or newer — please update macOS before installing")
+        sys.exit(f"turbocraft2: detected macOS {platform.mac_ver()[0]} (Darwin {platform.release()}); metaljax 0.11.9+fbc7 requires macOS 26.6.2 or newer — please update macOS before installing")
 else:
     wheel_hint = "metaljax 0.11.9+fbc3 (macOS 14-15 / 26.0-26.5)"
 print(f"turbocraft2: Apple Silicon Darwin {platform.release()} -> {wheel_hint}")'

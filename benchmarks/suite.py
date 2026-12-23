@@ -79,8 +79,10 @@ from benchmarks.telemetry import (
     GpuTelemetryMonitor,
     cache_dir_stats,
     check_host_preflight,
+    collect_env_overrides,
     collect_host_telemetry,
     make_hermetic_env,
+    parse_metaljax_timing,
 )
 
 # Set only by the CLI for the duration of a diagnostic arm. Old worktrees
@@ -201,6 +203,141 @@ if _event_log:
     _sample_start = time.monotonic_ns()
 """
 
+# Shared Metal/CUDA kernel execution & memory inspection snippet for child scripts.
+# Safe against older historical worktrees (falls back to bindcraft._accel_metal directly
+# when accel.metal_execution_report is absent).
+_KERNEL_TELEMETRY_SNIPPET = r"""
+def collect_jax_memory_stats():
+    try:
+        raw = jax.devices()[0].memory_stats() or {}
+        out = {}
+        for k in ("bytes_in_use", "peak_bytes_in_use", "bytes_reserved", "peak_bytes_reserved"):
+            v = raw.get(k)
+            if v is not None:
+                out[k] = int(v)
+        return out
+    except Exception:
+        return {}
+
+
+def jax_peak_gib(mem_stats=None):
+    ms = collect_jax_memory_stats() if mem_stats is None else mem_stats
+    peak = ms.get("peak_bytes_in_use")
+    return round(float(peak) / (1024.0 ** 3), 4) if peak is not None else None
+
+
+def collect_child_metal_env():
+    prefixes = ("METALJAX_", "MLX_", "TC2_METAL_", "BC2_METAL_")
+    keys = ("BC2_FAST_KERNELS", "BINDCRAFT_METAL_RESERVE_GIB")
+    return {
+        k: str(v)
+        for k, v in sorted(os.environ.items())
+        if k in keys or k.startswith(prefixes)
+    }
+
+
+def inspect_kernel_execution(model, policy_attn):
+    fk = bool(getattr(model, "fast_kernels", True))
+    backend_name = str(jax.default_backend()).lower()
+    if backend_name == "metal" and os.path.isfile(os.path.join(_pkg_dir, "_accel_metal.py")):
+        try:
+            from bindcraft.af import accel as _bc_accel
+            if hasattr(_bc_accel, "metal_execution_report"):
+                rep = _bc_accel.metal_execution_report(fast_kernels=fk, attention_backend=policy_attn)
+                mk = rep.get("metal_kernels_active") or {}
+                return (
+                    str(rep.get("executed_attention_backend") or policy_attn),
+                    str(rep.get("tri_mul_mode") or "stock"),
+                    mk,
+                    mk.get("dylib_sha256"),
+                    mk.get("caps"),
+                )
+        except Exception:
+            pass
+        try:
+            from bindcraft import _accel_metal
+            summary = _accel_metal.metal_runtime_summary(fast_kernels=fk)
+            plugin = summary.get("plugin") or {}
+            raw_flash = str(summary.get("flash_triangle_attention") or "portable")
+            eff_fk = bool(summary.get("fast_kernels", False))
+            if policy_attn == "stock":
+                exec_attn = "stock"
+                flash_mode = "stock"
+                qkvg_active = False
+            elif eff_fk and raw_flash.startswith("nax"):
+                exec_attn = "metal_nax_flash"
+                flash_mode = raw_flash
+                qkvg_active = ("_qkvg" in raw_flash)
+            elif eff_fk and "simdgroup" in raw_flash:
+                exec_attn = "metal_simdgroup_flash"
+                flash_mode = raw_flash
+                qkvg_active = ("_qkvg" in raw_flash)
+            elif policy_attn == "chunked":
+                exec_attn = "metal_chunked"
+                flash_mode = raw_flash if eff_fk else "stock"
+                qkvg_active = False
+            else:
+                exec_attn = str(policy_attn)
+                flash_mode = raw_flash if eff_fk else "stock"
+                qkvg_active = False
+            tri_mul_impl = str(summary.get("tri_mul_impl") or "stock")
+            mk = {
+                "flash": flash_mode,
+                "qkvg": bool(qkvg_active),
+                "pg4": bool(tri_mul_impl == "metal_pg4"),
+                "tri_mul_impl": tri_mul_impl,
+                "haiku_ln": bool(summary.get("haiku_layernorm_ffi", False)),
+                "threefry": bool(summary.get("threefry_ffi", False)),
+                "caps": plugin.get("caps"),
+                "dylib_sha256": plugin.get("sha256"),
+                "plugin_version": plugin.get("version"),
+            }
+            return exec_attn, tri_mul_impl, mk, plugin.get("sha256"), plugin.get("caps")
+        except Exception:
+            return str(policy_attn), "stock", None, None, None
+    tri_mul_mode = "stock"
+    if os.path.isfile(os.path.join(_pkg_dir, "_accel_cuda.py")):
+        try:
+            from bindcraft import _accel_cuda
+            if _accel_cuda.is_cuda_backend():
+                if hasattr(_accel_cuda, "active_tri_mul_mode"):
+                    tri_mul_mode = _accel_cuda.active_tri_mul_mode(fk)
+                else:
+                    tri_mul_mode = "pg4" if fk else "stock"
+        except Exception:
+            pass
+    return str(policy_attn), tri_mul_mode, None, None, None
+
+
+def collect_metal_dispatch_telemetry(model, policy_attn):
+    fk = bool(getattr(model, "fast_kernels", True))
+    if str(jax.default_backend()).lower() != "metal" or not os.path.isfile(os.path.join(_pkg_dir, "_accel_metal.py")):
+        return {}
+    try:
+        from bindcraft.af import accel as _bc_accel
+        if hasattr(_bc_accel, "metal_execution_report"):
+            rep = _bc_accel.metal_execution_report(fast_kernels=fk, attention_backend=policy_attn)
+            return {
+                "metal_simdgroup_flash_available": rep.get("simdgroup_flash_available"),
+                "metal_align_impl": rep.get("align_impl"),
+                "metal_active_kernels": rep.get("active_kernels"),
+                "metal_dispatch_policy": rep.get("dispatch_policy"),
+            }
+    except Exception:
+        pass
+    try:
+        from bindcraft import _accel_metal
+        summary = _accel_metal.metal_runtime_summary(fast_kernels=fk)
+        return {
+            "metal_simdgroup_flash_available": summary.get("simdgroup_flash_available"),
+            "metal_align_impl": summary.get("align_impl"),
+            "metal_active_kernels": summary.get("active_kernels"),
+            "metal_dispatch_policy": summary.get("dispatch_policy"),
+        }
+    except Exception:
+        return {}
+"""
+
 # Isolated Tier 1 microbenchmark child script (compatible with b972681, v1.0.0, and v1.0.1+)
 MICRO_CHILD_SCRIPT = _IMPORT_GUARD_PREAMBLE + r"""
 import inspect, json, statistics, time
@@ -209,17 +346,8 @@ import jax.numpy as jnp
 from bindcraft.af2 import AlphaFoldDesignModel, padded_prediction_length
 from bindcraft.protein_preparation import initialize_design_trajectory
 from bindcraft.settings import build_design_settings, read_settings
-""" + _SYNC_TREE_SNIPPET + r"""
+""" + _SYNC_TREE_SNIPPET + _KERNEL_TELEMETRY_SNIPPET + r"""
 cfg = json.loads(sys.argv[1])
-
-
-def jax_peak_gib():
-    try:
-        stats = jax.devices()[0].memory_stats() or {}
-        peak = stats.get("peak_bytes_in_use")
-        return round(float(peak) / (1024.0 ** 3), 4) if peak is not None else None
-    except Exception:
-        return None
 
 
 settings_dict = {
@@ -341,17 +469,11 @@ elif cfg["mode"] == "val":
         except Exception:
             exec_subbatch = model.subbatch_size
 
-tri_mul_mode = "stock"
-if os.path.isfile(os.path.join(_pkg_dir, "_accel_cuda.py")):
-    try:
-        from bindcraft import _accel_cuda
-        if _accel_cuda.is_cuda_backend():
-            if hasattr(_accel_cuda, "active_tri_mul_mode"):
-                tri_mul_mode = _accel_cuda.active_tri_mul_mode(getattr(model, "fast_kernels", True))
-            else:
-                tri_mul_mode = "pg4" if getattr(model, "fast_kernels", True) else "stock"
-    except Exception:
-        pass
+policy_attn = getattr(model, "last_attention_backend", getattr(model, "attention_backend", "unknown"))
+requested_attn = getattr(model, "requested_attention_backend", "auto")
+exec_attn, tri_mul_mode, metal_kernels_active, metal_plugin_sha256, metal_plugin_caps = inspect_kernel_execution(model, policy_attn)
+metal_dispatch_meta = collect_metal_dispatch_telemetry(model, policy_attn)
+mem_stats = collect_jax_memory_stats()
 
 out = {
     "ok": True,
@@ -365,10 +487,18 @@ out = {
     # A first-call overhead estimate, never evidence of a cache miss.
     "net_compile_s": round(max(0.0, cold_total_s - med_ms / 1000.0), 4),
     "samples_ms": [round(x, 3) for x in samples_ms],
-    "jax_peak_vram_gib": jax_peak_gib(),
-    "executed_attention_backend": getattr(model, "last_attention_backend", getattr(model, "attention_backend", "unknown")),
+    "jax_peak_vram_gib": jax_peak_gib(mem_stats),
+    "jax_memory_stats": mem_stats,
+    "requested_attention_backend": requested_attn,
+    "policy_attention_backend": policy_attn,
+    "executed_attention_backend": exec_attn,
     "executed_subbatch_size": exec_subbatch,
     "tri_mul_mode": tri_mul_mode,
+    "metal_kernels_active": metal_kernels_active,
+    "metal_plugin_sha256": metal_plugin_sha256,
+    "metal_plugin_caps": metal_plugin_caps,
+    "metal_env_overrides": collect_child_metal_env(),
+    **metal_dispatch_meta,
     "fast_kernels": getattr(model, "fast_kernels", False),
     "backend": jax.default_backend(),
     "effective_allocator": os.environ.get("XLA_PYTHON_CLIENT_ALLOCATOR") or "default",
@@ -386,17 +516,8 @@ import jax
 from bindcraft.af2 import AlphaFoldDesignModel, padded_prediction_length
 from bindcraft.protein_preparation import initialize_design_trajectory
 from bindcraft.settings import build_design_settings, read_settings
-""" + _SYNC_TREE_SNIPPET + r"""
+""" + _SYNC_TREE_SNIPPET + _KERNEL_TELEMETRY_SNIPPET + r"""
 cfg = json.loads(sys.argv[1])
-
-
-def jax_peak_gib():
-    try:
-        stats = jax.devices()[0].memory_stats() or {}
-        peak = stats.get("peak_bytes_in_use")
-        return round(float(peak) / (1024.0 ** 3), 4) if peak is not None else None
-    except Exception:
-        return None
 
 
 settings_dict = {
@@ -491,13 +612,17 @@ for _ in range(2):
         record_sample("warm_sample", _sample_start, len(warm_ms))
     del out_w
 
-exec_attn = getattr(model, "last_attention_backend", getattr(model, "attention_backend", "unknown"))
+policy_attn = getattr(model, "last_attention_backend", getattr(model, "attention_backend", "unknown"))
+requested_attn = getattr(model, "requested_attention_backend", "auto")
+exec_attn, tri_mul_mode, metal_kernels_active, metal_plugin_sha256, metal_plugin_caps = inspect_kernel_execution(model, policy_attn)
+metal_dispatch_meta = collect_metal_dispatch_telemetry(model, policy_attn)
+mem_stats = collect_jax_memory_stats()
 shape_sb = getattr(model, "shape_subbatch_size", None)
 exec_sb = next(iter(shape_sb.values())) if (isinstance(shape_sb, dict) and shape_sb) else None
-# On Metal, attention_backend='auto' natively selects the 'chunked' FlashAttention kernel while subbatch_size remains None;
+# On Metal, attention_backend='auto' natively selects the 'chunked' policy token while subbatch_size remains None;
 # only subbatch_size != None (any backend) or CUDA chunked attention fallback counts as chunked_fallback!
 is_metal_backend = (str(jax.default_backend()).lower() == "metal")
-used_chunked = (exec_sb is not None) or (not is_metal_backend and exec_attn == "chunked")
+used_chunked = (exec_sb is not None) or (not is_metal_backend and policy_attn == "chunked")
 status = "chunked_fallback" if used_chunked else "ok"
 
 out = {
@@ -508,9 +633,18 @@ out = {
     "grad_padded_len": int(grad_padded_len),
     "cold_total_s": round(cold_total_s, 4),
     "warm_grad_ms": round(statistics.median(warm_ms), 3),
-    "jax_peak_vram_gib": jax_peak_gib(),
+    "jax_peak_vram_gib": jax_peak_gib(mem_stats),
+    "jax_memory_stats": mem_stats,
+    "requested_attention_backend": requested_attn,
+    "policy_attention_backend": policy_attn,
     "executed_attention_backend": exec_attn,
     "executed_subbatch_size": exec_sb,
+    "tri_mul_mode": tri_mul_mode,
+    "metal_kernels_active": metal_kernels_active,
+    "metal_plugin_sha256": metal_plugin_sha256,
+    "metal_plugin_caps": metal_plugin_caps,
+    "metal_env_overrides": collect_child_metal_env(),
+    **metal_dispatch_meta,
     "auto_unchunked_eligible": auto_unchunked_eligible,
     "fast_kernels": getattr(model, "fast_kernels", False),
     "backend": jax.default_backend(),
@@ -741,6 +875,8 @@ def _run_monitored_subprocess(
                     line_callback(ts_rel, line)
                 if stream_prefix and (
                     "=== trajectory" in line.lower()
+                    or "batched design" in line.lower()
+                    or "batched slot done" in line.lower()
                     or "binder optimization" in line.lower()
                     or "campaign done:" in line.lower()
                     or "warmup" in line.lower()
@@ -916,6 +1052,64 @@ def _preserve_failed_diagnostics(
     return str(dst)
 
 
+def _parse_batched_stdout_markers(
+    ts_rel: float,
+    line: str,
+    batch_events: list[dict[str, Any]],
+    traj_done_ts: dict[int, float],
+) -> bool:
+    """Parse batched-design monotonic stdout markers emitted by ``campaign.py``."""
+    m_start = re.search(
+        r"batched design start:\s*T=(\d+)\s+active=(\d+)\s+trajectories=([0-9,]+)",
+        line,
+        re.IGNORECASE,
+    )
+    if m_start:
+        batch_events.append({
+            "batch_size": int(m_start.group(1)),
+            "active": int(m_start.group(2)),
+            "trajectories": [int(x) for x in m_start.group(3).split(",") if x],
+            "start_ts": round(ts_rel, 4),
+            "end_ts": None,
+            "wall_s": None,
+        })
+        return True
+    m_end = re.search(
+        r"batched design:\s*T=(\d+)\s+active=(\d+)\s+wall=([0-9.]+)s(?:.*?\btrajectories=([0-9,]+))?",
+        line,
+        re.IGNORECASE,
+    )
+    if m_end:
+        t_size = int(m_end.group(1))
+        active = int(m_end.group(2))
+        wall_s = float(m_end.group(3))
+        traj_ids = [int(x) for x in m_end.group(4).split(",") if x] if m_end.group(4) else None
+        matched = next(
+            (ev for ev in reversed(batch_events) if ev.get("end_ts") is None and ev.get("batch_size") == t_size and ev.get("active") == active),
+            None,
+        )
+        if matched is not None:
+            matched["end_ts"] = round(ts_rel, 4)
+            matched["wall_s"] = wall_s
+            if traj_ids and not matched.get("trajectories"):
+                matched["trajectories"] = traj_ids
+        else:
+            batch_events.append({
+                "batch_size": t_size,
+                "active": active,
+                "trajectories": traj_ids,
+                "start_ts": None,
+                "end_ts": round(ts_rel, 4),
+                "wall_s": wall_s,
+            })
+        return True
+    m_done = re.search(r"batched slot done:\s*trajectory=(\d+)", line, re.IGNORECASE)
+    if m_done:
+        traj_done_ts[int(m_done.group(1))] = round(ts_rel, 4)
+        return True
+    return False
+
+
 def parse_campaign_outputs(
     *,
     proj_path: Path,
@@ -929,6 +1123,8 @@ def parse_campaign_outputs(
     expected_n_trajs: int,
     expected_seq_candidates: int,
     expected_lengths: tuple[int, ...] | None,
+    batch_events: list[dict[str, Any]] | None = None,
+    traj_done_ts: dict[int, float] | None = None,
 ) -> dict[str, Any]:
     """Parse BindCraft2 stage CSVs + metadata + stdout timestamps and strictly validate completeness."""
     traj_csv, refold_csv = _resolve_stage_tables(proj_path)
@@ -983,6 +1179,10 @@ def parse_campaign_outputs(
     losses_rows_per_traj = [r["losses_rows"] for r in per_traj]
     stage_counts_per_traj = [r["stage_counts"] for r in per_traj]
     is_concurrent = (workers_per_gpu != 1 and str(workers_per_gpu) != "1") or (len(worker_ids) > 1)
+    is_batched = bool(batch_events)
+    batch_summary: list[dict[str, Any]] = []
+    design_batch_size = 1
+    first_batch_size_actual = 1
 
     launch_to_t1_start_s: float | None = traj_header_ts.get(1)
     teardown_s: float | None = round(max(0.0, process_wall_s - campaign_done_ts), 3) if campaign_done_ts is not None else None
@@ -993,9 +1193,152 @@ def parse_campaign_outputs(
     net_cold_overhead_s: float | None = None
     concurrent_traj_hr: float | None = None
 
+    done_ts_map = dict(traj_done_ts) if traj_done_ts else {}
+    by_tid = {r["trajectory"]: r for r in per_traj}
+
     if is_concurrent:
         if n_done > 0 and process_wall_s > 0:
             concurrent_traj_hr = round(3600.0 * n_done / process_wall_s, 3)
+    elif is_batched and n_done >= 1:
+        # Batched T>1 monotonic decomposition:
+        #   - Never treat consecutive trajectory headers (emitted together at batch launch)
+        #     as completions.
+        #   - Use monotonic batch start/end and per-slot completion timestamps to split
+        #     design_s/t vs post_design_s/t accurately.
+        #   - Exclude the ENTIRE first batch from warm_throughput_traj_hr.
+        all_tids = [r["trajectory"] for r in per_traj]
+        tid_cursor = 0
+        resolved_batches: list[dict[str, Any]] = []
+        for b_idx, raw_b in enumerate(batch_events or []):
+            b_size = int(raw_b.get("batch_size") or 1)
+            design_batch_size = max(design_batch_size, b_size)
+            raw_ids = raw_b.get("trajectories")
+            if raw_ids:
+                b_ids = [int(x) for x in raw_ids if int(x) in by_tid]
+            else:
+                active_n = max(0, int(raw_b.get("active") or 0))
+                b_ids = all_tids[tid_cursor : tid_cursor + active_n]
+                tid_cursor += active_n
+            if not b_ids:
+                continue
+            b_start = raw_b.get("start_ts")
+            if b_start is None:
+                hdrs = [float(traj_header_ts[t]) for t in b_ids if traj_header_ts.get(t) is not None]
+                b_start = min(hdrs) if hdrs else None
+            b_end = raw_b.get("end_ts")
+            b_wall_raw = raw_b.get("wall_s")
+            if b_start is not None and b_end is not None and float(b_end) >= float(b_start):
+                b_design_wall = float(b_end) - float(b_start)
+            elif b_wall_raw is not None:
+                b_design_wall = float(b_wall_raw)
+            else:
+                b_design_wall = None
+            b_design_per_traj = (b_design_wall / len(b_ids)) if b_design_wall is not None else None
+            resolved_batches.append({
+                "batch_index": b_idx,
+                "batch_size": b_size,
+                "trajectories": b_ids,
+                "start_ts": float(b_start) if b_start is not None else None,
+                "end_ts": float(b_end) if b_end is not None else None,
+                "design_wall_s": b_design_wall,
+                "design_s_per_traj": b_design_per_traj,
+                "done_ts": None,
+                "post_design_wall_s": None,
+            })
+
+        for b_idx, b_info in enumerate(resolved_batches):
+            b_ids = b_info["trajectories"]
+            b_end = b_info["end_ts"]
+            b_d_per_t = b_info["design_s_per_traj"]
+            have_all_slot_done = all(tid in done_ts_map for tid in b_ids)
+            if have_all_slot_done:
+                b_ids_sorted = sorted(b_ids, key=lambda t: float(done_ts_map[t]))
+                b_done_ts = float(done_ts_map[b_ids_sorted[-1]])
+                b_info["done_ts"] = b_done_ts
+                post_parts: list[float] = []
+                for k, tid in enumerate(b_ids_sorted):
+                    row = by_tid[tid]
+                    cur_done = float(done_ts_map[tid])
+                    prev_ts = b_end if k == 0 else float(done_ts_map[b_ids_sorted[k - 1]])
+                    row["done_ts_s"] = round(cur_done, 3)
+                    row["batch_index"] = b_idx
+                    row["batch_size"] = b_info["batch_size"]
+                    if b_d_per_t is not None:
+                        row["design_s"] = round(b_d_per_t, 3)
+                    if prev_ts is not None and cur_done >= float(prev_ts):
+                        post_s = cur_done - float(prev_ts)
+                        post_parts.append(post_s)
+                        row["post_design_s"] = round(post_s, 3)
+                        if b_d_per_t is not None:
+                            row["full_cycle_s"] = round(b_d_per_t + post_s, 3)
+                if b_end is not None and b_done_ts >= b_end:
+                    b_info["post_design_wall_s"] = b_done_ts - b_end
+                elif post_parts:
+                    b_info["post_design_wall_s"] = sum(post_parts)
+            else:
+                # Legacy batched log without per-slot done markers: bound batch end using
+                # the next batch's launch timestamp (or campaign_done_ts for the final batch).
+                next_start = resolved_batches[b_idx + 1]["start_ts"] if (b_idx + 1) < len(resolved_batches) else campaign_done_ts
+                b_done_ts = float(next_start) if next_start is not None else None
+                b_info["done_ts"] = b_done_ts
+                batch_post = (b_done_ts - b_end) if (b_done_ts is not None and b_end is not None and b_done_ts >= b_end) else None
+                b_info["post_design_wall_s"] = batch_post
+                post_per_t = (batch_post / len(b_ids)) if batch_post is not None else None
+                for tid in b_ids:
+                    row = by_tid[tid]
+                    row["batch_index"] = b_idx
+                    row["batch_size"] = b_info["batch_size"]
+                    if b_d_per_t is not None:
+                        row["design_s"] = round(b_d_per_t, 3)
+                    if post_per_t is not None:
+                        row["post_design_s"] = round(post_per_t, 3)
+                    if b_d_per_t is not None and post_per_t is not None:
+                        row["full_cycle_s"] = round(b_d_per_t + post_per_t, 3)
+            batch_summary.append({
+                "batch_index": b_idx,
+                "batch_size": b_info["batch_size"],
+                "trajectories": b_ids,
+                "start_ts_s": round(b_info["start_ts"], 3) if b_info["start_ts"] is not None else None,
+                "end_ts_s": round(b_end, 3) if b_end is not None else None,
+                "done_ts_s": round(b_info["done_ts"], 3) if b_info["done_ts"] is not None else None,
+                "design_wall_s": round(b_info["design_wall_s"], 3) if b_info["design_wall_s"] is not None else None,
+                "design_s_per_traj": round(b_d_per_t, 3) if b_d_per_t is not None else None,
+                "post_design_wall_s": round(b_info["post_design_wall_s"], 3) if b_info["post_design_wall_s"] is not None else None,
+                "post_design_s_per_traj": (
+                    round(b_info["post_design_wall_s"] / len(b_ids), 3)
+                    if b_info["post_design_wall_s"] is not None and b_ids
+                    else None
+                ),
+            })
+
+        # True TTFD: wall time of first completed trajectory (never header-to-header!).
+        if done_ts_map:
+            ttfd_s = round(float(min(done_ts_map.values())), 3)
+
+        if resolved_batches:
+            first_batch = resolved_batches[0]
+            first_batch_ids = set(first_batch["trajectories"])
+            first_batch_size_actual = len(first_batch_ids)
+            first_batch_done = first_batch["done_ts"]
+            warm_n = sum(1 for r in per_traj if r["trajectory"] not in first_batch_ids)
+            if warm_n >= 1 and first_batch_done is not None and campaign_done_ts is not None and float(campaign_done_ts) > first_batch_done:
+                elapsed_warm = float(campaign_done_ts) - first_batch_done
+                t_warm_s = round(elapsed_warm / warm_n, 3)
+                if t_warm_s > 0:
+                    warm_traj_hr = round(3600.0 * warm_n / elapsed_warm, 3)
+                    warm_batch_rates: list[float] = []
+                    prev_done = first_batch_done
+                    for b_info in resolved_batches[1:]:
+                        bd = b_info["done_ts"]
+                        if bd is not None and bd >= prev_done and b_info["trajectories"]:
+                            warm_batch_rates.append((bd - prev_done) / len(b_info["trajectories"]))
+                            prev_done = bd
+                    warm_spread_pct = (
+                        round(((max(warm_batch_rates) - min(warm_batch_rates)) / t_warm_s) * 100.0, 2)
+                        if len(warm_batch_rates) >= 2
+                        else 0.0
+                    )
+                net_cold_overhead_s = round(first_batch_done - first_batch_size_actual * t_warm_s, 3)
     elif n_done >= 1:
         # Pure single-clock monotonic decomposition (never mixes stdout header clock with CSV epoch deltas!):
         #   - Cycle i (i < n-1) = traj_header_ts[i+2] - traj_header_ts[i+1]
@@ -1084,9 +1427,12 @@ def parse_campaign_outputs(
         missing_cycles = [r["trajectory"] for r in per_traj if r.get("full_cycle_s") is None]
         if missing_cycles:
             integrity_errors.append(f"missing monotonic full_cycle_s for trajectories {missing_cycles}")
-        if ttfd_s is None:
+        if ttfd_s is None and (not is_batched or done_ts_map):
             integrity_errors.append("missing monotonic ttfd_s timing")
-        if expected_n_trajs >= 2 and t_warm_s is None:
+        if is_batched:
+            if expected_n_trajs > first_batch_size_actual and t_warm_s is None:
+                integrity_errors.append("missing monotonic t_warm_s timing")
+        elif expected_n_trajs >= 2 and t_warm_s is None:
             integrity_errors.append("missing monotonic t_warm_s timing")
 
     return {
@@ -1095,6 +1441,9 @@ def parse_campaign_outputs(
         "returncode": returncode,
         "timed_out": timed_out,
         "is_concurrent": is_concurrent,
+        "is_batched": is_batched,
+        "design_batch_size": design_batch_size,
+        "batch_summary": batch_summary,
         "effective_workers": max(1, len(worker_ids)),
         "process_wall_s": round(process_wall_s, 4),
         "launch_to_t1_start_s": round(launch_to_t1_start_s, 3) if launch_to_t1_start_s is not None else None,
@@ -1132,6 +1481,7 @@ def run_micro_probe(
     arm_supports_fk: bool,
     gpu_index: int = 0,
     cuda_visible_devices: str | None = None,
+    extra_env: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     """Run one isolated Tier 1 microbenchmark probe (grad OR val) in a fresh 4-cache subprocess."""
     iso_dir = tempfile.mkdtemp(prefix=f"micro_{case.name}_{mode}_", dir=work_root)
@@ -1141,6 +1491,7 @@ def run_micro_probe(
             params_dir=params_dir,
             isolation_root=iso_dir,
             cuda_visible_devices=cuda_visible_devices,
+            extra_env=extra_env,
         )
         cfg = {
             "target_preset": case.target_preset,
@@ -1165,19 +1516,30 @@ def run_micro_probe(
             gpu_index=gpu_index,
         )
         parsed = _extract_json_marker(res["stdout"])
+        telem = res["gpu_telemetry"]
+        timing = parse_metaljax_timing(res["stdout"])
         if res["returncode"] != 0 or res["timed_out"] or parsed is None:
-            return {
+            fail_out: dict[str, Any] = {
                 "ok": False,
                 "returncode": res["returncode"],
                 "timed_out": res["timed_out"],
                 "wall_s": res["wall_s"],
                 "error_tail": res["stdout"][-2000:],
-                "gpu_telemetry": res["gpu_telemetry"],
+                "metal_peak_phys_footprint_gib": telem.get("peak_phys_footprint_gib"),
+                "macos_pageouts_delta": telem.get("macos_pageouts_delta"),
+                "gpu_telemetry": telem,
             }
+            if timing is not None:
+                fail_out["metaljax_timing"] = timing
+            return fail_out
         parsed["process_wall_s"] = res["wall_s"]
-        parsed["nvml_peak_vram_gib"] = res["gpu_telemetry"].get("effective_peak_gib")
-        parsed["nvml_peak_source"] = res["gpu_telemetry"].get("peak_source")
-        parsed["gpu_telemetry"] = res["gpu_telemetry"]
+        parsed["nvml_peak_vram_gib"] = telem.get("effective_peak_gib")
+        parsed["nvml_peak_source"] = telem.get("peak_source")
+        parsed["metal_peak_phys_footprint_gib"] = telem.get("peak_phys_footprint_gib")
+        parsed["macos_pageouts_delta"] = telem.get("macos_pageouts_delta")
+        if timing is not None:
+            parsed["metaljax_timing"] = timing
+        parsed["gpu_telemetry"] = telem
         return parsed
     finally:
         shutil.rmtree(iso_dir, ignore_errors=True)
@@ -1195,6 +1557,7 @@ def run_tier1_micros(
     gpu_index: int = 0,
     cuda_visible_devices: str | None = None,
     probe_filter: tuple[tuple[str, str], ...] | None = None,
+    extra_env: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     out: dict[str, Any] = {}
     for case in MICRO_CASES:
@@ -1207,10 +1570,13 @@ def run_tier1_micros(
             "size_label": case.size_label,
             "expected_real_len": case.expected_real_len,
             "expected_grad_pad": case.expected_grad_pad,
+            "expected_grad_pad_legacy": case.expected_grad_pad,
+            "expected_grad_pad_aligned": case.expected_grad_pad_aligned,
             "expected_val_pad": case.expected_val_pad,
         }
         peaks_jax: list[float] = []
         peaks_nvml: list[float] = []
+        peaks_phys: list[float] = []
         for mode in modes:
             print(f"[TIER1:{arm_label}] {case.name} ({mode}) ...", flush=True)
             r = run_micro_probe(
@@ -1224,18 +1590,28 @@ def run_tier1_micros(
                 arm_supports_fk=arm_supports_fk,
                 gpu_index=gpu_index,
                 cuda_visible_devices=cuda_visible_devices,
+                extra_env=extra_env,
             )
             case_out[mode] = r
             if r.get("ok"):
+                if mode == "grad" and case.expected_grad_pad_aligned is not None and r.get("padded_len") == case.expected_grad_pad_aligned:
+                    case_out["expected_grad_pad"] = case.expected_grad_pad_aligned
                 if r.get("jax_peak_vram_gib") is not None:
                     peaks_jax.append(float(r["jax_peak_vram_gib"]))
                 if r.get("nvml_peak_vram_gib") is not None:
                     peaks_nvml.append(float(r["nvml_peak_vram_gib"]))
+                if r.get("metal_peak_phys_footprint_gib") is not None:
+                    peaks_phys.append(float(r["metal_peak_phys_footprint_gib"]))
+                phys_txt = (
+                    f" phys={r['metal_peak_phys_footprint_gib']} GiB pageouts_d={r['macos_pageouts_delta']}"
+                    if r.get("metal_peak_phys_footprint_gib") is not None
+                    else ""
+                )
                 print(
-                    f"  -> cold={r['cold_total_s']:.2f}s (compile={r['net_compile_s']:.2f}s) "
+                    f"  -> pad={r.get('padded_len')} cold={r['cold_total_s']:.2f}s (compile={r['net_compile_s']:.2f}s) "
                     f"warm={r['warm_median_ms']:.1f}ms (iqr={r['warm_iqr_ms']:.1f}ms) "
-                    f"jax_vram={r['jax_peak_vram_gib']} GiB nvml={r['nvml_peak_vram_gib']} GiB ({r['nvml_peak_source']}) "
-                    f"attn={r['executed_attention_backend']} sb={r['executed_subbatch_size']} tm={r['tri_mul_mode']}",
+                    f"jax_vram={r['jax_peak_vram_gib']} GiB nvml={r['nvml_peak_vram_gib']} GiB ({r['nvml_peak_source']})"
+                    f"{phys_txt} attn={r['executed_attention_backend']} sb={r['executed_subbatch_size']} tm={r['tri_mul_mode']}",
                     flush=True,
                 )
             else:
@@ -1244,6 +1620,8 @@ def run_tier1_micros(
             case_out["combined_jax_peak_vram_gib"] = round(max(peaks_jax), 4)
         if peaks_nvml:
             case_out["combined_nvml_peak_vram_gib"] = round(max(peaks_nvml), 3)
+        if peaks_phys:
+            case_out["combined_metal_peak_phys_footprint_gib"] = round(max(peaks_phys), 3)
         out[case.name] = case_out
     return out
 
@@ -1268,6 +1646,7 @@ def _run_single_campaign_invocation(
     gpu_index: int = 0,
     cuda_visible_devices: str | None = None,
     timeout_s: float = 2400.0,
+    extra_env: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     """Execute one isolated `design` invocation, parse actual stage tables, and preserve diagnostics on error."""
     if shared_cache_dirs is not None:
@@ -1280,6 +1659,7 @@ def _run_single_campaign_invocation(
             cuda_cache_dir=shared_cache_dirs["cuda_cache"],
             xdg_cache_dir=shared_cache_dirs["xdg_cache"],
             cuda_visible_devices=cuda_visible_devices,
+            extra_env=extra_env,
         )
     else:
         env, cache_paths = make_hermetic_env(
@@ -1287,9 +1667,12 @@ def _run_single_campaign_invocation(
             params_dir=params_dir,
             isolation_root=iso_dir,
             cuda_visible_devices=cuda_visible_devices,
+            extra_env=extra_env,
         )
 
     traj_header_ts: dict[int, float] = {}
+    traj_done_ts: dict[int, float] = {}
+    batch_events: list[dict[str, Any]] = []
     mpnn_start_ts: list[float] = []
     campaign_done_box: list[float] = []
     jax_cache_events: dict[str, int] = {}
@@ -1306,6 +1689,8 @@ def _run_single_campaign_invocation(
                 jax_cache_events.update(json.loads(line.split("TC2_JAX_CACHE_EVENTS:", 1)[1]))
             except Exception:
                 pass
+            return
+        if _parse_batched_stdout_markers(ts_rel, line, batch_events, traj_done_ts):
             return
         m = re.search(r"===+\s*trajectory\s+(\d+)\s*\|", line, re.IGNORECASE)
         if m:
@@ -1341,10 +1726,19 @@ def _run_single_campaign_invocation(
         expected_n_trajs=expected_n_trajs,
         expected_seq_candidates=expected_seq_candidates,
         expected_lengths=expected_lengths,
+        batch_events=batch_events,
+        traj_done_ts=traj_done_ts,
     )
-    parsed["nvml_peak_vram_gib"] = res["gpu_telemetry"].get("effective_peak_gib")
-    parsed["nvml_peak_source"] = res["gpu_telemetry"].get("peak_source")
-    parsed["gpu_telemetry"] = res["gpu_telemetry"]
+    telem = res["gpu_telemetry"]
+    parsed["nvml_peak_vram_gib"] = telem.get("effective_peak_gib")
+    parsed["nvml_peak_source"] = telem.get("peak_source")
+    parsed["metal_peak_phys_footprint_gib"] = telem.get("peak_phys_footprint_gib")
+    parsed["macos_pageouts_delta"] = telem.get("macos_pageouts_delta")
+    parsed["metal_env_overrides"] = collect_env_overrides(env)
+    timing = parse_metaljax_timing(res["stdout"])
+    if timing is not None:
+        parsed["metaljax_timing"] = timing
+    parsed["gpu_telemetry"] = telem
     if effective_allocator_box:
         parsed["effective_allocator"] = effective_allocator_box[-1]
     cache_after = cache_dir_stats(cache_paths["jax_cache"])
@@ -1397,6 +1791,7 @@ def run_tier2_campaigns(
     fast_kernels_default: bool | None = None,
     gpu_index: int = 0,
     cuda_visible_devices: str | None = None,
+    extra_env: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     out: dict[str, Any] = {}
     for case in CAMPAIGN_CASES:
@@ -1438,6 +1833,7 @@ def run_tier2_campaigns(
                 expected_lengths=case.expected_lengths,
                 gpu_index=gpu_index,
                 cuda_visible_devices=cuda_visible_devices,
+                extra_env=extra_env,
             )
             saved_caches = cold_res.pop("cache_paths_used", None)
 
@@ -1514,6 +1910,8 @@ def run_tier2_campaigns(
                         "ok": wu_run["returncode"] == 0 and not wu_run["timed_out"],
                         "warmup_wall_s": wu_run["wall_s"],
                         "nvml_peak_vram_gib": wu_run["gpu_telemetry"].get("effective_peak_gib"),
+                        "metal_peak_phys_footprint_gib": wu_run["gpu_telemetry"].get("peak_phys_footprint_gib"),
+                        "macos_pageouts_delta": wu_run["gpu_telemetry"].get("macos_pageouts_delta"),
                         "jax_cache_stats_after_warmup": cache_dir_stats(wu_caches["jax_cache"]),
                     }
                     if wu_alloc_vals and wu_alloc_vals[-1]:
@@ -1560,11 +1958,16 @@ def run_tier2_campaigns(
                     shutil.rmtree(iso_wu, ignore_errors=True)
 
             out[case.name] = cold_res
+            phys_txt = (
+                f" phys={cold_res['metal_peak_phys_footprint_gib']} GiB pageouts_d={cold_res['macos_pageouts_delta']}"
+                if cold_res.get("metal_peak_phys_footprint_gib") is not None
+                else ""
+            )
             print(
                 f"  -> ok={cold_res['ok']} wall={cold_res['process_wall_s']:.1f}s "
                 f"ttfd={cold_res['ttfd_s']}s warm={cold_res['t_warm_s']}s "
                 f"({cold_res['warm_throughput_traj_hr'] or cold_res['concurrent_throughput_traj_hr']}/hr) "
-                f"nvml={cold_res['nvml_peak_vram_gib']} GiB errs={cold_res['integrity_errors']}",
+                f"nvml={cold_res['nvml_peak_vram_gib']} GiB{phys_txt} errs={cold_res['integrity_errors']}",
                 flush=True,
             )
         finally:
@@ -1619,6 +2022,7 @@ def run_tier3_capacity(
     gpu_index: int = 0,
     cuda_visible_devices: str | None = None,
     max_rung_len: int | None = None,
+    extra_env: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     """Run fresh-subprocess unchunked gradient ladder (179..1280 aa), separating OOM vs chunked fallback."""
     rungs_out: list[dict[str, Any]] = []
@@ -1637,6 +2041,7 @@ def run_tier3_capacity(
                 params_dir=params_dir,
                 isolation_root=iso_dir,
                 cuda_visible_devices=cuda_visible_devices,
+                extra_env=extra_env,
             )
             cfg = {
                 "total_len": rung.total_len,
@@ -1658,20 +2063,33 @@ def run_tier3_capacity(
                 gpu_index=gpu_index,
             )
             parsed = _extract_json_marker(res["stdout"])
+            telem = res["gpu_telemetry"]
+            timing = parse_metaljax_timing(res["stdout"])
             if res["returncode"] == 0 and not res["timed_out"] and parsed is not None:
-                parsed["nvml_peak_vram_gib"] = res["gpu_telemetry"].get("effective_peak_gib")
-                parsed["nvml_peak_source"] = res["gpu_telemetry"].get("peak_source")
-                parsed["gpu_telemetry"] = res["gpu_telemetry"]
+                parsed["nvml_peak_vram_gib"] = telem.get("effective_peak_gib")
+                parsed["nvml_peak_source"] = telem.get("peak_source")
+                parsed["metal_peak_phys_footprint_gib"] = telem.get("peak_phys_footprint_gib")
+                parsed["macos_pageouts_delta"] = telem.get("macos_pageouts_delta")
+                if timing is not None:
+                    parsed["metaljax_timing"] = timing
+                parsed["gpu_telemetry"] = telem
                 rungs_out.append(parsed)
                 if parsed.get("status") == "ok":
                     max_ok_len = rung.total_len
                 else:
                     if first_non_unchunked_len is None:
                         first_non_unchunked_len = rung.total_len
+                phys_txt = (
+                    f" phys={parsed['metal_peak_phys_footprint_gib']} GiB pageouts_d={parsed['macos_pageouts_delta']}"
+                    if parsed.get("metal_peak_phys_footprint_gib") is not None
+                    else ""
+                )
                 print(
                     f"  -> status={parsed['status']} pad={parsed.get('grad_padded_len')} "
                     f"warm={parsed.get('warm_grad_ms')}ms jax_vram={parsed.get('jax_peak_vram_gib')} GiB "
-                    f"nvml={parsed.get('nvml_peak_vram_gib')} GiB auto_unchunked={parsed.get('auto_unchunked_eligible')}",
+                    f"nvml={parsed.get('nvml_peak_vram_gib')} GiB{phys_txt} "
+                    f"attn={parsed.get('executed_attention_backend')} tm={parsed.get('tri_mul_mode')} "
+                    f"auto_unchunked={parsed.get('auto_unchunked_eligible')}",
                     flush=True,
                 )
                 if parsed.get("status") == "chunked_fallback":
@@ -1687,9 +2105,13 @@ def run_tier3_capacity(
                     "returncode": res["returncode"],
                     "timed_out": res["timed_out"],
                     "failed_alloc_gib": failed_alloc_gib,
-                    "nvml_peak_vram_gib": res["gpu_telemetry"].get("effective_peak_gib"),
+                    "nvml_peak_vram_gib": telem.get("effective_peak_gib"),
+                    "metal_peak_phys_footprint_gib": telem.get("peak_phys_footprint_gib"),
+                    "macos_pageouts_delta": telem.get("macos_pageouts_delta"),
                     "error_tail": res["stdout"][-1200:],
                 }
+                if timing is not None:
+                    entry["metaljax_timing"] = timing
                 rungs_out.append(entry)
                 print(
                     f"  -> status={status} failed_alloc_gib={failed_alloc_gib} rc={res['returncode']}",

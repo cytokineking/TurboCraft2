@@ -593,6 +593,12 @@ def extract_single_target_iptm(metrics: dict[str, float]) -> float | None:
     return _extract_single_target_metric(metrics, 'i_pTM')
 
 
+def should_evaluate_early_exit_synchronously() -> bool:
+    """Return True on synchronous backends (Apple Silicon Metal) where 1-step pipeline lag wastes a full step."""
+    from bindcraft import _apple
+    return _apple.is_metal_backend()
+
+
 def extract_single_target_plddt(metrics: dict[str, float]) -> float | None:
     """Extract finite scalar binder pLDDT from judge_stage metrics for a single-target run."""
     return _extract_single_target_metric(metrics, 'pLDDT')

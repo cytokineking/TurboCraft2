@@ -5,8 +5,10 @@
 """Native cf-af3 Mol-1 runner, multi-sample metric aggregation, and target-aligned pose-RMSD gate."""
 from __future__ import annotations
 
+import ctypes
 import fcntl
 import glob
+import importlib
 import itertools
 import json
 import math
@@ -21,7 +23,9 @@ import sys
 import tempfile
 import threading
 import time
+from collections.abc import Iterable
 from dataclasses import asdict, dataclass
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
 import numpy as np
@@ -50,6 +54,9 @@ DEFAULT_MOL1_TIMEOUT_SECONDS = 900
 DEFAULT_INLINE_MIN_CUDA_FREE_GIB = 8.5
 DEFAULT_INLINE_MIN_CUDA_FREE_MSA_GIB = 17.5
 DEFAULT_INLINE_MIN_METAL_TOTAL_GIB = 64.0
+DEFAULT_INLINE_MIN_METAL_FREE_GIB = 9.0
+DEFAULT_INLINE_MIN_METAL_FREE_MSA_GIB = 18.0
+_MACOS_RUSAGE_INFO_V4 = 4
 MAX_SYMMETRY_PERMUTATIONS = 24
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -373,12 +380,213 @@ def total_system_memory_gib() -> float | None:
     return None
 
 
+class _MacOSRUsageInfoV4(ctypes.Structure):
+    """Exact macOS `<sys/resource.h>` `struct rusage_info_v4` (296 bytes)."""
+
+    _fields_ = [
+        ("ri_uuid", ctypes.c_uint8 * 16),
+        ("ri_user_time", ctypes.c_uint64),
+        ("ri_system_time", ctypes.c_uint64),
+        ("ri_pkg_idle_wkups", ctypes.c_uint64),
+        ("ri_interrupt_wkups", ctypes.c_uint64),
+        ("ri_pageins", ctypes.c_uint64),
+        ("ri_wired_size", ctypes.c_uint64),
+        ("ri_resident_size", ctypes.c_uint64),
+        ("ri_phys_footprint", ctypes.c_uint64),
+        ("ri_proc_start_abstime", ctypes.c_uint64),
+        ("ri_proc_exit_abstime", ctypes.c_uint64),
+        ("ri_child_user_time", ctypes.c_uint64),
+        ("ri_child_system_time", ctypes.c_uint64),
+        ("ri_child_pkg_idle_wkups", ctypes.c_uint64),
+        ("ri_child_interrupt_wkups", ctypes.c_uint64),
+        ("ri_child_pageins", ctypes.c_uint64),
+        ("ri_child_elapsed_abstime", ctypes.c_uint64),
+        ("ri_diskio_bytesread", ctypes.c_uint64),
+        ("ri_diskio_byteswritten", ctypes.c_uint64),
+        ("ri_cpu_time_qos_default", ctypes.c_uint64),
+        ("ri_cpu_time_qos_maintenance", ctypes.c_uint64),
+        ("ri_cpu_time_qos_background", ctypes.c_uint64),
+        ("ri_cpu_time_qos_utility", ctypes.c_uint64),
+        ("ri_cpu_time_qos_legacy", ctypes.c_uint64),
+        ("ri_cpu_time_qos_user_initiated", ctypes.c_uint64),
+        ("ri_cpu_time_qos_user_interactive", ctypes.c_uint64),
+        ("ri_billed_system_time", ctypes.c_uint64),
+        ("ri_serviced_system_time", ctypes.c_uint64),
+        ("ri_logical_writes", ctypes.c_uint64),
+        ("ri_lifetime_max_phys_footprint", ctypes.c_uint64),
+        ("ri_instructions", ctypes.c_uint64),
+        ("ri_cycles", ctypes.c_uint64),
+        ("ri_billed_energy", ctypes.c_uint64),
+        ("ri_serviced_energy", ctypes.c_uint64),
+        ("ri_interval_max_phys_footprint", ctypes.c_uint64),
+        ("ri_runnable_time", ctypes.c_uint64),
+    ]
+
+
+def _metal_memory_policy_attr(name: str):
+    """Gracefully look up a helper from `bindcraft._metal_memory_policy` when available."""
+    try:
+        mod = importlib.import_module("bindcraft._metal_memory_policy")
+    except Exception:
+        return None
+    return getattr(mod, name, None)
+
+
+def _metal_reserve_gib(total_gib: float) -> float:
+    default_reserve = "16" if total_gib >= DEFAULT_INLINE_MIN_METAL_TOTAL_GIB else "8"
+    raw = os.environ.get("BINDCRAFT_METAL_RESERVE_GIB", default_reserve).strip() or default_reserve
+    try:
+        val = Decimal(raw)
+        if val.is_finite() and val >= 0:
+            return float(val)
+    except InvalidOperation:
+        pass
+    return float(default_reserve)
+
+
+def process_phys_footprint_gib(pid: int | None = None) -> float | None:
+    """Query live macOS process physical footprint (GiB) via `_metal_memory_policy` or `proc_pid_rusage`."""
+    target_pid = os.getpid() if pid is None else int(pid)
+    policy_gib_fn = _metal_memory_policy_attr("process_phys_footprint_gib")
+    if callable(policy_gib_fn):
+        try:
+            val = policy_gib_fn(target_pid)
+            if val is not None and math.isfinite(float(val)):
+                return float(val)
+        except Exception:
+            pass
+    policy_bytes_fn = _metal_memory_policy_attr("process_phys_footprint_bytes")
+    if callable(policy_bytes_fn):
+        try:
+            raw_bytes = policy_bytes_fn(target_pid)
+            if raw_bytes is not None and raw_bytes >= 0:
+                return float(raw_bytes) / float(1 << 30)
+        except Exception:
+            pass
+    if sys.platform != "darwin":
+        return None
+    try:
+        libc = ctypes.CDLL("libc.dylib")
+        fn = libc.proc_pid_rusage
+        fn.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_void_p]
+        fn.restype = ctypes.c_int
+        info = _MacOSRUsageInfoV4()
+        rc = fn(target_pid, _MACOS_RUSAGE_INFO_V4, ctypes.byref(info))
+        if rc != 0:
+            return None
+        return float(info.ri_phys_footprint) / float(1 << 30)
+    except (AttributeError, OSError, ValueError):
+        return None
+
+
+def metal_memory_ceiling_gib() -> float | None:
+    """Return the effective Apple Silicon Metal unified-memory ceiling (GiB)."""
+    policy_gib_fn = _metal_memory_policy_attr("memory_ceiling_gib")
+    if callable(policy_gib_fn):
+        try:
+            val = policy_gib_fn()
+            if val is not None and math.isfinite(float(val)) and float(val) > 0:
+                return float(val)
+        except Exception:
+            pass
+    policy_bytes_fn = _metal_memory_policy_attr("system_memory_ceiling_bytes")
+    if callable(policy_bytes_fn):
+        try:
+            raw_bytes = policy_bytes_fn()
+            if raw_bytes is not None and raw_bytes > 0:
+                return float(raw_bytes) / float(1 << 30)
+        except Exception:
+            pass
+    try:
+        from bindcraft import _apple
+        apple_ceiling = _apple.system_memory_ceiling_bytes()
+        if apple_ceiling is not None and apple_ceiling > 0:
+            return float(apple_ceiling) / float(1 << 30)
+    except Exception:
+        pass
+    total_gib = total_system_memory_gib()
+    if total_gib is None or not math.isfinite(total_gib) or total_gib <= 0:
+        return None
+    ceiling = max(0.0, total_gib - _metal_reserve_gib(total_gib))
+    raw_sys = os.environ.get("METALJAX_MEM_SYS_MB", "").strip()
+    if raw_sys.isdigit() and int(raw_sys) > 0:
+        ceiling = min(ceiling, float(int(raw_sys)) / 1024.0)
+    raw_budget = os.environ.get("METALJAX_MEM_BUDGET_MB", "").strip()
+    if raw_budget.isdigit() and int(raw_budget) > 0:
+        ceiling = min(ceiling, float(int(raw_budget)) / 1024.0)
+    return ceiling
+
+
+def _available_system_memory_gib() -> float | None:
+    if sys.platform == "darwin":
+        query_fn = _metal_memory_policy_attr("query_unified_memory")
+        if callable(query_fn):
+            try:
+                snap = query_fn()
+                if snap is not None and snap.source != "psutil" and snap.total_bytes > 0:
+                    avail_bytes = max(0, min(int(snap.total_bytes), int(snap.total_bytes) - int(snap.claimed_bytes)))
+                    if snap.pressure_level >= 4:
+                        avail_bytes = min(avail_bytes, max(0, int(snap.free_bytes) + int(snap.purgeable_bytes) // 2))
+                    elif snap.pressure_level == 2:
+                        avail_bytes = int(avail_bytes * 0.80)
+                    return float(avail_bytes) / float(1 << 30)
+            except Exception:
+                pass
+    try:
+        import psutil
+        vm = psutil.virtual_memory()
+        return float(min(int(vm.available), int(vm.total))) / float(1 << 30)
+    except Exception:
+        return None
+
+
+def live_metal_headroom_gib(
+    *,
+    pid: int | None = None,
+    system_ram_gib: float | None = None,
+    ceiling_gib: float | None = None,
+    footprint_gib: float | None = None,
+    available_ram_gib: float | None = None,
+) -> float | None:
+    """Estimate conservative live Apple Silicon unified-memory headroom (GiB) for inline Mol-1.
+
+    Combines process ceiling headroom (`ceiling - ri_phys_footprint`) with OS-wide available RAM
+    minus reserve (`available - reserve`), returning the smaller value (fail-closed `None` on probe failure).
+    """
+    eff_total = system_ram_gib if system_ram_gib is not None else total_system_memory_gib()
+    eff_ceiling = metal_memory_ceiling_gib() if ceiling_gib is None else ceiling_gib
+    if eff_ceiling is None and eff_total is not None and math.isfinite(eff_total) and eff_total > 0:
+        eff_ceiling = max(0.0, float(eff_total) - _metal_reserve_gib(float(eff_total)))
+
+    eff_footprint = process_phys_footprint_gib(pid) if footprint_gib is None else footprint_gib
+    candidates: list[float] = []
+    if eff_ceiling is not None and eff_footprint is not None:
+        if math.isfinite(eff_ceiling) and math.isfinite(eff_footprint):
+            candidates.append(max(0.0, float(eff_ceiling) - max(0.0, float(eff_footprint))))
+
+    if available_ram_gib is not None:
+        eff_avail = float(available_ram_gib)
+    elif system_ram_gib is None and footprint_gib is None and ceiling_gib is None:
+        eff_avail = _available_system_memory_gib()
+    else:
+        eff_avail = None
+
+    if eff_avail is not None and math.isfinite(eff_avail):
+        reserve_gib = _metal_reserve_gib(float(eff_total)) if eff_total is not None else 16.0
+        candidates.append(max(0.0, eff_avail - reserve_gib))
+
+    if not candidates:
+        return None
+    return min(candidates)
+
+
 def should_run_inline_mol1(
     settings: dict,
     *,
     gpu_shared: bool = False,
     is_metal: bool = False,
     free_cuda_gib: float | None = None,
+    free_metal_gib: float | None = None,
     system_ram_gib: float | None = None,
     use_msa: bool | None = None,
 ) -> tuple[bool, str]:
@@ -390,6 +598,16 @@ def should_run_inline_mol1(
         return True, "forced by mol1_inline=always"
     if gpu_shared:
         return False, "GPU shared across multiple design workers"
+
+    raw_msa = settings.get("mol1_msa")
+    cfg_msa = _coerce_bool(raw_msa, True)
+    eff_msa = (
+        (cfg_msa and ("targets" not in settings or bool(settings.get("targets"))))
+        if use_msa is None
+        else bool(use_msa)
+    )
+    mode_label = "target MSA" if eff_msa else "no-MSA"
+
     if is_metal:
         ram = total_system_memory_gib() if system_ram_gib is None else system_ram_gib
         if ram is None:
@@ -399,26 +617,155 @@ def should_run_inline_mol1(
                 False,
                 f"Apple Silicon unified memory {ram:.0f} GiB < {DEFAULT_INLINE_MIN_METAL_TOTAL_GIB:.0f} GiB inline threshold",
             )
+        min_metal_gib = DEFAULT_INLINE_MIN_METAL_FREE_MSA_GIB if eff_msa else DEFAULT_INLINE_MIN_METAL_FREE_GIB
+        headroom = free_metal_gib
+        if headroom is None and system_ram_gib is None:
+            headroom = live_metal_headroom_gib()
+            if headroom is None:
+                return (
+                    False,
+                    "unable to query live Apple Silicon unified-memory headroom; deferring to catch-up",
+                )
+        if headroom is not None:
+            if not math.isfinite(headroom):
+                return (
+                    False,
+                    "unable to query live Apple Silicon unified-memory headroom; deferring to catch-up",
+                )
+            if headroom < min_metal_gib:
+                return (
+                    False,
+                    f"only {headroom:.1f} GiB live Apple Silicon unified-memory headroom while design worker is resident (< {min_metal_gib:.1f} GiB for {mode_label})",
+                )
+            return True, f"single-worker Apple Silicon Metal with sufficient headroom ({headroom:.1f} GiB)"
         return True, "single-worker Apple Silicon Metal"
 
-    raw_msa = settings.get("mol1_msa")
-    cfg_msa = _coerce_bool(raw_msa, True)
-    eff_msa = (
-        (cfg_msa and ("targets" not in settings or bool(settings.get("targets"))))
-        if use_msa is None
-        else bool(use_msa)
-    )
     min_cuda_gib = DEFAULT_INLINE_MIN_CUDA_FREE_MSA_GIB if eff_msa else DEFAULT_INLINE_MIN_CUDA_FREE_GIB
     free_gib = live_cuda_free_gib() if free_cuda_gib is None else free_cuda_gib
     if free_gib is None:
         return False, "unable to query live free CUDA VRAM; deferring to end-of-campaign catch-up"
     if free_gib < min_cuda_gib:
-        mode_label = "target MSA" if eff_msa else "no-MSA"
         return (
             False,
             f"only {free_gib:.1f} GiB free CUDA VRAM while design worker is resident (< {min_cuda_gib:.1f} GiB for {mode_label})",
         )
     return True, "single-worker CUDA with sufficient VRAM headroom"
+
+
+class Mol1CatchUpQueue:
+    """Thread-safe FIFO queue for deferred Mol-1 refolds with cache-flush + live-headroom catch-up."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._queued: list[str] = []
+        self._seen: set[str] = set()
+
+    def __len__(self) -> int:
+        with self._lock:
+            return len(self._queued)
+
+    def __bool__(self) -> bool:
+        return len(self) > 0
+
+    def enqueue(self, design_names: Iterable[str]) -> list[str]:
+        added: list[str] = []
+        with self._lock:
+            for raw in design_names:
+                name = str(raw or "").strip()
+                if not name or name in self._seen:
+                    continue
+                self._queued.append(name)
+                self._seen.add(name)
+                added.append(name)
+        return added
+
+    def pending(self) -> list[str]:
+        with self._lock:
+            return list(self._queued)
+
+    def _requeue_front(self, names: Iterable[str]) -> None:
+        with self._lock:
+            restored: list[str] = []
+            restored_set: set[str] = set()
+            for raw in names:
+                name = str(raw or "").strip()
+                if not name or name in restored_set:
+                    continue
+                restored.append(name)
+                restored_set.add(name)
+            tail = [name for name in self._queued if name not in restored_set]
+            self._queued = restored + tail
+            self._seen = set(self._queued)
+
+    def drain_ready(
+        self,
+        *,
+        settings: dict,
+        flush_cache_fn=None,
+        headroom_fn=None,
+        run_batch_fn=None,
+        max_batch_size: int | None = None,
+        gpu_shared: bool = False,
+        is_metal: bool = True,
+        force: bool = False,
+    ) -> tuple[list[str], list[str], str]:
+        """Flush cache, verify live headroom, and run a batch of deferred Mol-1 validations.
+
+        Returns `(completed_designs, remaining_designs, reason)`. On memory refusal or transient
+        exception, the batch is restored to the front of the queue without dropping designs.
+        """
+        with self._lock:
+            if not self._queued:
+                return [], [], "empty"
+            snapshot = list(self._queued)
+        if not force and gpu_shared:
+            return [], snapshot, "GPU shared across multiple design workers"
+        if callable(flush_cache_fn):
+            flush_cache_fn()
+        if not force:
+            if is_metal:
+                headroom = live_metal_headroom_gib() if headroom_fn is None else headroom_fn()
+                allowed, reason = should_run_inline_mol1(
+                    settings, gpu_shared=gpu_shared, is_metal=True, free_metal_gib=headroom
+                )
+            else:
+                headroom = live_cuda_free_gib() if headroom_fn is None else headroom_fn()
+                allowed, reason = should_run_inline_mol1(
+                    settings, gpu_shared=gpu_shared, is_metal=False, free_cuda_gib=headroom
+                )
+            if not allowed:
+                return [], self.pending(), reason
+        else:
+            reason = "forced catch-up"
+
+        with self._lock:
+            if not self._queued:
+                return [], [], "empty"
+            take = len(self._queued) if max_batch_size is None else max(1, int(max_batch_size))
+            batch = self._queued[:take]
+            self._queued = self._queued[take:]
+            self._seen = set(self._queued)
+
+        if not callable(run_batch_fn):
+            self._requeue_front(batch)
+            return [], self.pending(), "no runner provided"
+
+        try:
+            still_deferred = run_batch_fn(list(batch))
+        except Exception as exc:
+            self._requeue_front(batch)
+            return [], self.pending(), f"deferred_retry: {exc}"
+
+        retry_names: list[str] = []
+        if still_deferred:
+            deferred_set = {str(name).strip() for name in still_deferred if str(name).strip()}
+            retry_names = [name for name in batch if name in deferred_set]
+            if retry_names:
+                self._requeue_front(retry_names)
+        retry_set = set(retry_names)
+        completed = [name for name in batch if name not in retry_set]
+        status_reason = f"partial_deferred ({len(retry_names)} requeued)" if retry_names else reason
+        return completed, self.pending(), status_reason
 
 
 def inline_mol1_memory_cap_gb(

@@ -54,8 +54,11 @@ class MicroCaseSpec:
     target_preset: str
     binder_len: int
     expected_real_len: int
+    # Pre-v1.0.2 per-chain grad pad retained for backwards-compatible CUDA Epoch-1 ledger comparisons.
     expected_grad_pad: int
     expected_val_pad: int
+    # Complex-aligned grad pad (v1.0.2+ with length_bucket_size=32); matches actual pad on v1.2.0 Metal/CUDA.
+    expected_grad_pad_aligned: int | None = None
     grad_model: str = "model_1_multimer_v3"
     grad_recycles: int = 1
     grad_dropout: bool = False
@@ -74,6 +77,7 @@ MICRO_CASES: tuple[MicroCaseSpec, ...] = (
         binder_len=64,
         expected_real_len=179,
         expected_grad_pad=179,
+        expected_grad_pad_aligned=192,
         expected_val_pad=192,
         warmup_reps=2,
         timed_reps=7,
@@ -85,6 +89,7 @@ MICRO_CASES: tuple[MicroCaseSpec, ...] = (
         binder_len=70,
         expected_real_len=457,
         expected_grad_pad=483,
+        expected_grad_pad_aligned=480,
         expected_val_pad=480,
         warmup_reps=2,
         timed_reps=5,
@@ -96,6 +101,7 @@ MICRO_CASES: tuple[MicroCaseSpec, ...] = (
         binder_len=230,
         expected_real_len=617,
         expected_grad_pad=643,
+        expected_grad_pad_aligned=640,
         expected_val_pad=640,
         warmup_reps=2,
         timed_reps=5,
@@ -108,6 +114,19 @@ CANARY_PROBE_NAMES: tuple[tuple[str, str], ...] = (
     ("small_179", "val"),
     ("medium_457", "grad"),
 )
+# Metal canary probe set mirrors CUDA probes once a v1.2.0+ Metal anchor is calibrated.
+METAL_CANARY_PROBE_NAMES: tuple[tuple[str, str], ...] = CANARY_PROBE_NAMES
+
+
+def resolve_expected_grad_pad(
+    case: MicroCaseSpec,
+    *,
+    complex_aligned: bool = True,
+) -> int:
+    """Return complex-aligned (v1.0.2+: 192/480/640) or legacy per-chain (179/483/643) grad pad."""
+    if complex_aligned and case.expected_grad_pad_aligned is not None:
+        return case.expected_grad_pad_aligned
+    return case.expected_grad_pad
 
 # All 6 required Canary metric keys (every one must be finite & > 0 to qualify a host)
 CANARY_REQUIRED_KEYS: tuple[str, ...] = tuple(
