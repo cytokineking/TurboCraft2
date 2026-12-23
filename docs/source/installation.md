@@ -4,7 +4,7 @@ First design (see Quickstart in the top-level README.md) · [Reference Documenta
 
 [Install](#install) · [Check it](#check-the-installation) · [Weights and caches](#model-weights-and-caches) · [Run a campaign](#run-a-campaign) · [GPU and memory](#gpu-and-memory-controls) · [Clusters](#slurm-and-other-schedulers) · [Containers](#containers) · [No internet](#machines-with-no-route-to-the-internet) · [Troubleshooting](#troubleshooting)
 
-TurboCraft2 (an independent accelerated fork derived from BindCraft2) supports **Linux with NVIDIA CUDA (12 or 13) GPUs** and **macOS Apple Silicon (Metal)** on Python 3.12+. One command installs it on a workstation, Mac, login node, or container, and automatically chooses the right accelerator wheels (`cuda13`, `cuda12`, or `metal`). **There is no CPU installation**: `bash install.sh cpu` is refused rather than quietly built.
+TurboCraft2 (an independent accelerated fork derived from BindCraft2) supports **Linux with NVIDIA CUDA (12 or 13) GPUs**, **Google Cloud TPUs (`v5e`, `v5p`, `v6e`)**, and **macOS Apple Silicon (Metal)** on Python 3.12+. One command installs it on a workstation, Mac, TPU VM, login node, or container, and automatically chooses the right accelerator wheels (`cuda13`, `cuda12`, `tpu`, or `metal`). **There is no CPU installation**: `bash install.sh cpu` is refused rather than quietly built.
 
 ## Install
 
@@ -24,6 +24,7 @@ source .venv/bin/activate
 | Apple Silicon Mac (macOS 14–15 / 26.0–26.5 via `+fbc3`; macOS 26.6.2+ via `+fbc4` with M5 NAX) | `bash install.sh` (or `bash install.sh metal`) |
 | Cluster login node with no visible GPU | `bash install.sh`, which assumes CUDA 13 for the card your job will get |
 | Compute nodes with V100 or CUDA 12 drivers | `bash install.sh cuda12` |
+| Google Cloud TPU VM (`v5e`, `v5p`, `v6e`) | `bash install.sh tpu` (auto-detected via VFIO `0x1ae0`) |
 | AMD | `bash install.sh rocm` |
 | A Conda or virtual environment you want to keep using | activate it first, then `bash install.sh` |
 | No route to the internet from the compute nodes | `bash install.sh`, then see [machines with no route to the internet](#machines-with-no-route-to-the-internet) |
@@ -37,6 +38,7 @@ source .venv/bin/activate
 | `metal` | Apple Silicon Metal backend (`metaljax 0.11.9+fbc4` on macOS 26.6.2+, `0.11.9+fbc3` on macOS 14–15 and 26.0–26.5). |
 | `cuda13` | CUDA 13 wheels; needs compute capability 7.5 or newer. |
 | `cuda12` | CUDA 12 wheels; the choice for Volta, Pascal and Maxwell cards. |
+| `tpu` | Cloud TPU wheels (`jax[tpu]>=0.11,<0.12`). Qualified stack: CPython 3.12, `jax[tpu]==0.11.2`, `libtpu==0.0.48.1` (`v2-alpha-tpuv5` required on `v5p-8`; `v2-alpha-tpuv6e` on `v6e`). Avoid `jax 0.12.1` / `libtpu 0.0.53.3`. Skips Mol-1 (`use_mol1` is CUDA/Metal only). |
 | `rocm` | AMD accelerators, against a local ROCm 7 installation. |
 | `--no-weights` | Skip the one-time AlphaFold and Mol-1 weight downloads; run `turbocraft2 fetch-weights` (and `bash scripts/install_mol1.sh`) later. |
 | `--no-mol1` | Skip building native `cf-af3` (`colabfold-cuda`/`colabfold-metal`) and fetching Mol-1 weights. |
@@ -85,7 +87,10 @@ One `CudaDevice` per card is the answer. `[CpuDevice(id=0)]` means a campaign he
 python -m bindcraft.selfcheck cuda13 --check-backend         # verify modules, weights, and live CUDA GPU
 python -m bindcraft.selfcheck cuda13 --shipped-only          # check shipped package checkpoints only
 python -m bindcraft.selfcheck metal --check-backend          # Apple Silicon Metal runtime & compute probe
+python -m bindcraft.selfcheck tpu --check-backend            # Cloud TPU runtime & bf16 matmul probe
 ```
+
+> **Cloud TPU runtime defaults:** Default settings (`BC2_TPU_REMAT_POLICY=block`, `BC2_TPU_LN_IMPL=stock`) are the qualified baseline. For faster campaigns on `v5p`/`v6e`, opt in explicitly with `BC2_TPU_REMAT_POLICY=auto BC2_TPU_LN_IMPL=pallas BC2_TPU_LN_FAST_VARIANCE=0`. Always pin `jax>=0.11,<0.12` (qualified: `jax[tpu]==0.11.2`, `libtpu==0.0.48.1`); `jax 0.12.1` / `libtpu 0.0.53.3` exhibited a severe stock FP32 gradient regression on `v6e`. On GCP `v5p-8`, create VMs with `--version=v2-alpha-tpuv5` (`tpu-ubuntu2204-base` leaves PCI `1ae0:0062` unbound from VFIO).
 
 ## Model weights and caches
 

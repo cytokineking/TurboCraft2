@@ -70,6 +70,9 @@ def fast_attention_forward(attn_module, q_data, m_data, bias, nonbatched_bias=No
         if eff_role is not None:
             return _accel_metal.metal_attention_forward(attn_module, q_data, m_data, bias, nonbatched_bias, role=eff_role)
         return _accel_metal.metal_attention_forward(attn_module, q_data, m_data, bias, nonbatched_bias)
+    if jax.default_backend().lower() == 'tpu':
+        from bindcraft import _accel_tpu
+        return _accel_tpu.tpu_attention_forward(attn_module, q_data, m_data, bias, nonbatched_bias)
     from bindcraft import _accel_cuda
     if _accel_cuda.is_cuda_backend():
         return _accel_cuda.cuda_attention_forward(attn_module, q_data, m_data, bias, nonbatched_bias)
@@ -107,7 +110,7 @@ def fast_transition_forward(trans_module, act, mask):
 def fast_opm_forward(opm_module, act, mask):
     if not fast_kernels_enabled():
         return None
-    if not (_apple.is_metal_backend() or jax.default_backend().lower() in ('gpu', 'cuda')):
+    if not (_apple.is_metal_backend() or jax.default_backend().lower() in ('gpu', 'cuda', 'tpu')):
         return None
     from bindcraft import _accel_cuda
     return _accel_cuda.bilinear_opm_forward(opm_module, act, mask)
@@ -119,6 +122,9 @@ def fast_layernorm_forward(ln_module, x):
     if _apple.is_metal_backend():
         from bindcraft import _accel_metal
         return _accel_metal.metal_layernorm_forward(ln_module, x)
+    if jax.default_backend().lower() == 'tpu':
+        from bindcraft import _accel_tpu
+        return _accel_tpu.tpu_layernorm_forward(ln_module, x)
     from bindcraft import _accel_cuda
     if _accel_cuda.is_cuda_backend():
         return _accel_cuda.cuda_layernorm_forward(ln_module, x)
@@ -129,10 +135,38 @@ def runtime_kernel_summary(fast_kernels: bool = True, attention_backend: str | N
     if _apple.is_metal_backend():
         from bindcraft import _accel_metal
         return _accel_metal.metal_runtime_summary(fast_kernels=fast_kernels)
+    if jax.default_backend().lower() == 'tpu':
+        from bindcraft import _accel_tpu
+        return _accel_tpu.tpu_runtime_summary(fast_kernels=fast_kernels, attention_backend=attention_backend)
     from bindcraft import _accel_cuda
     if _accel_cuda.is_cuda_backend():
         return _accel_cuda.cuda_runtime_summary(fast_kernels=fast_kernels, attention_backend=attention_backend)
     return {'backend': jax.default_backend().lower(), 'fast_kernels': bool(fast_kernels)}
+
+
+def _normalize_bool_bias(bias, q_dtype, key_count):
+    """Convert a boolean valid-key mask to hard additive bias + all-masked row guard.
+
+    Matches the native TPU Pallas contract: ``True`` keys receive ``0.0`` bias,
+    ``False`` keys receive ``-1e9`` (FP32) or a dtype-safe negative sentinel, and
+    rows with zero valid keys substitute column 0 for a finite softmax while
+    returning a ``has_valid`` mask so callers emit exact zeros on dead rows.
+    """
+    bias_4d = bias.reshape((1,) * (4 - bias.ndim) + bias.shape) if bias.ndim < 4 else bias
+    has_valid = jnp.any(bias_4d, axis=-1, keepdims=True)
+    safe_mask = jnp.where(
+        has_valid,
+        bias_4d,
+        (jnp.arange(key_count) == 0).reshape((1, 1, 1, key_count)),
+    )
+    bias_dtype = jnp.float32 if q_dtype == jnp.float16 else q_dtype
+    mask_val = -1e9 if bias_dtype != jnp.float16 else max(-LOGIT_CLIP, float(jnp.finfo(bias_dtype).min) * 0.5)
+    add_bias = jnp.where(
+        safe_mask,
+        jnp.asarray(0.0, dtype=bias_dtype),
+        jnp.asarray(mask_val, dtype=bias_dtype),
+    )
+    return add_bias, bias_4d, has_valid
 
 
 def _stock_logits(q, k, bias, nonbatched_bias):
@@ -143,6 +177,14 @@ def _stock_logits(q, k, bias, nonbatched_bias):
 
 
 def _attend_stock(q, k, v, bias, nonbatched_bias):
+    bias_dtype = getattr(bias, 'dtype', None)
+    if bias_dtype is not None and jnp.issubdtype(bias_dtype, jnp.bool_):
+        add_bias, raw_mask, has_valid = _normalize_bool_bias(bias, q.dtype, k.shape[1])
+        logits = _stock_logits(q, k, add_bias, nonbatched_bias)
+        weights = jax.nn.softmax(logits)
+        weights = jnp.where(raw_mask, weights, jnp.zeros((), dtype=weights.dtype))
+        out = jnp.einsum('bhqk,bkhc->bqhc', weights, v).astype(q.dtype)
+        return jnp.where(jnp.swapaxes(has_valid, 1, 2), out, jnp.zeros((), dtype=out.dtype))
     weights = jax.nn.softmax(_stock_logits(q, k, bias, nonbatched_bias))
     return jnp.einsum('bhqk,bkhc->bqhc', weights, v)
 
@@ -189,21 +231,30 @@ def _attend_chunked(q, k, v, bias, nonbatched_bias, chunk_size):
 def _attend_fused(q, k, v, bias, nonbatched_bias, implementation):
     batch, query_count, heads, _ = q.shape
     key_count = k.shape[1]
-    combined_bias = bias if nonbatched_bias is None else bias + nonbatched_bias[None]
-    combined_bias = jnp.broadcast_to(combined_bias.astype(q.dtype), (batch, heads, query_count, key_count))
-
-    # Guard all-masked (dead) query rows with a finite col-0 softmax reference plus output
-    # zero-masking: cuDNN backward sees a finite LSE and exact zero cotangent on dead rows,
-    # preventing NaN or d(bias) leakage into live pair activations without padding even lengths.
-    bias_4d = bias.reshape((1,) * (4 - bias.ndim) + bias.shape) if bias.ndim < 4 else bias
-    has_valid = jnp.any(bias_4d > -1e4, axis=-1, keepdims=True)
     mask_val = max(-LOGIT_CLIP, float(jnp.finfo(q.dtype).min) * 0.5)
     fallback_row = jnp.where(
         jnp.arange(key_count) == 0,
         jnp.asarray(0.0, dtype=q.dtype),
         jnp.asarray(mask_val, dtype=q.dtype),
     ).reshape((1, 1, 1, key_count))
-    safe_bias = jnp.where(has_valid, combined_bias, fallback_row)
+    bias_dtype = getattr(bias, 'dtype', None)
+    if bias_dtype is not None and jnp.issubdtype(bias_dtype, jnp.bool_):
+        bias_num, _, has_valid = _normalize_bool_bias(bias, q.dtype, key_count)
+        combined_bias = bias_num if nonbatched_bias is None else bias_num + nonbatched_bias[None]
+        if q.dtype == jnp.float16:
+            combined_bias = jnp.clip(combined_bias, mask_val, LOGIT_CLIP)
+        combined_bias = jnp.broadcast_to(combined_bias.astype(q.dtype), (batch, heads, query_count, key_count))
+        safe_bias = jnp.where(has_valid, combined_bias, fallback_row)
+    else:
+        combined_bias = bias if nonbatched_bias is None else bias + nonbatched_bias[None]
+        combined_bias = jnp.broadcast_to(combined_bias.astype(q.dtype), (batch, heads, query_count, key_count))
+
+        # Guard all-masked (dead) query rows with a finite col-0 softmax reference plus output
+        # zero-masking: cuDNN backward sees a finite LSE and exact zero cotangent on dead rows,
+        # preventing NaN or d(bias) leakage into live pair activations without padding even lengths.
+        bias_4d = bias.reshape((1,) * (4 - bias.ndim) + bias.shape) if bias.ndim < 4 else bias
+        has_valid = jnp.any(bias_4d > -1e4, axis=-1, keepdims=True)
+        safe_bias = jnp.where(has_valid, combined_bias, fallback_row)
 
     query_pad = query_count % 2
     key_pad = key_count % 2
@@ -223,9 +274,13 @@ def _attend_fused(q, k, v, bias, nonbatched_bias, implementation):
 
 
 def attend(q, k, v, bias, nonbatched_bias=None, backend='stock', chunk_size=256):
-    if backend in (None, 'stock'):
+    if backend in (None, 'stock', 'auto'):
         return _attend_stock(q, k, v, bias, nonbatched_bias)
     if backend == 'chunked':
+        return _attend_chunked(q, k, v, bias, nonbatched_bias, chunk_size)
+    if backend == 'pallas':
+        # Eligible hard-masked BF16 pair/MSA-row calls are intercepted in
+        # tpu_attention_forward(); anything falling through here uses safe chunked XLA.
         return _attend_chunked(q, k, v, bias, nonbatched_bias, chunk_size)
     if backend not in ('cudnn', 'xla'):
         raise ValueError(f'unknown attention backend {backend!r}')
@@ -241,6 +296,13 @@ def supported_attention_backend(requested: str='auto') -> str:
         return requested
     if _apple.is_metal_backend():
         return 'chunked'
+    if jax.default_backend().lower() == 'tpu':
+        from bindcraft import _accel_tpu
+        impl_env = _accel_tpu._tpu_tri_attn_impl_env()
+        if impl_env in ('xla', 'stock', 'chunked'):
+            return impl_env
+        avail = _accel_tpu.tpu_tri_attn_available(require_all=False)
+        return 'pallas' if avail else 'chunked'
     probe_shape = (1, MIN_FUSED_LENGTH, 1, 8)
     probe_query = jnp.zeros(probe_shape, dtype=jnp.bfloat16)
     try:

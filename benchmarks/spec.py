@@ -12,6 +12,7 @@ from typing import Any
 # Canonical Stack Epochs (immutable dependency locks per hardware backend)
 CUDA13_EPOCH_ID = "cuda13-jax0.11.2-cueq0.14.0-e1"
 METAL_EPOCH_ID = "metal-jax0.11.2-metaljax0.11.9-e1"
+TPU_EPOCH_ID = "tpu-jax0.11.2-libtpu0.0.48.1-e1"
 
 # Immutable reference commits for Epoch 1
 UPSTREAM_PARENT_VERSION = "b972681"
@@ -70,6 +71,8 @@ class MicroCaseSpec:
 
 
 MICRO_CASES: tuple[MicroCaseSpec, ...] = (
+    # Single-designed-chain gradient padding aligns total complex residues to DEFAULT_LENGTH_BUCKET=32
+    # (matching bindcraft.af2.padded_prediction_complex: 115+64=179->192, 387+70=457->480, 387+230=617->640).
     MicroCaseSpec(
         name="small_179",
         size_label="Small (179 aa)",
@@ -369,6 +372,29 @@ def _slug(text: str) -> str:
     return re.sub(r"[^a-z0-9]+", "_", text.lower()).strip("_")
 
 
+def _tpu_chip_count_from_telemetry(telemetry: dict[str, Any]) -> int | None:
+    raw_chips = telemetry.get("tpu_chip_count")
+    if raw_chips is not None:
+        try:
+            n = int(raw_chips)
+            if n > 0:
+                return n
+        except (TypeError, ValueError):
+            pass
+    accel_type = str(telemetry.get("tpu_accelerator_type") or "").strip().lower()
+    if accel_type:
+        m = re.match(r"^v(\d+)([a-z]*)-(\d+)$", accel_type)
+        if m:
+            gen = int(m.group(1))
+            suffix = m.group(2)
+            cnt = int(m.group(3))
+            if cnt > 0:
+                if (gen == 4 and suffix == "") or (gen == 5 and suffix == "p"):
+                    return max(1, min(cnt // 2 if cnt >= 2 else 1, 4))
+                return min(cnt, 8)
+    return None
+
+
 def classify_hardware_sku(telemetry: dict[str, Any]) -> str:
     """Return a narrow, form-factor-and-TDP-qualified hardware SKU slug."""
     backend = str(telemetry.get("backend") or "").lower()
@@ -376,6 +402,15 @@ def classify_hardware_sku(telemetry: dict[str, Any]) -> str:
         chip = _slug(str(telemetry.get("apple_chip") or telemetry.get("cpu_model") or "apple_silicon"))
         mem_gb = int(round(float(telemetry.get("system_ram_gib") or 0)))
         return f"{chip}_{mem_gb}gb" if mem_gb else chip
+    if backend == "tpu" or telemetry.get("tpu_device_kind"):
+        kind = _slug(str(telemetry.get("tpu_device_kind") or telemetry.get("tpu_accelerator_type") or "tpu"))
+        if not kind.startswith("tpu"):
+            kind = f"tpu_{kind}"
+        chip_count = _tpu_chip_count_from_telemetry(telemetry)
+        if chip_count is not None and not re.search(rf"_{chip_count}(?:chip)?$", kind):
+            kind = f"{kind}_{chip_count}chip"
+        hbm_gib = int(round(float(telemetry.get("tpu_hbm_gib") or telemetry.get("tpu_hbm_usable_gib") or 0)))
+        return f"{kind}_{hbm_gib}gb" if hbm_gib else kind
 
     name = str(telemetry.get("gpu_name") or "unknown_gpu")
     name_l = name.lower()

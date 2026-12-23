@@ -3,7 +3,7 @@
 # Modifications and additions Copyright (c) 2026 Ariax Bio, LLC (see LICENSE).
 # SPDX-License-Identifier: LicenseRef-BindCraft2-SAL AND LicenseRef-AriaxBio-SAL-1.0
 # Install TurboCraft2 (an independent accelerated fork derived from BindCraft2):
-#   bash install.sh [metal|cuda13|cuda12|rocm] [--no-weights] [--no-mol1] [--no-backend-check]
+#   bash install.sh [metal|cuda13|cuda12|rocm|tpu] [--no-weights] [--no-mol1] [--no-backend-check]
 # Native Apple Silicon defaults to metal; elsewhere the accelerator is read off the driver.
 # Native cf-af3 + Mol-1 weights are installed by default on CUDA/Metal (opt out with --no-mol1).
 set -euo pipefail
@@ -21,9 +21,9 @@ for argument in "$@"; do
     --no-weights) fetch_weights=0 ;;
     --no-mol1) install_mol1=0 ;;
     --no-backend-check) check_backend=0 ;;
-    metal|cuda13|cuda12|rocm) accelerator="$argument" ;;
+    metal|cuda13|cuda12|rocm|tpu) accelerator="$argument" ;;
     cpu) echo "turbocraft2: there is no CPU installation. A trajectory folds an AlphaFold ensemble hundreds of times, which is days of processor for an hour of card, so install where there is a GPU." >&2; exit 2 ;;
-    *) echo "usage: bash install.sh [metal|cuda13|cuda12|rocm] [--no-weights] [--no-mol1] [--no-backend-check]" >&2; exit 2 ;;
+    *) echo "usage: bash install.sh [metal|cuda13|cuda12|rocm|tpu] [--no-weights] [--no-mol1] [--no-backend-check]" >&2; exit 2 ;;
   esac
 done
 
@@ -35,6 +35,21 @@ if [[ -z $accelerator || $accelerator == metal ]]; then
   fi
   if [[ -z $accelerator && $host_os == Darwin && $host_arch == arm64 ]]; then
     accelerator=metal
+  fi
+  has_vfio_tpu=0
+  for vfio_dev in /sys/class/vfio-dev/vfio*; do
+    [[ -r "$vfio_dev/device/vendor" ]] || continue
+    vfio_vendor=$(tr '[:upper:]' '[:lower:]' < "$vfio_dev/device/vendor" 2>/dev/null | tr -d '[:space:]' || true)
+    [[ $vfio_vendor == 0x1ae0 ]] || continue
+    vfio_class=""
+    [[ -r "$vfio_dev/device/class" ]] && vfio_class=$(tr '[:upper:]' '[:lower:]' < "$vfio_dev/device/class" 2>/dev/null | tr -d '[:space:]' || true)
+    if [[ -z $vfio_class || $vfio_class == 0x12* || $vfio_class == 0xff* ]]; then
+      has_vfio_tpu=1
+      break
+    fi
+  done
+  if [[ -z $accelerator && ( -n "${TPU_ACCELERATOR_TYPE:-}" || -n "${TPU_VISIBLE_CHIPS:-}" || -e /dev/accel0 || $has_vfio_tpu == 1 ) ]]; then
+    accelerator=tpu
   fi
   if [[ $accelerator == metal && ( $host_os != Darwin || $host_arch != arm64 ) ]]; then
     echo "turbocraft2: Metal requires native arm64 macOS 14 or newer; use an Apple Silicon terminal and arm64 Python (not Rosetta)" >&2
@@ -175,7 +190,7 @@ if [[ $fetch_weights == 1 ]]; then "$turbocraft2" fetch-weights; fi
 # is where that otherwise surfaces, so every module and every checkpoint is named here instead.
 selfcheck_arguments=("$accelerator")
 if [[ $fetch_weights == 0 ]]; then selfcheck_arguments+=(--shipped-only); fi
-if [[ $accelerator == metal && $check_backend == 1 ]]; then selfcheck_arguments+=(--check-backend); fi
+if [[ ( $accelerator == metal || $accelerator == tpu ) && $check_backend == 1 ]]; then selfcheck_arguments+=(--check-backend); fi
 if ! "$python" -m bindcraft.selfcheck "${selfcheck_arguments[@]}"; then
   echo "turbocraft2: the installation is incomplete, see above" >&2
   exit 1
@@ -193,8 +208,8 @@ else
 fi
 mol1_installed=0
 if [[ $install_mol1 == 1 ]]; then
-  if [[ $accelerator == rocm ]]; then
-    echo "turbocraft2: skipping Mol-1 cf-af3 build on rocm (requires NVIDIA CUDA or Apple Silicon Metal)"
+  if [[ $accelerator == rocm || $accelerator == tpu ]]; then
+    echo "turbocraft2: skipping Mol-1 cf-af3 build on $accelerator (requires NVIDIA CUDA or Apple Silicon Metal)"
   else
     mol1_args=()
     if [[ $fetch_weights == 0 ]]; then mol1_args+=(--no-fetch-weights); fi

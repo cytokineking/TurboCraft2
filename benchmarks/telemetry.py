@@ -14,6 +14,7 @@ import subprocess
 import sys
 import threading
 import time
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
@@ -24,39 +25,40 @@ from benchmarks.spec import (
     classify_hardware_sku,
 )
 
-# Environment variables cleared from every benchmark child subprocess so host state never leaks
+# Host TPU topology / visibility vars preserved by default unless explicitly overridden via extra_env.
+TPU_TOPOLOGY_ENV_KEYS: frozenset[str] = frozenset({
+    "TPU_ACCELERATOR_TYPE",
+    "TPU_VISIBLE_CHIPS",
+    "TPU_CHIPS_PER_HOST_BOUNDS",
+    "TPU_HOST_BOUNDS",
+    "TPU_LIBRARY_PATH",
+    "TPU_SKIP_MDS_QUERY",
+    "GCE_METADATA_TIMEOUT",
+    "XRT_TPU_CONFIG",
+    "TPU_PROCESS_BOUNDS",
+    "TPU_PROCESS_ADDRESSES",
+    "TPU_WORKER_ID",
+    "TPU_WORKER_HOSTNAMES",
+    "TPU_NAME",
+    "TPU_ZONE",
+    "CLOUD_TPU_TASK_ID",
+})
+
+# Environment variables cleared from every benchmark child subprocess so host state never leaks.
+# Prefix groups BC2_*, BINDCRAFT_*, JAX_*, LIBTPU_*, and non-topology TPU_* are cleared in make_hermetic_env.
 POLLUTED_ENV_KEYS: tuple[str, ...] = (
     "PYTHONPATH",
     "PYTEST_ADDOPTS",
     "PYTHONOPTIMIZE",
     "XLA_FLAGS",
-    "BC2_XLA_EXTRA",
-    "BC2_TRITON_GEMM",
-    "BC2_FAST_KERNELS",
-    "BC2_BG_COMPILE",
-    "BC2_NATIVE",
-    "BC2_NATIVE_DISABLE",
-    "BC2_CUDA_TRI_MUL_IMPL",
-    "BC2_CUDA_TRI_MUL",
-    "BC2_CUDA_TRIMUL_POST_BIAS",
-    "BC2_CUDA_LN_IMPL",
-    "BC2_CUDA_FUSED_LN",
-    "BC2_CUDA_FLASH_ATTN",
-    "BC2_CUDA_MAX_UNCHUNKED_LEN",
-    "BC2_CUDA_SELFTEST_CACHE",
-    "BC2_SKIP_DEAD_DROPOUT",
-    "BC2_ALLOW_CUDA_CHUNKED_ATTENTION",
     "XLA_PYTHON_CLIENT_PREALLOCATE",
     "XLA_PYTHON_CLIENT_ALLOCATOR",
     "XLA_PYTHON_CLIENT_MEM_FRACTION",
     "XLA_CLIENT_MEM_FRACTION",
-    "JAX_PLATFORMS",
-    "JAX_PLATFORM_NAME",
-    "JAX_ENABLE_COMPILATION_CACHE",
-    "JAX_COMPILATION_CACHE_DIR",
     "TRITON_CACHE_DIR",
     "CUDA_CACHE_PATH",
     "CUDA_CACHE_DISABLE",
+    "ALPHAFOLD_DATA_DIR",
     "JAX_PERSISTENT_CACHE_MIN_COMPILE_TIME_SECS",
     "JAX_PERSISTENT_CACHE_MIN_ENTRY_SIZE_BYTES",
     "JAX_PERSISTENT_CACHE_ENABLE_XLA_CACHES",
@@ -78,7 +80,7 @@ SANITIZED_ENV_PREFIXES: tuple[str, ...] = (
     "MLX_",
 )
 
-# Env prefixes recorded in telemetry provenance snapshots
+# Env prefixes recorded in Metal telemetry provenance snapshots
 METAL_PROVENANCE_ENV_PREFIXES: tuple[str, ...] = (
     "METALJAX_",
     "MLX_",
@@ -90,6 +92,21 @@ METAL_PROVENANCE_ENV_KEYS: tuple[str, ...] = (
     "BINDCRAFT_METAL_RESERVE_GIB",
 )
 
+# Default AlphaFold2 campaign model set and minimum valid checkpoint size (mirrors bindcraft/model_weights.py)
+AF2_CAMPAIGN_MODELS: tuple[str, ...] = tuple(f"model_{i}_multimer_v3" for i in range(1, 6)) + ("model_1_ptm", "model_2_ptm")
+AF2_CHECKPOINT_FLOOR_BYTES = 100 << 20
+_HEADER_TAIL_BYTES = 64 * 1024
+
+
+def snapshot_runtime_env(env: Mapping[str, str] | None = None) -> dict[str, str]:
+    """Capture sorted snapshot of LIBTPU_INIT_ARGS, XLA_FLAGS, and all BC2_*, TPU_*, JAX_*, and BINDCRAFT_* env vars."""
+    mapping = os.environ if env is None else env
+    out: dict[str, str] = {}
+    for k in sorted(mapping.keys()):
+        if k in ("LIBTPU_INIT_ARGS", "XLA_FLAGS") or k.startswith(("BC2_", "TPU_", "JAX_", "BINDCRAFT_")):
+            out[k] = str(mapping[k])
+    return out
+
 
 def collect_env_overrides(env: dict[str, str] | None = None) -> dict[str, str]:
     """Return sorted active Metal/MLX/TC2_METAL environment overrides without mutating env."""
@@ -99,6 +116,117 @@ def collect_env_overrides(env: dict[str, str] | None = None) -> dict[str, str]:
         for k, v in sorted(src.items())
         if k in METAL_PROVENANCE_ENV_KEYS or k.startswith(METAL_PROVENANCE_ENV_PREFIXES)
     }
+
+
+def _file_header_tail_sha256(path: Path) -> str:
+    h = hashlib.sha256()
+    size = path.stat().st_size
+    with path.open("rb") as fh:
+        h.update(fh.read(_HEADER_TAIL_BYTES))
+        if size > _HEADER_TAIL_BYTES:
+            fh.seek(max(_HEADER_TAIL_BYTES, size - _HEADER_TAIL_BYTES))
+            h.update(fh.read(_HEADER_TAIL_BYTES))
+    return h.hexdigest()[:16]
+
+
+def validate_af2_params_dir(
+    params_dir: str | Path | None,
+    *,
+    required_models: tuple[str, ...] = AF2_CAMPAIGN_MODELS,
+    min_file_bytes: int = AF2_CHECKPOINT_FLOOR_BYTES,
+) -> dict[str, Any]:
+    """Verify AF2 weights are locally pre-staged (zero downloads allowed) and return checkpoint fingerprint.
+
+    Raises ValueError immediately if `params_dir` is missing/empty or any required
+    `params_<model>.npz` checkpoint is missing or truncated below `min_file_bytes`.
+    """
+    raw_dir = str(params_dir or "").strip()
+    if not raw_dir:
+        raise ValueError(
+            "BINDCRAFT_AF2_PARAMS / --params-dir is unset; pre-stage AlphaFold2 params outside the benchmark clock."
+        )
+    root = Path(raw_dir)
+    if not root.is_dir():
+        raise ValueError(
+            f"AF2 params directory does not exist: {raw_dir!r}. "
+            "Pre-stage weights and export BINDCRAFT_AF2_PARAMS before benchmarking."
+        )
+
+    candidates: dict[str, Path] = {}
+    for search_dir in (root / "params", root):
+        if not search_dir.is_dir():
+            continue
+        for p in sorted(search_dir.glob("params_*.npz")):
+            if p.is_file() and p.name not in candidates:
+                candidates[p.name] = p
+
+    missing: list[str] = []
+    undersized: list[str] = []
+    for model_name in required_models:
+        fname = f"params_{model_name}.npz"
+        path = candidates.get(fname)
+        if path is None:
+            missing.append(model_name)
+        elif path.stat().st_size < min_file_bytes:
+            undersized.append(f"{fname} ({path.stat().st_size} < {min_file_bytes} bytes)")
+
+    if missing or undersized or not candidates:
+        parts = []
+        if not candidates:
+            parts.append(f"no params_*.npz found under {root}")
+        if missing:
+            parts.append(f"missing models: {missing}")
+        if undersized:
+            parts.append(f"undersized checkpoints: {undersized}")
+        raise ValueError(
+            f"AF2 weights validation failed for {os.path.realpath(root)} ({'; '.join(parts)}). "
+            "Benchmark refuses to download weights inside the timed clock."
+        )
+
+    entries: list[dict[str, Any]] = []
+    present_models: list[str] = []
+    total_bytes = 0
+    for fname in sorted(candidates.keys()):
+        p = candidates[fname]
+        sz = p.stat().st_size
+        total_bytes += sz
+        model_id = fname.removeprefix("params_").removesuffix(".npz")
+        present_models.append(model_id)
+        entries.append({
+            "name": fname,
+            "size_bytes": sz,
+            "header_tail_sha256": _file_header_tail_sha256(p),
+        })
+    fp = hashlib.sha256(
+        json.dumps(entries, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()[:16]
+    return {
+        "fingerprint": fp,
+        "resolved_params_dir": os.path.realpath(root),
+        "file_count": len(entries),
+        "total_bytes": total_bytes,
+        "present_models": present_models,
+        "files": entries,
+    }
+
+
+def compute_checkpoint_fingerprint(
+    params_dir: str | Path | None,
+    *,
+    required_models: tuple[str, ...] = (),
+    min_file_bytes: int = AF2_CHECKPOINT_FLOOR_BYTES,
+) -> dict[str, Any] | None:
+    """Return checkpoint fingerprint dict if params_dir is present and valid, else None."""
+    if not params_dir or not os.path.isdir(str(params_dir)):
+        return None
+    try:
+        return validate_af2_params_dir(
+            params_dir,
+            required_models=required_models,
+            min_file_bytes=min_file_bytes,
+        )
+    except ValueError:
+        return None
 
 
 def _metal_plugin_static_provenance(py_bin: str) -> dict[str, Any]:
@@ -225,6 +353,73 @@ def parse_vm_stat_pageouts(text: str | None) -> int | None:
     try:
         return int(m.group(1))
     except ValueError:
+        return None
+
+
+def _git_provenance(repo_dir: str | None = None) -> dict[str, Any]:
+    root = os.path.realpath(repo_dir) if repo_dir else str(Path(__file__).resolve().parent.parent)
+    sha = _run_text(["git", "-C", root, "rev-parse", "HEAD"], timeout=5.0)
+    tree = _run_text(["git", "-C", root, "rev-parse", "HEAD^{tree}"], timeout=5.0)
+    status = _run_text(["git", "-C", root, "status", "--porcelain", "--untracked-files=no"], timeout=5.0)
+    return {
+        "git_sha": sha or None,
+        "git_tree_hash": tree or None,
+        "git_dirty": bool(status) if status is not None else None,
+    }
+
+
+def _detect_tpu_marker() -> bool:
+    """Return True if host exhibits Cloud TPU runtime markers (without initializing PJRT/JAX)."""
+    try:
+        from bindcraft import _tpu
+        return bool(_tpu.tpu_requested())
+    except Exception:
+        platforms = (os.environ.get("JAX_PLATFORMS") or os.environ.get("JAX_PLATFORM_NAME") or "").strip().lower()
+        if platforms:
+            tokens = [t.strip() for t in platforms.split(",") if t.strip()]
+            if tokens:
+                return "tpu" in tokens
+        return (
+            os.path.exists("/dev/accel0")
+            or bool(os.environ.get("TPU_ACCELERATOR_TYPE", "").strip())
+            or bool(os.environ.get("TPU_LIBRARY_PATH", "").strip())
+            or bool(os.environ.get("XRT_TPU_CONFIG", "").strip())
+        )
+
+
+def _probe_tpu_info(target_py: str) -> dict[str, Any] | None:
+    tpu_script = (
+        "import json, os, jax; "
+        "devs = jax.devices('tpu'); "
+        "local_devs = jax.local_devices(backend='tpu'); "
+        "d0 = devs[0]; "
+        "ms = (d0.memory_stats() or {}) if hasattr(d0, 'memory_stats') else {}; "
+        "out = {"
+        "'tpu_device_kind': getattr(d0, 'device_kind', None), "
+        "'tpu_chip_count': len(devs), "
+        "'tpu_local_chip_count': len(local_devs), "
+        "'tpu_accelerator_type': os.environ.get('TPU_ACCELERATOR_TYPE') or None, "
+        "'tpu_hbm_usable_gib': round(float(ms.get('bytes_limit') or 0) / (1024.0**3), 2) if ms.get('bytes_limit') else None, "
+        "'tpu_bytes_limit': int(ms['bytes_limit']) if ms.get('bytes_limit') else None"
+        "}; "
+        "\ntry:\n"
+        "  from jax.experimental.pallas import tpu as pltpu\n"
+        "  ti = pltpu.get_tpu_info()\n"
+        "  if getattr(ti, 'hbm_capacity_bytes', None): out['tpu_hbm_gib'] = round(float(ti.hbm_capacity_bytes)/(1024.0**3), 2)\n"
+        "  if getattr(ti, 'vmem_capacity_bytes', None): out['tpu_vmem_mib'] = round(float(ti.vmem_capacity_bytes)/(1024.0**2), 1)\n"
+        "  if getattr(ti, 'generation', None) is not None: out['tpu_generation'] = ti.generation\n"
+        "  cv = getattr(ti, 'chip_version', None)\n"
+        "  if cv is not None: out['tpu_chip_version'] = getattr(cv, 'value', str(cv))\n"
+        "  if getattr(ti, 'mxu_column_size', None) is not None: out['tpu_mxu_column_size'] = int(ti.mxu_column_size)\n"
+        "except Exception: pass\n"
+        "print(json.dumps(out, sort_keys=True))"
+    )
+    tpu_probe_raw = _run_text([target_py, "-c", tpu_script], timeout=30.0)
+    if not tpu_probe_raw:
+        return None
+    try:
+        return json.loads(tpu_probe_raw.splitlines()[-1])
+    except Exception:
         return None
 
 
@@ -426,16 +621,25 @@ def collect_host_telemetry(
     py_bin: str | None = None,
     *,
     cuda_visible_devices: str | None = None,
+    repo_dir: str | None = None,
+    params_dir: str | None = None,
 ) -> dict[str, Any]:
     """Collect narrow hardware-class & software-stack telemetry for one pinned device."""
+    target_py = os.path.abspath(py_bin) if py_bin else sys.executable
+    py_ver = _run_text([target_py, "-c", "import platform; print(platform.python_version())"], timeout=10.0) if py_bin else None
+    git_prov = _git_provenance(repo_dir)
     info: dict[str, Any] = {
         "hostname": platform.node(),
         "os": platform.platform(),
-        "python": platform.python_version(),
+        "python": py_ver or platform.python_version(),
         "cpu_model": _cpu_model_name(),
         "cpu_count_logical": os.cpu_count(),
         "system_ram_gib": _system_ram_gib(),
         "cuda_visible_devices_requested": cuda_visible_devices if cuda_visible_devices is not None else os.environ.get("CUDA_VISIBLE_DEVICES"),
+        "git_sha": git_prov["git_sha"],
+        "git_tree_hash": git_prov["git_tree_hash"],
+        "git_dirty": git_prov["git_dirty"],
+        "env_snapshot": snapshot_runtime_env(),
     }
     if hasattr(os, "sched_getaffinity"):
         try:
@@ -443,10 +647,9 @@ def collect_host_telemetry(
         except OSError:
             pass
 
-    target_py = os.path.abspath(py_bin) if py_bin else sys.executable
     pkg_script = (
         "import importlib.metadata, json; "
-        "pkgs=['jax','jaxlib','jax-cuda13-plugin','jax-cuda13-pjrt','jax-cuda12-plugin',"
+        "pkgs=['jax','jaxlib','libtpu','etils','gcsfs','jax-cuda13-plugin','jax-cuda13-pjrt','jax-cuda12-plugin',"
         "'cuequivariance','cuequivariance-jax','cuequivariance-ops-cu13','cuequivariance-ops-jax-cu13',"
         "'cuequivariance-ops-cu12','cuequivariance-ops-jax-cu12','triton','biotite','scipy','numpy',"
         "'optax','dm-haiku','metaljax','nvidia-cudnn-cu13','nvidia-cublas-cu13','nvidia-cuda-nvrtc-cu13']; "
@@ -464,6 +667,9 @@ def collect_host_telemetry(
             info["packages"] = {}
     else:
         info["packages"] = {}
+    for pkg_key, out_key in (("jax", "jax_version"), ("jaxlib", "jaxlib_version"), ("libtpu", "libtpu_version")):
+        if info["packages"].get(pkg_key):
+            info[out_key] = info["packages"][pkg_key]
 
     if sys.platform == "darwin" and platform.machine() == "arm64":
         info["apple_chip"] = info["cpu_model"]
@@ -474,50 +680,65 @@ def collect_host_telemetry(
             info.update(_metal_plugin_static_provenance(target_py))
             info["metal_plugin_caps"] = None  # Populated inside child after Metal init (never probes GPU here)
     else:
-        fields = [
-            "index", "name", "uuid", "pci.bus_id", "pci.device_id", "memory.total",
-            "memory.used", "driver_version", "compute_cap", "power.limit",
-            "power.default_limit", "power.max_limit", "temperature.gpu",
-            "clocks.max.sm", "clocks.current.sm", "mig.mode.current",
-        ]
-        raw = _run_text([
-            "nvidia-smi",
-            f"--query-gpu={','.join(fields)}",
-            "--format=csv,noheader,nounits",
-        ])
-        if raw:
-            lines = [ln.strip() for ln in raw.splitlines() if ln.strip()]
-            info["host_gpu_count"] = len(lines)
-            parts = _select_nvidia_row(lines, cuda_visible_devices)
-            if len(parts) >= len(fields):
-                info["backend"] = "cuda"
-                info["gpu_index"] = int(parts[0]) if parts[0].isdigit() else 0
-                info["gpu_name"] = parts[1]
-                info["gpu_uuid"] = parts[2]
-                info["pci_bus_id"] = parts[3]
-                info["pci_device_id"] = parts[4]
-                info["gpu_memory_total_mib"] = _safe_float(parts[5])
-                info["gpu_memory_total_gib"] = (
-                    round(float(info["gpu_memory_total_mib"]) / 1024.0, 2)
-                    if info["gpu_memory_total_mib"] is not None
-                    else None
-                )
-                info["idle_memory_used_mib"] = _safe_float(parts[6])
-                info["driver_version"] = parts[7]
-                info["compute_capability"] = parts[8]
-                info["power_limit_w"] = _safe_float(parts[9])
-                info["power_default_limit_w"] = _safe_float(parts[10])
-                info["power_max_limit_w"] = _safe_float(parts[11])
-                info["idle_temp_c"] = _safe_float(parts[12])
-                info["max_sm_clock_mhz"] = _safe_float(parts[13])
-                info["idle_sm_clock_mhz"] = _safe_float(parts[14])
-                info["mig_mode"] = parts[15]
-                # Single canonical device pin for all child processes & telemetry monitoring
-                info["pinned_cuda_visible_devices"] = info["gpu_uuid"] or str(info["gpu_index"])
+        # Prioritize TPU detection on TPU hosts before invoking nvidia-smi so TPU hosts
+        # never get misclassified or incur unnecessary NVIDIA driver probes.
+        has_tpu_marker = _detect_tpu_marker()
+        tpu_data = _probe_tpu_info(target_py) if (has_tpu_marker and "libtpu" in info["packages"]) else None
+        if tpu_data:
+            info["backend"] = "tpu"
+            info.update(tpu_data)
         else:
-            info["backend"] = "cpu"
+            fields = [
+                "index", "name", "uuid", "pci.bus_id", "pci.device_id", "memory.total",
+                "memory.used", "driver_version", "compute_cap", "power.limit",
+                "power.default_limit", "power.max_limit", "temperature.gpu",
+                "clocks.max.sm", "clocks.current.sm", "mig.mode.current",
+            ]
+            raw = _run_text([
+                "nvidia-smi",
+                f"--query-gpu={','.join(fields)}",
+                "--format=csv,noheader,nounits",
+            ])
+            if raw:
+                lines = [ln.strip() for ln in raw.splitlines() if ln.strip()]
+                info["host_gpu_count"] = len(lines)
+                parts = _select_nvidia_row(lines, cuda_visible_devices)
+                if len(parts) >= len(fields):
+                    info["backend"] = "cuda"
+                    info["gpu_index"] = int(parts[0]) if parts[0].isdigit() else 0
+                    info["gpu_name"] = parts[1]
+                    info["gpu_uuid"] = parts[2]
+                    info["pci_bus_id"] = parts[3]
+                    info["pci_device_id"] = parts[4]
+                    info["gpu_memory_total_mib"] = _safe_float(parts[5])
+                    info["gpu_memory_total_gib"] = (
+                        round(float(info["gpu_memory_total_mib"]) / 1024.0, 2)
+                        if info["gpu_memory_total_mib"] is not None
+                        else None
+                    )
+                    info["idle_memory_used_mib"] = _safe_float(parts[6])
+                    info["driver_version"] = parts[7]
+                    info["compute_capability"] = parts[8]
+                    info["power_limit_w"] = _safe_float(parts[9])
+                    info["power_default_limit_w"] = _safe_float(parts[10])
+                    info["power_max_limit_w"] = _safe_float(parts[11])
+                    info["idle_temp_c"] = _safe_float(parts[12])
+                    info["max_sm_clock_mhz"] = _safe_float(parts[13])
+                    info["idle_sm_clock_mhz"] = _safe_float(parts[14])
+                    info["mig_mode"] = parts[15]
+                    # Single canonical device pin for all child processes & telemetry monitoring
+                    info["pinned_cuda_visible_devices"] = info["gpu_uuid"] or str(info["gpu_index"])
+                else:
+                    info["backend"] = "cpu"
+            else:
+                info["backend"] = "cpu"
 
     info["hardware_sku"] = classify_hardware_sku(info)
+    eff_params = params_dir or os.environ.get("BINDCRAFT_AF2_PARAMS")
+    if eff_params:
+        fp = compute_checkpoint_fingerprint(eff_params, min_file_bytes=1)
+        if fp is not None:
+            info["checkpoint_fingerprint"] = fp
     return info
 
 
@@ -553,6 +774,16 @@ def check_host_preflight(telemetry: dict[str, Any], *, expected_epoch: str = "")
             allowed_mj = ("0.11.9", "0.11.9+fbc3", "0.11.9+fbc4", "0.11.9+fbc6", "0.11.9+fbc7")
             if mj not in allowed_mj:
                 issues.append(f"Epoch {expected_epoch!r} requires metaljax in {allowed_mj}, got {pkgs.get('metaljax')!r}")
+    if expected_epoch.startswith("tpu"):
+        if backend != "tpu":
+            issues.append(f"Epoch {expected_epoch!r} requires TPU backend, but host resolved {backend!r}")
+        if "jax0.11.2" in expected_epoch:
+            for pkg in ("jax", "jaxlib"):
+                if pkgs.get(pkg) != "0.11.2":
+                    issues.append(f"Epoch {expected_epoch!r} requires {pkg}==0.11.2, got {pkgs.get(pkg)!r}")
+        if "libtpu0.0.48.1" in expected_epoch:
+            if pkgs.get("libtpu") != "0.0.48.1":
+                issues.append(f"Epoch {expected_epoch!r} requires libtpu==0.0.48.1, got {pkgs.get('libtpu')!r}")
 
     if backend == "cuda":
         p_lim = telemetry.get("power_limit_w")
@@ -581,14 +812,26 @@ def make_hermetic_env(
     cuda_cache_dir: str | None = None,
     xdg_cache_dir: str | None = None,
     cuda_visible_devices: str | None = None,
+    tpu_visible_chips: str | None = None,
     extra_env: dict[str, str] | None = None,
+    verify_params: bool = False,
+    required_models: tuple[str, ...] = AF2_CAMPAIGN_MODELS,
+    min_param_bytes: int = AF2_CHECKPOINT_FLOOR_BYTES,
 ) -> tuple[dict[str, str], dict[str, str]]:
     """Build a 4-cache hermetic subprocess environment with uniform persistent cache thresholds.
 
-    Explicitly sets JAX_PERSISTENT_CACHE_MIN_COMPILE_TIME_SECS=0 and
-    JAX_PERSISTENT_CACHE_MIN_ENTRY_SIZE_BYTES=-1 so b972681, v1.0.0, and v1.0.1 share
-    an identical persistent compilation cache policy.
+    Explicitly clears LIBTPU_INIT_ARGS, XLA_FLAGS, BC2_*, BINDCRAFT_*, JAX_*, and non-topology
+    TPU_* knobs (preserving host TPU topology/visibility vars unless overridden via
+    `tpu_visible_chips` or `extra_env`), sets `BINDCRAFT_AF2_PARAMS` when `params_dir` is given
+    (optionally failing fast if weights are missing/truncated), and sets uniform JAX persistent
+    compilation cache thresholds.
     """
+    if verify_params:
+        validate_af2_params_dir(
+            params_dir,
+            required_models=required_models,
+            min_file_bytes=min_param_bytes,
+        )
     home_dir = os.path.join(isolation_root, "home")
     tmp_dir = os.path.join(isolation_root, "tmp")
     xdg_dir = xdg_cache_dir or os.path.join(isolation_root, "xdg_cache")
@@ -601,7 +844,12 @@ def make_hermetic_env(
 
     env = os.environ.copy()
     for k in list(env.keys()):
-        if k in POLLUTED_ENV_KEYS or k.startswith(SANITIZED_ENV_PREFIXES):
+        if (
+            k in POLLUTED_ENV_KEYS
+            or k.startswith(SANITIZED_ENV_PREFIXES)
+            or k.startswith(("BINDCRAFT_", "LIBTPU_"))
+            or (k.startswith("TPU_") and k not in TPU_TOPOLOGY_ENV_KEYS)
+        ):
             env.pop(k, None)
 
     env["PYTHONNOUSERSITE"] = "1"
@@ -622,6 +870,8 @@ def make_hermetic_env(
     env["JAX_PERSISTENT_CACHE_MIN_ENTRY_SIZE_BYTES"] = "-1"
     if cuda_visible_devices is not None:
         env["CUDA_VISIBLE_DEVICES"] = str(cuda_visible_devices)
+    if tpu_visible_chips is not None:
+        env["TPU_VISIBLE_CHIPS"] = str(tpu_visible_chips)
     if extra_env:
         env.update(extra_env)
 

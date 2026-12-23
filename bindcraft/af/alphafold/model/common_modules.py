@@ -23,6 +23,7 @@ import numbers
 from typing import Union, Sequence
 
 import haiku as hk
+import jax
 import jax.numpy as jnp
 import numpy as np
 
@@ -161,6 +162,10 @@ class LayerNorm(hk.LayerNorm):
     self._temp_create_offset = create_offset
 
   def __call__(self, x: jnp.ndarray) -> jnp.ndarray:
+    if 'prev' in (getattr(self, 'name', None) or ''):
+      from bindcraft import _accel_tpu
+      if _accel_tpu.tpu_needs_prev_layernorm_barrier():
+        x = jax.lax.optimization_barrier(x)
     from bindcraft.af import accel
     fast = accel.fast_layernorm_forward(self, x)
     if fast is not None:

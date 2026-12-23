@@ -1,5 +1,6 @@
 import os
 import threading
+import time
 import haiku as hk
 import jax
 import jax.numpy as jnp
@@ -65,6 +66,57 @@ def read_mpnn_checkpoint(path: str) -> tuple[dict[str, dict[str, np.ndarray]], i
         return model_parameters, int(checkpoint['num_edges'])
 
 
+_TRUE_VALUES = frozenset({'1', 'true', 't', 'yes', 'y', 'on'})
+
+
+def compile_logging_enabled() -> bool:
+    """Return True when opt-in compile timing instrumentation (BC2_LOG_COMPILES=1) is enabled."""
+    return os.environ.get('BC2_LOG_COMPILES', '').strip().lower() in _TRUE_VALUES
+
+
+def expected_predicted_atoms_dtype(*, is_tpu: bool | None = None):
+    """Return the dtype of AF2 predicted atom coordinates for the active backend.
+
+    Matches ``bindcraft/af2.py`` (``jnp.float32`` on TPU, ``jnp.float16`` otherwise).
+    """
+    from bindcraft import _accel_tpu
+    on_tpu = _accel_tpu.is_tpu_backend() if is_tpu is None else bool(is_tpu)
+    return jnp.dtype(jnp.float32 if on_tpu else jnp.float16)
+
+
+def expected_mpnn_sequence_dtype(*, is_tpu: bool | None = None):
+    """Return the dtype of ProteinMPNN redesigned one-hot binder sequences for the active backend.
+
+    On TPU, ProteinMPNN emits ``jnp.bfloat16``; on CUDA/Metal/CPU it emits ``jnp.float16``.
+    """
+    from bindcraft import _accel_tpu
+    on_tpu = _accel_tpu.is_tpu_backend() if is_tpu is None else bool(is_tpu)
+    return jnp.dtype(jnp.bfloat16 if on_tpu else jnp.float16)
+
+
+def expected_validation_dtypes(
+    target_complex: dict[str, Protein] | None = None,
+    *,
+    unbound: bool = False,
+    is_tpu: bool | None = None,
+) -> tuple:
+    """Return ``(atoms_dtype, sequence_dtype)`` passed to ``validation_model.predict()``.
+
+    - Unbound binder: ``(af2_pred_atoms_dtype, mpnn_binder_seq_dtype)``
+      (``(float32, bfloat16)`` on TPU, ``(float16, float16)`` otherwise).
+    - Bound complex: promoted dtypes of target template chains concatenated with
+      predicted binder atoms and ProteinMPNN binder sequence
+      (``(float32, float32)`` on TPU for fp16 targets, ``(float16, float16)`` otherwise).
+    """
+    pred_atoms = expected_predicted_atoms_dtype(is_tpu=is_tpu)
+    mpnn_seq = expected_mpnn_sequence_dtype(is_tpu=is_tpu)
+    if unbound or not target_complex:
+        return (pred_atoms, mpnn_seq)
+    target_atoms = jnp.result_type(*(p.atoms.dtype for p in target_complex.values()))
+    target_seq = jnp.result_type(*(p.sequence.dtype for p in target_complex.values()))
+    return (jnp.result_type(target_atoms, pred_atoms), jnp.result_type(target_seq, mpnn_seq))
+
+
 class ProteinMPNNSequenceModel(ProteinPredictor):
     def __init__(self, data_dir: str, model_name: str='v_48_020', temperature: float=0.1, key: Array | None=None, max_cache_size: int=8, variant: str='neutral', omitted_amino_acids: str='', amino_acid_bias: dict[str, float] | None=None, multi_chain_binders: tuple[tuple[str, ...], ...]=(), length_bucket_size: int=DEFAULT_LENGTH_BUCKET, target_pad_length: int=0):
         self.model_name = model_name
@@ -97,6 +149,7 @@ class ProteinMPNNSequenceModel(ProteinPredictor):
         if compiled_sequence_prediction is None:
             chain_indices = residue_chain_ids(chain_lengths)
             grouped_residues = jnp.asarray(tied_residue_groups, dtype=jnp.int32) if tied_residue_groups else None
+            seq_out_dtype = expected_mpnn_sequence_dtype()
             def predict_mpnn_sequence(model_parameters: Array, key: Array, atoms: Array, atom_mask: Array, residue_index: Array, sequence: Array, fixed_residue_mask: Array, temperature: Array):
                 resolved_ca_mask = has_resolved_atom(atom_mask, 'CA').astype(jnp.float32)
                 mpnn_inputs = proteinmpnn_input_features(atoms, resolved_ca_mask, residue_index, chain_indices, fixed_residue_mask, sequence, temperature, key, grouped_residues, self.redesigned_amino_acid_bias)
@@ -110,7 +163,7 @@ class ProteinMPNNSequenceModel(ProteinPredictor):
                 sequence_negative_log_likelihood = (residue_negative_log_likelihood * resolved_ca_mask).sum() / (resolved_ca_mask.sum() + 1e-08)
                 recovered_residue_mask = (selected_amino_acids == original_amino_acids).astype(jnp.float32)
                 sequence_recovery = (recovered_residue_mask * resolved_ca_mask).sum() / (resolved_ca_mask.sum() + 1e-08)
-                updated_sequence = jax.nn.one_hot(selected_amino_acids, 20).astype(jnp.float16)
+                updated_sequence = jax.nn.one_hot(selected_amino_acids, 20).astype(seq_out_dtype)
                 return updated_sequence, sequence_negative_log_likelihood, sequence_recovery
             compiled_sequence_prediction = jax.jit(jax.vmap(predict_mpnn_sequence, in_axes=(None, 0, None, None, None, None, None, None)))
             with self._cache_lock:
@@ -216,6 +269,34 @@ class ProteinMPNNSequenceModel(ProteinPredictor):
                 }
         return padded
 
+    def _build_compile_sig(
+        self,
+        chain_lengths: tuple[int, ...],
+        resolved_tied_groups: tuple,
+        candidate_count: int,
+        eff_atoms_dtype,
+        mask_dtype=None,
+        residx_dtype=None,
+        atom_slots: int = len(ATOM_NAMES),
+    ) -> tuple:
+        eff_mask_dt = jnp.dtype(jnp.bool_) if mask_dtype is None else jnp.dtype(mask_dtype)
+        eff_residx_dt = jnp.dtype(jnp.int32) if residx_dtype is None else jnp.dtype(residx_dtype)
+        key_shape, key_dtype = self.key.shape, self.key.dtype
+        temp_spec = jax.eval_shape(jnp.asarray, self.temperature)
+        return (
+            chain_lengths,
+            resolved_tied_groups,
+            int(candidate_count),
+            jnp.dtype(eff_atoms_dtype),
+            eff_mask_dt,
+            eff_residx_dt,
+            int(atom_slots),
+            key_shape,
+            key_dtype,
+            temp_spec.dtype,
+            temp_spec.weak_type,
+        )
+
     def compile_complex_only(self, protein_complex: dict[str, Protein], tied_residue_groups: tuple=(), chain_groups: tuple[tuple[str, ...], ...]=(), candidate_count: int=1, *, atoms_dtype=None, compile_blocking: bool=True) -> bool:
         if candidate_count <= 0 or not protein_complex:
             return True
@@ -230,31 +311,34 @@ class ProteinMPNNSequenceModel(ProteinPredictor):
         total_residues = sum(chain_lengths)
         key_shape, key_dtype = self.key.shape, self.key.dtype
         temp_spec = jax.eval_shape(jnp.asarray, self.temperature)
-        compile_sig = (
+        compile_sig = self._build_compile_sig(
             chain_lengths,
             resolved_tied_groups,
-            int(candidate_count),
+            candidate_count,
             eff_atoms_dtype,
-            mask_dtype,
-            residx_dtype,
-            atom_slots,
-            key_shape,
-            key_dtype,
-            temp_spec.dtype,
-            temp_spec.weak_type,
+            mask_dtype=mask_dtype,
+            residx_dtype=residx_dtype,
+            atom_slots=atom_slots,
         )
         compiled_sequence_prediction = self._compiled_complex_prediction(chain_lengths, resolved_tied_groups)
         with self._cache_lock:
             if self._compiled_signatures.get(compile_sig) is compiled_sequence_prediction:
+                if compile_logging_enabled():
+                    print(f'[tc2-compile] mpnn_compile cache_hit=1 model={self.model_name} variant={self.variant} chains={chain_lengths} cands={candidate_count} atoms_dtype={eff_atoms_dtype} seq_out_dtype={expected_mpnn_sequence_dtype()}', flush=True)
                 return True
         with self._signature_lock(compile_sig):
             compiled_sequence_prediction = self._compiled_complex_prediction(chain_lengths, resolved_tied_groups)
             with self._cache_lock:
                 if self._compiled_signatures.get(compile_sig) is compiled_sequence_prediction:
+                    if compile_logging_enabled():
+                        print(f'[tc2-compile] mpnn_compile cache_hit=1 model={self.model_name} variant={self.variant} chains={chain_lengths} cands={candidate_count} atoms_dtype={eff_atoms_dtype} seq_out_dtype={expected_mpnn_sequence_dtype()}', flush=True)
                     return True
             with one_worker_compiles(('mpnn', self.model_name, self.variant, compile_sig), blocking=compile_blocking) as compiling:
                 if not compiling:
+                    if compile_logging_enabled():
+                        print(f'[tc2-compile] mpnn_compile skipped_lock_busy=1 chains={chain_lengths} cands={candidate_count} atoms_dtype={eff_atoms_dtype}', flush=True)
                     return False
+                t0 = time.perf_counter()
                 compiled_sequence_prediction.lower(
                     self.model_parameters,
                     jax.ShapeDtypeStruct((candidate_count, *key_shape), key_dtype),
@@ -265,20 +349,23 @@ class ProteinMPNNSequenceModel(ProteinPredictor):
                     jax.ShapeDtypeStruct((total_residues,), jnp.bool_),
                     temp_spec,
                 ).compile()
+                if compile_logging_enabled():
+                    print(f'[tc2-compile] mpnn_compile cache_hit=0 model={self.model_name} variant={self.variant} chains={chain_lengths} cands={candidate_count} atoms_dtype={eff_atoms_dtype} seq_out_dtype={expected_mpnn_sequence_dtype()} elapsed={time.perf_counter() - t0:.3f}s', flush=True)
                 with self._cache_lock:
                     live_fns = set(self.prediction_compile_cache.compiled_functions.values())
                     self._compiled_signatures = {k: v for k, v in self._compiled_signatures.items() if v in live_fns}
                     self._compiled_signatures[compile_sig] = compiled_sequence_prediction
                 return True
 
-    def compile_candidates(self, protein_states: ProteinStates, model: str | None=None, candidate_count: int=1, *, compile_blocking: bool=True) -> bool:
+    def compile_candidates(self, protein_states: ProteinStates, model: str | None=None, candidate_count: int=1, *, atoms_dtype=None, compile_blocking: bool=True) -> bool:
         if model not in (None, self.model_name):
             raise ValueError(f'ProteinMPNN loaded {self.model_name!r} and cannot redesign with {model!r}')
         if candidate_count <= 0:
             return True
+        eff_atoms_dtype = expected_predicted_atoms_dtype() if atoms_dtype is None else atoms_dtype
         all_ready = True
         for protein_complex in protein_states.values():
-            if not self.compile_complex_only(protein_complex, candidate_count=candidate_count, compile_blocking=compile_blocking):
+            if not self.compile_complex_only(protein_complex, candidate_count=candidate_count, atoms_dtype=eff_atoms_dtype, compile_blocking=compile_blocking):
                 all_ready = False
         return all_ready
 

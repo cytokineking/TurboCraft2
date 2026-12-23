@@ -2,7 +2,9 @@
 # Modifications and additions Copyright (c) 2026 Ariax Bio, LLC (see LICENSE).
 # SPDX-License-Identifier: LicenseRef-BindCraft2-SAL AND LicenseRef-AriaxBio-SAL-1.0
 import ast
+from contextlib import contextmanager
 import importlib
+import importlib.util
 import json
 import os
 import re
@@ -169,13 +171,19 @@ def split_metadata_file(arguments: list[str]) -> tuple[list[str], str | None]:
     return paths, '' if named else metadata_path
 
 def design_card_name() -> str | None:
+    from bindcraft import _tpu
     from bindcraft.design_workers import visible_design_gpus
     try:
         listing = subprocess.run(['nvidia-smi', '--query-gpu=uuid,name', '--format=csv,noheader'], capture_output=True, text=True, check=True).stdout
     except (OSError, subprocess.CalledProcessError):
-        return None
+        listing = ''
     names = {row[0].strip(): row[1].strip() for row in (line.split(',', 1) for line in listing.splitlines() if line.strip()) if len(row) == 2}
-    return next(filter(None, map(names.get, visible_design_gpus())), None)
+    gpu_name = next(filter(None, map(names.get, visible_design_gpus())), None)
+    if gpu_name:
+        return gpu_name
+    if _tpu.tpu_requested():
+        return f"tpu_{_tpu.tpu_accelerator_name() or 'generic'}"
+    return None
 
 def campaign_compile_cache_root(settings_path: str, assignments: list[str]=()) -> str | None:
     named = [value for name, _, value in (assignment.partition('=') for assignment in assignments) if name.strip() == 'project_folder']
@@ -204,6 +212,13 @@ def compile_cache_namespace(card: str) -> str:
         jaxlib_ver = version('jaxlib')
     except PackageNotFoundError:
         jaxlib_ver = 'unknown'
+    if card.lower().startswith('tpu_'):
+        try:
+            libtpu_ver = version('libtpu')
+        except PackageNotFoundError:
+            libtpu_ver = 'none'
+        raw = f'{card}_jaxlib_{jaxlib_ver}_libtpu_{libtpu_ver}'
+        return re.sub(r'[^A-Za-z0-9._-]+', '_', raw).strip('_')
     cueq_tag, cueq_ver = 'none', 'none'
     order = (12, 13) if ('jax_plugins.xla_cuda12' in sys.modules and 'jax_plugins.xla_cuda13' not in sys.modules) else (13, 12)
     for major in order:
@@ -224,6 +239,8 @@ def _norm_cache_path(path_obj) -> str | None:
     except TypeError:
         s = str(path_obj)
     s = s.strip()
+    if s.startswith('gs://'):
+        return s.rstrip('/')
     return os.path.realpath(s) if s else None
 
 
@@ -258,11 +275,25 @@ def _apply_jax_compile_cache(compile_cache: str, *, set_thresholds: bool=False) 
         print(f'warning: unable to switch JAX compilation cache to {compile_cache}: {exc}', file=sys.stderr)
 
 def use_campaign_compile_cache(settings_path: str, assignments: list[str]=()) -> str | None:
+    from bindcraft import _tpu
     if OPERATOR_COMPILATION_CACHE:
-        if not OPERATOR_TRITON_CACHE:
+        is_gcs = OPERATOR_COMPILATION_CACHE.strip().startswith('gs://')
+        target_cache = _norm_cache_path(OPERATOR_COMPILATION_CACHE) if is_gcs else OPERATOR_COMPILATION_CACHE
+        if is_gcs:
+            missing_gcs = []
+            for mod, pkg in (('etils.epath', 'etils[epath]'), ('gcsfs', 'gcsfs')):
+                try:
+                    found = importlib.util.find_spec(mod) is not None
+                except (ImportError, ValueError):
+                    found = False
+                if not found:
+                    missing_gcs.append(pkg)
+            if missing_gcs:
+                print(f'warning: GCS compilation cache {target_cache} requires {", ".join(missing_gcs)} to persist across processes', file=sys.stderr)
+        if not OPERATOR_TRITON_CACHE and not is_gcs and not _tpu.tpu_requested():
             os.environ['TRITON_CACHE_DIR'] = os.path.join(OPERATOR_COMPILATION_CACHE, 'triton')
-        _apply_jax_compile_cache(OPERATOR_COMPILATION_CACHE, set_thresholds=False)
-        return OPERATOR_COMPILATION_CACHE
+        _apply_jax_compile_cache(target_cache, set_thresholds=False)
+        return target_cache
     from bindcraft import _apple
     if _apple.metal_requested():
         return None
@@ -284,7 +315,7 @@ def use_campaign_compile_cache(settings_path: str, assignments: list[str]=()) ->
         if not os.access(compile_cache, os.W_OK):
             continue
         os.environ['JAX_COMPILATION_CACHE_DIR'] = compile_cache
-        if not OPERATOR_TRITON_CACHE:
+        if not OPERATOR_TRITON_CACHE and not card.lower().startswith('tpu_'):
             os.environ['TRITON_CACHE_DIR'] = os.path.join(compile_cache, 'triton')
         os.environ.setdefault('JAX_PERSISTENT_CACHE_MIN_COMPILE_TIME_SECS', '0')
         os.environ.setdefault('JAX_PERSISTENT_CACHE_MIN_ENTRY_SIZE_BYTES', '-1')
@@ -292,38 +323,254 @@ def use_campaign_compile_cache(settings_path: str, assignments: list[str]=()) ->
         return compile_cache
     return None
 
+def _parse_simple_override(raw: str):
+    text = raw.strip()
+    low = text.lower()
+    if low == 'true':
+        return True
+    if low == 'false':
+        return False
+    if low in ('null', 'none'):
+        return None
+    try:
+        return json.loads(text)
+    except (ValueError, TypeError):
+        return text
+
+
+def _overridden_dict(request: dict, overrides: dict) -> dict:
+    merged = dict(request)
+    for name, value in overrides.items():
+        merged[name] = _overridden_dict(merged[name], value) if isinstance(value, dict) and isinstance(merged.get(name), dict) else value
+    return merged
+
+
+def _parse_cli_overrides(assignments: list[str] | tuple[str, ...]) -> dict:
+    """Stdlib-only equivalent of settings.parse_setting_overrides (never imports JAX)."""
+    overrides: dict = {}
+    for assignment in assignments:
+        name, separator, value = assignment.partition('=')
+        if not separator or not name:
+            continue
+        block = overrides
+        *blocks, setting = name.split('.')
+        for block_name in blocks:
+            child = block.setdefault(block_name.strip(), {})
+            if not isinstance(child, dict):
+                child = {}
+                block[block_name.strip()] = child
+            block = child
+        block[setting.strip()] = _parse_simple_override(value)
+    return overrides
+
+
+def _read_preset_json(tier: str, name: str) -> dict:
+    path = CAMPAIGN_PRESETS / tier / f'{name}.json'
+    try:
+        loaded = json.loads(path.read_text(encoding='utf-8'))
+        return loaded if isinstance(loaded, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _resolve_cli_settings(settings_path: str, assignments: list[str] | tuple[str, ...] = ()) -> dict:
+    """Resolve core/target/modality/property presets + file + CLI overrides without importing JAX."""
+    try:
+        raw = json.loads(Path(settings_path).read_text(encoding='utf-8'))
+        request = raw if isinstance(raw, dict) else {}
+    except (OSError, ValueError):
+        request = {}
+    overrides = _parse_cli_overrides(assignments)
+    combined = _overridden_dict(request, overrides)
+    layers: list[dict] = []
+    # Core profiles
+    core_names = combined.get('core') or ()
+    core_names = (core_names,) if isinstance(core_names, str) else tuple(core_names)
+    for cname in core_names:
+        if cname and cname not in ('default', 'reference'):
+            layers.append(_read_preset_json('core', str(cname)))
+    # Target, modality, and boolean property presets (mirroring settings.PRESET_TIERS)
+    target_names = combined.get('target') or ()
+    target_names = (target_names,) if isinstance(target_names, str) else tuple(target_names)
+    for tname in target_names:
+        if tname:
+            layers.append(_read_preset_json('target', str(tname)))
+    modality_names = combined.get('modality') or ()
+    modality_names = (modality_names,) if isinstance(modality_names, str) else tuple(modality_names)
+    for mname in modality_names:
+        if mname:
+            layers.append(_read_preset_json('modality', str(mname)))
+    for pname in shipped_preset_names('property'):
+        if combined.get(pname):
+            layers.append(_read_preset_json('property', pname))
+    resolved: dict = {}
+    for layer in (*layers, combined):
+        resolved = _overridden_dict(resolved, layer)
+    return resolved
+
+
+def _cli_tpu_chip_plan(settings_path: str, assignments: list[str] = ()) -> tuple[list[str], str | None]:
+    """Return ``(fanout_chips, in_process_single_chip)`` before JAX is imported.
+
+    - Multi-chip fan-out returns ``(selected_chips, None)`` so the parent stays CPU-only
+      and never locks ``/dev/vfio/<n>`` before spawning isolated workers.
+    - Single-chip runs on hosts with >= 2 TPU chips return ``([], physical_chip)`` so the
+      parent pins ``TPU_VISIBLE_CHIPS`` + ``1,1,1`` bounds before importing JAX and never
+      grabs all chips on the host.
+    """
+    if 'BINDCRAFT_WORKER_ID' in os.environ:
+        return [], None
+    from bindcraft import _tpu
+    if not _tpu.tpu_requested():
+        return [], None
+    chips = _tpu.visible_tpu_chips()
+    if len(chips) < 2:
+        return [], None
+    settings = _resolve_cli_settings(settings_path, assignments)
+    selector = os.environ.get('BINDCRAFT_TPU_IDS', os.environ.get('BINDCRAFT_GPU_IDS', settings.get('gpu_ids')))
+    selected, missing = _tpu.resolve_tpu_chip_selection(chips, selector)
+    if missing:
+        raise ValueError(f'requested TPU chips {missing} are not visible to this process')
+    if not selected:
+        return [], None
+    if not settings.get('auto_multi_gpu', True):
+        return [], selected[0]
+    if len(selected) < 2:
+        return [], selected[0]
+    # Reconcile trajectory budget with campaign_trajectory_budget() (default 100 for trajectory_only).
+    raw_max_traj = settings.get('max_trajectories')
+    if raw_max_traj in (None, '') and settings.get('trajectory_only'):
+        raw_max_traj = 100
+    raw_workers = os.environ.get('BINDCRAFT_DESIGN_WORKERS')
+    if raw_workers is None or raw_workers == '':
+        raw_workers = settings.get('design_workers')
+    for val, allow_zero in ((raw_max_traj, True), (raw_workers, False)):
+        try:
+            if val is not None and val != '':
+                ival = int(val)
+                if ival == 1 or (allow_zero and ival == 0):
+                    return [], selected[0]
+        except (TypeError, ValueError):
+            pass
+    return selected, None
+
+
+@contextmanager
+def _pinned_env(updates: dict[str, str]):
+    saved = {env_key: os.environ.get(env_key) for env_key in updates}
+    os.environ.update(updates)
+    try:
+        yield
+    finally:
+        for env_key, prev in saved.items():
+            if prev is None:
+                os.environ.pop(env_key, None)
+            else:
+                os.environ[env_key] = prev
+
+
 def design(settings_path: str, assignments: list[str]=(), metadata_path: str | None=None) -> None:
     compile_cache = use_campaign_compile_cache(settings_path, assignments)
-    from bindcraft.campaign import launch_campaign
-    from bindcraft.design_workers import running_as_design_worker
-    if compile_cache and not running_as_design_worker():
-        print(f'compiled graphs cached in {compile_cache}', flush=True)
-    from bindcraft.preflight import CampaignPreflightError
-    try:
-        status = launch_campaign(settings_path, assignments, metadata_path=metadata_path)
-    except (CampaignPreflightError, ValueError, OSError) as refusal:
-        print(f'campaign refused:\n{refusal}', file=sys.stderr)
-        raise SystemExit(2)
-    if status:
-        raise SystemExit(status)
+    # Keep multi-chip Cloud TPU parent processes off PJRT/VFIO so child workers can open /dev/vfio/<n> exclusively,
+    # and isolate single-chip runs on multi-chip hosts before JAX initializes.
+    fanout_chips: list[str] = []
+    single_chip: str | None = None
+    if 'jax' not in sys.modules:
+        try:
+            fanout_chips, single_chip = _cli_tpu_chip_plan(settings_path, assignments)
+        except ValueError as refusal:
+            print(f'campaign refused:\n{refusal}', file=sys.stderr)
+            raise SystemExit(2)
+    else:
+        from bindcraft import _tpu
+        if 'BINDCRAFT_WORKER_ID' not in os.environ and _tpu.tpu_requested() and len(_tpu.visible_tpu_chips()) >= 2:
+            try:
+                preinit_fanout, preinit_single = _cli_tpu_chip_plan(settings_path, assignments)
+            except ValueError as refusal:
+                print(f'campaign refused:\n{refusal}', file=sys.stderr)
+                raise SystemExit(2)
+            allow_preinit = os.environ.get('BC2_TPU_ALLOW_PREINIT_JAX', '').strip().lower() in ('1', 'true', 'yes', 'on')
+            already_parent = os.environ.get('BINDCRAFT_TPU_PARENT_RESOLVED') == '1'
+            if preinit_fanout and not already_parent and not allow_preinit:
+                print(
+                    'campaign refused:\n'
+                    'JAX was already imported before CLI multi-chip TPU isolation planning '
+                    f'(requested chips {preinit_fanout}). Restart in a clean process where JAX is '
+                    'imported after CLI chip planning, or set BC2_TPU_ALLOW_PREINIT_JAX=1 to override.',
+                    file=sys.stderr,
+                    flush=True,
+                )
+                raise SystemExit(2)
+            if preinit_single is not None:
+                print(
+                    'warning: JAX was already imported before CLI TPU chip planning; '
+                    'single-chip isolation may be incomplete',
+                    file=sys.stderr,
+                    flush=True,
+                )
+    env_updates: dict[str, str] = {}
+    if fanout_chips:
+        saved_jp = os.environ.get('JAX_PLATFORMS')
+        env_updates = {
+            'BINDCRAFT_TPU_PARENT_ORIG_JAX_PLATFORMS': saved_jp if saved_jp is not None else '__UNSET__',
+            'BINDCRAFT_TPU_PARENT_CHIPS': ','.join(fanout_chips),
+            'BINDCRAFT_TPU_PARENT_RESOLVED': '1',
+            'JAX_PLATFORMS': 'cpu',
+        }
+    elif single_chip is not None:
+        env_updates = {
+            'TPU_VISIBLE_CHIPS': single_chip,
+            'TPU_CHIPS_PER_HOST_BOUNDS': '1,1,1',
+            'TPU_HOST_BOUNDS': '1,1,1',
+            'BINDCRAFT_TPU_SINGLE_CHIP_RESOLVED': '1',
+        }
+    with _pinned_env(env_updates):
+        from bindcraft.campaign import launch_campaign
+        from bindcraft.design_workers import running_as_design_worker
+        if compile_cache and not running_as_design_worker():
+            print(f'compiled graphs cached in {compile_cache}', flush=True)
+        from bindcraft.preflight import CampaignPreflightError
+        try:
+            status = launch_campaign(settings_path, assignments, metadata_path=metadata_path)
+        except (CampaignPreflightError, ValueError, OSError) as refusal:
+            print(f'campaign refused:\n{refusal}', file=sys.stderr)
+            raise SystemExit(2)
+        if status:
+            raise SystemExit(status)
 
 def warmup(settings_path: str, assignments: list[str]=()) -> None:
-    from bindcraft import _apple
+    from bindcraft import _apple, _tpu
     if _apple.metal_requested():
         print('warmup skipped on Apple Silicon Metal: Metal backend does not use a persistent XLA disk cache', flush=True)
         return
     compile_cache = use_campaign_compile_cache(settings_path, assignments)
-    if compile_cache:
-        print(f'warming compiled graphs into {compile_cache}', flush=True)
-    from bindcraft.campaign import warmup_campaign
-    from bindcraft.preflight import CampaignPreflightError
-    try:
-        status = warmup_campaign(settings_path, assignments)
-    except (CampaignPreflightError, ValueError, OSError) as refusal:
-        print(f'warmup refused:\n{refusal}', file=sys.stderr)
-        raise SystemExit(2)
-    if status:
-        raise SystemExit(status)
+    env_updates: dict[str, str] = {}
+    if 'jax' not in sys.modules and _tpu.tpu_requested():
+        try:
+            fanout_chips, single_chip = _cli_tpu_chip_plan(settings_path, assignments)
+        except ValueError as refusal:
+            print(f'warmup refused:\n{refusal}', file=sys.stderr)
+            raise SystemExit(2)
+        warmup_chip = single_chip or (fanout_chips[0] if fanout_chips else None)
+        if warmup_chip is not None and not os.environ.get('TPU_VISIBLE_CHIPS', '').strip():
+            env_updates = {
+                'TPU_VISIBLE_CHIPS': warmup_chip,
+                'TPU_CHIPS_PER_HOST_BOUNDS': '1,1,1',
+                'TPU_HOST_BOUNDS': '1,1,1',
+                'BINDCRAFT_TPU_SINGLE_CHIP_RESOLVED': '1',
+            }
+    with _pinned_env(env_updates):
+        if compile_cache:
+            print(f'warming compiled graphs into {compile_cache}', flush=True)
+        from bindcraft.campaign import warmup_campaign
+        from bindcraft.preflight import CampaignPreflightError
+        try:
+            status = warmup_campaign(settings_path, assignments)
+        except (CampaignPreflightError, ValueError, OSError) as refusal:
+            print(f'warmup refused:\n{refusal}', file=sys.stderr)
+            raise SystemExit(2)
+        if status:
+            raise SystemExit(status)
 
 def archive_trajectories(command: str, project_folder: str) -> None:
     from bindcraft.campaign_output import archive_campaign_trajectories, restore_campaign_trajectories

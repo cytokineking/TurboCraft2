@@ -10,6 +10,7 @@ import warnings
 import pkgutil
 
 from ._apple import configure_before_jax as _configure_before_jax, metal_requested as _metal_requested
+from ._tpu import tpu_requested as _tpu_requested
 from ._gpu_env import (
     cuda_visible_devices_disabled as _cuda_visible_devices_disabled,
     private_tmp_cache_dir as _private_tmp_cache_dir,
@@ -54,8 +55,9 @@ def resolve_cuda_allocator_env(
         updates['XLA_PYTHON_CLIENT_PREALLOCATE'] = 'false'
 
     metal = _metal_requested() if is_metal is None else bool(is_metal)
+    tpu = _tpu_requested(mapping) if env is not None else _tpu_requested()
     plat = sys.platform if platform is None else platform
-    if metal or not plat.startswith('linux'):
+    if metal or tpu or not plat.startswith('linux'):
         return updates
 
     if _jax_platform_excludes_cuda(mapping) or _cuda_visible_devices_disabled(mapping):
@@ -83,10 +85,10 @@ if not OPERATOR_COMPILATION_CACHE:
     _DEFAULT_TMP_XLA_CACHE = _private_tmp_cache_dir('bindcraft_xla_cache')
     os.environ['JAX_COMPILATION_CACHE_DIR'] = _DEFAULT_TMP_XLA_CACHE
 os.environ.setdefault('JAX_PERSISTENT_CACHE_ENABLE_XLA_CACHES', 'none')
-if not _metal_requested():
+if not _metal_requested() or _tpu_requested():
     os.environ.setdefault('JAX_PERSISTENT_CACHE_MIN_COMPILE_TIME_SECS', '0')
     os.environ.setdefault('JAX_PERSISTENT_CACHE_MIN_ENTRY_SIZE_BYTES', '-1')
-    if 'triton_gemm' not in os.environ.get('XLA_FLAGS', ''):
+    if not _metal_requested() and not _tpu_requested() and 'triton_gemm' not in os.environ.get('XLA_FLAGS', ''):
         append_xla_flags('--xla_gpu_enable_triton_gemm=false')
 if os.environ.get('BC2_XLA_EXTRA', '').strip():
     append_xla_flags(os.environ['BC2_XLA_EXTRA'].strip())

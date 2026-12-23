@@ -15,6 +15,7 @@ ACCELERATOR_MODULES = {
     'rocm': ('jax_plugins.xla_rocm',),
     'oneapi': ('jax_plugins.xla_oneapi',),
     'metal': ('jaxlib', 'metaljax', 'jax_plugins.metal', 'psutil'),
+    'tpu': ('jaxlib', 'libtpu'),
 }
 
 def module_present(name: str) -> bool:
@@ -93,6 +94,22 @@ def report(accelerator: str='', shipped_only: bool=False, check_backend: bool=Fa
                 result = float(jax.block_until_ready((probe @ probe)[0, 0]))
                 if result != 2.0:
                     raise RuntimeError(f'unexpected CUDA probe result {result!r}')
+            except Exception as failure:
+                problems.append(f'backend check failed: {failure}')
+        elif accelerator == 'tpu':
+            try:
+                import jax
+                import jax.numpy as jnp
+                tpu_devices = jax.local_devices(backend='tpu')
+                if not tpu_devices:
+                    raise RuntimeError('no TPU devices visible to JAX')
+                default_device = jax.devices()[0]
+                if default_device not in tpu_devices:
+                    raise RuntimeError(f'expected default JAX device on TPU, got {default_device!r}')
+                probe = jax.device_put(jnp.ones((8, 128), dtype=jnp.bfloat16), tpu_devices[0])
+                result = float(jax.block_until_ready((probe @ probe.T)[0, 0]))
+                if result != 128.0:
+                    raise RuntimeError(f'unexpected TPU probe result {result!r}')
             except Exception as failure:
                 problems.append(f'backend check failed: {failure}')
     for problem in problems:

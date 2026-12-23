@@ -596,7 +596,6 @@ def generate_monomer_rigids(representations: Mapping[str, jnp.ndarray],
       if hoist_ipa_pair_bias
       else None
   )
-
   def _run_iter(act, key, *, compute_sidechain: bool):
     return fold_iteration(
         act,

@@ -24,6 +24,7 @@
 The structure generation code is in 'folding.py'.
 """
 import functools
+import os
 from bindcraft.af.alphafold.common import residue_constants
 from bindcraft.af.alphafold.model import all_atom
 from bindcraft.af.alphafold.model import common_modules
@@ -40,6 +41,101 @@ import jax
 import jax.numpy as jnp
 
 from bindcraft.af.alphafold.model.r3 import Rigids, Rots, Vecs
+
+_TPU_REMAT_POLICIES = frozenset({'block', 'save_pallas', 'none', 'auto'})
+
+
+def _TPU_POLICY_SAVE_PALLAS(prim, *avals, **params) -> bool:
+  """Save forward triangle-attention Pallas calls across rematerialization.
+
+  In JAX 0.11.2, ``_pallas_call_dce_rule`` refuses to dead-code-eliminate
+  ``pallas_call`` even when its outputs are unused, so saving only a trailing
+  ``checkpoint_name`` leaves ``tc2_tpu_tri_*_fwdlse`` running inside ``remat2``.
+  Matching the ``pallas_call`` primitive directly keeps the forward kernel out
+  of the backward replay jaxpr altogether.
+  """
+  if getattr(prim, 'name', '') == 'pallas_call':
+    kname = str(params.get('name', ''))
+    if '_bwd' not in kname and kname.startswith('tc2_tpu_tri_') and '_fwd' in kname:
+      return True
+  return False
+
+
+def _auto_select_tpu_remat_policy(global_config, seq_len: int | None) -> str:
+  """Select ``'save_pallas'`` for ``'auto'`` only on verified HBM-safe TPU shapes.
+
+  Backed by Wave-5 live evidence:
+    - ``v6e-1`` (31.24 GiB HBM): ``save_pallas`` up to ``seq_len <= 512``
+      (N=192: 2.21 GiB, +10.14%; N=480: 11.36 GiB, +8.47%).
+    - ``v5p`` Megacore (95.73 GiB HBM, ``>= 80 GiB``): ``save_pallas`` up to
+      ``seq_len <= 768`` (measured Wave-5.1 auto-stock: N=640 20.44 GiB;
+      N=1024 stays on ``'block'`` at 25.51 GiB so admission passes).
+  Falls back to ``'block'`` on non-TPU, validation mode, unknown/oversized
+  ``seq_len``, or < 24 GiB HBM.
+  """
+  if seq_len is None:
+    return 'block'
+  if global_config is not None and bool(global_config.get('validation_mode', False)):
+    return 'block'
+  try:
+    from bindcraft import _accel_tpu
+    if not _accel_tpu.is_tpu_backend():
+      return 'block'
+    hbm_gib = float(_accel_tpu.effective_tpu_hbm_gib())
+    n = int(seq_len)
+    if hbm_gib >= 80.0 and n <= 768:
+      return 'save_pallas'
+    if hbm_gib >= 24.0 and n <= 512:
+      return 'save_pallas'
+  except Exception:
+    return 'block'
+  return 'block'
+
+
+def _resolve_tpu_remat_policy(global_config, *, seq_len: int | None = None) -> str:
+  """Resolve effective TPU remat policy (default: ``'block'``).
+
+  Checks ``global_config.get('tpu_remat_policy')`` first so ``af2.py`` cache
+  keys own the authoritative value, then falls back to ``BC2_TPU_REMAT_POLICY``.
+  ``'auto'`` resolves to ``'save_pallas'`` on TPU devices with >= 24 GiB HBM
+  when ``seq_len <= 512``, and stays conservatively on ``'block'`` otherwise.
+  """
+  raw = None
+  if global_config is not None:
+    raw = global_config.get('tpu_remat_policy')
+  if raw is None or not str(raw).strip():
+    raw = os.environ.get('BC2_TPU_REMAT_POLICY', 'block')
+  policy = str(raw).strip().lower()
+  if policy in _TPU_REMAT_POLICIES:
+    if policy == 'auto':
+      return _auto_select_tpu_remat_policy(global_config, seq_len)
+    return policy
+  return 'block'
+
+
+def _wrap_tpu_remat(fn, global_config, *, seq_len: int | None = None):
+  """Wrap a scan block with ``hk.remat`` according to the TPU remat policy."""
+  if not global_config.use_remat:
+    return fn
+  policy_name = _resolve_tpu_remat_policy(global_config, seq_len=seq_len)
+  if policy_name == 'none':
+    return fn
+  if policy_name == 'save_pallas':
+    return hk.remat(fn, policy=_TPU_POLICY_SAVE_PALLAS)
+  return hk.remat(fn)
+
+
+def _run_evoformer_layer_stack(
+    num_blocks, evoformer_fn, init_x, global_config, *, use_rng: bool = True
+):
+  """Run Evoformer ``layer_stack`` with the configured TPU remat policy."""
+  seq_len = None
+  if isinstance(init_x, tuple) and init_x and isinstance(init_x[0], dict):
+    pair = init_x[0].get('pair')
+    if pair is not None and getattr(pair, 'ndim', 0) >= 1:
+      seq_len = int(pair.shape[0])
+  wrapped = _wrap_tpu_remat(evoformer_fn, global_config, seq_len=seq_len)
+  return layer_stack.layer_stack(num_blocks, use_rng=use_rng)(wrapped)(init_x)
 
 def apply_dropout(*, tensor, safe_key, rate, broadcast_dim=None):
   """Applies dropout to a tensor."""
@@ -312,8 +408,7 @@ class TemplatePairStack(hk.Module):
 
       return pair_act, safe_key
 
-    if gc.use_remat:
-      block = hk.remat(block)
+    block = _wrap_tpu_remat(block, gc)
 
     res_stack = layer_stack.layer_stack(
         c.num_block, use_rng=not skip_all_dropout)(block)
@@ -1899,7 +1994,7 @@ class EmbeddingsAndEvoformer(hk.Module):
               safe_key=safe_subkey,
               use_dropout=batch["use_dropout"])
           return (extra_evoformer_output, safe_key)
-        if gc.use_remat: extra_msa_stack_fn = hk.remat(extra_msa_stack_fn)
+        extra_msa_stack_fn = _wrap_tpu_remat(extra_msa_stack_fn, gc)
         extra_msa_stack = layer_stack.layer_stack(
             c.extra_msa_stack_num_block, use_rng=not skip_all_dropout)(extra_msa_stack_fn)
         extra_msa_output, safe_key = extra_msa_stack((extra_msa_stack_input, safe_key))
@@ -1966,10 +2061,10 @@ class EmbeddingsAndEvoformer(hk.Module):
               safe_key=safe_subkey,
               use_dropout=batch["use_dropout"])
           return (evoformer_output, safe_key)
-        if gc.use_remat: evoformer_fn = hk.remat(evoformer_fn)
-        evoformer_stack = layer_stack.layer_stack(
-            c.evoformer_num_block, use_rng=not skip_all_dropout)(evoformer_fn)
-        evoformer_output, safe_key = evoformer_stack((evoformer_input, safe_key))
+        evoformer_output, safe_key = _run_evoformer_layer_stack(
+            c.evoformer_num_block, evoformer_fn, (evoformer_input, safe_key), gc,
+            use_rng=not skip_all_dropout,
+        )
         msa_activations = evoformer_output['msa']
         pair_activations = evoformer_output['pair']
 

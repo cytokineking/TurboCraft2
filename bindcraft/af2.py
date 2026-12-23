@@ -1,16 +1,21 @@
 # Portions Copyright (c) 2026 Martin Pacesa, University of Zurich, and the BindCraft2 contributors (see LICENSES/BindCraft2-SAL.txt).
 # Modifications and additions Copyright (c) 2026 Ariax Bio, LLC (see LICENSE).
 # SPDX-License-Identifier: LicenseRef-BindCraft2-SAL AND LicenseRef-AriaxBio-SAL-1.0
+import contextvars
 import copy
 import platform
+import re
+import tempfile
 import threading
 import time
 import hashlib
+import json
 import os
 from collections import OrderedDict
-from collections.abc import MutableMapping
-from contextlib import contextmanager
-from dataclasses import dataclass
+from collections.abc import Mapping, MutableMapping
+from contextlib import contextmanager, nullcontext
+from dataclasses import dataclass, replace
+from types import MappingProxyType
 from typing import Callable
 import jax
 import jax.numpy as jnp
@@ -29,6 +34,11 @@ from bindcraft.protein import AMINO_ACIDS, ATOM_INDEX, ATOM_NAMES, BINDER_ALONE,
 COMPILE_LOCK_HEARTBEAT_SECONDS = 30.0
 COMPILE_LOCK_STALE_SECONDS = 120.0
 COMPILE_LOCK_PATIENCE_SECONDS = 600.0
+_TC2_TRUE_VALUES = frozenset({'1', 'true', 't', 'yes', 'y', 'on'})
+
+
+def _bc2_log_compiles_enabled() -> bool:
+    return os.environ.get('BC2_LOG_COMPILES', '').strip().lower() in _TC2_TRUE_VALUES
 
 def compile_lock_owner_is_gone(lock_path: str) -> bool:
     try:
@@ -46,6 +56,35 @@ def compile_lock_owner_is_gone(lock_path: str) -> bool:
     return False
 
 
+def _compile_lock_path(cache_directory: str, compile_shape: tuple) -> str:
+    shape_digest = hashlib.sha256(repr(compile_shape).encode()).hexdigest()[:16]
+    if '://' in cache_directory:
+        uri_hash = hashlib.sha256(cache_directory.encode()).hexdigest()[:12]
+        lock_dir = os.path.join(tempfile.gettempdir(), 'bindcraft_compile_locks')
+        os.makedirs(lock_dir, exist_ok=True)
+        return os.path.join(lock_dir, f'{uri_hash}_{shape_digest}.lock')
+    os.makedirs(cache_directory, exist_ok=True)
+    return os.path.join(cache_directory, f'compile_{shape_digest}.lock')
+
+
+def _compile_ready_path(cache_directory: str, compile_shape: tuple) -> str:
+    lock_path = _compile_lock_path(cache_directory, compile_shape)
+    return lock_path[:-5] + '.ready' if lock_path.endswith('.lock') else lock_path + '.ready'
+
+
+def _mark_compile_ready(ready_path: str) -> None:
+    tmp_path = f'{ready_path}.{os.getpid()}.{threading.get_ident()}.tmp'
+    try:
+        with open(tmp_path, 'w', encoding='utf-8') as fh:
+            fh.write(f'{platform.node()} {os.getpid()} {time.time():.3f}\n')
+        os.replace(tmp_path, ready_path)
+    except OSError:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+
+
 @contextmanager
 def one_worker_compiles(compile_shape: tuple, blocking: bool=True):
     if _apple.is_metal_backend():
@@ -55,29 +94,45 @@ def one_worker_compiles(compile_shape: tuple, blocking: bool=True):
     if not cache_directory:
         yield True
         return
-    os.makedirs(cache_directory, exist_ok=True)
-    shape_digest = hashlib.sha256(repr(compile_shape).encode()).hexdigest()[:16]
-    lock_path = os.path.join(cache_directory, f'compile_{shape_digest}.lock')
+    log_compiles = _bc2_log_compiles_enabled()
+    use_ready_marker = os.environ.get('BC2_COMPILE_LOCK_SKIP_READY', '1').strip().lower() not in ('0', 'false', 'f', 'no', 'n', 'off')
+    lock_path = _compile_lock_path(cache_directory, compile_shape)
+    ready_path = _compile_ready_path(cache_directory, compile_shape)
+    if use_ready_marker and os.path.isfile(ready_path):
+        if log_compiles:
+            print(f'[tc2-compile] compile_lock_skip_ready lock={os.path.basename(lock_path)}', flush=True)
+        yield True
+        return
     waiting_since = time.time()
     while True:
         try:
             lock_handle = os.open(lock_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
             break
         except FileExistsError:
+            if use_ready_marker and os.path.isfile(ready_path):
+                if log_compiles:
+                    print(f'[tc2-compile] compile_lock_skip_ready lock={os.path.basename(lock_path)} wait_s={time.time() - waiting_since:.3f}', flush=True)
+                yield True
+                return
             if not blocking:
+                if log_compiles:
+                    print(f'[tc2-compile] compile_lock_busy lock={os.path.basename(lock_path)}', flush=True)
                 yield False
                 return
             if time.time() - waiting_since > COMPILE_LOCK_PATIENCE_SECONDS:
                 print(f'compiling without the lock, {lock_path} has been held for {COMPILE_LOCK_PATIENCE_SECONDS:.0f}s', flush=True)
                 yield True
                 return
-            time.sleep(1.0)
+            time.sleep(0.25)
             try:
                 if compile_lock_owner_is_gone(lock_path) or time.time() - os.path.getmtime(lock_path) > COMPILE_LOCK_STALE_SECONDS:
                     os.replace(lock_path, f'{lock_path}.stale')
                     os.unlink(f'{lock_path}.stale')
             except OSError:
                 pass
+    wait_s = time.time() - waiting_since
+    if log_compiles and wait_s >= 0.05:
+        print(f'[tc2-compile] compile_lock_acquired lock={os.path.basename(lock_path)} wait_s={wait_s:.3f}', flush=True)
     os.write(lock_handle, f'{platform.node()} {os.getpid()}\n'.encode())
     finished = threading.Event()
     def keep_the_lock_alive() -> None:
@@ -88,9 +143,13 @@ def one_worker_compiles(compile_shape: tuple, blocking: bool=True):
                 return
     heartbeat = threading.Thread(target=keep_the_lock_alive, daemon=True)
     heartbeat.start()
+    succeeded = False
     try:
         yield True
+        succeeded = True
     finally:
+        if succeeded and use_ready_marker:
+            _mark_compile_ready(ready_path)
         finished.set()
         os.close(lock_handle)
         try:
@@ -719,30 +778,634 @@ def worker_memory_budget_bytes() -> float:
         return 1.0
     return capped * BYTES_PER_GIB
 
-def executable_claimed_bytes(executable) -> float | None:
+def _tpu_remat_policy() -> str:
+    return os.environ.get('BC2_TPU_REMAT_POLICY', 'block').strip().lower() or 'block'
+
+
+def _allow_over_budget_enabled() -> bool:
+    return os.environ.get('BC2_TPU_ALLOW_OVER_BUDGET', '0').strip().lower() in _TC2_TRUE_VALUES
+
+
+def _fence_every_step_enabled() -> bool:
+    return os.environ.get('BC2_TPU_FENCE_EVERY_STEP', '0').strip().lower() in _TC2_TRUE_VALUES
+
+
+def _freeze_record_value(value):
+    if isinstance(value, MappingProxyType):
+        return value
+    if isinstance(value, Mapping):
+        return MappingProxyType({k: _freeze_record_value(v) for k, v in value.items()})
+    if isinstance(value, (list, tuple)):
+        return tuple(_freeze_record_value(item) for item in value)
+    if isinstance(value, (set, frozenset)):
+        return frozenset(_freeze_record_value(item) for item in value)
+    return copy.deepcopy(value)
+
+
+def _thaw_record_value(value):
+    if isinstance(value, Mapping):
+        return {k: _thaw_record_value(v) for k, v in value.items()}
+    if isinstance(value, (tuple, list)):
+        return [_thaw_record_value(item) for item in value]
+    if isinstance(value, (set, frozenset)):
+        return sorted(_thaw_record_value(item) for item in value)
+    return value
+
+
+def _compute_exec_fingerprint(
+    role: str,
+    model: str,
+    executed_attention_backend: str,
+    executed_subbatch_size: int | None,
+    tri_attn_override: str | None,
+    tpu_kernel_policy: tuple,
+    memory_report: Mapping | None,
+    hlo_report: Mapping | None,
+) -> str:
+    payload = {
+        'role': role,
+        'model': model,
+        'executed_attention_backend': executed_attention_backend,
+        'executed_subbatch_size': executed_subbatch_size,
+        'tri_attn_override': tri_attn_override,
+        'tpu_kernel_policy': _thaw_record_value(tpu_kernel_policy),
+        'memory_report': _thaw_record_value(memory_report) if memory_report is not None else None,
+        'hlo_report': _thaw_record_value(hlo_report) if hlo_report is not None else None,
+    }
+    encoded = json.dumps(payload, sort_keys=True, default=str, separators=(',', ':')).encode('utf-8')
+    return hashlib.sha256(encoded).hexdigest()[:16]
+
+
+def _subbatch_flat_threshold() -> float:
+    raw = os.environ.get('BC2_SUBBATCH_FLAT_THRESHOLD', '').strip()
+    if not raw:
+        return 0.02
+    try:
+        val = float(raw)
+        return max(0.0, min(1.0, val))
+    except ValueError:
+        return 0.02
+
+
+def _snapshot_tpu_kernel_config() -> tuple:
+    return (
+        os.environ.get('BC2_TPU_TRI_ATTN_IMPL', 'auto').strip().lower() or 'auto',
+        os.environ.get('BC2_TPU_TRI_ATTN_SMALL_THRESHOLD', '').strip(),
+        os.environ.get('BC2_TPU_TRI_ATTN_BLOCK_SIZE', '').strip(),
+        os.environ.get('BC2_TPU_TRI_ATTN_BCHUNK_BLOCK_B', '').strip(),
+        os.environ.get('BC2_TPU_LN_IMPL', 'stock').strip().lower() or 'stock',
+        os.environ.get('BC2_TPU_LN_FAST_VARIANCE', 'match').strip().lower() or 'match',
+        os.environ.get('BC2_FAST_KERNELS', '').strip().lower(),
+        _tpu_remat_policy(),
+    )
+
+
+def _resolve_tpu_runtime_policy(
+    fast_kernels: bool = True,
+    attention_backend: str = 'auto',
+    *,
+    role: str = 'grad',
+) -> tuple[object | None, tuple]:
+    """Consume Contract C->B (`_accel_tpu.resolve_tpu_runtime_policy`) when available."""
+    try:
+        from bindcraft import _accel_tpu
+        resolver = getattr(_accel_tpu, 'resolve_tpu_runtime_policy', None)
+        if callable(resolver):
+            policy = resolver(fast_kernels=fast_kernels, attention_backend=attention_backend, role=role)
+            key_tuple = tuple(policy) if isinstance(policy, tuple) else (policy,)
+            return policy, key_tuple + (_tpu_remat_policy(),)
+    except Exception:
+        pass
+    return None, _snapshot_tpu_kernel_config()
+
+
+def _tpu_runtime_policy_context(policy: object | None):
+    """Enter Contract C->B (`_accel_tpu.tpu_runtime_policy_context`) during tracing when present."""
+    if policy is None:
+        return nullcontext()
+    try:
+        from bindcraft import _accel_tpu
+        ctx_fn = getattr(_accel_tpu, 'tpu_runtime_policy_context', None)
+        if callable(ctx_fn):
+            return ctx_fn(policy)
+    except Exception:
+        pass
+    return nullcontext()
+
+
+@dataclass(frozen=True)
+class ExecutedGraphRecord:
+    role: str  # "grad" | "val" | "predict"
+    model: str
+    requested_attention_backend: str
+    executed_attention_backend: str
+    executed_subbatch_size: int | None
+    tri_attn_override: str | None
+    tpu_kernel_policy: tuple
+    admission_status: str  # "admitted" | "rejected_over_budget" | "unknown"
+    admission_metric: str  # "peak_memory_in_bytes" | "claimed_bytes" | "none"
+    admission_estimate_bytes: int | None
+    admission_budget_bytes: int | None
+    memory_report: Mapping | None
+    hlo_report: Mapping | None
+    fallback_history: tuple[Mapping, ...]
+    compile_wall_s: float | None
+    executable_fingerprint: str = ''
+
+    def __post_init__(self) -> None:
+        frozen_mem = _freeze_record_value(self.memory_report) if self.memory_report is not None else None
+        frozen_hlo = _freeze_record_value(self.hlo_report) if self.hlo_report is not None else None
+        frozen_fb = _freeze_record_value(self.fallback_history or ())
+        frozen_policy = _freeze_record_value(self.tpu_kernel_policy or ())
+        object.__setattr__(self, 'memory_report', frozen_mem)
+        object.__setattr__(self, 'hlo_report', frozen_hlo)
+        object.__setattr__(self, 'fallback_history', frozen_fb)
+        object.__setattr__(self, 'tpu_kernel_policy', frozen_policy)
+        if not self.executable_fingerprint:
+            fp = _compute_exec_fingerprint(
+                self.role, self.model, self.executed_attention_backend,
+                self.executed_subbatch_size, self.tri_attn_override,
+                frozen_policy, frozen_mem, frozen_hlo,
+            )
+            object.__setattr__(self, 'executable_fingerprint', fp)
+
+    def to_dict(self) -> dict:
+        return {
+            'role': self.role,
+            'model': self.model,
+            'requested_attention_backend': self.requested_attention_backend,
+            'executed_attention_backend': self.executed_attention_backend,
+            'executed_subbatch_size': self.executed_subbatch_size,
+            'tri_attn_override': self.tri_attn_override,
+            'tpu_kernel_policy': _thaw_record_value(self.tpu_kernel_policy),
+            'admission_status': self.admission_status,
+            'admission_metric': self.admission_metric,
+            'admission_estimate_bytes': self.admission_estimate_bytes,
+            'admission_budget_bytes': self.admission_budget_bytes,
+            'memory_report': _thaw_record_value(self.memory_report) if self.memory_report is not None else None,
+            'hlo_report': _thaw_record_value(self.hlo_report) if self.hlo_report is not None else None,
+            'fallback_history': _thaw_record_value(self.fallback_history),
+            'compile_wall_s': self.compile_wall_s,
+            'executable_fingerprint': self.executable_fingerprint,
+        }
+
+
+@dataclass(frozen=True)
+class AdmissionDecision:
+    status: str  # "admitted" | "rejected_over_budget" | "unknown"
+    metric: str  # "peak_memory_in_bytes" | "claimed_bytes" | "none"
+    estimate_bytes: int | None
+    budget_bytes: int | None
+    threshold_bytes: int | None
+    reported_peak_bytes: int | None
+    claimed_bytes: int | None
+    io_floor_bytes: int | None
+    peak_plausible: bool | None
+    overlap_bytes: int
+    extra_resident_bytes: int
+    headroom_bytes: int | None
+    reason: str
+
+
+def _inspect_executable_hlo(executable) -> dict:
+    report = {
+        'hlo_available': False,
+        'has_tc2_tri_attn_call': None,
+        'tc2_tri_attn_count': 0,
+        'tpu_custom_call_count': 0,
+        'other_mosaic_count': 0,
+        'has_mosaic_custom_call': None,
+        'has_bchunk': None,
+        'has_query_chunk': None,
+        'has_tri_query_chunk': None,
+        'has_non_tri_query_chunk': None,
+        'has_chunked_scan': None,
+        'mosaic_call_names': [],
+        'query_chunk_scopes': [],
+    }
+    try:
+        text = executable.as_text()
+    except Exception:
+        return report
+    if not isinstance(text, str) or not text:
+        return report
+    low = text.lower()
+    tc2_matches = re.findall(r'tc2_tpu_tri_[a-z0-9_]+', low)
+    has_tc2_tri = bool(tc2_matches)
+    lines = low.splitlines()
+    tpu_cc_lines = [
+        ln for ln in lines
+        if 'custom_call_target="tpu_custom_call"' in ln
+        or ('custom-call' in ln and 'tpu_custom_call' in ln)
+    ]
+    if tpu_cc_lines:
+        tpu_custom_call_count = len(tpu_cc_lines)
+        tc2_tri_attn_count = sum(1 for ln in tpu_cc_lines if 'tc2_tpu_tri_' in ln)
+        if has_tc2_tri and tc2_tri_attn_count == 0:
+            tc2_tri_attn_count = sum(1 for ln in lines if 'tc2_tpu_tri_' in ln)
+    else:
+        tpu_custom_call_count = low.count('tpu_custom_call')
+        tc2_tri_attn_count = len(tc2_matches)
+    other_mosaic_count = max(0, tpu_custom_call_count - tc2_tri_attn_count)
+    has_mosaic = bool(tpu_custom_call_count > 0 or 'mosaic' in low)
+    has_bchunk = ('bchunk' in low)
+
+    # Parse XLA HLO string/location/stack-frame tables so non-triangle _attend_chunked
+    # (e.g. MSA/extra-MSA/global attention) is never conflated with triangle-attention fallback.
+    tri_scope_markers = ('triangle_attention', 'triangleattention', 'triangle_multiplication', 'trianglemultiplication', 'tri_attn', 'tri_mul')
+    non_tri_scope_markers = ('msa_row_attention', 'msarowattention', 'msa_column_attention', 'msacolumnattention', 'msa_stack', 'extra_msa', 'template_pair', 'outer_product_mean', 'template_pointwise', 'globalattention', 'global_attention')
+    fn_names: dict[int, str] = {}
+    file_locs: dict[int, int] = {}
+    stack_frames: dict[int, tuple[int, int]] = {}
+    sf_decl_re = re.compile(r'^\s*(\d+)\s+"([^"]*)"\s*$')
+    fl_re = re.compile(r'^\s*(\d+)\s+\{[^}]*function_name_id=(\d+)\b[^}]*\}\s*$')
+    sf_re = re.compile(r'^\s*(\d+)\s+\{[^}]*file_location_id=(\d+)\b(?:\s+parent_frame_id=(\d+)\b)?[^}]*\}\s*$')
+    chunk_call_lines: list[str] = []
+    for ln in lines:
+        m_fn = sf_decl_re.match(ln)
+        if m_fn:
+            fn_names[int(m_fn.group(1))] = m_fn.group(2)
+            continue
+        m_fl = fl_re.match(ln)
+        if m_fl:
+            file_locs[int(m_fl.group(1))] = int(m_fl.group(2))
+            continue
+        m_sf = sf_re.match(ln)
+        if m_sf:
+            stack_frames[int(m_sf.group(1))] = (int(m_sf.group(2)), int(m_sf.group(3) or 0))
+            continue
+        if 'attend_chunk' in ln or 'query_chunk' in ln:
+            chunk_call_lines.append(ln.strip())
+
+    has_tri_query_chunk = False
+    has_non_tri_query_chunk = False
+    query_chunk_scopes: set[str] = set()
+
+    active_chunk_re = re.compile(r'(?:^|[^a-z0-9_])attend_chunk(?![a-z0-9_])|query_chunk')
+    chunk_fn_ids = {fid for fid, name in fn_names.items() if active_chunk_re.search(name)}
+    if chunk_fn_ids and stack_frames:
+        chunk_fl_ids = {flid for flid, fnid in file_locs.items() if fnid in chunk_fn_ids}
+        for sfid, (flid, parent_id) in stack_frames.items():
+            if flid not in chunk_fl_ids:
+                continue
+            cur = parent_id
+            seen: set[int] = {sfid}
+            ancestors: list[str] = []
+            while cur and cur not in seen and cur in stack_frames:
+                seen.add(cur)
+                p_flid, next_parent = stack_frames[cur]
+                p_name = fn_names.get(file_locs.get(p_flid, -1), '')
+                if p_name:
+                    ancestors.append(p_name)
+                cur = next_parent
+            joined = ' > '.join(ancestors)
+            if any(tok in joined for tok in tri_scope_markers):
+                has_tri_query_chunk = True
+                top_scope = next((nm for nm in ancestors if any(tok in nm for tok in tri_scope_markers)), joined[:120])
+                query_chunk_scopes.add(top_scope)
+            elif any(tok in joined for tok in non_tri_scope_markers):
+                has_non_tri_query_chunk = True
+                top_scope = next((nm for nm in ancestors if any(tok in nm for tok in non_tri_scope_markers)), joined[:120])
+                query_chunk_scopes.add(top_scope)
+            elif ancestors:
+                # Non-empty ancestor chain with neither marker: record scope conservatively.
+                first_meaningful = next((nm for nm in ancestors if nm not in ('attend', '_attend_chunked', '_attend_stock', 'dot_product_attention')), ancestors[0])
+                query_chunk_scopes.add(first_meaningful[:120])
+                has_non_tri_query_chunk = True
+    elif chunk_fn_ids and not chunk_call_lines:
+        # String table lists _attend_chunked without stack-frame parent chain (non-attributable metadata).
+        has_non_tri_query_chunk = True
+        query_chunk_scopes.add('unattributed_stack_frame_table')
+
+    for ln in chunk_call_lines:
+        is_tri = any(tok in ln for tok in tri_scope_markers)
+        is_non_tri = any(tok in ln for tok in non_tri_scope_markers)
+        if is_tri:
+            has_tri_query_chunk = True
+        elif is_non_tri:
+            has_non_tri_query_chunk = True
+        else:
+            # Unscoped synthetic or direct chunked call (e.g. `to_apply=attend_chunk`).
+            has_tri_query_chunk = True
+        if len(query_chunk_scopes) < 16:
+            query_chunk_scopes.add(ln[:160])
+
+    has_query_chunk = bool(has_tri_query_chunk)
+    has_chunked = bool(
+        has_bchunk
+        or has_tri_query_chunk
+        or ('dot_product_attention' in low and 'while(' in low)
+        or ('custom_call_target="xla_tpu' in low and 'while(' in low)
+    )
+    call_names = sorted(set(tc2_matches))[:32] if has_tc2_tri else []
+    report['hlo_available'] = True
+    report['has_tc2_tri_attn_call'] = bool(has_tc2_tri)
+    report['tc2_tri_attn_count'] = int(tc2_tri_attn_count)
+    report['tpu_custom_call_count'] = int(tpu_custom_call_count)
+    report['other_mosaic_count'] = int(other_mosaic_count)
+    report['has_mosaic_custom_call'] = bool(has_mosaic)
+    report['has_bchunk'] = bool(has_bchunk)
+    report['has_query_chunk'] = bool(has_query_chunk)
+    report['has_tri_query_chunk'] = bool(has_tri_query_chunk)
+    report['has_non_tri_query_chunk'] = bool(has_non_tri_query_chunk)
+    report['has_chunked_scan'] = bool(has_chunked)
+    report['mosaic_call_names'] = call_names
+    report['query_chunk_scopes'] = sorted(query_chunk_scopes)[:16]
+    return report
+
+
+def executable_memory_report(executable) -> dict | None:
     try:
         analysis = executable.memory_analysis()
     except (NotImplementedError, AttributeError, RuntimeError):
         return None
     if analysis is None:
         return None
-    return float(analysis.temp_size_in_bytes + analysis.argument_size_in_bytes + analysis.output_size_in_bytes)
+    temp_b = int(getattr(analysis, 'temp_size_in_bytes', 0) or 0)
+    arg_b = int(getattr(analysis, 'argument_size_in_bytes', 0) or 0)
+    out_b = int(getattr(analysis, 'output_size_in_bytes', 0) or 0)
+    alias_b = int(getattr(analysis, 'alias_size_in_bytes', 0) or 0)
+    report: dict[str, int] = {
+        'temp_size_in_bytes': temp_b,
+        'argument_size_in_bytes': arg_b,
+        'output_size_in_bytes': out_b,
+        'alias_size_in_bytes': alias_b,
+    }
+    for attr in dir(analysis):
+        if attr.startswith('_') or attr in report:
+            continue
+        if attr.endswith('_in_bytes') or attr.endswith('_bytes') or attr.startswith(('host_', 'peak_')):
+            try:
+                val = getattr(analysis, attr)
+                if isinstance(val, (int, np.integer)):
+                    report[attr] = int(val)
+            except Exception:
+                pass
+    report['claimed_bytes'] = max(0, temp_b + arg_b + out_b - alias_b)
+    if not any(int(v) > 0 for v in report.values()):
+        return None
+    return report
 
-def resident_design_bytes() -> float:
+
+def _resident_design_bytes_raw() -> float | None:
     try:
         stats = jax.devices()[0].memory_stats()
-        return float((stats or {}).get('bytes_in_use', 0))
     except Exception:
-        return 0.0
+        return None
+    if not isinstance(stats, Mapping) or 'bytes_in_use' not in stats or stats['bytes_in_use'] is None:
+        return None
+    try:
+        return max(0.0, float(stats['bytes_in_use']))
+    except (TypeError, ValueError):
+        return None
 
-def executable_fits(executable) -> bool:
-    budget = worker_memory_budget_bytes()
-    if not budget:
+
+def resident_design_bytes() -> float:
+    val = _resident_design_bytes_raw()
+    return 0.0 if val is None else val
+
+
+_DEFAULT_RESIDENT_DESIGN_BYTES = resident_design_bytes
+
+
+def _resident_design_bytes_optional() -> float | None:
+    if resident_design_bytes is not _DEFAULT_RESIDENT_DESIGN_BYTES:
+        try:
+            val = resident_design_bytes()
+        except Exception:
+            return None
+        if val is None:
+            return None
+        return max(0.0, float(val))
+    return _resident_design_bytes_raw()
+
+
+_RESIDENT_ARG_BYTES_CTX: contextvars.ContextVar[float] = contextvars.ContextVar(
+    'tc2_resident_arg_bytes', default=0.0
+)
+
+
+@contextmanager
+def _resident_arg_bytes_context(nbytes: float):
+    token = _RESIDENT_ARG_BYTES_CTX.set(max(0.0, float(nbytes)))
+    try:
+        yield
+    finally:
+        _RESIDENT_ARG_BYTES_CTX.reset(token)
+
+
+def _default_backend_is_tpu_fail_closed() -> bool:
+    """Return True if running on TPU, failing closed (True) if backend query raises."""
+    try:
+        return jax.default_backend().lower() == 'tpu'
+    except Exception:
         return True
-    claimed = executable_claimed_bytes(executable)
-    if claimed is None:
+
+
+def _cached_admission_allowed(
+    record: ExecutedGraphRecord | None,
+    admission: AdmissionDecision | None,
+    admitted_with_override: bool,
+    *,
+    on_tpu: bool,
+) -> bool:
+    """Re-validate a cached compiled executable against current override and resident-memory state."""
+    if not on_tpu or _allow_over_budget_enabled():
         return True
-    return claimed + resident_design_bytes() <= GRADIENT_MEMORY_SHARE * budget
+    if admitted_with_override:
+        return False
+    if record is not None and record.admission_status != 'admitted':
+        return False
+    if admission is None:
+        return True
+    if admission.status != 'admitted' or admission.estimate_bytes is None:
+        return False
+    budget = float(worker_memory_budget_bytes())
+    if not budget or budget <= 0.0:
+        return False
+    live_resident = _resident_design_bytes_optional()
+    if live_resident is None:
+        return False
+    extra_resident = max(0.0, live_resident - float(admission.overlap_bytes))
+    return (float(admission.estimate_bytes) + extra_resident) <= GRADIENT_MEMORY_SHARE * budget
+
+
+def evaluate_executable_admission(
+    executable,
+    *,
+    resident_arg_bytes: float | None = None,
+    on_tpu: bool | None = None,
+    budget_bytes: float | None = None,
+    memory_report: dict | None = None,
+    resident_bytes: float | None = None,
+) -> AdmissionDecision:
+    """Evaluate executable admission with TPU peak plausibility floor and explicit status."""
+    budget = float(worker_memory_budget_bytes() if budget_bytes is None else budget_bytes)
+    report = executable_memory_report(executable) if memory_report is None else memory_report
+    budget_int = int(budget) if budget and budget > 0.0 else None
+    threshold_bytes = int(GRADIENT_MEMORY_SHARE * budget) if budget_int is not None else None
+
+    def _decision(
+        status: str,
+        reason: str,
+        *,
+        metric: str = 'none',
+        estimate_bytes: int | None = None,
+        reported_peak_bytes: int | None = None,
+        claimed_bytes: int | None = None,
+        io_floor_bytes: int | None = None,
+        peak_plausible: bool | None = None,
+        overlap_bytes: int = 0,
+        extra_resident_bytes: int = 0,
+        headroom_bytes: int | None = None,
+    ) -> AdmissionDecision:
+        return AdmissionDecision(
+            status=status,
+            metric=metric,
+            estimate_bytes=estimate_bytes,
+            budget_bytes=budget_int,
+            threshold_bytes=threshold_bytes,
+            reported_peak_bytes=reported_peak_bytes,
+            claimed_bytes=claimed_bytes,
+            io_floor_bytes=io_floor_bytes,
+            peak_plausible=peak_plausible,
+            overlap_bytes=overlap_bytes,
+            extra_resident_bytes=extra_resident_bytes,
+            headroom_bytes=headroom_bytes,
+            reason=reason,
+        )
+
+    if budget_int is None:
+        return _decision(
+            'unknown',
+            'budget_unavailable',
+            reported_peak_bytes=(
+                int(report['peak_memory_in_bytes'])
+                if isinstance(report, dict) and report.get('peak_memory_in_bytes') is not None
+                else None
+            ),
+            claimed_bytes=(
+                int(report['claimed_bytes'])
+                if isinstance(report, dict) and report.get('claimed_bytes') is not None
+                else None
+            ),
+        )
+    if report is None:
+        return _decision('unknown', 'memory_analysis_unavailable')
+    arg_b = max(0, int(report.get('argument_size_in_bytes', 0) or 0))
+    out_b = max(0, int(report.get('output_size_in_bytes', 0) or 0))
+    temp_b = max(0, int(report.get('temp_size_in_bytes', 0) or 0))
+    claimed_int = max(0, int(report.get('claimed_bytes', 0) or 0))
+    io_floor = max(arg_b, out_b)
+    raw_peak = report.get('peak_memory_in_bytes')
+    reported_peak = int(raw_peak) if raw_peak is not None and int(raw_peak) > 0 else None
+    if claimed_int <= 0 and reported_peak is None and io_floor <= 0 and temp_b <= 0:
+        return _decision('unknown', 'memory_analysis_empty')
+    if on_tpu is None:
+        on_tpu = _default_backend_is_tpu_fail_closed()
+    peak_plausible: bool | None = None
+    if on_tpu:
+        if reported_peak is None and claimed_int <= 0 and io_floor > 0:
+            return _decision(
+                'unknown', 'claimed_zero_with_nonzero_io',
+                claimed_bytes=claimed_int, io_floor_bytes=io_floor, peak_plausible=False,
+            )
+        if reported_peak is not None and io_floor <= 0 and temp_b <= 0:
+            return _decision(
+                'unknown', 'memory_analysis_incomplete',
+                reported_peak_bytes=reported_peak, claimed_bytes=claimed_int,
+                io_floor_bytes=io_floor, peak_plausible=False,
+            )
+        if reported_peak is None:
+            peak_plausible, metric, estimate_int, reason = False, 'claimed_bytes', claimed_int, 'peak_unavailable'
+        elif reported_peak < io_floor:
+            # Guard against implausibly tiny compiler peak estimates (e.g. 1 byte vs multi-KiB args/out).
+            peak_plausible, metric, estimate_int, reason = False, 'claimed_bytes', claimed_int, 'peak_implausible_below_io_floor'
+        else:
+            peak_plausible, metric, estimate_int, reason = True, 'peak_memory_in_bytes', reported_peak, 'tpu_peak_validated'
+    else:
+        metric, estimate_int, reason = 'claimed_bytes', claimed_int, 'claimed_bytes'
+    arg_resident = _RESIDENT_ARG_BYTES_CTX.get() if resident_arg_bytes is None else float(resident_arg_bytes)
+    overlap = int(min(max(0.0, arg_resident), float(arg_b)))
+    live_resident_opt = _resident_design_bytes_optional() if resident_bytes is None else max(0.0, float(resident_bytes))
+    if live_resident_opt is None:
+        if on_tpu:
+            return _decision(
+                'unknown', 'resident_memory_unavailable',
+                metric=metric, estimate_bytes=estimate_int,
+                reported_peak_bytes=reported_peak, claimed_bytes=claimed_int,
+                io_floor_bytes=io_floor, peak_plausible=peak_plausible, overlap_bytes=overlap,
+            )
+        live_resident = 0.0
+    else:
+        live_resident = live_resident_opt
+    extra_resident = int(max(0.0, live_resident - float(overlap)))
+    total_est = estimate_int + extra_resident
+    status = 'admitted' if float(total_est) <= GRADIENT_MEMORY_SHARE * budget else 'rejected_over_budget'
+    return _decision(
+        status, reason,
+        metric=metric, estimate_bytes=estimate_int,
+        reported_peak_bytes=reported_peak, claimed_bytes=claimed_int,
+        io_floor_bytes=io_floor, peak_plausible=peak_plausible,
+        overlap_bytes=overlap, extra_resident_bytes=extra_resident,
+        headroom_bytes=threshold_bytes - total_est,
+    )
+
+
+def _format_admission_memory_error(role: str, residue_total: int, backend: str, subbatch_size: int | None, decision: AdmissionDecision) -> str:
+    est_g = f'{decision.estimate_bytes / BYTES_PER_GIB:.2f} GiB' if decision.estimate_bytes is not None else 'unknown'
+    bud_g = f'{decision.budget_bytes / BYTES_PER_GIB:.2f} GiB' if decision.budget_bytes is not None else 'unknown'
+    thr_g = f'{decision.threshold_bytes / BYTES_PER_GIB:.2f} GiB' if decision.threshold_bytes is not None else 'unknown'
+    extra_g = f'{decision.extra_resident_bytes / BYTES_PER_GIB:.2f} GiB'
+    return (
+        f'Memory admission rejected ({role}, N={residue_total}, backend={backend}, subbatch={subbatch_size}): '
+        f'status={decision.status}, metric={decision.metric}, estimate={est_g} (+{extra_g} extra resident) '
+        f'vs threshold={thr_g} (budget={bud_g}, reason={decision.reason}). '
+        f'Set BC2_TPU_ALLOW_OVER_BUDGET=1 to override for forced probes.'
+    )
+
+
+def executable_fits(executable, *, resident_arg_bytes: float | None = None) -> bool:
+    decision = evaluate_executable_admission(executable, resident_arg_bytes=resident_arg_bytes)
+    if decision.status == 'admitted':
+        return True
+    if decision.status == 'unknown':
+        on_tpu = _default_backend_is_tpu_fail_closed()
+        if on_tpu and not _allow_over_budget_enabled():
+            return False
+        return True
+    return False
+
+
+_DEFAULT_EXECUTABLE_FITS = executable_fits
+
+
+def _fits_monkeypatched() -> bool:
+    return executable_fits is not _DEFAULT_EXECUTABLE_FITS
+
+
+def _admit_executable(
+    executable,
+    *,
+    param_bytes: float,
+    mem_report: dict | None,
+    on_tpu: bool,
+    fits_patched: bool | None = None,
+) -> tuple[AdmissionDecision, bool]:
+    admission = evaluate_executable_admission(
+        executable,
+        resident_arg_bytes=param_bytes,
+        memory_report=mem_report,
+    )
+    patched = _fits_monkeypatched() if fits_patched is None else fits_patched
+    if patched:
+        with _resident_arg_bytes_context(param_bytes):
+            fits = bool(executable_fits(executable))
+        if not fits and admission.status == 'admitted':
+            admission = replace(admission, status='rejected_over_budget', reason='policy_override_rejected')
+    else:
+        fits = admission.status == 'admitted' or (admission.status == 'unknown' and not on_tpu)
+    return admission, fits
 
 def is_out_of_memory(failure: BaseException) -> bool:
     text = str(failure).lower()
@@ -831,7 +1494,12 @@ def resolve_subbatch_size(residue_count: int, subbatch_size: int | None | str='a
             return LARGE_COMPLEX_SUBBATCH_SIZE
         max_unchunked = metal_unchunked_max_len(fast_kernels=fast_kernels, is_inference=is_inference)
         return LARGE_COMPLEX_SUBBATCH_SIZE if residue_count > max_unchunked else None
-    if fast_kernels and attention_backend not in (ATTENTION_FALLBACK_BACKEND, 'stock'):
+    if fast_kernels and attention_backend not in (ATTENTION_FALLBACK_BACKEND, 'stock', 'xla'):
+        from bindcraft import _accel_tpu
+        if _accel_tpu.is_tpu_backend() and attention_backend == 'pallas':
+            if _accel_tpu.tpu_tri_attn_available(require_all=False):
+                max_unchunked = _accel_tpu.recommended_tpu_unchunked_max_len(is_inference=is_inference, flash_attn=True)
+                return LARGE_COMPLEX_SUBBATCH_SIZE if residue_count > max_unchunked else None
         from bindcraft import _accel_cuda
         if _accel_cuda.is_cuda_backend() and _accel_cuda.cueq_tri_attn_available():
             max_unchunked = _accel_cuda.recommended_cuda_unchunked_max_len(is_inference=is_inference)
@@ -854,10 +1522,34 @@ def _args_signature(param_sig: object, args_tail: tuple) -> tuple:
 
 
 @dataclass
+class _CompiledGradEntry:
+    executable: Callable
+    record: ExecutedGraphRecord
+    fenced: bool = False
+    admission: AdmissionDecision | None = None
+    admitted_with_override: bool = False
+
+
+@dataclass
 class _CompiledPredictionEntry:
     executable: Callable
     subbatch: int | None
     fenced: bool = False
+    record: ExecutedGraphRecord | None = None
+    admission: AdmissionDecision | None = None
+    admitted_with_override: bool = False
+
+    @property
+    def memory_report(self) -> Mapping | None:
+        return self.record.memory_report if self.record is not None else None
+
+    @property
+    def hlo_report(self) -> Mapping | None:
+        return self.record.hlo_report if self.record is not None else None
+
+    @property
+    def actual_attention_backend(self) -> str | None:
+        return self.record.executed_attention_backend if self.record is not None else None
 
 
 class AlphaFoldDesignModel(DifferentiableProteinPredictor):
@@ -891,8 +1583,8 @@ class AlphaFoldDesignModel(DifferentiableProteinPredictor):
                 except Exception:
                     self._cpu_key_device = None
             else:
-                from bindcraft import _accel_cuda
-                if _accel_cuda.is_cuda_backend():
+                from bindcraft import _accel_cuda, _accel_tpu
+                if _accel_cuda.is_cuda_backend() or _accel_tpu.is_tpu_backend():
                     try:
                         if len(jax.devices()) == 1:
                             self._cpu_key_device = jax.devices('cpu')[0]
@@ -909,6 +1601,12 @@ class AlphaFoldDesignModel(DifferentiableProteinPredictor):
         self.subbatch_size = subbatch_size
         self.length_bucket_size = length_bucket_size
         self.requested_attention_backend = attention_backend
+        self.tpu_remat_policy = _tpu_remat_policy()
+        self.tpu_runtime_policy, self.tpu_kernel_config = _resolve_tpu_runtime_policy(
+            fast_kernels=self.fast_kernels,
+            attention_backend=attention_backend,
+            role=('val' if self.is_validation else 'grad'),
+        )
         self.attention_backend = accel.supported_attention_backend(attention_backend)
         self.use_cueq = use_cueq
         self.use_remat = use_remat
@@ -917,6 +1615,7 @@ class AlphaFoldDesignModel(DifferentiableProteinPredictor):
         self.alphafold_runners: dict[tuple, af_model.RunModel] = {}
         self.model_parameters: dict[str, object] = {}
         self._param_tree_sigs: dict[str, tuple] = {}
+        self._param_tree_bytes: dict[str, float] = {}
         self._state_lock = threading.Lock()
         self._shape_compile_locks: dict[object, threading.Lock] = {}
         self._post_first_gradient_hook: Callable[[], None] | None = None
@@ -938,6 +1637,7 @@ class AlphaFoldDesignModel(DifferentiableProteinPredictor):
             self.model_parameters[model_name] = model_parameters
             p_leaves, p_treedef = jax.tree_util.tree_flatten(model_parameters)
             self._param_tree_sigs[model_name] = (p_treedef, tuple((getattr(leaf, 'shape', None), str(getattr(leaf, 'dtype', type(leaf)))) for leaf in p_leaves))
+            self._param_tree_bytes[model_name] = float(sum(int(getattr(leaf, 'nbytes', 0) or 0) for leaf in p_leaves))
         self.prediction_compile_cache = CompiledModelCache(max_cache_size)
         self.gradient_compile_cache = CompiledModelCache(max_cache_size)
         self.prediction_executables = CompiledModelCache(max_cache_size)
@@ -946,10 +1646,52 @@ class AlphaFoldDesignModel(DifferentiableProteinPredictor):
         self._pred_static_pack_cache: OrderedDict = OrderedDict()
         self.shape_attention_backend: dict = {}
         self.shape_subbatch_size: dict = {}
+        self._shape_tri_attn_override: dict = {}
+        self._shape_fallback_history: dict = {}
         self.prediction_shape_subbatch: dict = {}
         self.executed_lengths: set = set()
         self.last_attention_backend = self.attention_backend
         self.last_subbatch_size: int | None | str = self.subbatch_size
+        self.last_compiled_grad_record: ExecutedGraphRecord | None = None
+        self.last_executed_grad_record: ExecutedGraphRecord | None = None
+        self.last_compiled_val_record: ExecutedGraphRecord | None = None
+        self.last_executed_val_record: ExecutedGraphRecord | None = None
+        self._last_active_record: ExecutedGraphRecord | None = None
+
+    @property
+    def last_grad_record(self) -> ExecutedGraphRecord | None:
+        return getattr(self, 'last_executed_grad_record', None)
+
+    @last_grad_record.setter
+    def last_grad_record(self, value: ExecutedGraphRecord | None) -> None:
+        self.last_executed_grad_record = value
+
+    @property
+    def last_val_record(self) -> ExecutedGraphRecord | None:
+        return getattr(self, 'last_executed_val_record', None)
+
+    @last_val_record.setter
+    def last_val_record(self, value: ExecutedGraphRecord | None) -> None:
+        self.last_executed_val_record = value
+
+    def _install_compiled_grad_record(self, record: ExecutedGraphRecord) -> None:
+        self.last_compiled_grad_record = record
+
+    def _install_compiled_val_record(self, record: ExecutedGraphRecord) -> None:
+        self.last_compiled_val_record = record
+
+    def _install_grad_record(self, record: ExecutedGraphRecord) -> None:
+        self.last_compiled_grad_record = record
+        self.last_executed_grad_record = record
+        self._last_active_record = record
+        self.last_attention_backend = record.executed_attention_backend
+        self.last_subbatch_size = record.executed_subbatch_size
+
+    def _install_val_record(self, record: ExecutedGraphRecord) -> None:
+        self.last_compiled_val_record = record
+        self.last_executed_val_record = record
+        self._last_active_record = record
+        self.last_subbatch_size = record.executed_subbatch_size
 
     def _static_no_dropout(self, dropout: bool | None=None, *, is_validation: bool | None=None) -> bool:
         validation_mode = self.is_validation if is_validation is None else bool(is_validation)
@@ -966,7 +1708,7 @@ class AlphaFoldDesignModel(DifferentiableProteinPredictor):
         large_complex_initialization: bool,
         static_no_dropout: bool,
     ) -> tuple:
-        return (self.model_families[model], padded_residue_count, self.multi_chain_binders, num_recycle, target_flexibility, large_complex_initialization, self.fast_kernels, self.is_validation, bool(static_no_dropout))
+        return (self.model_families[model], padded_residue_count, self.multi_chain_binders, num_recycle, target_flexibility, large_complex_initialization, self.fast_kernels, self.is_validation, bool(static_no_dropout), getattr(self, 'tpu_kernel_config', ()))
 
     def _prediction_shape_key(
         self,
@@ -978,6 +1720,8 @@ class AlphaFoldDesignModel(DifferentiableProteinPredictor):
         large_complex_initialization: bool,
         static_no_dropout: bool,
         subbatch_size: int | None | str = 'auto',
+        attention_backend: str | None = None,
+        tri_attn_override: str | None = None,
     ) -> tuple:
         if subbatch_size == 'auto':
             base_key = self._prediction_base_shape_key(model, padded_residue_count, num_recycle=num_recycle, target_flexibility=target_flexibility, large_complex_initialization=large_complex_initialization, static_no_dropout=static_no_dropout)
@@ -985,10 +1729,11 @@ class AlphaFoldDesignModel(DifferentiableProteinPredictor):
             if base_key in learned:
                 subbatch = learned[base_key]
             else:
-                subbatch = resolve_subbatch_size(padded_residue_count, self.subbatch_size, fast_kernels=self.fast_kernels, attention_backend=self.attention_backend, is_inference=True)
+                subbatch = resolve_subbatch_size(padded_residue_count, self.subbatch_size, fast_kernels=self.fast_kernels, attention_backend=attention_backend or self.attention_backend, is_inference=True)
         else:
             subbatch = subbatch_size
-        return (self.model_families[model], padded_residue_count, subbatch, self.multi_chain_binders, num_recycle, target_flexibility, large_complex_initialization, self.fast_kernels, self.is_validation, bool(static_no_dropout))
+        eff_backend = attention_backend or self.attention_backend
+        return (self.model_families[model], padded_residue_count, subbatch, self.multi_chain_binders, num_recycle, target_flexibility, large_complex_initialization, self.fast_kernels, self.is_validation, bool(static_no_dropout), getattr(self, 'tpu_kernel_config', ()), eff_backend, tri_attn_override)
 
     def has_in_memory_prediction_shape(
         self,
@@ -1017,6 +1762,55 @@ class AlphaFoldDesignModel(DifferentiableProteinPredictor):
                 k[0] == base_key and (self.subbatch_size == 'auto' or getattr(entry, 'subbatch', self.subbatch_size) == self.subbatch_size)
                 for k, entry in execs.compiled_functions.items()
             )
+
+    def has_matching_prediction_exec(
+        self,
+        model_name: str,
+        padded_len: int,
+        cfg=None,
+        *,
+        atoms_dtype,
+        sequence_dtype,
+    ) -> bool:
+        """Check whether an in-memory compiled prediction executable matches shape AND dtypes."""
+        execs = getattr(self, 'prediction_executables', None)
+        compiled_map = getattr(execs, 'compiled_functions', None) if execs is not None else None
+        if not isinstance(compiled_map, dict):
+            return False
+        want_seq = str(jnp.dtype(sequence_dtype))
+        want_atoms = str(jnp.dtype(atoms_dtype))
+
+        def _probe() -> bool:
+            nr = cfg[0] if cfg is not None else self.num_recycle
+            tf = cfg[1] if cfg is not None else self.target_flexibility
+            lci = cfg[2] if cfg is not None else self.large_complex_initialization
+            static_no_dropout = self._static_no_dropout(None)
+            base_key = self._prediction_base_shape_key(
+                model_name, padded_len,
+                num_recycle=nr, target_flexibility=tf,
+                large_complex_initialization=lci, static_no_dropout=static_no_dropout,
+            )
+            subbatch_cfg = self.subbatch_size
+            for exec_key, entry in compiled_map.items():
+                if exec_key[0] != base_key:
+                    continue
+                if subbatch_cfg != 'auto' and getattr(entry, 'subbatch', subbatch_cfg) != subbatch_cfg:
+                    continue
+                # _args_signature layout: (param_sig, treedef, leaves_sigs)
+                # prediction_arguments[1:] = (call_key, sequence, atoms, ...)
+                arg_sig = exec_key[1] if len(exec_key) > 1 else None
+                if not (isinstance(arg_sig, tuple) and len(arg_sig) >= 3 and isinstance(arg_sig[2], tuple) and len(arg_sig[2]) >= 3):
+                    continue
+                seq_sig, atoms_sig = arg_sig[2][1], arg_sig[2][2]
+                if len(seq_sig) >= 2 and len(atoms_sig) >= 2 and seq_sig[1] == want_seq and atoms_sig[1] == want_atoms:
+                    return True
+            return False
+
+        lock = getattr(self, '_state_lock', None)
+        if lock is not None:
+            with lock:
+                return _probe()
+        return _probe()
 
     def _shape_lock(self, shape_key: object) -> threading.Lock:
         with self._state_lock:
@@ -1059,7 +1853,9 @@ class AlphaFoldDesignModel(DifferentiableProteinPredictor):
         else:
             use_static_no_dropout = bool(static_no_dropout and self.fast_kernels and validation_mode)
         effective_remat = False if intermediate_recycle else self.use_remat
-        runner_key = model_family, subbatch_size, attention_backend, self.use_cueq, effective_remat, self.fast_kernels, validation_mode, intermediate_recycle, skip_empty_extra, use_static_no_dropout
+        tpu_remat_policy = getattr(self, 'tpu_remat_policy', _tpu_remat_policy())
+        requested_attention_backend = getattr(self, 'requested_attention_backend', attention_backend)
+        runner_key = model_family, subbatch_size, attention_backend, requested_attention_backend, self.use_cueq, effective_remat, tpu_remat_policy, self.fast_kernels, validation_mode, intermediate_recycle, skip_empty_extra, use_static_no_dropout, getattr(self, 'tpu_kernel_config', ())
         with self._state_lock:
             alphafold_runner = self.alphafold_runners.get(runner_key)
         if alphafold_runner is None:
@@ -1068,9 +1864,11 @@ class AlphaFoldDesignModel(DifferentiableProteinPredictor):
             model_config = copy.deepcopy(af_config.model_config(model_name))
             model_config.model.global_config.use_dgram = False
             model_config.model.global_config.use_remat = effective_remat
+            model_config.model.global_config.tpu_remat_policy = tpu_remat_policy
             model_config.model.global_config.bfloat16 = True
             model_config.model.global_config.subbatch_size = subbatch_size
             model_config.model.global_config.attention_backend = attention_backend
+            model_config.model.global_config.requested_attention_backend = requested_attention_backend
             model_config.model.global_config.use_cueq = self.use_cueq
             model_config.model.global_config.fast_kernels = self.fast_kernels
             model_config.model.global_config.validation_mode = validation_mode
@@ -1150,36 +1948,46 @@ class AlphaFoldDesignModel(DifferentiableProteinPredictor):
             raise KeyError(f'model {model!r} not in the AlphaFold model pool {self.presets}')
         return model
 
-    def _compiled_complex_prediction(self, model: str, padded_length: int, *, num_recycle: int | None=None, target_flexibility: float | None=None, large_complex_initialization: bool | None=None, static_no_dropout: bool | None=None, subbatch_size: int | None | str='auto') -> Callable:
+    def _compiled_complex_prediction(self, model: str, padded_length: int, *, num_recycle: int | None=None, target_flexibility: float | None=None, large_complex_initialization: bool | None=None, static_no_dropout: bool | None=None, subbatch_size: int | None | str='auto', attention_backend: str | None=None, tri_attn_override: str | None=None) -> Callable:
         model_family = self.model_families[model]
         num_recycle = self.num_recycle if num_recycle is None else num_recycle
         target_flexibility = self.target_flexibility if target_flexibility is None else target_flexibility
         large_complex_initialization = self.large_complex_initialization if large_complex_initialization is None else large_complex_initialization
         use_static_no_dropout = self._static_no_dropout() if static_no_dropout is None else bool(static_no_dropout and self.fast_kernels and self.is_validation)
+        eff_backend = attention_backend or self.attention_backend
         if subbatch_size == 'auto':
-            effective_subbatch = resolve_subbatch_size(padded_length, self.subbatch_size, fast_kernels=self.fast_kernels, attention_backend=self.attention_backend, is_inference=True)
+            effective_subbatch = resolve_subbatch_size(padded_length, self.subbatch_size, fast_kernels=self.fast_kernels, attention_backend=eff_backend, is_inference=True)
         else:
             effective_subbatch = subbatch_size
-        cache_key = self._prediction_shape_key(model, padded_length, num_recycle=num_recycle, target_flexibility=target_flexibility, large_complex_initialization=large_complex_initialization, static_no_dropout=use_static_no_dropout, subbatch_size=effective_subbatch)
+        cache_key = self._prediction_shape_key(model, padded_length, num_recycle=num_recycle, target_flexibility=target_flexibility, large_complex_initialization=large_complex_initialization, static_no_dropout=use_static_no_dropout, subbatch_size=effective_subbatch, attention_backend=eff_backend, tri_attn_override=tri_attn_override)
         with self._state_lock:
             compiled_prediction = self.prediction_compile_cache.get(cache_key)
         if compiled_prediction is None:
-            alphafold_runner = self._alphafold_runner(model_family, effective_subbatch, static_no_dropout=use_static_no_dropout)
-            recycle_runner = self._alphafold_runner(model_family, effective_subbatch, intermediate_recycle=True, static_no_dropout=use_static_no_dropout) if (self.fast_kernels and num_recycle > 0) else None
+            alphafold_runner = self._alphafold_runner(model_family, effective_subbatch, eff_backend, static_no_dropout=use_static_no_dropout)
+            recycle_runner = self._alphafold_runner(model_family, effective_subbatch, eff_backend, intermediate_recycle=True, static_no_dropout=use_static_no_dropout) if (self.fast_kernels and num_recycle > 0) else None
             # Scoped to CUDA validation (measured 34-40% cold compile speedup; Metal kept on unrolled path until validated).
             scan_recycles = bool(self.fast_kernels and self.is_validation and num_recycle >= 2 and not _apple.is_metal_backend())
             in_jit_align = bool(self.fast_kernels)
             cyclic_offset_mode = self.cyclic_offset_mode
             amino_acid_bias = self.amino_acid_bias
+            tpu_policy = getattr(self, 'tpu_runtime_policy', None)
+            from bindcraft import _accel_tpu
+            atom_pos_dtype = jnp.float32 if _accel_tpu.is_tpu_backend() else jnp.float16
             def predict_complex_arrays(model_parameters: Array, key: Array, sequence: Array, atoms: Array, atom_mask: Array, residue_index: Array, asym_id: Array, entity_id: Array, interface_asym_id: Array, seq_mask: Array, flags: Array, dropout: Array, softmax_weight: Array, one_hot_weight: Array, temperature: Array, logit_scale: Array):
-                sequence_features, sequence_profile = prepare_design_sequence_features(sequence, flags, softmax_weight, one_hot_weight, temperature, logit_scale, amino_acid_bias)
-                model_inputs = alphafold_input_features(sequence_features, sequence_profile, atoms, atom_mask, residue_index, asym_id, seq_mask, flags, dropout, cyclic_offset_mode, entity_id, target_flexibility, large_complex_initialization)
-                alphafold_outputs = recycled_alphafold_outputs(alphafold_runner, model_parameters, key, model_inputs, num_recycle, recycle_runner=recycle_runner, scan_recycles=scan_recycles)
-                predicted_atom_positions = alphafold_outputs['structure_module']['final_atom_positions'].astype(jnp.float16)
-                predicted_atom_mask = alphafold_outputs['structure_module']['final_atom_mask'].astype(bool)
-                if in_jit_align:
-                    predicted_atom_positions = align_prediction_to_target_template(predicted_atom_positions, predicted_atom_mask, atoms, atom_mask, flags)
-                return predicted_atom_positions, predicted_atom_mask, alphafold_prediction_metrics(alphafold_outputs, seq_mask, interface_asym_id)
+                with _tpu_runtime_policy_context(tpu_policy):
+                    sequence_features, sequence_profile = prepare_design_sequence_features(sequence, flags, softmax_weight, one_hot_weight, temperature, logit_scale, amino_acid_bias)
+                    model_inputs = alphafold_input_features(sequence_features, sequence_profile, atoms, atom_mask, residue_index, asym_id, seq_mask, flags, dropout, cyclic_offset_mode, entity_id, target_flexibility, large_complex_initialization)
+                    if tri_attn_override is not None:
+                        from bindcraft import _pallas_tpu
+                        with _pallas_tpu.tri_attn_mode_override_context(tri_attn_override):
+                            alphafold_outputs = recycled_alphafold_outputs(alphafold_runner, model_parameters, key, model_inputs, num_recycle, recycle_runner=recycle_runner, scan_recycles=scan_recycles)
+                    else:
+                        alphafold_outputs = recycled_alphafold_outputs(alphafold_runner, model_parameters, key, model_inputs, num_recycle, recycle_runner=recycle_runner, scan_recycles=scan_recycles)
+                    predicted_atom_positions = alphafold_outputs['structure_module']['final_atom_positions'].astype(atom_pos_dtype)
+                    predicted_atom_mask = alphafold_outputs['structure_module']['final_atom_mask'].astype(bool)
+                    if in_jit_align:
+                        predicted_atom_positions = align_prediction_to_target_template(predicted_atom_positions, predicted_atom_mask, atoms, atom_mask, flags)
+                    return predicted_atom_positions, predicted_atom_mask, alphafold_prediction_metrics(alphafold_outputs, seq_mask, interface_asym_id)
             compiled_prediction = jax.jit(predict_complex_arrays)
             with self._state_lock:
                 existing = self.prediction_compile_cache.get(cache_key)
@@ -1220,6 +2028,32 @@ class AlphaFoldDesignModel(DifferentiableProteinPredictor):
         )
         return padded_prediction_length(designed_total + non_designed_total, bucket)
 
+    def _static_pack_get(self, attr_name: str, pack_key):
+        lock = getattr(self, '_state_lock', None)
+        with lock if lock is not None else nullcontext():
+            cache = self.__dict__.setdefault(attr_name, OrderedDict())
+            return _lru_cache_get(cache, pack_key)
+
+    def _static_pack_set(self, attr_name: str, pack_key, entry) -> None:
+        lock = getattr(self, '_state_lock', None)
+        with lock if lock is not None else nullcontext():
+            cache = self.__dict__.setdefault(attr_name, OrderedDict())
+            _lru_cache_set(cache, pack_key, entry)
+
+    def _pad_cached_seq(self, seq_cache: dict, name: str, raw_seq, target_len: int):
+        lock = getattr(self, '_state_lock', None)
+        ctx = lock if lock is not None else nullcontext()
+        with ctx:
+            cached_seq = seq_cache.get(name)
+        if cached_seq is not None and raw_seq is cached_seq[0]:
+            return cached_seq[1]
+        pad_amt = target_len - int(raw_seq.shape[0])
+        padded_seq = jnp.pad(raw_seq, ((0, pad_amt), (0, 0))) if pad_amt > 0 else raw_seq
+        if isinstance(raw_seq, jax.Array) and not isinstance(raw_seq, jax.core.Tracer):
+            with ctx:
+                seq_cache[name] = (raw_seq, padded_seq)
+        return padded_seq
+
     def _effective_length_bucket_size(self, real_len: int | None=None) -> int:
         if _apple.is_metal_backend() and (
             os.environ.get('TC2_METAL_LENGTH_BUCKET_SIZE', '').strip()
@@ -1242,37 +2076,13 @@ class AlphaFoldDesignModel(DifferentiableProteinPredictor):
         cacheable = _is_cacheable_static_arrays(raw_static_arrays)
         model_family_kind = self.model_families[model][0]
         pack_key = (model_family_kind, bucket_size, self.target_pad_length, self.multi_chain_binders, chain_names, true_lengths, tuple(id(a) for a in raw_static_arrays)) if cacheable else None
-        lock = getattr(self, '_state_lock', None)
-        cache = self.__dict__.setdefault('_pred_static_pack_cache', OrderedDict()) if lock is None else None
-        entry = None
-        if cacheable:
-            if lock is not None:
-                with lock:
-                    cache = self.__dict__.setdefault('_pred_static_pack_cache', OrderedDict())
-                    entry = _lru_cache_get(cache, pack_key)
-            else:
-                entry = _lru_cache_get(cache, pack_key)
+        entry = self._static_pack_get('_pred_static_pack_cache', pack_key) if cacheable else None
         if entry is not None:
             chain_lengths, residue_count, padded_residue_count, padding_length, atoms, atom_mask, flags, residue_index, asym_id, entity_id, interface_asym_id, seq_mask, seq_cache, _strong_refs = entry
-            padded_seqs = []
-            for name, chain_length in zip(chain_names, chain_lengths):
-                raw_seq = protein_complex[name].sequence
-                cached_seq = seq_cache.get(name) if lock is None else None
-                if lock is not None:
-                    with lock:
-                        cached_seq = seq_cache.get(name)
-                if cached_seq is not None and raw_seq is cached_seq[0]:
-                    padded_seqs.append(cached_seq[1])
-                else:
-                    pad_amt = chain_length - int(raw_seq.shape[0])
-                    padded_seq = jnp.pad(raw_seq, [[0, pad_amt], [0, 0]]) if pad_amt > 0 else raw_seq
-                    if isinstance(raw_seq, jax.Array) and not isinstance(raw_seq, jax.core.Tracer):
-                        if lock is not None:
-                            with lock:
-                                seq_cache[name] = (raw_seq, padded_seq)
-                        else:
-                            seq_cache[name] = (raw_seq, padded_seq)
-                    padded_seqs.append(padded_seq)
+            padded_seqs = [
+                self._pad_cached_seq(seq_cache, name, protein_complex[name].sequence, chain_length)
+                for name, chain_length in zip(chain_names, chain_lengths)
+            ]
             sequence = padded_seqs[0] if len(padded_seqs) == 1 else jnp.concatenate(padded_seqs, axis=0)
             if padding_length:
                 sequence = jnp.pad(sequence, [[0, padding_length], [0, 0]])
@@ -1300,19 +2110,13 @@ class AlphaFoldDesignModel(DifferentiableProteinPredictor):
             entity_id = jnp.pad(entity_id, [0, padding_length], constant_values=len(chain_names))
             interface_asym_id = jnp.pad(interface_asym_id, [0, padding_length], constant_values=len(chain_names))
             seq_mask = jnp.pad(seq_mask, [0, padding_length])
-        if cacheable:
+        if cacheable and _is_cacheable_static_arrays((atoms, atom_mask, flags, residue_index, asym_id, entity_id, interface_asym_id, seq_mask)):
             seq_cache = {
                 name: (protein_complex[name].sequence, padded_complex[name].sequence)
                 for name in chain_names
                 if isinstance(protein_complex[name].sequence, jax.Array) and not isinstance(protein_complex[name].sequence, jax.core.Tracer)
             }
-            new_entry = (chain_lengths, residue_count, padded_residue_count, padding_length, atoms, atom_mask, flags, residue_index, asym_id, entity_id, interface_asym_id, seq_mask, seq_cache, raw_static_arrays)
-            if lock is not None:
-                with lock:
-                    cache = self.__dict__.setdefault('_pred_static_pack_cache', OrderedDict())
-                    _lru_cache_set(cache, pack_key, new_entry)
-            else:
-                _lru_cache_set(cache, pack_key, new_entry)
+            self._static_pack_set('_pred_static_pack_cache', pack_key, (chain_lengths, residue_count, padded_residue_count, padding_length, atoms, atom_mask, flags, residue_index, asym_id, entity_id, interface_asym_id, seq_mask, seq_cache, raw_static_arrays))
         return chain_names, true_lengths, chain_lengths, residue_count, padded_residue_count, sequence, atoms, atom_mask, flags, residue_index, asym_id, entity_id, interface_asym_id, seq_mask
 
     def _pack_gradient_inputs(self, protein_states: ProteinStates, bucket_size: int):
@@ -1322,7 +2126,7 @@ class AlphaFoldDesignModel(DifferentiableProteinPredictor):
         raw_shape_parts = []
         raw_static_arrays = []
         raw_shared_sequences: dict[str, Array] = {}
-        for s_name in sorted(renamed_states):
+        for s_name in renamed_states:
             comp = renamed_states[s_name]
             c_names = tuple(sorted(comp))
             raw_shape_parts.append((s_name, c_names, tuple(len(comp[c]) for c in c_names)))
@@ -1335,38 +2139,13 @@ class AlphaFoldDesignModel(DifferentiableProteinPredictor):
         raw_static_tuple = tuple(raw_static_arrays)
         cacheable = _is_cacheable_static_arrays(raw_static_tuple)
         pack_key = (bucket_size, self.target_pad_length, tuple(raw_shape_parts), tuple(id(a) for a in raw_static_tuple)) if cacheable else None
-        lock = getattr(self, '_state_lock', None)
-        cache = self.__dict__.setdefault('_grad_static_pack_cache', OrderedDict()) if lock is None else None
-        entry = None
-        if cacheable:
-            if lock is not None:
-                with lock:
-                    cache = self.__dict__.setdefault('_grad_static_pack_cache', OrderedDict())
-                    entry = _lru_cache_get(cache, pack_key)
-            else:
-                entry = _lru_cache_get(cache, pack_key)
+        entry = self._static_pack_get('_grad_static_pack_cache', pack_key) if cacheable else None
         if entry is not None:
             complex_shapes, shared_chain_names, shared_chain_lengths, padded_static_chains, state_templates, seq_cache, _strong_refs = entry
-            sequences: dict[str, Array] = {}
-            for name in shared_chain_names:
-                raw_seq = raw_shared_sequences[name]
-                if lock is not None:
-                    with lock:
-                        cached_seq = seq_cache.get(name)
-                else:
-                    cached_seq = seq_cache.get(name)
-                if cached_seq is not None and raw_seq is cached_seq[0]:
-                    sequences[name] = cached_seq[1]
-                else:
-                    pad_amt = shared_chain_lengths[name] - int(raw_seq.shape[0])
-                    padded_seq = jnp.pad(raw_seq, ((0, pad_amt), (0, 0))) if pad_amt > 0 else raw_seq
-                    if isinstance(raw_seq, jax.Array) and not isinstance(raw_seq, jax.core.Tracer):
-                        if lock is not None:
-                            with lock:
-                                seq_cache[name] = (raw_seq, padded_seq)
-                        else:
-                            seq_cache[name] = (raw_seq, padded_seq)
-                    sequences[name] = padded_seq
+            sequences = {
+                name: self._pad_cached_seq(seq_cache, name, raw_shared_sequences[name], shared_chain_lengths[name])
+                for name in shared_chain_names
+            }
             shared_chains = {name: Protein(sequence=sequences[name], **padded_static_chains[name]) for name in shared_chain_names}
             return state_names, chain_names, complex_shapes, shared_chain_names, shared_chains, sequences, state_templates
         padded_states = pad_design_chains(renamed_states, bucket_size, self.target_pad_length)
@@ -1374,7 +2153,16 @@ class AlphaFoldDesignModel(DifferentiableProteinPredictor):
         shared_chain_names, shared_chains = collect_shared_chains(padded_states)
         sequences = {name: shared_chains[name].sequence for name in shared_chain_names}
         state_templates = {state_name: concatenate_chain_arrays(state_chain_names, padded_states[state_name], 'atoms', 'atom_mask', 'flags', 'residue_index') for state_name, state_chain_names, _ in complex_shapes}
-        if cacheable:
+        derived_static_arrays = tuple(
+            arr
+            for name in shared_chain_names
+            for arr in (shared_chains[name].atoms, shared_chains[name].atom_mask, shared_chains[name].flags, shared_chains[name].residue_index)
+        ) + tuple(
+            arr
+            for template in state_templates.values()
+            for arr in (template['atoms'], template['atom_mask'], template['flags'], template['residue_index'])
+        )
+        if cacheable and _is_cacheable_static_arrays(derived_static_arrays):
             shared_chain_lengths = {name: len(shared_chains[name]) for name in shared_chain_names}
             padded_static_chains = {
                 name: {
@@ -1390,13 +2178,7 @@ class AlphaFoldDesignModel(DifferentiableProteinPredictor):
                 for name in shared_chain_names
                 if isinstance(raw_shared_sequences[name], jax.Array) and not isinstance(raw_shared_sequences[name], jax.core.Tracer)
             }
-            new_entry = (complex_shapes, shared_chain_names, shared_chain_lengths, padded_static_chains, state_templates, seq_cache, raw_static_tuple)
-            if lock is not None:
-                with lock:
-                    cache = self.__dict__.setdefault('_grad_static_pack_cache', OrderedDict())
-                    _lru_cache_set(cache, pack_key, new_entry)
-            else:
-                _lru_cache_set(cache, pack_key, new_entry)
+            self._static_pack_set('_grad_static_pack_cache', pack_key, (complex_shapes, shared_chain_names, shared_chain_lengths, padded_static_chains, state_templates, seq_cache, raw_static_tuple))
         return state_names, chain_names, complex_shapes, shared_chain_names, shared_chains, sequences, state_templates
 
     @staticmethod
@@ -1409,10 +2191,10 @@ class AlphaFoldDesignModel(DifferentiableProteinPredictor):
             for state_name, _, chain_lengths in complex_shapes
         )
 
-    def _grad_compile_cache_key(self, model_family: tuple, complex_shapes: tuple, reference_shapes: tuple, losses: dict[str, DesignLoss], attention_backend: str, subbatch_size: int | None | str, *, num_recycle: int, target_flexibility: float, large_complex_initialization: bool) -> tuple:
+    def _grad_compile_cache_key(self, model_family: tuple, complex_shapes: tuple, reference_shapes: tuple, losses: dict[str, DesignLoss], attention_backend: str, subbatch_size: int | None | str, *, num_recycle: int, target_flexibility: float, large_complex_initialization: bool, tri_attn_override: str | None=None) -> tuple:
         loss_signature = self._grad_loss_signature(losses)
         state_subbatch_sizes = self._grad_state_subbatch_sizes(complex_shapes, attention_backend, subbatch_size)
-        return (model_family, complex_shapes, reference_shapes, loss_signature, state_subbatch_sizes, self.multi_chain_binders, num_recycle, target_flexibility, large_complex_initialization, attention_backend, self.fast_kernels)
+        return (model_family, complex_shapes, reference_shapes, loss_signature, state_subbatch_sizes, self.multi_chain_binders, num_recycle, target_flexibility, large_complex_initialization, attention_backend, self.fast_kernels, getattr(self, 'tpu_kernel_config', ()), tri_attn_override)
 
     def _grad_exec_marker_key(self, grad_compile_key: tuple, model: str, gradient_arguments: tuple) -> tuple:
         return (grad_compile_key, _args_signature(self._param_tree_sigs.get(model), gradient_arguments[1:]))
@@ -1458,15 +2240,24 @@ class AlphaFoldDesignModel(DifferentiableProteinPredictor):
             entry = self.prediction_executables.get(exec_key)
             if entry is not None and self.subbatch_size != 'auto' and entry.subbatch != self.subbatch_size:
                 return None
+            if entry is not None and not _cached_admission_allowed(
+                entry.record,
+                entry.admission,
+                entry.admitted_with_override,
+                on_tpu=_default_backend_is_tpu_fail_closed(),
+            ):
+                self.prediction_executables.compiled_functions.pop(exec_key, None)
+                return None
             return entry
 
         def _run_entry(entry: _CompiledPredictionEntry) -> tuple[Array, Array, dict]:
             out = entry.executable(*prediction_arguments)
-            if not entry.fenced:
+            if not entry.fenced or _fence_every_step_enabled():
                 jax.block_until_ready(out)
-                with self._state_lock:
-                    if self.prediction_executables.compiled_functions.get(exec_key) is entry:
-                        entry.fenced = True
+                if not entry.fenced:
+                    with self._state_lock:
+                        if self.prediction_executables.compiled_functions.get(exec_key) is entry:
+                            entry.fenced = True
             return out
 
         def _check_oom(exc: Exception) -> None:
@@ -1488,22 +2279,37 @@ class AlphaFoldDesignModel(DifferentiableProteinPredictor):
                 return StructurePrediction(protein_complex=protein_complex, metrics={})
             try:
                 positions, mask, metrics = _run_entry(cached_entry)
-                self.last_subbatch_size = cached_entry.subbatch
+                if cached_entry.record is not None:
+                    with self._state_lock:
+                        self._install_val_record(cached_entry.record)
+                else:
+                    self.last_subbatch_size = cached_entry.subbatch
             except Exception as predict_failure:
                 _check_oom(predict_failure)
                 failed_entry = cached_entry
                 last_oom = predict_failure
 
-        # Cold compile or OOM step-down serialized per base shape across all candidate subbatch widths.
+        # Cold compile or OOM/VMEM step-down serialized per base shape across all candidate subbatch widths.
         if positions is None:
+            log_compiles = _bc2_log_compiles_enabled()
             shape_lock = self._shape_lock(('predict', pred_base_key))
+            lock_wait_t0 = time.perf_counter()
             if compile_only and not compile_blocking:
                 if not shape_lock.acquire(blocking=False):
+                    if log_compiles:
+                        print(f'[tc2-compile] pred_lock_busy model={model} len={padded_residue_count} is_val={self.is_validation}', flush=True)
                     self._tls.predict_compile_ready = False
                     return StructurePrediction(protein_complex=protein_complex, metrics={})
             else:
                 shape_lock.acquire()
+            lock_wait_s = time.perf_counter() - lock_wait_t0
+            if log_compiles and lock_wait_s >= 0.05:
+                print(f'[tc2-compile] pred_lock_wait model={model} len={padded_residue_count} is_val={self.is_validation} wait_s={lock_wait_s:.3f}', flush=True)
             try:
+                val_history: list[dict] = []
+                failed_vmem_modes: set[str] = set()
+                native_vmem_exhausted = False
+                tried_chunked_fallback = False
                 while positions is None:
                     with self._state_lock:
                         prediction_shape_subbatch = self.__dict__.setdefault('prediction_shape_subbatch', {})
@@ -1516,7 +2322,11 @@ class AlphaFoldDesignModel(DifferentiableProteinPredictor):
                             return StructurePrediction(protein_complex=protein_complex, metrics={})
                         try:
                             positions, mask, metrics = _run_entry(current_entry)
-                            self.last_subbatch_size = current_entry.subbatch
+                            if current_entry.record is not None:
+                                with self._state_lock:
+                                    self._install_val_record(current_entry.record)
+                            else:
+                                self.last_subbatch_size = current_entry.subbatch
                             last_oom = None
                             break
                         except Exception as predict_failure:
@@ -1529,7 +2339,20 @@ class AlphaFoldDesignModel(DifferentiableProteinPredictor):
                         return float('inf') if sb is None else float(sb)
 
                     # Evict the failed entry (if still resident) and build the candidate subbatch ladder.
+                    eff_backend = self.attention_backend
+                    prior_override: str | None = None
                     if failed_entry is not None:
+                        if failed_entry.record is not None:
+                            eff_backend = failed_entry.record.executed_attention_backend
+                            prior_override = failed_entry.record.tri_attn_override
+                            val_history.extend(failed_entry.record.fallback_history)
+                        val_history.append({
+                            'event': 'runtime_oom_predict',
+                            'attention_backend': eff_backend,
+                            'subbatch_size': failed_entry.subbatch,
+                            'tri_attn_override': prior_override,
+                            'error': str(last_oom)[:400] if last_oom is not None else '',
+                        })
                         with self._state_lock:
                             if self.prediction_executables.compiled_functions.get(exec_key) is failed_entry:
                                 self.prediction_executables.compiled_functions.pop(exec_key, None)
@@ -1541,12 +2364,24 @@ class AlphaFoldDesignModel(DifferentiableProteinPredictor):
                         else:
                             candidate_subbatches = ()
                         if not candidate_subbatches:
-                            assert last_oom is not None
-                            raise last_oom
+                            if eff_backend != ATTENTION_FALLBACK_BACKEND and not tried_chunked_fallback and self._allow_cuda_chunked_fallback(padded_residue_count):
+                                tried_chunked_fallback = True
+                                eff_backend = ATTENTION_FALLBACK_BACKEND
+                                prior_override = None
+                                candidate_subbatches = (resolve_subbatch_size(padded_residue_count, self.subbatch_size, fast_kernels=self.fast_kernels, attention_backend=ATTENTION_FALLBACK_BACKEND, is_inference=True),)
+                                val_history.append({
+                                    'event': 'predict_fallback_to_chunked',
+                                    'from_backend': self.attention_backend,
+                                    'to_backend': ATTENTION_FALLBACK_BACKEND,
+                                    'residue_count': padded_residue_count,
+                                })
+                            else:
+                                assert last_oom is not None
+                                raise last_oom
                         _maybe_clear_metal_cache()
                         print(
                             f'{padded_residue_count} padded residues ran out of memory predicting at subbatch size '
-                            f'{failed_entry.subbatch}; retrying with narrower subbatch size {candidate_subbatches[0]}',
+                            f'{failed_entry.subbatch}; retrying with {eff_backend} subbatch size {candidate_subbatches[0]}',
                             flush=True,
                         )
                     elif self.subbatch_size != 'auto':
@@ -1554,7 +2389,7 @@ class AlphaFoldDesignModel(DifferentiableProteinPredictor):
                     elif learned_subbatch != 'auto':
                         candidate_subbatches = (learned_subbatch,) + _narrower_subbatches(SUBBATCH_LADDER, learned_subbatch)
                     else:
-                        default_subbatch = resolve_subbatch_size(padded_residue_count, self.subbatch_size, fast_kernels=self.fast_kernels, attention_backend=self.attention_backend, is_inference=True)
+                        default_subbatch = resolve_subbatch_size(padded_residue_count, self.subbatch_size, fast_kernels=self.fast_kernels, attention_backend=eff_backend, is_inference=True)
                         candidate_subbatches = (default_subbatch,) + _narrower_subbatches(SUBBATCH_LADDER, default_subbatch)
 
                     def _record_monotonic_downgrade_locked(sb: int | None) -> None:
@@ -1562,70 +2397,318 @@ class AlphaFoldDesignModel(DifferentiableProteinPredictor):
                         if existing_sb == 'auto' or _subbatch_rank(sb) < _subbatch_rank(existing_sb):
                             prediction_shape_subbatch[pred_base_key] = sb
 
-                    for idx, candidate_subbatch in enumerate(candidate_subbatches):
-                        compiled_prediction = self._compiled_complex_prediction(model, padded_residue_count, num_recycle=num_recycle, target_flexibility=target_flexibility, large_complex_initialization=large_complex_initialization, static_no_dropout=static_no_dropout, subbatch_size=candidate_subbatch)
-                        prediction_shape = self._prediction_shape_key(model, padded_residue_count, num_recycle=num_recycle, target_flexibility=target_flexibility, large_complex_initialization=large_complex_initialization, static_no_dropout=static_no_dropout, subbatch_size=candidate_subbatch)
-                        try:
-                            compiled_exec = None
-                            with one_worker_compiles(prediction_shape, compile_blocking) as compiling:
-                                if not compiling:
-                                    if compile_only:
-                                        self._tls.predict_compile_ready = False
-                                        return StructurePrediction(protein_complex=protein_complex, metrics={})
-                                else:
-                                    compiled_exec = compiled_prediction.lower(*prediction_arguments).compile()
-                            if compiled_exec is None and not compile_only:
-                                # Nonblocking real inference when another process holds the cross-process compile lock:
-                                # execute directly rather than returning an empty input placeholder.
-                                positions, mask, metrics = compiled_prediction(*prediction_arguments)
-                                jax.block_until_ready((positions, mask, metrics))
-                                downgraded = self.subbatch_size == 'auto' and (failed_entry is not None or idx > 0)
-                                if downgraded:
-                                    with self._state_lock:
-                                        _record_monotonic_downgrade_locked(candidate_subbatch)
+                    from bindcraft import _pallas_tpu
+                    param_bytes = float(getattr(self, '_param_tree_bytes', {}).get(model, 0.0))
+                    role_name = 'val' if self.is_validation else 'predict'
+                    policy_key = getattr(self, 'tpu_kernel_config', ())
+                    fits_patched = _fits_monkeypatched()
+                    allow_over_budget = _allow_over_budget_enabled()
+                    flat_threshold = _subbatch_flat_threshold()
+                    prev_val_est_bytes: int | None = None
+                    val_on_tpu = _default_backend_is_tpu_fail_closed()
+
+                    def _compile_and_admit_val(target_backend: str, target_sb: int | None, target_override: str | None, *, track_events: bool):
+                        pred_fn = self._compiled_complex_prediction(
+                            model, padded_residue_count,
+                            num_recycle=num_recycle, target_flexibility=target_flexibility,
+                            large_complex_initialization=large_complex_initialization,
+                            static_no_dropout=static_no_dropout,
+                            subbatch_size=target_sb, attention_backend=target_backend,
+                            tri_attn_override=target_override,
+                        )
+                        pred_shape = self._prediction_shape_key(
+                            model, padded_residue_count,
+                            num_recycle=num_recycle, target_flexibility=target_flexibility,
+                            large_complex_initialization=large_complex_initialization,
+                            static_no_dropout=static_no_dropout,
+                            subbatch_size=target_sb, attention_backend=target_backend,
+                            tri_attn_override=target_override,
+                        )
+                        events: list[dict] = []
+                        compiled_exec = None
+                        compile_wall_s: float | None = None
+
+                        def _do_compile():
+                            nonlocal compiled_exec, compile_wall_s, events
+                            c_t0 = time.perf_counter()
+                            if track_events:
+                                with _pallas_tpu.capture_tri_attn_events() as events:
+                                    with _pallas_tpu.tri_attn_mode_override_context(target_override):
+                                        compiled_exec = pred_fn.lower(*prediction_arguments).compile()
+                            else:
+                                compiled_exec = pred_fn.lower(*prediction_arguments).compile()
+                            compile_wall_s = time.perf_counter() - c_t0
+
+                        with one_worker_compiles(pred_shape, compile_blocking) as compiling:
+                            if not compiling:
+                                if compile_only:
+                                    if track_events and log_compiles:
+                                        print(f'[tc2-compile] pred_compile_lock_busy model={model} len={padded_residue_count} is_val={self.is_validation} sb={target_sb}', flush=True)
+                                    self._tls.predict_compile_ready = False
+                                    return ('busy', None, events)
+                            else:
+                                if track_events and log_compiles:
+                                    print(f'[tc2-compile] pred_compile_start model={model} len={padded_residue_count} is_val={self.is_validation} backend={target_backend} sb={target_sb} override={target_override}', flush=True)
+                                _do_compile()
+                                if track_events and log_compiles:
+                                    print(f'[tc2-compile] pred_compile_done model={model} len={padded_residue_count} is_val={self.is_validation} backend={target_backend} sb={target_sb} override={target_override} elapsed={compile_wall_s:.3f}s', flush=True)
+                        if compiled_exec is None and not compile_only:
+                            if val_on_tpu and not allow_over_budget:
+                                # TPU admission is fail-closed even when cross-process compile lock is busy.
+                                _do_compile()
+                            else:
+                                direct_out = pred_fn(*prediction_arguments)
+                                jax.block_until_ready(direct_out)
                                 self._tls.predict_compile_ready = False
-                                self.last_subbatch_size = candidate_subbatch
-                                last_oom = None
-                                break
-                            new_entry = _CompiledPredictionEntry(
-                                executable=compiled_exec if callable(compiled_exec) else compiled_prediction,
-                                subbatch=candidate_subbatch,
-                                fenced=False,
-                            )
-                            downgraded = self.subbatch_size == 'auto' and (failed_entry is not None or idx > 0)
-                            if compile_only:
-                                with self._state_lock:
-                                    self.prediction_executables.set(exec_key, new_entry)
-                                    if downgraded:
-                                        _record_monotonic_downgrade_locked(candidate_subbatch)
-                                self._tls.predict_compile_ready = True
-                                return StructurePrediction(protein_complex=protein_complex, metrics={})
-                            positions, mask, metrics = new_entry.executable(*prediction_arguments)
-                            jax.block_until_ready((positions, mask, metrics))
-                            new_entry.fenced = True
+                                self.last_subbatch_size = target_sb
+                                return ('direct', direct_out, events)
+                        mem_report = executable_memory_report(compiled_exec) if compiled_exec is not None else None
+                        hlo_report = _inspect_executable_hlo(compiled_exec) if compiled_exec is not None else None
+                        adm, fits = _admit_executable(
+                            compiled_exec, param_bytes=param_bytes, mem_report=mem_report,
+                            on_tpu=val_on_tpu, fits_patched=fits_patched,
+                        )
+                        return ('compiled', (pred_fn, compiled_exec, mem_report, hlo_report, adm, fits, compile_wall_s), events)
+
+                    def _install_val_entry(target_backend: str, target_sb: int | None, target_override: str | None, payload: tuple, events: list[dict], *, downgraded: bool, rich_event: bool):
+                        pred_fn, compiled_exec, mem_report, hlo_report, adm, fits, compile_wall_s = payload
+                        sel_event: dict = {
+                            'event': 'selected',
+                            'attention_backend': target_backend,
+                            'subbatch_size': target_sb,
+                            'tri_attn_override': target_override,
+                            'admission_status': adm.status,
+                            'admission_metric': adm.metric,
+                            'admission_estimate_bytes': adm.estimate_bytes,
+                            'admission_budget_bytes': adm.budget_bytes,
+                            'compile_wall_s': compile_wall_s,
+                        }
+                        if rich_event:
+                            sel_event.update({
+                                'dispatch_modes': sorted({ev['mode'] for ev in events if 'mode' in ev}),
+                                'claimed_bytes': mem_report['claimed_bytes'] if mem_report else None,
+                                'temp_size_in_bytes': mem_report['temp_size_in_bytes'] if mem_report else None,
+                                'alias_size_in_bytes': mem_report['alias_size_in_bytes'] if mem_report else None,
+                                'has_tc2_tri_attn_call': hlo_report.get('has_tc2_tri_attn_call') if hlo_report else None,
+                                'has_mosaic_custom_call': hlo_report.get('has_mosaic_custom_call') if hlo_report else None,
+                                'has_chunked_scan': hlo_report.get('has_chunked_scan') if hlo_report else None,
+                            })
+                        val_history.append(sel_event)
+                        val_record = ExecutedGraphRecord(
+                            role=role_name,
+                            model=model,
+                            requested_attention_backend=getattr(self, 'requested_attention_backend', target_backend),
+                            executed_attention_backend=target_backend,
+                            executed_subbatch_size=target_sb,
+                            tri_attn_override=target_override,
+                            tpu_kernel_policy=policy_key,
+                            admission_status=adm.status,
+                            admission_metric=adm.metric,
+                            admission_estimate_bytes=adm.estimate_bytes,
+                            admission_budget_bytes=adm.budget_bytes,
+                            memory_report=mem_report,
+                            hlo_report=hlo_report,
+                            fallback_history=tuple(val_history),
+                            compile_wall_s=compile_wall_s,
+                        )
+                        new_entry = _CompiledPredictionEntry(
+                            executable=compiled_exec if callable(compiled_exec) else pred_fn,
+                            subbatch=target_sb,
+                            fenced=False,
+                            record=val_record,
+                            admission=adm,
+                            admitted_with_override=(not fits and allow_over_budget),
+                        )
+                        if compile_only:
                             with self._state_lock:
                                 self.prediction_executables.set(exec_key, new_entry)
                                 if downgraded:
-                                    _record_monotonic_downgrade_locked(candidate_subbatch)
+                                    _record_monotonic_downgrade_locked(target_sb)
+                                self._install_compiled_val_record(val_record)
                             self._tls.predict_compile_ready = True
-                            self.last_subbatch_size = candidate_subbatch
+                            return None
+                        out = new_entry.executable(*prediction_arguments)
+                        jax.block_until_ready(out)
+                        new_entry.fenced = True
+                        with self._state_lock:
+                            self.prediction_executables.set(exec_key, new_entry)
+                            if downgraded:
+                                _record_monotonic_downgrade_locked(target_sb)
+                            self._install_val_record(val_record)
+                        self._tls.predict_compile_ready = True
+                        return out
+
+                    for idx, candidate_subbatch in enumerate(candidate_subbatches):
+                        rejected_continue = False
+                        tri_override: str | None = prior_override
+                        tried_tri_overrides: set[str | None] = set()
+                        if eff_backend == 'pallas' and native_vmem_exhausted:
+                            break
+                        if eff_backend == 'pallas' and tri_override in failed_vmem_modes:
+                            next_avail = [
+                                m for m in ('all_h_1pass', 'per_head_1pass', 'tiled_3pass', 'bchunk')
+                                if m not in failed_vmem_modes
+                            ]
+                            if not next_avail:
+                                native_vmem_exhausted = True
+                                break
+                            tri_override = next_avail[0]
+                        while True:
+                            tried_tri_overrides.add(tri_override)
+                            dispatch_events: list[dict] = []
+                            try:
+                                status, payload, dispatch_events = _compile_and_admit_val(
+                                    eff_backend, candidate_subbatch, tri_override, track_events=True,
+                                )
+                                if status == 'busy':
+                                    return StructurePrediction(protein_complex=protein_complex, metrics={})
+                                downgraded = self.subbatch_size == 'auto' and (failed_entry is not None or idx > 0)
+                                if status == 'direct':
+                                    positions, mask, metrics = payload
+                                    if downgraded:
+                                        with self._state_lock:
+                                            _record_monotonic_downgrade_locked(candidate_subbatch)
+                                    last_oom = None
+                                    break
+                                _pred_fn, _c_exec, _mem, _hlo, admission, val_fits, compile_wall_s = payload
+                                if not val_fits and not allow_over_budget:
+                                    val_est = admission.estimate_bytes
+                                    val_history.append({
+                                        'event': 'rejected_memory_budget',
+                                        'attention_backend': eff_backend,
+                                        'subbatch_size': candidate_subbatch,
+                                        'tri_attn_override': tri_override,
+                                        'admission_status': admission.status,
+                                        'admission_metric': admission.metric,
+                                        'admission_estimate_bytes': val_est,
+                                        'admission_budget_bytes': admission.budget_bytes,
+                                        'admission_reason': admission.reason,
+                                        'compile_wall_s': compile_wall_s,
+                                    })
+                                    is_flat = (
+                                        (val_on_tpu or fits_patched)
+                                        and prev_val_est_bytes is not None and prev_val_est_bytes > 0
+                                        and val_est is not None and flat_threshold > 0.0
+                                        and ((prev_val_est_bytes - val_est) / float(prev_val_est_bytes)) <= flat_threshold
+                                    )
+                                    if val_est is not None:
+                                        prev_val_est_bytes = int(val_est)
+                                    if idx + 1 < len(candidate_subbatches) and not is_flat:
+                                        rejected_continue = True
+                                        break
+                                    if eff_backend != ATTENTION_FALLBACK_BACKEND and not tried_chunked_fallback and self._allow_cuda_chunked_fallback(padded_residue_count):
+                                        native_vmem_exhausted = True
+                                        last_oom = MemoryError(_format_admission_memory_error(role_name, padded_residue_count, eff_backend, candidate_subbatch, admission))
+                                        break
+                                    if val_on_tpu or fits_patched:
+                                        raise MemoryError(_format_admission_memory_error(role_name, padded_residue_count, eff_backend, candidate_subbatch, admission))
+                                out = _install_val_entry(
+                                    eff_backend, candidate_subbatch, tri_override, payload, dispatch_events,
+                                    downgraded=downgraded, rich_event=True,
+                                )
+                                if out is None:
+                                    return StructurePrediction(protein_complex=protein_complex, metrics={})
+                                positions, mask, metrics = out
+                                last_oom = None
+                                break
+                            except Exception as predict_failure:
+                                if is_cuda_graph_launch_error(predict_failure):
+                                    raise RuntimeError(_format_cuda_graph_launch_diagnostic(predict_failure)) from predict_failure
+                                if eff_backend == 'pallas' and _pallas_tpu.is_vmem_compile_error(predict_failure):
+                                    last_oom = predict_failure
+                                    last_mode = next(
+                                        (ev['mode'] for ev in reversed(dispatch_events) if 'mode' in ev),
+                                        tri_override or 'all_h_1pass',
+                                    )
+                                    failed_vmem_modes.add(last_mode)
+                                    if tri_override is not None:
+                                        failed_vmem_modes.add(tri_override)
+                                    next_modes = [
+                                        m for m in _pallas_tpu.tri_attn_fallback_ladder(last_mode)
+                                        if m not in tried_tri_overrides and m not in failed_vmem_modes
+                                    ]
+                                    val_history.append({
+                                        'event': 'vmem_compile_error',
+                                        'attention_backend': eff_backend,
+                                        'subbatch_size': candidate_subbatch,
+                                        'tri_attn_mode': last_mode,
+                                        'tri_attn_override': tri_override,
+                                        'error': str(predict_failure)[:400],
+                                        'next_tri_attn_mode': next_modes[0] if next_modes else None,
+                                    })
+                                    if next_modes:
+                                        tri_override = next_modes[0]
+                                        print(
+                                            f'{padded_residue_count} padded residues hit VMEM limit predicting in {last_mode}; '
+                                            f'retrying with {tri_override} (same subbatch {candidate_subbatch})',
+                                            flush=True,
+                                        )
+                                        continue
+                                    native_vmem_exhausted = True
+                                    break
+                                if not is_out_of_memory(predict_failure):
+                                    raise
+                                positions = mask = metrics = None
+                                last_oom = predict_failure
+                                val_history.append({
+                                    'event': 'hbm_compile_oom',
+                                    'attention_backend': eff_backend,
+                                    'subbatch_size': candidate_subbatch,
+                                    'tri_attn_override': tri_override,
+                                    'error': str(predict_failure)[:400],
+                                })
+                                if idx + 1 < len(candidate_subbatches):
+                                    _maybe_clear_metal_cache()
+                                    print(
+                                        f'{padded_residue_count} padded residues ran out of memory predicting at subbatch size '
+                                        f'{candidate_subbatch}; retrying with narrower subbatch size {candidate_subbatches[idx + 1]}',
+                                        flush=True,
+                                    )
+                                    break
+                                if eff_backend != ATTENTION_FALLBACK_BACKEND and not tried_chunked_fallback and self._allow_cuda_chunked_fallback(padded_residue_count):
+                                    break
+                                raise
+                        if positions is not None or (last_oom is None and not compile_only and not rejected_continue):
+                            break
+                        if native_vmem_exhausted:
+                            break
+                    if positions is None and eff_backend != ATTENTION_FALLBACK_BACKEND and not tried_chunked_fallback and (native_vmem_exhausted or last_oom is not None) and self._allow_cuda_chunked_fallback(padded_residue_count):
+                        tried_chunked_fallback = True
+                        chunked_sb = resolve_subbatch_size(padded_residue_count, self.subbatch_size, fast_kernels=self.fast_kernels, attention_backend=ATTENTION_FALLBACK_BACKEND, is_inference=True)
+                        val_history.append({
+                            'event': 'predict_fallback_to_chunked',
+                            'from_backend': eff_backend,
+                            'to_backend': ATTENTION_FALLBACK_BACKEND,
+                            'subbatch_size': chunked_sb,
+                            'reason': 'vmem_exhausted' if native_vmem_exhausted else 'hbm_oom',
+                        })
+                        print(f'{eff_backend} prediction exhausted recovery at {padded_residue_count} padded residues; falling back to {ATTENTION_FALLBACK_BACKEND}', flush=True)
+                        _maybe_clear_metal_cache()
+                        status, payload, fb_events = _compile_and_admit_val(
+                            ATTENTION_FALLBACK_BACKEND, chunked_sb, None, track_events=False,
+                        )
+                        if status == 'busy':
+                            return StructurePrediction(protein_complex=protein_complex, metrics={})
+                        if status == 'direct':
+                            positions, mask, metrics = payload
                             last_oom = None
                             break
-                        except Exception as predict_failure:
-                            _check_oom(predict_failure)
-                            positions = mask = metrics = None
-                            last_oom = predict_failure
-                            if idx + 1 < len(candidate_subbatches):
-                                _maybe_clear_metal_cache()
-                                print(
-                                    f'{padded_residue_count} padded residues ran out of memory predicting at subbatch size '
-                                    f'{candidate_subbatch}; retrying with narrower subbatch size {candidate_subbatches[idx + 1]}',
-                                    flush=True,
-                                )
-                                continue
-                            raise
+                        _pred_fn, _c_exec, _mem, _hlo, admission, val_fits, _wall = payload
+                        if not val_fits and not allow_over_budget and (val_on_tpu or fits_patched):
+                            raise MemoryError(_format_admission_memory_error(role_name, padded_residue_count, ATTENTION_FALLBACK_BACKEND, chunked_sb, admission))
+                        out = _install_val_entry(
+                            ATTENTION_FALLBACK_BACKEND, chunked_sb, None, payload, fb_events,
+                            downgraded=False, rich_event=False,
+                        )
+                        if out is None:
+                            return StructurePrediction(protein_complex=protein_complex, metrics={})
+                        positions, mask, metrics = out
+                        last_oom = None
+                        break
                     if last_oom is not None:
                         raise last_oom
+                    if positions is None:
+                        break
             finally:
                 shape_lock.release()
         positions, mask = positions[:residue_count], mask[:residue_count]
@@ -1648,7 +2731,7 @@ class AlphaFoldDesignModel(DifferentiableProteinPredictor):
             return True
         return os.environ.get('BC2_ALLOW_CUDA_CHUNKED_ATTENTION', '').strip().lower() in ('1', 'true', 'yes', 'on')
 
-    def _fall_back_to_chunked(self, model: str, complex_shapes: tuple, reference_shapes: tuple, losses: dict[str, DesignLoss], gradient_arguments: tuple, shape_signature: tuple, residue_total: int, subbatch_size: int | None | str, reason: str, max_state_residues: int | None=None, *, num_recycle: int | None=None, target_flexibility: float | None=None, large_complex_initialization: bool | None=None) -> Callable:
+    def _compile_chunked_fallback(self, model: str, complex_shapes: tuple, reference_shapes: tuple, losses: dict[str, DesignLoss], gradient_arguments: tuple, shape_signature: tuple, residue_total: int, subbatch_size: int | None | str, reason: str, max_state_residues: int | None=None, *, num_recycle: int | None=None, target_flexibility: float | None=None, large_complex_initialization: bool | None=None) -> tuple[Callable, object, float]:
         query_length = residue_total if max_state_residues is None else max_state_residues
         if not self._allow_cuda_chunked_fallback(query_length):
             raise RuntimeError(
@@ -1660,58 +2743,290 @@ class AlphaFoldDesignModel(DifferentiableProteinPredictor):
             )
         print(f'{self.attention_backend} attention {reason} at {residue_total} padded residues; using the {ATTENTION_FALLBACK_BACKEND} route for this shape instead', flush=True)
         compiled_gradient = self._compiled_sequence_gradients(model, complex_shapes, reference_shapes, losses, ATTENTION_FALLBACK_BACKEND, subbatch_size, num_recycle=num_recycle, target_flexibility=target_flexibility, large_complex_initialization=large_complex_initialization)
-        compiled_gradient.lower(*gradient_arguments).compile()
-        return compiled_gradient
+        t0 = time.perf_counter()
+        executable = compiled_gradient.lower(*gradient_arguments).compile()
+        return compiled_gradient, executable, time.perf_counter() - t0
 
-    def _widest_shard_that_fits(self, model: str, complex_shapes: tuple, reference_shapes: tuple, losses: dict[str, DesignLoss], gradient_arguments: tuple, shape_signature: tuple, attention_backend: str, residue_total: int, max_state_residues: int | None=None, *, num_recycle: int | None=None, target_flexibility: float | None=None, large_complex_initialization: bool | None=None) -> tuple[Callable, str, int | None | str]:
+    def _fit_widest_shard(self, model: str, complex_shapes: tuple, reference_shapes: tuple, losses: dict[str, DesignLoss], gradient_arguments: tuple, shape_signature: tuple, attention_backend: str, residue_total: int, max_state_residues: int | None=None, *, num_recycle: int | None=None, target_flexibility: float | None=None, large_complex_initialization: bool | None=None, _fallback_history: list[dict] | None=None, _prior_backend_best_bytes: int | None=None) -> tuple[Callable, ExecutedGraphRecord]:
+        from bindcraft import _pallas_tpu
+
+        log_compiles = _bc2_log_compiles_enabled()
         query_length = residue_total if max_state_residues is None else max_state_residues
         ladder = self.subbatch_ladder(residue_total, attention_backend)
-        best_compiled: tuple[Callable, int | None | str, float | None] | None = None
+        # best_compiled tuple: (compiled_fn, sb, rank_bytes, mem_report, hlo_report, tri_override, admission, compile_wall_s, dispatch_modes)
+        best_compiled: tuple | None = None
         last_compile_oom: Exception | None = None
-        for subbatch_size in ladder:
-            compiled_gradient = self._compiled_sequence_gradients(model, complex_shapes, reference_shapes, losses, attention_backend, subbatch_size, num_recycle=num_recycle, target_flexibility=target_flexibility, large_complex_initialization=large_complex_initialization)
-            try:
-                executable = compiled_gradient.lower(*gradient_arguments).compile()
-            except Exception as compile_failure:
-                if is_cuda_graph_launch_error(compile_failure):
-                    raise RuntimeError(_format_cuda_graph_launch_diagnostic(compile_failure)) from compile_failure
-                if not is_out_of_memory(compile_failure):
-                    raise
-                last_compile_oom = compile_failure
-                _maybe_clear_metal_cache()
-                print(f'{residue_total} padded residues ran out of memory compiling at subbatch size {subbatch_size}; trying a narrower shard', flush=True)
-                continue
-            claimed = executable_claimed_bytes(executable)
-            if best_compiled is None or (claimed is not None and (best_compiled[2] is None or claimed < best_compiled[2])):
-                best_compiled = (compiled_gradient, subbatch_size, claimed)
-            if executable_fits(executable):
-                return compiled_gradient, attention_backend, subbatch_size
-            print(f'{residue_total} padded residues need more than this worker may allocate at subbatch size {subbatch_size}; trying a narrower shard', flush=True)
+        history: list[dict] = [] if _fallback_history is None else list(_fallback_history)
+        param_bytes = float(getattr(self, '_param_tree_bytes', {}).get(model, 0.0))
+        policy_key = getattr(self, 'tpu_kernel_config', ())
+        req_backend = getattr(self, 'requested_attention_backend', attention_backend)
+        flat_threshold = _subbatch_flat_threshold()
+        allow_over_budget = _allow_over_budget_enabled()
+        failed_vmem_modes: set[str] = set()
+        native_vmem_exhausted = False
+        prev_estimate_bytes: int | None = None
+        fits_patched = _fits_monkeypatched()
+        grad_on_tpu = _default_backend_is_tpu_fail_closed()
+
+        def _append_candidate_event(event: str, sb, ovr, adm: AdmissionDecision, mem, hlo, wall_s, dispatch_modes, *, extra: dict | None = None) -> None:
+            entry = {
+                'event': event,
+                'attention_backend': attention_backend,
+                'subbatch_size': sb,
+                'tri_attn_override': ovr,
+                'dispatch_modes': dispatch_modes,
+                'admission_status': adm.status,
+                'admission_metric': adm.metric,
+                'admission_estimate_bytes': adm.estimate_bytes,
+                'admission_budget_bytes': adm.budget_bytes,
+                'admission_reason': adm.reason,
+                'claimed_bytes': mem['claimed_bytes'] if mem else None,
+                'temp_size_in_bytes': mem['temp_size_in_bytes'] if mem else None,
+                'alias_size_in_bytes': mem['alias_size_in_bytes'] if mem else None,
+                'compile_wall_s': wall_s,
+                'has_tc2_tri_attn_call': hlo.get('has_tc2_tri_attn_call'),
+                'has_mosaic_custom_call': hlo.get('has_mosaic_custom_call'),
+                'has_bchunk': hlo.get('has_bchunk'),
+                'has_query_chunk': hlo.get('has_query_chunk'),
+                'has_chunked_scan': hlo.get('has_chunked_scan'),
+            }
+            if extra:
+                entry.update(extra)
+            history.append(entry)
+
+        def _make_record(sb, ovr, adm: AdmissionDecision, status: str, mem, hlo, wall_s) -> ExecutedGraphRecord:
+            record = ExecutedGraphRecord(
+                role='grad',
+                model=model,
+                requested_attention_backend=req_backend,
+                executed_attention_backend=attention_backend,
+                executed_subbatch_size=sb,
+                tri_attn_override=ovr,
+                tpu_kernel_policy=policy_key,
+                admission_status=status,
+                admission_metric=adm.metric,
+                admission_estimate_bytes=adm.estimate_bytes,
+                admission_budget_bytes=adm.budget_bytes,
+                memory_report=mem,
+                hlo_report=hlo,
+                fallback_history=tuple(history),
+                compile_wall_s=wall_s,
+            )
+            if hasattr(self, '_tls'):
+                self._tls.last_fit_admission = adm
+            return record
+
+        for sb_idx, subbatch_size in enumerate(ladder):
+            if attention_backend == 'pallas' and native_vmem_exhausted:
+                break
+            tri_override: str | None = None
+            if attention_backend == 'pallas' and failed_vmem_modes:
+                avail_modes = [
+                    m for m in ('all_h_1pass', 'per_head_1pass', 'tiled_3pass', 'bchunk')
+                    if m not in failed_vmem_modes
+                ]
+                if not avail_modes:
+                    native_vmem_exhausted = True
+                    break
+                tri_override = avail_modes[0]
+            tried_tri_overrides: set[str | None] = set()
+            while True:
+                tried_tri_overrides.add(tri_override)
+                compiled_gradient = self._compiled_sequence_gradients(
+                    model, complex_shapes, reference_shapes, losses,
+                    attention_backend, subbatch_size,
+                    num_recycle=num_recycle, target_flexibility=target_flexibility,
+                    large_complex_initialization=large_complex_initialization,
+                    tri_attn_override=tri_override,
+                )
+                compile_t0 = time.perf_counter()
+                if log_compiles:
+                    print(f'[tc2-compile] grad_compile_start model={model} len={residue_total} backend={attention_backend} sb={subbatch_size} override={tri_override}', flush=True)
+                try:
+                    with _pallas_tpu.capture_tri_attn_events() as dispatch_events:
+                        with _pallas_tpu.tri_attn_mode_override_context(tri_override):
+                            executable = compiled_gradient.lower(*gradient_arguments).compile()
+                except Exception as compile_failure:
+                    compile_wall_s = time.perf_counter() - compile_t0
+                    if is_cuda_graph_launch_error(compile_failure):
+                        raise RuntimeError(_format_cuda_graph_launch_diagnostic(compile_failure)) from compile_failure
+                    if attention_backend == 'pallas' and _pallas_tpu.is_vmem_compile_error(compile_failure):
+                        last_compile_oom = compile_failure
+                        last_mode = next(
+                            (ev['mode'] for ev in reversed(dispatch_events) if 'mode' in ev),
+                            tri_override or 'all_h_1pass',
+                        )
+                        failed_vmem_modes.add(last_mode)
+                        if tri_override is not None:
+                            failed_vmem_modes.add(tri_override)
+                        next_modes = [
+                            m for m in _pallas_tpu.tri_attn_fallback_ladder(last_mode)
+                            if m not in tried_tri_overrides and m not in failed_vmem_modes
+                        ]
+                        history.append({
+                            'event': 'vmem_compile_error',
+                            'attention_backend': attention_backend,
+                            'subbatch_size': subbatch_size,
+                            'tri_attn_mode': last_mode,
+                            'tri_attn_override': tri_override,
+                            'compile_wall_s': compile_wall_s,
+                            'error': str(compile_failure)[:400],
+                            'next_tri_attn_mode': next_modes[0] if next_modes else None,
+                        })
+                        if log_compiles:
+                            print(f'[tc2-compile] grad_compile_vmem model={model} len={residue_total} mode={last_mode} next={next_modes[0] if next_modes else None} elapsed={compile_wall_s:.3f}s', flush=True)
+                        if next_modes:
+                            tri_override = next_modes[0]
+                            print(
+                                f'{residue_total} padded residues hit VMEM limit in {last_mode}; '
+                                f'retrying with {tri_override} (same subbatch {subbatch_size})',
+                                flush=True,
+                            )
+                            continue
+                        # Exhausted native Pallas VMEM ladder for this S; never retry failed modes on narrower B.
+                        native_vmem_exhausted = True
+                        break
+                    if not is_out_of_memory(compile_failure):
+                        raise
+                    last_compile_oom = compile_failure
+                    _maybe_clear_metal_cache()
+                    history.append({
+                        'event': 'hbm_compile_oom',
+                        'attention_backend': attention_backend,
+                        'subbatch_size': subbatch_size,
+                        'tri_attn_override': tri_override,
+                        'compile_wall_s': compile_wall_s,
+                        'error': str(compile_failure)[:400],
+                    })
+                    if log_compiles:
+                        print(f'[tc2-compile] grad_compile_oom model={model} len={residue_total} backend={attention_backend} sb={subbatch_size} elapsed={compile_wall_s:.3f}s', flush=True)
+                    print(f'{residue_total} padded residues ran out of memory compiling at subbatch size {subbatch_size}; trying a narrower shard', flush=True)
+                    break
+
+                compile_wall_s = time.perf_counter() - compile_t0
+                mem_report = executable_memory_report(executable)
+                hlo_report = _inspect_executable_hlo(executable)
+                dispatch_modes = sorted({ev['mode'] for ev in dispatch_events if 'mode' in ev})
+                admission, fits = _admit_executable(
+                    executable, param_bytes=param_bytes, mem_report=mem_report,
+                    on_tpu=grad_on_tpu, fits_patched=fits_patched,
+                )
+                # Rank candidates using the SAME metric used for admission (not claimed_bytes when TPU uses peak).
+                rank_bytes = admission.estimate_bytes if admission.estimate_bytes is not None else (
+                    mem_report['claimed_bytes'] if mem_report is not None else None
+                )
+                if best_compiled is None or (rank_bytes is not None and (best_compiled[2] is None or rank_bytes < best_compiled[2])):
+                    best_compiled = (
+                        compiled_gradient, subbatch_size, rank_bytes, mem_report,
+                        hlo_report, tri_override, admission, compile_wall_s, dispatch_modes,
+                    )
+                if log_compiles:
+                    est_g = f'{admission.estimate_bytes / BYTES_PER_GIB:.3f}' if admission.estimate_bytes is not None else 'none'
+                    bud_g = f'{admission.budget_bytes / BYTES_PER_GIB:.3f}' if admission.budget_bytes is not None else 'none'
+                    print(f'[tc2-compile] grad_compile_done model={model} len={residue_total} backend={attention_backend} sb={subbatch_size} override={tri_override} status={admission.status} metric={admission.metric} est_gib={est_g} budget_gib={bud_g} elapsed={compile_wall_s:.3f}s', flush=True)
+                if fits:
+                    _append_candidate_event('selected', subbatch_size, tri_override, admission, mem_report, hlo_report, compile_wall_s, dispatch_modes)
+                    return compiled_gradient, _make_record(subbatch_size, tri_override, admission, admission.status, mem_report, hlo_report, compile_wall_s)
+                _append_candidate_event(
+                    'rejected_memory_budget', subbatch_size, tri_override, admission, mem_report, hlo_report, compile_wall_s, dispatch_modes,
+                    extra={'budget_bytes': admission.budget_bytes},
+                )
+                # Short-circuit remaining subbatch rungs when narrowing (or switching to chunked fallback)
+                # fails to materially reduce the admission estimate.
+                remaining = ladder[sb_idx + 1:]
+                compare_prev = prev_estimate_bytes if prev_estimate_bytes is not None else _prior_backend_best_bytes
+                compare_event = (
+                    'subbatch_short_circuit_flat_estimate'
+                    if prev_estimate_bytes is not None
+                    else 'subbatch_short_circuit_cross_backend_flat'
+                )
+                if remaining and compare_prev is not None and compare_prev > 0 and rank_bytes is not None and flat_threshold > 0.0:
+                    reduction_frac = (compare_prev - rank_bytes) / float(compare_prev)
+                    if reduction_frac <= flat_threshold:
+                        history.append({
+                            'event': compare_event,
+                            'attention_backend': attention_backend,
+                            'subbatch_size': subbatch_size,
+                            'metric': admission.metric,
+                            'prev_estimate_bytes': int(compare_prev),
+                            'estimate_bytes': int(rank_bytes),
+                            'reduction_frac': float(reduction_frac),
+                            'flat_threshold': float(flat_threshold),
+                            'skipped_subbatches': list(remaining),
+                        })
+                        print(
+                            f'{residue_total} padded residues: narrowing subbatch to {subbatch_size} reduced '
+                            f'{admission.metric} by {reduction_frac * 100:.1f}% (<= {flat_threshold * 100:.1f}%); '
+                            f'short-circuiting remaining subbatches {list(remaining)}',
+                            flush=True,
+                        )
+                        native_vmem_exhausted = True  # stop outer loop cleanly
+                        break
+                if rank_bytes is not None:
+                    prev_estimate_bytes = int(rank_bytes)
+                print(f'{residue_total} padded residues need more than this worker may allocate at subbatch size {subbatch_size}; trying a narrower shard', flush=True)
+                break
+            if native_vmem_exhausted and any(
+                ev.get('event') in ('subbatch_short_circuit_flat_estimate', 'subbatch_short_circuit_cross_backend_flat')
+                for ev in history
+            ):
+                break
+
+        def _over_budget_record(best_tuple: tuple, event_name: str) -> tuple[Callable, ExecutedGraphRecord]:
+            b_fn, b_sb, b_rank, b_mem, b_hlo, b_ovr, b_adm, b_wall, b_modes = best_tuple
+            # Never report a rejected candidate as admitted.
+            over_status = 'rejected_over_budget' if b_adm.status != 'unknown' else 'unknown'
+            _append_candidate_event(
+                event_name, b_sb, b_ovr, b_adm, b_mem, b_hlo, b_wall, b_modes,
+                extra={'admission_status': over_status, 'rank_bytes': b_rank},
+            )
+            return b_fn, _make_record(b_sb, b_ovr, b_adm, over_status, b_mem, b_hlo, b_wall)
         if attention_backend == ATTENTION_FALLBACK_BACKEND:
             if best_compiled is not None:
-                return best_compiled[0], attention_backend, best_compiled[1]
+                if not grad_on_tpu or allow_over_budget:
+                    return _over_budget_record(best_compiled, 'selected_best_fallback_over_budget')
+                raise MemoryError(_format_admission_memory_error('grad', residue_total, attention_backend, best_compiled[1], best_compiled[6]))
             assert last_compile_oom is not None
             raise last_compile_oom
         if not self._allow_cuda_chunked_fallback(query_length):
             if best_compiled is not None:
-                return best_compiled[0], attention_backend, best_compiled[1]
+                if not grad_on_tpu or allow_over_budget:
+                    return _over_budget_record(best_compiled, 'selected_best_over_budget_no_chunked_fallback')
+                raise MemoryError(_format_admission_memory_error('grad', residue_total, attention_backend, best_compiled[1], best_compiled[6]))
             raise RuntimeError(
                 f'{attention_backend} attention ran out of memory compiling at every subbatch size for {residue_total} '
                 f'padded residues (max state length {query_length}), and automatic CUDA BF16 query-chunking is disabled '
                 f'above 256 residues. Set BC2_ALLOW_CUDA_CHUNKED_ATTENTION=1 to opt in explicitly.'
             ) from last_compile_oom
+        prior_best = best_compiled[2] if best_compiled is not None else _prior_backend_best_bytes
+        history.append({
+            'event': 'fallback_to_chunked',
+            'from_backend': attention_backend,
+            'to_backend': ATTENTION_FALLBACK_BACKEND,
+            'residue_total': residue_total,
+        })
         print(f'{self.attention_backend} attention needs more than this worker may allocate at every subbatch size at {residue_total} padded residues; using the {ATTENTION_FALLBACK_BACKEND} route for this shape instead', flush=True)
-        return self._widest_shard_that_fits(model, complex_shapes, reference_shapes, losses, gradient_arguments, shape_signature, ATTENTION_FALLBACK_BACKEND, residue_total, query_length, num_recycle=num_recycle, target_flexibility=target_flexibility, large_complex_initialization=large_complex_initialization)
+        return self._fit_widest_shard(
+            model, complex_shapes, reference_shapes, losses, gradient_arguments,
+            shape_signature, ATTENTION_FALLBACK_BACKEND, residue_total, query_length,
+            num_recycle=num_recycle, target_flexibility=target_flexibility,
+            large_complex_initialization=large_complex_initialization,
+            _fallback_history=history,
+            _prior_backend_best_bytes=prior_best,
+        )
 
+    def _widest_shard_that_fits(self, *args, **kwargs):
+        fn, rec = self._fit_widest_shard(*args, **kwargs)
+        return fn, rec.executed_attention_backend, rec.executed_subbatch_size
 
-    def _compiled_sequence_gradients(self, model: str, complex_shapes: tuple[tuple[str, tuple[str, ...], tuple[int, ...]], ...], reference_shapes: tuple[tuple[str, tuple[str, ...], tuple[int, ...]], ...], losses: dict[str, DesignLoss], attention_backend: str | None=None, subbatch_size: int | None | str='auto', *, num_recycle: int | None=None, target_flexibility: float | None=None, large_complex_initialization: bool | None=None) -> Callable:
+    def _compiled_sequence_gradients(self, model: str, complex_shapes: tuple[tuple[str, tuple[str, ...], tuple[int, ...]], ...], reference_shapes: tuple[tuple[str, tuple[str, ...], tuple[int, ...]], ...], losses: dict[str, DesignLoss], attention_backend: str | None=None, subbatch_size: int | None | str='auto', *, num_recycle: int | None=None, target_flexibility: float | None=None, large_complex_initialization: bool | None=None, tri_attn_override: str | None=None) -> Callable:
         model_family = self.model_families[model]
         num_recycle = self.num_recycle if num_recycle is None else num_recycle
         target_flexibility = self.target_flexibility if target_flexibility is None else target_flexibility
         large_complex_initialization = self.large_complex_initialization if large_complex_initialization is None else large_complex_initialization
         attention_backend = attention_backend or self.attention_backend
         state_subbatch_sizes = self._grad_state_subbatch_sizes(complex_shapes, attention_backend, subbatch_size)
-        cache_key = self._grad_compile_cache_key(model_family, complex_shapes, reference_shapes, losses, attention_backend, subbatch_size, num_recycle=num_recycle, target_flexibility=target_flexibility, large_complex_initialization=large_complex_initialization)
+        cache_key = self._grad_compile_cache_key(model_family, complex_shapes, reference_shapes, losses, attention_backend, subbatch_size, num_recycle=num_recycle, target_flexibility=target_flexibility, large_complex_initialization=large_complex_initialization, tri_attn_override=tri_attn_override)
         with self._state_lock:
             compiled_gradient = self.gradient_compile_cache.get(cache_key)
         if compiled_gradient is None:
@@ -1721,6 +3036,9 @@ class AlphaFoldDesignModel(DifferentiableProteinPredictor):
             amino_acid_bias = self.amino_acid_bias
             cyclic_offset_mode = self.cyclic_offset_mode
             fast_kernels = self.fast_kernels
+            tpu_policy = getattr(self, 'tpu_runtime_policy', None)
+            from bindcraft import _accel_tpu
+            atom_pos_dtype = jnp.float32 if _accel_tpu.is_tpu_backend() else jnp.float16
             def predict_complex_arrays(alphafold_runner: 'af_model.RunModel', recycle_runner: 'af_model.RunModel | None', model_parameters: Array, key: Array, chain_names: tuple[str, ...], chain_lengths: tuple[int, ...], sequence: Array, atoms: Array, atom_mask: Array, flags: Array, residue_index: Array, dropout: Array, softmax_weight: Array, one_hot_weight: Array, temperature: Array, logit_scale: Array):
                 asym_id = residue_chain_ids(chain_lengths)
                 entity_id = residue_entity_ids(chain_names, chain_lengths, multi_chain_binders)
@@ -1728,8 +3046,13 @@ class AlphaFoldDesignModel(DifferentiableProteinPredictor):
                 sequence_features, sequence_profile = prepare_design_sequence_features(sequence, flags, softmax_weight, one_hot_weight, temperature, logit_scale, amino_acid_bias)
                 model_residue_index = monomer_chain_break_indices(chain_lengths, residue_index, seq_mask) if model_family[0] == 'monomer' and len(chain_names) > 1 else residue_index
                 model_inputs = alphafold_input_features(sequence_features, sequence_profile, atoms, atom_mask, model_residue_index, asym_id, seq_mask, flags, dropout, cyclic_offset_mode, entity_id, target_flexibility, large_complex_initialization)
-                alphafold_outputs = recycled_alphafold_outputs(alphafold_runner, model_parameters, key, model_inputs, num_recycle, recycle_runner=recycle_runner, scan_recycles=False)
-                predicted_atom_positions = alphafold_outputs['structure_module']['final_atom_positions'].astype(jnp.float16)
+                from bindcraft import _pallas_tpu
+                if tri_attn_override is not None:
+                    with _pallas_tpu.tri_attn_mode_override_context(tri_attn_override):
+                        alphafold_outputs = recycled_alphafold_outputs(alphafold_runner, model_parameters, key, model_inputs, num_recycle, recycle_runner=recycle_runner, scan_recycles=False)
+                else:
+                    alphafold_outputs = recycled_alphafold_outputs(alphafold_runner, model_parameters, key, model_inputs, num_recycle, recycle_runner=recycle_runner, scan_recycles=False)
+                predicted_atom_positions = alphafold_outputs['structure_module']['final_atom_positions'].astype(atom_pos_dtype)
                 predicted_atom_mask = alphafold_outputs['structure_module']['final_atom_mask'].astype(bool)
                 metrics = alphafold_prediction_metrics(alphafold_outputs, seq_mask, interface_asym_ids(chain_names, chain_lengths))
                 predicted_atom_positions = align_prediction_to_target_template(predicted_atom_positions, predicted_atom_mask, atoms, atom_mask, flags)
@@ -1738,34 +3061,35 @@ class AlphaFoldDesignModel(DifferentiableProteinPredictor):
                 input_complex = {name: Protein(**input_chain_arrays[name]) for name in chain_names}
                 protein_complex = {name: input_complex[name].replace(**predicted_chain_arrays[name]) for name in chain_names}
                 return input_complex, protein_complex, predicted_atom_positions, predicted_atom_mask, metrics
-            def sequence_design_loss(model_parameters: Array, key: Array, sequences: dict[str, Array], state_templates: dict[str, dict[str, Array]], reference_templates: dict[str, dict[str, Array]], weights: dict[str, Array], frozen_interfaces: dict[str, dict[str, Array]], dropout: Array, softmax_weight: Array, one_hot_weight: Array, temperature: Array, logit_scale: Array):
-                protein_states: ProteinStates = {}
-                predictions: StructurePredictions = {}
-                prediction_arrays: dict[str, tuple[Array, Array, dict]] = {}
-                for state_name, state_chain_names, chain_lengths in complex_shapes:
-                    template = state_templates[state_name]
-                    original_complex, predicted_complex, predicted_atom_positions, predicted_atom_mask, metrics = predict_complex_arrays(state_alphafold_runners[state_name], state_recycle_runners.get(state_name), model_parameters, key, state_chain_names, chain_lengths, jnp.concatenate([sequences[chain_name] for chain_name in state_chain_names], axis=0), template['atoms'], template['atom_mask'], template['flags'], template['residue_index'], dropout, softmax_weight, one_hot_weight, temperature, logit_scale)
-                    protein_states[state_name] = original_complex
-                    predictions[state_name] = StructurePrediction(protein_complex=predicted_complex, metrics=dict(metrics))
-                    prediction_arrays[state_name] = predicted_atom_positions, predicted_atom_mask, metrics
-                loss_predictions = dict(predictions)
-                for state_name, state_chain_names, chain_lengths in reference_shapes:
-                    template = reference_templates[state_name]
-                    chain_arrays = split_residue_arrays_by_chain(state_chain_names, chain_lengths, sequence=jnp.concatenate([sequences[name] for name in state_chain_names], axis=0), atoms=template['atoms'], atom_mask=template['atom_mask'], flags=template['flags'], residue_index=template['residue_index'])
-                    loss_predictions[state_name] = StructurePrediction(protein_complex={name: Protein(**chain_arrays[name]) for name in state_chain_names}, metrics={'plddt': template['plddt']})
-                weighted_losses = {name: weights[name] * entry.function(protein_states, loss_predictions, **frozen_interfaces.get(name, {})) for name, entry in losses.items()}
-                total_loss = sum(weighted_losses.values()) if weighted_losses else jnp.asarray(0.0)
-                for name, entry in losses.items():
-                    for state_name in (entry.required_states or prediction_arrays.keys()) & prediction_arrays.keys():
-                        metrics = prediction_arrays[state_name][2]
-                        if name in metrics:
-                            raise ValueError(f'loss {name!r} would overwrite an existing metric on {state_name!r}')
-                        metrics[name] = weighted_losses[name]
-                if fast_kernels:
-                    for state_name in prediction_arrays:
-                        prediction_arrays[state_name][2].pop('distogram', None)
-                return total_loss, prediction_arrays
-            compiled_gradient = jax.jit(jax.value_and_grad(sequence_design_loss, argnums=2, has_aux=True))
+            def _eval_loss(model_parameters: Array, key: Array, sequences: dict[str, Array], state_templates: dict[str, dict[str, Array]], reference_templates: dict[str, dict[str, Array]], weights: dict[str, Array], frozen_interfaces: dict[str, dict[str, Array]], dropout: Array, softmax_weight: Array, one_hot_weight: Array, temperature: Array, logit_scale: Array):
+                with _tpu_runtime_policy_context(tpu_policy):
+                    protein_states: ProteinStates = {}
+                    predictions: StructurePredictions = {}
+                    prediction_arrays: dict[str, tuple[Array, Array, dict]] = {}
+                    for state_name, state_chain_names, chain_lengths in complex_shapes:
+                        template = state_templates[state_name]
+                        original_complex, predicted_complex, predicted_atom_positions, predicted_atom_mask, metrics = predict_complex_arrays(state_alphafold_runners[state_name], state_recycle_runners.get(state_name), model_parameters, key, state_chain_names, chain_lengths, jnp.concatenate([sequences[chain_name] for chain_name in state_chain_names], axis=0), template['atoms'], template['atom_mask'], template['flags'], template['residue_index'], dropout, softmax_weight, one_hot_weight, temperature, logit_scale)
+                        protein_states[state_name] = original_complex
+                        predictions[state_name] = StructurePrediction(protein_complex=predicted_complex, metrics=dict(metrics))
+                        prediction_arrays[state_name] = predicted_atom_positions, predicted_atom_mask, metrics
+                    loss_predictions = dict(predictions)
+                    for state_name, state_chain_names, chain_lengths in reference_shapes:
+                        template = reference_templates[state_name]
+                        chain_arrays = split_residue_arrays_by_chain(state_chain_names, chain_lengths, sequence=jnp.concatenate([sequences[name] for name in state_chain_names], axis=0), atoms=template['atoms'], atom_mask=template['atom_mask'], flags=template['flags'], residue_index=template['residue_index'])
+                        loss_predictions[state_name] = StructurePrediction(protein_complex={name: Protein(**chain_arrays[name]) for name in state_chain_names}, metrics={'plddt': template['plddt']})
+                    weighted_losses = {name: weights[name] * entry.function(protein_states, loss_predictions, **frozen_interfaces.get(name, {})) for name, entry in losses.items()}
+                    total_loss = sum(weighted_losses.values()) if weighted_losses else jnp.asarray(0.0)
+                    for name, entry in losses.items():
+                        for state_name in (entry.required_states or prediction_arrays.keys()) & prediction_arrays.keys():
+                            metrics = prediction_arrays[state_name][2]
+                            if name in metrics:
+                                raise ValueError(f'loss {name!r} would overwrite an existing metric on {state_name!r}')
+                            metrics[name] = weighted_losses[name]
+                    if fast_kernels:
+                        for state_name in prediction_arrays:
+                            prediction_arrays[state_name][2].pop('distogram', None)
+                    return total_loss, prediction_arrays
+            compiled_gradient = jax.jit(jax.value_and_grad(_eval_loss, argnums=2, has_aux=True))
             with self._state_lock:
                 existing = self.gradient_compile_cache.get(cache_key)
                 if existing is not None:
@@ -1805,83 +3129,212 @@ class AlphaFoldDesignModel(DifferentiableProteinPredictor):
             reference_templates = {}
         weights = {name: jnp.asarray(entry.weight, dtype=jnp.float32) for name, entry in losses.items()}
         frozen_interfaces = frozen_interface_arguments(losses, shared_chains)
-        shape_signature = (self.model_families[model], complex_shapes, reference_shapes, self.multi_chain_binders, num_recycle, target_flexibility, large_complex_initialization, self.fast_kernels)
+        shape_signature = (self.model_families[model], complex_shapes, reference_shapes, self.multi_chain_binders, num_recycle, target_flexibility, large_complex_initialization, self.fast_kernels, getattr(self, 'tpu_kernel_config', ()))
         residue_total = sum(sum(chain_lengths) for _, _, chain_lengths in complex_shapes)
         max_state_residues = max((sum(chain_lengths) for _, _, chain_lengths in complex_shapes), default=0)
         with self._state_lock:
             cached_backend = self.shape_attention_backend.get(shape_signature)
             cached_subbatch = self.shape_subbatch_size.get(shape_signature)
-        attention_backend = cached_backend if cached_backend is not None else self.attention_backend
-        subbatch_size = cached_subbatch if cached_backend is not None else self.subbatch_ladder(residue_total, attention_backend)[0]
-        model_family = self.model_families[model]
-        grad_compile_key = self._grad_compile_cache_key(model_family, complex_shapes, reference_shapes, losses, attention_backend, subbatch_size, num_recycle=num_recycle, target_flexibility=target_flexibility, large_complex_initialization=large_complex_initialization)
-        with self._state_lock:
-            has_grad_compile_entry = self.gradient_compile_cache.get(grad_compile_key) is not None
-        compiled_sequence_gradients = self._compiled_sequence_gradients(model, complex_shapes, reference_shapes, losses, attention_backend, subbatch_size, num_recycle=num_recycle, target_flexibility=target_flexibility, large_complex_initialization=large_complex_initialization)
+            cached_tri_override = getattr(self, '_shape_tri_attn_override', {}).get(shape_signature)
         gradient_arguments = (self.model_parameters[model], call_key, sequences, state_templates, reference_templates, weights, frozen_interfaces, jnp.asarray(dropout), jnp.asarray(softmax_weight), jnp.asarray(one_hot_weight), jnp.asarray(temperature), jnp.asarray(logit_scale))
-        grad_exec_key = self._grad_exec_marker_key(grad_compile_key, model, gradient_arguments)
+        loss_sig = self._grad_loss_signature(losses)
+        grad_exec_key = (shape_signature, loss_sig, _args_signature(self._param_tree_sigs.get(model), gradient_arguments[1:]))
+        grad_record: ExecutedGraphRecord | None = None
+        cached_grad_entry: _CompiledGradEntry | None = None
+        attention_backend = self.attention_backend
+        subbatch_size = self.subbatch_ladder(residue_total, attention_backend)[0]
+        tri_override: str | None = None
+        compiled_sequence_gradients: Callable | None = None
+
+        def _store_grad_shape_state_locked(be: str, sb: int | None, ovr: str | None, history: list[dict] | tuple) -> None:
+            self.shape_attention_backend[shape_signature] = be
+            self.shape_subbatch_size[shape_signature] = sb
+            if hasattr(self, '_shape_tri_attn_override'):
+                self._shape_tri_attn_override[shape_signature] = ovr
+            if hasattr(self, '_shape_fallback_history'):
+                self._shape_fallback_history[shape_signature] = [_thaw_record_value(ev) for ev in history]
+
+        def _lookup_cached_grad_locked() -> bool:
+            nonlocal cached_grad_entry, grad_record, attention_backend, subbatch_size, tri_override, compiled_sequence_gradients
+            raw_exec_entry = self._compiled_grad_exec_keys.get(grad_exec_key)
+            if not isinstance(raw_exec_entry, _CompiledGradEntry):
+                return False
+            if not _cached_admission_allowed(
+                raw_exec_entry.record,
+                raw_exec_entry.admission,
+                raw_exec_entry.admitted_with_override,
+                on_tpu=_default_backend_is_tpu_fail_closed(),
+            ):
+                self._compiled_grad_exec_keys.compiled_functions.pop(grad_exec_key, None)
+                return False
+            cached_grad_entry = raw_exec_entry
+            grad_record = raw_exec_entry.record
+            attention_backend = grad_record.executed_attention_backend
+            subbatch_size = grad_record.executed_subbatch_size
+            tri_override = grad_record.tri_attn_override
+            compiled_sequence_gradients = raw_exec_entry.executable
+            return True
+
+        def _fit_and_cache_grad(*, store_exec_on_compile_only: bool, allow_override_flag: bool) -> None:
+            nonlocal compiled_sequence_gradients, grad_record, attention_backend, subbatch_size, tri_override, cached_grad_entry
+            if hasattr(self, '_tls'):
+                self._tls.last_fit_admission = None
+            compiled_sequence_gradients, grad_record = self._fit_widest_shard(
+                model, complex_shapes, reference_shapes, losses, gradient_arguments,
+                shape_signature, self.attention_backend, residue_total, max_state_residues,
+                num_recycle=num_recycle, target_flexibility=target_flexibility,
+                large_complex_initialization=large_complex_initialization,
+            )
+            fit_adm = getattr(getattr(self, '_tls', None), 'last_fit_admission', None)
+            fit_over_budget = bool(
+                allow_override_flag
+                and grad_record.admission_status != 'admitted'
+                and _default_backend_is_tpu_fail_closed()
+                and _allow_over_budget_enabled()
+            )
+            attention_backend = grad_record.executed_attention_backend
+            subbatch_size = grad_record.executed_subbatch_size
+            tri_override = grad_record.tri_attn_override
+            cached_grad_entry = _CompiledGradEntry(
+                executable=compiled_sequence_gradients,
+                record=grad_record,
+                fenced=False,
+                admission=fit_adm,
+                admitted_with_override=fit_over_budget,
+            )
+            with self._state_lock:
+                _store_grad_shape_state_locked(attention_backend, subbatch_size, tri_override, grad_record.fallback_history)
+                if store_exec_on_compile_only and compile_only:
+                    self._compiled_grad_exec_keys.set(grad_exec_key, cached_grad_entry)
+
         with self._state_lock:
-            grad_already_compiled = cached_backend is not None and has_grad_compile_entry and self._compiled_grad_exec_keys.get(grad_exec_key) is not None
+            grad_already_compiled = _lookup_cached_grad_locked()
         compile_ready = grad_already_compiled
         if not grad_already_compiled:
             with self._shape_lock(('grad', shape_signature)):
                 with self._state_lock:
-                    cached_backend = self.shape_attention_backend.get(shape_signature)
-                    cached_subbatch = self.shape_subbatch_size.get(shape_signature)
-                    if cached_backend is not None:
-                        grad_compile_key = self._grad_compile_cache_key(model_family, complex_shapes, reference_shapes, losses, cached_backend, cached_subbatch, num_recycle=num_recycle, target_flexibility=target_flexibility, large_complex_initialization=large_complex_initialization)
-                        grad_exec_key = self._grad_exec_marker_key(grad_compile_key, model, gradient_arguments)
-                        grad_already_compiled = self.gradient_compile_cache.get(grad_compile_key) is not None and self._compiled_grad_exec_keys.get(grad_exec_key) is not None
-                    else:
-                        grad_already_compiled = False
+                    grad_already_compiled = _lookup_cached_grad_locked()
                 if grad_already_compiled:
-                    attention_backend = cached_backend
-                    subbatch_size = cached_subbatch
-                    compiled_sequence_gradients = self._compiled_sequence_gradients(model, complex_shapes, reference_shapes, losses, attention_backend, subbatch_size, num_recycle=num_recycle, target_flexibility=target_flexibility, large_complex_initialization=large_complex_initialization)
                     compile_ready = True
-                elif cached_backend is not None:
-                    attention_backend = cached_backend
-                    subbatch_size = cached_subbatch
-                    compiled_sequence_gradients = self._compiled_sequence_gradients(model, complex_shapes, reference_shapes, losses, attention_backend, subbatch_size, num_recycle=num_recycle, target_flexibility=target_flexibility, large_complex_initialization=large_complex_initialization)
-                    if compile_only:
-                        with one_worker_compiles((shape_signature, tuple(sorted(losses))), compile_blocking) as compiling:
-                            if compiling:
-                                compiled_sequence_gradients.lower(*gradient_arguments).compile()
-                                with self._state_lock:
-                                    self._compiled_grad_exec_keys.set(grad_exec_key, True)
-                                compile_ready = True
                 else:
+                    # ALWAYS fit new grad_exec_keys through _fit_widest_shard so a new argument
+                    # signature never reuses a stale memory decision from a different executable.
                     with one_worker_compiles((shape_signature, tuple(sorted(losses))), compile_blocking) as compiling:
                         if compiling:
-                            compiled_sequence_gradients, attention_backend, subbatch_size = self._widest_shard_that_fits(model, complex_shapes, reference_shapes, losses, gradient_arguments, shape_signature, attention_backend, residue_total, max_state_residues, num_recycle=num_recycle, target_flexibility=target_flexibility, large_complex_initialization=large_complex_initialization)
-                            grad_compile_key = self._grad_compile_cache_key(model_family, complex_shapes, reference_shapes, losses, attention_backend, subbatch_size, num_recycle=num_recycle, target_flexibility=target_flexibility, large_complex_initialization=large_complex_initialization)
-                            grad_exec_key = self._grad_exec_marker_key(grad_compile_key, model, gradient_arguments)
-                            with self._state_lock:
-                                self.shape_attention_backend[shape_signature] = attention_backend
-                                self.shape_subbatch_size[shape_signature] = subbatch_size
-                                self._compiled_grad_exec_keys.set(grad_exec_key, True)
+                            _fit_and_cache_grad(store_exec_on_compile_only=True, allow_override_flag=True)
                             compile_ready = True
+                        elif not compile_only and _default_backend_is_tpu_fail_closed() and not _allow_over_budget_enabled():
+                            # TPU admission is fail-closed even when cross-process compile lock is busy.
+                            _fit_and_cache_grad(store_exec_on_compile_only=False, allow_override_flag=False)
+                            compile_ready = True
+                        else:
+                            compiled_sequence_gradients = self._compiled_sequence_gradients(
+                                model, complex_shapes, reference_shapes, losses,
+                                cached_backend if cached_backend is not None else self.attention_backend,
+                                cached_subbatch if cached_backend is not None else subbatch_size,
+                                num_recycle=num_recycle, target_flexibility=target_flexibility,
+                                large_complex_initialization=large_complex_initialization,
+                                tri_attn_override=cached_tri_override,
+                            )
         self._tls.grad_compile_ready = compile_ready
+        if grad_record is not None:
+            with self._state_lock:
+                self._install_compiled_grad_record(grad_record)
         if compile_only:
             return {}, {}, jnp.asarray(0.0)
-        self.last_attention_backend = attention_backend
-        self.last_subbatch_size = subbatch_size
+        if grad_record is None:
+            self.last_attention_backend = attention_backend
+            self.last_subbatch_size = subbatch_size
         exec_fence_key = (shape_signature, residue_total)
+        needs_fence = cached_grad_entry is None or not cached_grad_entry.fenced or _fence_every_step_enabled()
+        did_fence = False
         try:
+            assert compiled_sequence_gradients is not None
             (design_loss, prediction_arrays), shared_chain_gradients = compiled_sequence_gradients(*gradient_arguments)
-            with self._state_lock:
-                self._compiled_grad_exec_keys.set(grad_exec_key, True)
-            if exec_fence_key not in self.executed_lengths:
+            if needs_fence:
                 jax.block_until_ready(((design_loss, prediction_arrays), shared_chain_gradients))
-                self.executed_lengths.add(exec_fence_key)
+                did_fence = True
+                with self._state_lock:
+                    self.executed_lengths.add(exec_fence_key)
+                    if cached_grad_entry is not None:
+                        cached_grad_entry.fenced = True
+            with self._state_lock:
+                if grad_record is not None:
+                    self._install_grad_record(grad_record)
+                    if cached_grad_entry is None:
+                        self._compiled_grad_exec_keys.set(
+                            grad_exec_key,
+                            _CompiledGradEntry(executable=compiled_sequence_gradients, record=grad_record, fenced=did_fence),
+                        )
+                    elif self._compiled_grad_exec_keys.get(grad_exec_key) is not cached_grad_entry:
+                        self._compiled_grad_exec_keys.set(grad_exec_key, cached_grad_entry)
             self._fire_post_first_gradient_hook()
         except Exception as gradient_failure:
             if is_cuda_graph_launch_error(gradient_failure):
+                with self._state_lock:
+                    self._compiled_grad_exec_keys.compiled_functions.pop(grad_exec_key, None)
                 raise RuntimeError(_format_cuda_graph_launch_diagnostic(gradient_failure)) from gradient_failure
             if not is_out_of_memory(gradient_failure):
+                with self._state_lock:
+                    self._compiled_grad_exec_keys.compiled_functions.pop(grad_exec_key, None)
                 raise
             last_oom: Exception = gradient_failure
             recovered = False
+            history_so_far: list[dict] = list(grad_record.fallback_history) if grad_record is not None else []
+            param_bytes = float(getattr(self, '_param_tree_bytes', {}).get(model, 0.0))
+            policy_key = getattr(self, 'tpu_kernel_config', ())
+            req_backend = getattr(self, 'requested_attention_backend', attention_backend)
+            allow_over_budget = _allow_over_budget_enabled()
+            fits_patched = _fits_monkeypatched()
+            grad_on_tpu = _default_backend_is_tpu_fail_closed()
+
+            def _admit_and_install_recovery(target_backend: str, target_sb: int | None, target_ovr: str | None, cand_fn: Callable, cand_exec, compile_s: float, event_dict: dict) -> tuple[bool, tuple | None]:
+                cand_mem = executable_memory_report(cand_exec)
+                cand_hlo = _inspect_executable_hlo(cand_exec)
+                cand_adm, cand_fits = _admit_executable(
+                    cand_exec, param_bytes=param_bytes, mem_report=cand_mem,
+                    on_tpu=grad_on_tpu, fits_patched=fits_patched,
+                )
+                if not cand_fits and not allow_over_budget and (grad_on_tpu or fits_patched):
+                    return False, (cand_adm,)
+                out = cand_fn(*gradient_arguments)
+                jax.block_until_ready(out)
+                event_dict['admission_status'] = cand_adm.status
+                history_so_far.append(event_dict)
+                new_rec = ExecutedGraphRecord(
+                    role='grad',
+                    model=model,
+                    requested_attention_backend=req_backend,
+                    executed_attention_backend=target_backend,
+                    executed_subbatch_size=target_sb,
+                    tri_attn_override=target_ovr,
+                    tpu_kernel_policy=policy_key,
+                    admission_status=cand_adm.status,
+                    admission_metric=cand_adm.metric,
+                    admission_estimate_bytes=cand_adm.estimate_bytes,
+                    admission_budget_bytes=cand_adm.budget_bytes,
+                    memory_report=cand_mem,
+                    hlo_report=cand_hlo,
+                    fallback_history=tuple(history_so_far),
+                    compile_wall_s=compile_s,
+                )
+                with self._state_lock:
+                    _store_grad_shape_state_locked(target_backend, target_sb, target_ovr, history_so_far)
+                    self._compiled_grad_exec_keys.set(
+                        grad_exec_key,
+                        _CompiledGradEntry(
+                            executable=cand_fn,
+                            record=new_rec,
+                            fenced=True,
+                            admission=cand_adm,
+                            admitted_with_override=(not cand_fits and allow_over_budget),
+                        ),
+                    )
+                    self._install_grad_record(new_rec)
+                    self.executed_lengths.add(exec_fence_key)
+                self._fire_post_first_gradient_hook()
+                return True, out
+
             narrower_subbatches = _narrower_subbatches(
                 self.subbatch_ladder(residue_total, attention_backend),
                 subbatch_size,
@@ -1893,15 +3346,54 @@ class AlphaFoldDesignModel(DifferentiableProteinPredictor):
                     f'{subbatch_size}; retrying with narrower subbatch size {candidate_subbatch}',
                     flush=True,
                 )
+                history_so_far.append({
+                    'event': 'runtime_oom_narrow_subbatch',
+                    'attention_backend': attention_backend,
+                    'from_subbatch_size': subbatch_size,
+                    'to_subbatch_size': candidate_subbatch,
+                    'tri_attn_override': tri_override,
+                    'error': str(last_oom)[:400],
+                })
                 try:
+                    # Preserve tri_attn_override across narrower runtime retries!
                     candidate_compiled = self._compiled_sequence_gradients(
                         model, complex_shapes, reference_shapes, losses,
                         attention_backend, candidate_subbatch,
                         num_recycle=num_recycle, target_flexibility=target_flexibility,
                         large_complex_initialization=large_complex_initialization,
+                        tri_attn_override=tri_override,
                     )
-                    (design_loss, prediction_arrays), shared_chain_gradients = candidate_compiled(*gradient_arguments)
-                    jax.block_until_ready(((design_loss, prediction_arrays), shared_chain_gradients))
+                    c_t0 = time.perf_counter()
+                    candidate_exec = candidate_compiled.lower(*gradient_arguments).compile()
+                    candidate_compile_s = time.perf_counter() - c_t0
+                    ok, payload = _admit_and_install_recovery(
+                        attention_backend, candidate_subbatch, tri_override,
+                        candidate_compiled, candidate_exec, candidate_compile_s,
+                        {
+                            'event': 'runtime_oom_recovered',
+                            'attention_backend': attention_backend,
+                            'subbatch_size': candidate_subbatch,
+                            'tri_attn_override': tri_override,
+                            'compile_wall_s': candidate_compile_s,
+                        },
+                    )
+                    if not ok:
+                        cand_adm = payload[0]
+                        history_so_far.append({
+                            'event': 'runtime_oom_retry_rejected_memory_budget',
+                            'attention_backend': attention_backend,
+                            'subbatch_size': candidate_subbatch,
+                            'tri_attn_override': tri_override,
+                            'admission_status': cand_adm.status,
+                            'admission_metric': cand_adm.metric,
+                            'admission_estimate_bytes': cand_adm.estimate_bytes,
+                            'admission_budget_bytes': cand_adm.budget_bytes,
+                            'admission_reason': cand_adm.reason,
+                            'compile_wall_s': candidate_compile_s,
+                        })
+                        subbatch_size = candidate_subbatch
+                        continue
+                    (design_loss, prediction_arrays), shared_chain_gradients = payload
                 except Exception as retry_failure:
                     if is_cuda_graph_launch_error(retry_failure):
                         raise RuntimeError(_format_cuda_graph_launch_diagnostic(retry_failure)) from retry_failure
@@ -1912,16 +3404,6 @@ class AlphaFoldDesignModel(DifferentiableProteinPredictor):
                     continue
                 compiled_sequence_gradients = candidate_compiled
                 subbatch_size = candidate_subbatch
-                grad_compile_key = self._grad_compile_cache_key(model_family, complex_shapes, reference_shapes, losses, attention_backend, subbatch_size, num_recycle=num_recycle, target_flexibility=target_flexibility, large_complex_initialization=large_complex_initialization)
-                grad_exec_key = self._grad_exec_marker_key(grad_compile_key, model, gradient_arguments)
-                with self._state_lock:
-                    self.shape_attention_backend[shape_signature] = attention_backend
-                    self.shape_subbatch_size[shape_signature] = subbatch_size
-                    self._compiled_grad_exec_keys.set(grad_exec_key, True)
-                self.last_attention_backend = attention_backend
-                self.last_subbatch_size = subbatch_size
-                self.executed_lengths.add(exec_fence_key)
-                self._fire_post_first_gradient_hook()
                 recovered = True
                 break
             if not recovered:
@@ -1929,24 +3411,34 @@ class AlphaFoldDesignModel(DifferentiableProteinPredictor):
                     raise last_oom
                 _maybe_clear_metal_cache()
                 chunked_subbatch = resolve_subbatch_size(residue_total, self.subbatch_size, fast_kernels=self.fast_kernels, attention_backend=ATTENTION_FALLBACK_BACKEND)
-                compiled_sequence_gradients = self._fall_back_to_chunked(model, complex_shapes, reference_shapes, losses, gradient_arguments, shape_signature, residue_total, chunked_subbatch, 'ran out of memory despite fitting the check', max_state_residues, num_recycle=num_recycle, target_flexibility=target_flexibility, large_complex_initialization=large_complex_initialization)
+                compiled_sequence_gradients, chunked_exec, chunked_compile_s = self._compile_chunked_fallback(
+                    model, complex_shapes, reference_shapes, losses, gradient_arguments,
+                    shape_signature, residue_total, chunked_subbatch,
+                    'ran out of memory despite fitting the check', max_state_residues,
+                    num_recycle=num_recycle, target_flexibility=target_flexibility,
+                    large_complex_initialization=large_complex_initialization,
+                )
                 try:
-                    (design_loss, prediction_arrays), shared_chain_gradients = compiled_sequence_gradients(*gradient_arguments)
-                    jax.block_until_ready(((design_loss, prediction_arrays), shared_chain_gradients))
+                    ok, payload = _admit_and_install_recovery(
+                        ATTENTION_FALLBACK_BACKEND, chunked_subbatch, None,
+                        compiled_sequence_gradients, chunked_exec, chunked_compile_s,
+                        {
+                            'event': 'runtime_oom_fallback_to_chunked',
+                            'from_backend': attention_backend,
+                            'to_backend': ATTENTION_FALLBACK_BACKEND,
+                            'subbatch_size': chunked_subbatch,
+                            'tri_attn_override': None,
+                            'compile_wall_s': chunked_compile_s,
+                            'error': str(last_oom)[:400],
+                        },
+                    )
                 except Exception as fallback_failure:
                     if is_cuda_graph_launch_error(fallback_failure):
                         raise RuntimeError(_format_cuda_graph_launch_diagnostic(fallback_failure)) from fallback_failure
                     raise
-                grad_compile_key = self._grad_compile_cache_key(model_family, complex_shapes, reference_shapes, losses, ATTENTION_FALLBACK_BACKEND, chunked_subbatch, num_recycle=num_recycle, target_flexibility=target_flexibility, large_complex_initialization=large_complex_initialization)
-                grad_exec_key = self._grad_exec_marker_key(grad_compile_key, model, gradient_arguments)
-                with self._state_lock:
-                    self.shape_attention_backend[shape_signature] = ATTENTION_FALLBACK_BACKEND
-                    self.shape_subbatch_size[shape_signature] = chunked_subbatch
-                    self._compiled_grad_exec_keys.set(grad_exec_key, True)
-                self.last_attention_backend = ATTENTION_FALLBACK_BACKEND
-                self.last_subbatch_size = chunked_subbatch
-                self.executed_lengths.add(exec_fence_key)
-                self._fire_post_first_gradient_hook()
+                if not ok:
+                    raise MemoryError(_format_admission_memory_error('grad', residue_total, ATTENTION_FALLBACK_BACKEND, chunked_subbatch, payload[0]))
+                (design_loss, prediction_arrays), shared_chain_gradients = payload
         predictions: StructurePredictions = {}
         for canonical_state, canonical_chains, chain_lengths in complex_shapes:
             state_name = state_source_names[canonical_state]
@@ -1960,7 +3452,14 @@ class AlphaFoldDesignModel(DifferentiableProteinPredictor):
                 predicted_chain_arrays = split_residue_arrays_by_chain(canonical_chains, chain_lengths, atoms=positions, atom_mask=mask)
                 predicted_complex = {name: protein_states[state_name][name].replace(**{field: value[:true_length] for field, value in predicted_chain_arrays[canonical_chain].items()}) for name, canonical_chain, true_length in zip(source_chains, canonical_chains, true_lengths)}
                 predictions[state_name] = StructurePrediction(protein_complex=predicted_complex, metrics=trim_padded_metrics(renamed_metrics, real_residue_positions(chain_lengths, true_lengths)) if chain_lengths != true_lengths else renamed_metrics)
-        sequence_gradients = {chain_source_names[name]: shared_chain_gradients[name][:len(original_shared_chains[chain_source_names[name]])] for name in shared_chain_names}
+        sequence_gradients = {
+            chain_source_names[name]: (
+                shared_chain_gradients[name][:len(original_shared_chains[chain_source_names[name]])]
+                if name in shared_chain_gradients
+                else jnp.zeros_like(original_shared_chains[chain_source_names[name]].sequence)
+            )
+            for name in shared_chain_names
+        }
         return predictions, sequence_gradients, design_loss
 MULTIMER_POOL: tuple[str, ...] = tuple(f'model_{i}_multimer_v3' for i in range(1, 6))
 MONOMER_POOL: tuple[str, ...] = ('model_1_ptm', 'model_2_ptm')

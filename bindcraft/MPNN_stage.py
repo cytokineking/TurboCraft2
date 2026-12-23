@@ -245,36 +245,17 @@ def best_reachable_ensemble(
             bounds = REACHABLE_CONFIDENCE_BOUNDS.get(metric_name)
             proved_bound = (bounds[1] if higher else bounds[0]) if bounds else None
             remaining = model_count - len(values)
+            total = values[0]
+            for value in values[1:]:
+                total = total + value
             if remaining == 0 or proved_bound == 0.0:
-                if all(getattr(value, 'ndim', 0) == 0 for value in values):
-                    total = sum(float(value) for value in values)
-                    metrics[metric_name] = total / float(model_count)
-                else:
-                    total = values[0]
-                    for value in values[1:]:
-                        total = total + value
-                    metrics[metric_name] = total / model_count
+                metrics[metric_name] = total / model_count
             elif proved_bound is None:
-                if all(getattr(value, 'ndim', 0) == 0 for value in values):
-                    total = sum(float(value) for value in values)
-                    best = total / float(len(values))
-                    metrics[metric_name] = (total + remaining * best) / float(model_count)
-                else:
-                    total = values[0]
-                    for value in values[1:]:
-                        total = total + value
-                    best = total / len(values)
-                    metrics[metric_name] = (total + remaining * best) / model_count
+                best = total / len(values)
+                metrics[metric_name] = (total + remaining * best) / model_count
             else:
                 offset = float(remaining * proved_bound)
-                if all(getattr(value, 'ndim', 0) == 0 for value in values):
-                    total = sum(float(value) for value in values)
-                    metrics[metric_name] = (total + offset) / float(model_count)
-                else:
-                    total = values[0]
-                    for value in values[1:]:
-                        total = total + value
-                    metrics[metric_name] = _reachable_affine(total, offset, float(model_count)) if isinstance(total, Array) else ((total + offset) / model_count)
+                metrics[metric_name] = _reachable_affine(total, offset, float(model_count)) if isinstance(total, Array) else ((total + offset) / model_count)
         predictions[name] = StructurePrediction(protein_complex=state_outputs[0].protein_complex, metrics=metrics)
     return predictions
 
@@ -624,7 +605,7 @@ def prepare_binder_redesign(protein_complex: dict[str, Protein], design_settings
     joint_decode_states = decode_states if len(decode_states) > 1 and settings.get('multitarget_tied_redesign', True) else {}
     return RedesignContext(decode_states, joint_decode_states, target_states or {prediction_state: redesign_complex}, multi_chain_binder, '+'.join(joint_decode_states))
 
-def distinct_sequence_candidates(mpnn_model: ProteinPredictor, redesign: RedesignContext, protein_complex: dict[str, Protein], binder: str, candidate_count: int, project_folder: str | None=None, redraws: int=3):
+def distinct_sequence_candidates(mpnn_model: ProteinPredictor, redesign: RedesignContext, protein_complex: dict[str, Protein], binder: str, candidate_count: int, project_folder: str | None=None, redraws: int=3, *, _claimed_out: list[str] | None=None):
     from bindcraft.af import accel
     drawn: set[str] = set()
     empty_redraws = 0
@@ -638,6 +619,8 @@ def distinct_sequence_candidates(mpnn_model: ProteinPredictor, redesign: Redesig
             if sequence in drawn or (project_folder and claim_redesigned_sequence(project_folder, sequence)):
                 continue
             drawn.add(sequence)
+            if _claimed_out is not None and project_folder:
+                _claimed_out.append(sequence)
             fresh += 1
             yield rotation_state, decoded_complex, designed_binder
             if len(drawn) >= candidate_count:
@@ -735,6 +718,7 @@ def redesign_and_validate_binders(protein_complex: dict[str, Protein],
         reprediction_started: float,
         reprediction_elapsed: float,
     ) -> tuple[bool, bool]:
+        """Score, log, persist, and promote one candidate; returns (recorded, limit_reached)."""
         predictions = ensemble.predictions
         expected_models = len(validation_models)
         state_model_counts = {
@@ -780,7 +764,10 @@ def redesign_and_validate_binders(protein_complex: dict[str, Protein],
                 limit_reached = True
         return recorded, limit_reached
 
-    cand_iter = distinct_sequence_candidates(mpnn_model, redesign, protein_complex, binder, candidate_count, project_folder)
+    claimed_pending: list[str] = []
+    cand_iter = distinct_sequence_candidates(
+        mpnn_model, redesign, protein_complex, binder, candidate_count, project_folder, _claimed_out=claimed_pending
+    )
     if use_batched_val:
         processed = 0
         exhausted = False
@@ -797,7 +784,7 @@ def redesign_and_validate_binders(protein_complex: dict[str, Protein],
                         exhausted = True
                         break
                     candidate_number += 1
-                    cand_seq = binder_assembly_sequence(designed_binder, binder) if project_folder else ''
+                    cand_seq = claimed_pending.pop() if claimed_pending else (binder_assembly_sequence(designed_binder, binder) if project_folder else '')
                     chunk.append((candidate_number, rotation_state, decoded_complex, designed_binder, cand_seq))
                     recorded_flags.append(False)
                 if not chunk:
@@ -847,14 +834,25 @@ def redesign_and_validate_binders(protein_complex: dict[str, Protein],
                         break
             finally:
                 if project_folder:
+                    to_release: list[str] = []
                     for idx, item in enumerate(chunk):
-                        if item[4] and not recorded_flags[idx]:
-                            release_redesigned_sequence(project_folder, item[4])
+                        if item[4] and not recorded_flags[idx] and item[4] not in to_release:
+                            to_release.append(item[4])
+                    for seq in claimed_pending:
+                        if seq and seq not in to_release:
+                            to_release.append(seq)
+                    claimed_pending.clear()
+                    for seq in to_release:
+                        try:
+                            release_redesigned_sequence(project_folder, seq)
+                        except Exception:
+                            pass
     else:
         for candidate_number, (rotation_state, decoded_complex, designed_binder) in enumerate(cand_iter, start=1):
-            candidate_seq = binder_assembly_sequence(designed_binder, binder) if project_folder else ''
+            candidate_seq = ''
             candidate_recorded = False
             try:
+                candidate_seq = claimed_pending[-1] if claimed_pending else (binder_assembly_sequence(designed_binder, binder) if project_folder else '')
                 protein_states = candidate_validation_states(redesign, designed_binder, binder, unbound_binder)
                 stage_filters = design_stage_filters(design_settings, protein_states, 'final', campaign_filters=design_settings.filters)
                 reprediction_started = time.time()
@@ -874,8 +872,17 @@ def redesign_and_validate_binders(protein_complex: dict[str, Protein],
                     if limit_reached:
                         break
             finally:
-                if project_folder and candidate_seq and not candidate_recorded:
-                    release_redesigned_sequence(project_folder, candidate_seq)
+                if project_folder:
+                    to_release = list(claimed_pending)
+                    if candidate_seq and candidate_seq not in to_release:
+                        to_release.append(candidate_seq)
+                    claimed_pending.clear()
+                    if not candidate_recorded:
+                        for seq in to_release:
+                            try:
+                                release_redesigned_sequence(project_folder, seq)
+                            except Exception:
+                                pass
     kept = sorted(accepted_binders, key=lambda candidate: -ranking_value(candidate.metrics, RANKING_METRIC))[:kept_sequence_count]
     if candidate_number < candidate_count and len(accepted_binders) < accepted_sequence_limit:
         print(exhausted_redesign_window(candidate_number, candidate_count), flush=True)

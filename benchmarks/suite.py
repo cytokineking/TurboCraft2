@@ -30,8 +30,10 @@ from __future__ import annotations
 
 import argparse
 import csv
+import hashlib
 import io
 import json
+import math
 import os
 import re
 import shutil
@@ -68,6 +70,7 @@ from benchmarks.spec import (
     EXPECTED_DEFAULT_TOTAL_ROUNDS,
     METAL_EPOCH_ID,
     MICRO_CASES,
+    TPU_EPOCH_ID,
     UPSTREAM_PARENT_VERSION,
     CampaignCaseSpec,
     CapacityRungSpec,
@@ -76,6 +79,7 @@ from benchmarks.spec import (
     build_warmup_cli_args,
 )
 from benchmarks.telemetry import (
+    AF2_CAMPAIGN_MODELS,
     GpuTelemetryMonitor,
     cache_dir_stats,
     check_host_preflight,
@@ -83,6 +87,8 @@ from benchmarks.telemetry import (
     collect_host_telemetry,
     make_hermetic_env,
     parse_metaljax_timing,
+    snapshot_runtime_env,
+    validate_af2_params_dir,
 )
 
 # Set only by the CLI for the duration of a diagnostic arm. Old worktrees
@@ -113,6 +119,20 @@ _event_log = globals().get("_event_log")
 
 CLI_IMPORT_SHIM = _IMPORT_GUARD_PREAMBLE + r"""
 import atexit, json as _json
+# Refuse silent AF2 weight download inside any benchmarked CLI process.
+try:
+    import bindcraft.model_weights as _mw
+    def _refuse_dl(destination):
+        raise RuntimeError(
+            f"Benchmark refused AF2 weight download to {destination}; pre-stage weights and set BINDCRAFT_AF2_PARAMS"
+        )
+    _mw.download_alphafold_parameters = _refuse_dl
+    _orig_af2_params = _mw.alphafold_parameters
+    def _checked_af2_params(download=True):
+        return _orig_af2_params(download=False)
+    _mw.alphafold_parameters = _checked_af2_params
+except Exception:
+    pass
 import bindcraft.cli as _bc_cli
 _jax_cache_events = {}
 _orig_ucc = getattr(_bc_cli, "use_campaign_compile_cache", None)
@@ -201,6 +221,227 @@ if _event_log:
                         source="synchronized_probe", selected_plan="full" if plan is None else
                         (str(plan) if plan != "auto" else None), reason="cache_not_attributed")
     _sample_start = time.monotonic_ns()
+"""
+
+# Authoritative ExecutedGraphRecord extraction, integrity gate, and TPU provenance helper
+# injected into isolated child scripts (reusing benchmarks.telemetry for env/weights/provenance).
+_EXECUTABLE_INSPECT_SNIPPET = r"""
+import math as _math
+from benchmarks import telemetry as _telemetry
+
+def _child_provenance(params_dir):
+    import importlib.metadata as _md
+    import platform as _pf
+    pkgs = {}
+    for pname in ("jax", "jaxlib", "libtpu"):
+        try:
+            pkgs[pname] = _md.version(pname)
+        except Exception:
+            pkgs[pname] = None
+    try:
+        devs = jax.devices()
+    except Exception:
+        devs = []
+    d0 = devs[0] if devs else None
+    git_prov = _telemetry._git_provenance(_repo)
+    git_sha = git_prov.get("git_sha")
+    if not git_sha:
+        sha_file = os.path.join(_repo, ".git_sha")
+        if os.path.isfile(sha_file):
+            try:
+                git_sha = open(sha_file, encoding="utf-8").read().strip() or None
+            except Exception:
+                pass
+    fp_info = _telemetry.compute_checkpoint_fingerprint(params_dir, min_file_bytes=1)
+    ckpt_fp = (
+        {k: fp_info[k] for k in ("fingerprint", "file_count", "total_bytes")}
+        if isinstance(fp_info, dict)
+        else None
+    )
+    env_snap = _telemetry.snapshot_runtime_env()
+    return {
+        "git_sha": git_sha,
+        "git_tree": git_prov.get("git_tree_hash"),
+        "device_kind": getattr(d0, "device_kind", None),
+        "chip_count": len(devs),
+        "python": _pf.python_version(),
+        "jax": pkgs["jax"],
+        "jaxlib": pkgs["jaxlib"],
+        "libtpu": pkgs["libtpu"],
+        "checkpoint_fingerprint": ckpt_fp,
+        "LIBTPU_INIT_ARGS": env_snap.get("LIBTPU_INIT_ARGS", ""),
+        "XLA_FLAGS": env_snap.get("XLA_FLAGS", ""),
+        "BC2_ENV": {k: v for k, v in env_snap.items() if k.startswith("BC2_")},
+    }
+
+def _block_weight_download():
+    try:
+        from bindcraft import model_weights as _mw
+        def _blocked(destination):
+            raise RuntimeError(f"Benchmark refused AF2 weight download to {destination}")
+        _mw.download_alphafold_parameters = _blocked
+    except Exception:
+        pass
+
+def _device_memory_stats():
+    try:
+        stats = jax.devices()[0].memory_stats() or {}
+        return {k: v for k, v in stats.items() if isinstance(v, (int, float, bool, str))}
+    except Exception:
+        return {}
+
+def _thaw_record_value(val):
+    from collections.abc import Mapping as _RecMapping
+    if isinstance(val, _RecMapping):
+        return {k: _thaw_record_value(v) for k, v in val.items()}
+    if isinstance(val, (tuple, list)):
+        return [_thaw_record_value(x) for x in val]
+    return val
+
+def _record_to_dict(rec):
+    if rec is None:
+        return None
+    if hasattr(rec, "to_dict") and callable(rec.to_dict):
+        return rec.to_dict()
+    if isinstance(rec, dict):
+        return _thaw_record_value(rec)
+    fields = (
+        "role", "model", "requested_attention_backend", "executed_attention_backend",
+        "executed_subbatch_size", "tri_attn_override", "tpu_kernel_policy",
+        "admission_status", "admission_metric", "admission_estimate_bytes",
+        "admission_budget_bytes", "memory_report", "hlo_report",
+        "fallback_history", "compile_wall_s", "executable_fingerprint",
+    )
+    out = {f: _thaw_record_value(getattr(rec, f)) for f in fields if hasattr(rec, f)}
+    return out if out else None
+
+def _extract_execution_info(model, mode):
+    exec_attr = "last_executed_grad_record" if mode == "grad" else "last_executed_val_record"
+    alias_attr = "last_grad_record" if mode == "grad" else "last_val_record"
+    compiled_attr = "last_compiled_grad_record" if mode == "grad" else "last_compiled_val_record"
+    rec_obj = getattr(model, exec_attr, None)
+    if rec_obj is None:
+        rec_obj = getattr(model, alias_attr, None)
+    source = "executed_graph_record"
+    if rec_obj is None:
+        rec_obj = getattr(model, compiled_attr, None)
+        if rec_obj is not None:
+            source = "compiled_graph_record"
+    raw_record = _record_to_dict(rec_obj)
+    if raw_record is None:
+        return {
+            "source": "missing",
+            "execution_record": None,
+            "memory_analysis": {},
+            "hlo_routing": {},
+            "fallback_history": [],
+            "executed_attention_backend": None,
+            "executed_subbatch_size": None,
+        }
+    exec_mem = dict(raw_record.get("memory_report") or {})
+    if exec_mem and "total_bytes" not in exec_mem and "claimed_bytes" in exec_mem:
+        exec_mem["total_bytes"] = int(exec_mem["claimed_bytes"] or 0)
+    exec_hlo = dict(raw_record.get("hlo_report") or {})
+    fb = raw_record.get("fallback_history")
+    return {
+        "source": source,
+        "execution_record": raw_record,
+        "memory_analysis": exec_mem,
+        "hlo_routing": exec_hlo,
+        "fallback_history": list(fb) if isinstance(fb, (list, tuple)) else [],
+        "executed_attention_backend": raw_record.get("executed_attention_backend"),
+        "executed_subbatch_size": raw_record.get("executed_subbatch_size"),
+    }
+
+def _validate_probe_integrity(mode, exec_info, output_summary, timings=None):
+    errors = []
+    exec_be = exec_info.get("executed_attention_backend")
+    if not exec_be or str(exec_be).strip().lower() in ("unknown", "none"):
+        errors.append(f"missing executed_attention_backend (got {exec_be!r})")
+    mem = exec_info.get("memory_analysis") or {}
+    if not mem or ("total_bytes" not in mem and "claimed_bytes" not in mem):
+        errors.append("missing memory_analysis")
+    else:
+        _mem_tot = int(mem.get("total_bytes") if mem.get("total_bytes") is not None else (mem.get("claimed_bytes") or 0))
+        _mem_peak = int(mem.get("peak_memory_in_bytes") or 0)
+        _mem_temp = int(mem.get("temp_size_in_bytes") or 0)
+        if _mem_tot <= 0 and _mem_peak <= 0 and _mem_temp <= 0:
+            errors.append("memory_analysis has zero/missing required bytes (peak/temp/total <= 0)")
+    hlo = exec_info.get("hlo_routing") or {}
+    if not hlo or not hlo.get("hlo_available"):
+        errors.append("missing hlo_routing")
+    out_sum = output_summary or {}
+    if out_sum.get("error"):
+        errors.append(f"output_summary error: {out_sum['error']}")
+    def _is_finite_num(v):
+        return isinstance(v, (int, float)) and not isinstance(v, bool) and _math.isfinite(float(v))
+    if isinstance(timings, dict):
+        for tk, tv in timings.items():
+            if not _is_finite_num(tv) or float(tv) <= 0.0:
+                errors.append(f"null or non-positive timing {tk}: {tv!r}")
+    if mode == "grad":
+        if not out_sum.get("loss_finite") or not _is_finite_num(out_sum.get("loss")):
+            errors.append(f"non-finite or missing grad loss: {out_sum.get('loss')!r}")
+        gnorms = out_sum.get("grad_l2_norms")
+        if not isinstance(gnorms, dict) or not gnorms:
+            errors.append(f"missing grad_l2_norms (got {type(gnorms).__name__})")
+        else:
+            bad_g = [k for k, v in gnorms.items() if not _is_finite_num(v)]
+            if bad_g:
+                errors.append(f"non-finite grad_l2_norms: {bad_g}")
+    else:
+        for mk in ("iptm", "plddt"):
+            if mk in out_sum:
+                if not _is_finite_num(out_sum[mk]):
+                    errors.append(f"non-finite val metric {mk}: {out_sum[mk]!r}")
+            else:
+                errors.append(f"missing val metric {mk}")
+    return errors
+
+def _tpu_summary_dict(model):
+    if jax.default_backend().lower() != "tpu" or not os.path.isfile(os.path.join(_pkg_dir, "_accel_tpu.py")):
+        return {}
+    try:
+        from bindcraft import _accel_tpu
+        return _accel_tpu.tpu_runtime_summary(
+            fast_kernels=getattr(model, "fast_kernels", True),
+            attention_backend=getattr(model, "attention_backend", None),
+        )
+    except Exception:
+        return {}
+
+def _summarize_scalar_out(out, mode):
+    summary = {}
+    try:
+        if mode == "grad":
+            loss_val = float(jax.device_get(out[2]))
+            summary["loss"] = round(loss_val, 6) if _math.isfinite(loss_val) else str(loss_val)
+            summary["loss_finite"] = bool(_math.isfinite(loss_val))
+            grads = out[1]
+            if isinstance(grads, dict):
+                g_norms = {}
+                for k, v in grads.items():
+                    arr = jax.device_get(v)
+                    gn = float((arr.astype("float64") ** 2).sum() ** 0.5)
+                    g_norms[k] = round(gn, 6) if _math.isfinite(gn) else str(gn)
+                summary["grad_l2_norms"] = g_norms
+        else:
+            preds = out
+            if isinstance(preds, dict) and preds:
+                p0 = next(iter(preds.values()))
+                mets = getattr(p0, "metrics", None)
+                if mets is not None:
+                    for mk in ("iptm", "ptm", "plddt"):
+                        try:
+                            if mk in mets:
+                                mv = jax.device_get(mets[mk])
+                                scalar = float(mv.mean()) if getattr(mv, "ndim", 0) > 0 else float(mv)
+                                summary[mk] = round(scalar, 6) if _math.isfinite(scalar) else str(scalar)
+                        except Exception:
+                            pass
+    except Exception as exc:
+        summary["error"] = str(exc)
+    return summary
 """
 
 # Shared Metal/CUDA kernel execution & memory inspection snippet for child scripts.
@@ -296,7 +537,7 @@ def inspect_kernel_execution(model, policy_attn):
         except Exception:
             return str(policy_attn), "stock", None, None, None
     tri_mul_mode = "stock"
-    if os.path.isfile(os.path.join(_pkg_dir, "_accel_cuda.py")):
+    if backend_name != "tpu" and os.path.isfile(os.path.join(_pkg_dir, "_accel_cuda.py")):
         try:
             from bindcraft import _accel_cuda
             if _accel_cuda.is_cuda_backend():
@@ -346,10 +587,13 @@ import jax.numpy as jnp
 from bindcraft.af2 import AlphaFoldDesignModel, padded_prediction_length
 from bindcraft.protein_preparation import initialize_design_trajectory
 from bindcraft.settings import build_design_settings, read_settings
-""" + _SYNC_TREE_SNIPPET + _KERNEL_TELEMETRY_SNIPPET + r"""
+""" + _SYNC_TREE_SNIPPET + _EXECUTABLE_INSPECT_SNIPPET + _KERNEL_TELEMETRY_SNIPPET + r"""
 cfg = json.loads(sys.argv[1])
+_telemetry.validate_af2_params_dir(cfg["params_dir"], required_models=(cfg["model_name"],), min_file_bytes=1)
+_block_weight_download()
 
 
+mem_stats_before = _device_memory_stats()
 settings_dict = {
     "target": cfg["target_preset"],
     "binder_lengths": [cfg["binder_len"], cfg["binder_len"]],
@@ -374,7 +618,7 @@ model_kwargs = {
     "num_recycle": int(cfg["num_recycle"]),
     "dropout": bool(cfg["dropout"]),
     "subbatch_size": cfg["subbatch_size"],
-    "attention_backend": "auto",
+    "attention_backend": cfg.get("attention_backend") or "auto",
     "use_cueq": False,
     "use_remat": True,
     "multi_chain_binders": multi_chain_binders,
@@ -409,6 +653,7 @@ out0 = run_once()
 cold_total_s = time.perf_counter() - t0
 if _event_log:
     record_sample("first_call", _sample_start)
+output_summary = _summarize_scalar_out(out0, cfg["mode"])
 del out0
 
 # Warmup calls
@@ -470,13 +715,38 @@ elif cfg["mode"] == "val":
             exec_subbatch = model.subbatch_size
 
 policy_attn = getattr(model, "last_attention_backend", getattr(model, "attention_backend", "unknown"))
-requested_attn = getattr(model, "requested_attention_backend", "auto")
-exec_attn, tri_mul_mode, metal_kernels_active, metal_plugin_sha256, metal_plugin_caps = inspect_kernel_execution(model, policy_attn)
+requested_attn = getattr(model, "requested_attention_backend", None) or cfg.get("attention_backend") or "auto"
+exec_attn_kernel, tri_mul_mode, metal_kernels_active, metal_plugin_sha256, metal_plugin_caps = inspect_kernel_execution(model, policy_attn)
 metal_dispatch_meta = collect_metal_dispatch_telemetry(model, policy_attn)
 mem_stats = collect_jax_memory_stats()
 
+mem_stats_after = _device_memory_stats()
+exec_info = _extract_execution_info(model, cfg["mode"])
+mem_analysis = exec_info["memory_analysis"]
+hlo_info = exec_info["hlo_routing"]
+fallback_history = exec_info["fallback_history"]
+native_routing = getattr(model, "last_tpu_routing", None)
+backend_str = str(jax.default_backend()).lower()
+exec_attn_out = (
+    exec_attn_kernel
+    if backend_str == "metal"
+    else (exec_info["executed_attention_backend"] or exec_attn_kernel or "unknown")
+)
+exec_subbatch = exec_info["executed_subbatch_size"] if exec_info["executed_subbatch_size"] is not None else exec_subbatch
+integrity_errors = _validate_probe_integrity(
+    cfg["mode"],
+    exec_info,
+    output_summary,
+    timings={"cold_total_s": cold_total_s, "warm_median_ms": med_ms},
+)
+prov = _child_provenance(cfg["params_dir"])
+
 out = {
-    "ok": True,
+    "ok": len(integrity_errors) == 0,
+    "integrity_errors": integrity_errors,
+    "execution_record_source": exec_info["source"],
+    "execution_record": exec_info["execution_record"],
+    "provenance": prov,
     "mode": cfg["mode"],
     "model_name": cfg["model_name"],
     "real_len": int(real_len),
@@ -489,9 +759,17 @@ out = {
     "samples_ms": [round(x, 3) for x in samples_ms],
     "jax_peak_vram_gib": jax_peak_gib(mem_stats),
     "jax_memory_stats": mem_stats,
+    "memory_analysis": mem_analysis,
+    "hlo_routing": hlo_info,
+    "fallback_history": fallback_history,
+    "native_tpu_routing": native_routing if isinstance(native_routing, dict) else None,
+    "tpu_runtime_summary": _tpu_summary_dict(model),
+    "device_memory_stats_before": mem_stats_before,
+    "device_memory_stats_after": mem_stats_after,
+    "output_summary": output_summary,
     "requested_attention_backend": requested_attn,
     "policy_attention_backend": policy_attn,
-    "executed_attention_backend": exec_attn,
+    "executed_attention_backend": exec_attn_out,
     "executed_subbatch_size": exec_subbatch,
     "tri_mul_mode": tri_mul_mode,
     "metal_kernels_active": metal_kernels_active,
@@ -501,6 +779,7 @@ out = {
     **metal_dispatch_meta,
     "fast_kernels": getattr(model, "fast_kernels", False),
     "backend": jax.default_backend(),
+    "effective_env": _telemetry.snapshot_runtime_env(),
     "effective_allocator": os.environ.get("XLA_PYTHON_CLIENT_ALLOCATOR") or "default",
     "effective_jax_cache_dir": str(getattr(jax.config, "jax_compilation_cache_dir", "") or ""),
     "effective_min_compile_secs": getattr(jax.config, "jax_persistent_cache_min_compile_time_secs", None),
@@ -516,10 +795,13 @@ import jax
 from bindcraft.af2 import AlphaFoldDesignModel, padded_prediction_length
 from bindcraft.protein_preparation import initialize_design_trajectory
 from bindcraft.settings import build_design_settings, read_settings
-""" + _SYNC_TREE_SNIPPET + _KERNEL_TELEMETRY_SNIPPET + r"""
+""" + _SYNC_TREE_SNIPPET + _EXECUTABLE_INSPECT_SNIPPET + _KERNEL_TELEMETRY_SNIPPET + r"""
 cfg = json.loads(sys.argv[1])
+_telemetry.validate_af2_params_dir(cfg["params_dir"], required_models=(cfg["model_name"],), min_file_bytes=1)
+_block_weight_download()
 
 
+mem_stats_before = _device_memory_stats()
 settings_dict = {
     "target": cfg["target_preset"],
     "binder_lengths": [cfg["binder_len"], cfg["binder_len"]],
@@ -543,8 +825,8 @@ model_kwargs = {
     "data_dir": cfg["params_dir"],
     "num_recycle": int(cfg["num_recycle"]),
     "dropout": bool(cfg["dropout"]),
-    "subbatch_size": None,  # Forced unchunked physical ceiling probe
-    "attention_backend": "auto",
+    "subbatch_size": cfg.get("subbatch_size", None),  # None = forced unchunked probe; "auto" = normal admission
+    "attention_backend": cfg.get("attention_backend") or "auto",
     "use_cueq": False,
     "use_remat": True,
     "multi_chain_binders": multi_chain_binders,
@@ -598,6 +880,7 @@ sync_tree(out0)
 cold_total_s = time.perf_counter() - t0
 if _event_log:
     record_sample("first_call", _sample_start)
+output_summary = _summarize_scalar_out(out0, "grad")
 del out0  # Release before warm steps so prior outputs never inflate memory frontier
 
 warm_ms = []
@@ -613,28 +896,136 @@ for _ in range(2):
     del out_w
 
 policy_attn = getattr(model, "last_attention_backend", getattr(model, "attention_backend", "unknown"))
-requested_attn = getattr(model, "requested_attention_backend", "auto")
-exec_attn, tri_mul_mode, metal_kernels_active, metal_plugin_sha256, metal_plugin_caps = inspect_kernel_execution(model, policy_attn)
+requested_attn = getattr(model, "requested_attention_backend", None) or cfg.get("attention_backend") or "auto"
+exec_attn_kernel, tri_mul_mode, metal_kernels_active, metal_plugin_sha256, metal_plugin_caps = inspect_kernel_execution(model, policy_attn)
 metal_dispatch_meta = collect_metal_dispatch_telemetry(model, policy_attn)
 mem_stats = collect_jax_memory_stats()
+mem_stats_after = _device_memory_stats()
+exec_info = _extract_execution_info(model, "grad")
+backend_str = str(jax.default_backend()).lower()
+is_metal_backend = (backend_str == "metal")
+is_tpu_backend = (backend_str == "tpu")
+exec_attn_rec = exec_info["executed_attention_backend"]
+exec_attn = exec_attn_kernel if is_metal_backend else (exec_attn_rec or exec_attn_kernel or "unknown")
 shape_sb = getattr(model, "shape_subbatch_size", None)
-exec_sb = next(iter(shape_sb.values())) if (isinstance(shape_sb, dict) and shape_sb) else None
-# On Metal, attention_backend='auto' natively selects the 'chunked' policy token while subbatch_size remains None;
-# only subbatch_size != None (any backend) or CUDA chunked attention fallback counts as chunked_fallback!
-is_metal_backend = (str(jax.default_backend()).lower() == "metal")
-used_chunked = (exec_sb is not None) or (not is_metal_backend and policy_attn == "chunked")
-status = "chunked_fallback" if used_chunked else "ok"
+exec_sb_shape = next(iter(shape_sb.values())) if (isinstance(shape_sb, dict) and shape_sb) else None
+exec_sb = exec_info["executed_subbatch_size"] if exec_info["executed_subbatch_size"] is not None else exec_sb_shape
+mem_analysis = exec_info["memory_analysis"]
+hlo_info = exec_info["hlo_routing"]
+fallback_history = exec_info["fallback_history"]
+native_routing = getattr(model, "last_tpu_routing", None)
+warm_grad_med_ms = statistics.median(warm_ms)
+integrity_errors = _validate_probe_integrity(
+    "grad",
+    exec_info,
+    output_summary,
+    timings={"cold_total_s": cold_total_s, "warm_grad_ms": warm_grad_med_ms},
+)
+fallback_occurred = bool(fallback_history and any(
+    isinstance(ev, dict) and ev.get("event") in ("fallback_to_chunked", "runtime_oom_fallback_to_chunked")
+    for ev in fallback_history
+)) or (not is_metal_backend and exec_attn == "chunked" and cfg.get("attention_backend") != "chunked")
+
+tpu_summary = _tpu_summary_dict(model) if is_tpu_backend else {}
+exec_rec = exec_info.get("execution_record") or {}
+exec_tri_override = exec_rec.get("tri_attn_override")
+exec_dispatch_modes = set()
+for _ev in fallback_history:
+    if isinstance(_ev, dict) and _ev.get("event") == "selected":
+        for _dm in (_ev.get("dispatch_modes") or ()):
+            exec_dispatch_modes.add(str(_dm))
+_small_thresh = tpu_summary.get("tri_attn_small_threshold")
+if _small_thresh is None and isinstance(native_routing, dict):
+    _small_thresh = native_routing.get("small_threshold")
+_native_mode = (native_routing.get("mode") if isinstance(native_routing, dict) else None)
+tpu_bchunk_expected = bool(
+    is_tpu_backend
+    and exec_attn == "pallas"
+    and (
+        exec_tri_override == "bchunk"
+        or _native_mode == "bchunk"
+        or ("bchunk" in exec_dispatch_modes and not (exec_dispatch_modes - {"bchunk"}))
+        or (isinstance(_small_thresh, (int, float)) and _small_thresh > 0 and grad_padded_len < _small_thresh)
+    )
+)
+tpu_bchunk_verified = (bool(hlo_info.get("has_bchunk")) if hlo_info.get("hlo_available") else None) if is_tpu_backend else None
+tpu_mosaic_expected = bool(
+    is_tpu_backend
+    and tpu_summary.get("flash_triangle_attention") == "pallas_tpu_tri_attn"
+    and not tpu_bchunk_expected
+)
+# NEVER mistake generic Mosaic calls (like pallas_ln) for triangle attention calls!
+tpu_tri_attn_present = bool(hlo_info.get("has_tc2_tri_attn_call"))
+tpu_mosaic_verified = (tpu_tri_attn_present if hlo_info.get("hlo_available") else None) if is_tpu_backend else None
+prov = _child_provenance(cfg["params_dir"])
+
+# On Metal, attention_backend='auto' natively selects the 'chunked' policy token / FlashAttention kernel while subbatch_size remains None;
+# only subbatch_size != None (any backend), explicit fallback, or non-Metal chunked attention counts as chunked_fallback!
+used_chunked = (exec_sb is not None) or (
+    not is_metal_backend
+    and ((exec_attn == "chunked") if exec_attn_rec else (policy_attn == "chunked"))
+)
+if integrity_errors:
+    status = "integrity_failed"
+elif used_chunked:
+    status = "chunked_fallback"
+elif tpu_mosaic_expected and tpu_mosaic_verified is False:
+    if tpu_bchunk_verified is True and exec_attn == "pallas":
+        # Small-shape bchunk routed legitimately through the native Pallas path.
+        status = "ok"
+    else:
+        status = "no_mosaic_in_hlo"
+elif tpu_bchunk_expected and tpu_bchunk_verified is False:
+    status = "no_bchunk_in_hlo"
+else:
+    status = "ok"
 
 out = {
     "status": status,
-    "ok": status == "ok",
+    "ok": (status == "ok") and (len(integrity_errors) == 0),
+    "integrity_errors": integrity_errors,
+    "execution_record_source": exec_info["source"],
+    "execution_record": exec_info["execution_record"],
+    "provenance": prov,
     "total_len": int(cfg["total_len"]),
     "real_len": int(real_len),
     "grad_padded_len": int(grad_padded_len),
     "cold_total_s": round(cold_total_s, 4),
     "warm_grad_ms": round(statistics.median(warm_ms), 3),
+    "warm_samples_ms": [round(x, 3) for x in warm_ms],
     "jax_peak_vram_gib": jax_peak_gib(mem_stats),
     "jax_memory_stats": mem_stats,
+    "memory_analysis": mem_analysis,
+    "hlo_routing": hlo_info,
+    "fallback_history": fallback_history,
+    "fallback_occurred": fallback_occurred,
+    "tpu_routing": {
+        "is_tpu": is_tpu_backend,
+        "requested_attention_backend": cfg.get("attention_backend") or "auto",
+        "executed_attention_backend": exec_attn,
+        "executed_subbatch_size": exec_sb,
+        "fallback_occurred": fallback_occurred,
+        "tpu_mosaic_expected": tpu_mosaic_expected,
+        "tpu_mosaic_verified": tpu_mosaic_verified,
+        "tpu_bchunk_expected": tpu_bchunk_expected,
+        "tpu_bchunk_verified": tpu_bchunk_verified,
+        "has_tc2_tri_attn_call": bool(hlo_info.get("has_tc2_tri_attn_call")),
+        "tc2_tri_attn_count": int(hlo_info.get("tc2_tri_attn_count", 0) or 0),
+        "other_mosaic_count": int(hlo_info.get("other_mosaic_count", 0) or 0),
+        "has_bchunk": bool(hlo_info.get("has_bchunk")),
+        "has_query_chunk": bool(hlo_info.get("has_query_chunk")),
+        "has_mosaic_custom_call": bool(hlo_info.get("has_mosaic_custom_call")),
+        "tpu_custom_call_count": int(hlo_info.get("tpu_custom_call_count", 0) or 0),
+        "hlo_has_tpu_custom_call": bool(hlo_info.get("hlo_has_tpu_custom_call") or (hlo_info.get("tpu_custom_call_count", 0) or 0) > 0),
+        "hlo_has_mosaic": bool(hlo_info.get("hlo_has_mosaic") or hlo_info.get("has_mosaic_custom_call")),
+        "hlo_custom_call_targets": hlo_info.get("hlo_custom_call_targets", []),
+        "mosaic_call_names": hlo_info.get("mosaic_call_names", []),
+        "native_tpu_routing": native_routing if isinstance(native_routing, dict) else None,
+        "tpu_runtime_summary": tpu_summary,
+    },
+    "device_memory_stats_before": mem_stats_before,
+    "device_memory_stats_after": mem_stats_after,
+    "output_summary": output_summary,
     "requested_attention_backend": requested_attn,
     "policy_attention_backend": policy_attn,
     "executed_attention_backend": exec_attn,
@@ -648,6 +1039,7 @@ out = {
     "auto_unchunked_eligible": auto_unchunked_eligible,
     "fast_kernels": getattr(model, "fast_kernels", False),
     "backend": jax.default_backend(),
+    "effective_env": _telemetry.snapshot_runtime_env(),
     "effective_allocator": os.environ.get("XLA_PYTHON_CLIENT_ALLOCATOR") or "default",
 }
 print("TC2_BENCH_JSON:" + json.dumps(out), flush=True)
@@ -1052,6 +1444,82 @@ def _preserve_failed_diagnostics(
     return str(dst)
 
 
+def _normalize_metric_value(raw: str | None) -> str | float | None:
+    s = (raw or "").strip()
+    if not s:
+        return None
+    try:
+        v = float(s)
+    except ValueError:
+        return s
+    if math.isnan(v):
+        return "nan"
+    if math.isinf(v):
+        return "+inf" if v > 0 else "-inf"
+    return float(f"{0.0 if v == 0.0 else v:.6f}")
+
+
+def _refold_candidate_index(design_name: str, fallback_idx: int) -> int:
+    m = re.search(r"_(?:candidate|seq)(\d+)$", (design_name or "").strip())
+    return int(m.group(1)) if m else fallback_idx
+
+
+def _trajectory_output_hash(
+    row: dict[str, str],
+    refold_rows_for_design: list[dict[str, str]],
+    *,
+    trajectory_index: int | None = None,
+) -> str:
+    """Compute a rename-invariant schema_v=2 16-hex SHA256 fingerprint of trajectory + refolded outputs.
+
+    Keyed by stable trajectory/candidate indices, sequence string, and normalized finite/missing/nonfinite
+    metrics so renaming a design folder or design prefix never alters `output_hash`.
+    """
+    seq = (row.get("Binder_Sequence") or "").strip()
+    terminated = (row.get("terminated") or "").strip()
+    if not seq and not terminated and not refold_rows_for_design:
+        return ""
+    tid = trajectory_index
+    if tid is None and (row.get("trajectory") or "").strip():
+        try:
+            tid = int(float(row["trajectory"]))
+        except ValueError:
+            tid = None
+    payload: dict[str, Any] = {
+        "schema_v": 2,
+        "trajectory_index": tid,
+        "binder_sequence": seq,
+        "terminated": terminated,
+        "metrics": {
+            key: _normalize_metric_value(row.get(key))
+            for key in ("i_pTM", "pLDDT", "i_pAE", "pTM", "Interface_Residues", "Unbound_Binder_pLDDT", "Binder_RMSD")
+        },
+    }
+    if refold_rows_for_design:
+        norm_refs = []
+        for pos, rr in enumerate(refold_rows_for_design):
+            cidx = _refold_candidate_index(rr.get("design") or "", pos + 1)
+            norm_refs.append({
+                "candidate_index": cidx,
+                "binder_sequence": (rr.get("Binder_Sequence") or "").strip(),
+                "outcome": (rr.get("outcome") or "").strip(),
+                "metrics": {
+                    k: _normalize_metric_value(rr.get(k))
+                    for k in ("i_pTM", "pLDDT", "i_pAE")
+                },
+            })
+        norm_refs.sort(
+            key=lambda r: (
+                r["candidate_index"],
+                r["binder_sequence"],
+                r["outcome"],
+                json.dumps(r["metrics"], sort_keys=True, separators=(",", ":")),
+            )
+        )
+        payload["refolded"] = norm_refs
+    return hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()[:16]
+
+
 def _parse_batched_stdout_markers(
     ts_rel: float,
     line: str,
@@ -1133,14 +1601,16 @@ def parse_campaign_outputs(
     meta_path = proj_path / "campaign_metadata.json"
     campaign_meta = json.loads(meta_path.read_text(encoding="utf-8")) if meta_path.is_file() else {}
 
-    # Count refolded candidates per base design name (`2_Refolded/!_Refolded.csv` uses `<design>_candidateN`;
+    # Count and group refolded candidates per base design name (`2_Refolded/!_Refolded.csv` uses `<design>_candidateN`;
     # also tolerate `_seqN` for legacy/ranked tables).
     refolds_by_design: Counter[str] = Counter()
+    refold_rows_by_design: dict[str, list[dict[str, str]]] = {}
     for row in refold_rows:
         d = (row.get("design") or "").strip()
         base = re.sub(r"_(?:candidate|seq)\d+$", "", d)
         if base:
             refolds_by_design[base] += 1
+            refold_rows_by_design.setdefault(base, []).append(row)
 
     per_traj: list[dict[str, Any]] = []
     worker_ids: set[str] = set()
@@ -1148,7 +1618,9 @@ def parse_campaign_outputs(
         t_parsed = _parse_timing_field(row.get("Timing", ""))
         dname = (row.get("design") or "").strip()
         dhash = (row.get("hash") or "").strip()
+        binder_seq = (row.get("Binder_Sequence") or "").strip()
         tid = int(float(row["trajectory"])) if row.get("trajectory") else (idx + 1)
+        out_hash = _trajectory_output_hash(row, refold_rows_by_design.get(dname, []), trajectory_index=tid)
         blen = int(float(row["length"])) if row.get("length") else 0
         if "worker" in t_parsed:
             worker_ids.add(str(t_parsed["worker"]))
@@ -1157,6 +1629,9 @@ def parse_campaign_outputs(
             "trajectory": tid,
             "design": dname,
             "hash": dhash,
+            "Binder_Sequence": binder_seq,
+            "output_hash": out_hash,
+            "output_hash_schema_v": 2,
             "length": blen,
             "terminated": (row.get("terminated") or "").strip(),
             "design_s": round(float(t_parsed.get("design", 0.0)), 3),
@@ -1175,6 +1650,8 @@ def parse_campaign_outputs(
     per_traj.sort(key=lambda r: r["trajectory"])
     n_done = len(per_traj)
     design_hashes = [r["hash"] for r in per_traj]
+    output_hashes = [r["output_hash"] for r in per_traj]
+    binder_sequences = [r["Binder_Sequence"] for r in per_traj]
     realized_lengths = [r["length"] for r in per_traj]
     losses_rows_per_traj = [r["losses_rows"] for r in per_traj]
     stage_counts_per_traj = [r["stage_counts"] for r in per_traj]
@@ -1435,6 +1912,17 @@ def parse_campaign_outputs(
         elif expected_n_trajs >= 2 and t_warm_s is None:
             integrity_errors.append("missing monotonic t_warm_s timing")
 
+    refold_accepted_count = sum(
+        1 for rr in refold_rows
+        if (rr.get("outcome") or "").strip().lower() in ("passed", "accepted")
+    )
+    refold_failure_reasons: Counter[str] = Counter()
+    for rr in refold_rows:
+        out_val = (rr.get("outcome") or "").strip()
+        if out_val.lower() not in ("passed", "accepted", ""):
+            reason = (rr.get("failed_filters") or rr.get("failure_reason") or rr.get("reason") or out_val).strip()
+            refold_failure_reasons[reason] += 1
+
     return {
         "ok": len(integrity_errors) == 0,
         "integrity_errors": integrity_errors,
@@ -1458,7 +1946,12 @@ def parse_campaign_outputs(
         "mpnn_start_ts_s": [round(x, 3) for x in mpnn_start_ts],
         "completed_trajs": n_done,
         "refolded_count": len(refold_rows),
+        "refold_accepted_count": refold_accepted_count,
+        "refold_failure_reasons": dict(refold_failure_reasons),
         "design_hashes": design_hashes,
+        "output_hashes": output_hashes,
+        "output_hash_schema_v": 2,
+        "binder_sequences": binder_sequences,
         "realized_lengths": realized_lengths,
         "losses_rows_per_traj": losses_rows_per_traj,
         "stage_counts_per_traj": stage_counts_per_traj,
@@ -1481,6 +1974,7 @@ def run_micro_probe(
     arm_supports_fk: bool,
     gpu_index: int = 0,
     cuda_visible_devices: str | None = None,
+    attention_backend: str = "auto",
     extra_env: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     """Run one isolated Tier 1 microbenchmark probe (grad OR val) in a fresh 4-cache subprocess."""
@@ -1492,6 +1986,8 @@ def run_micro_probe(
             isolation_root=iso_dir,
             cuda_visible_devices=cuda_visible_devices,
             extra_env=extra_env,
+            verify_params=True,
+            required_models=(case.grad_model if mode == "grad" else case.val_model,),
         )
         cfg = {
             "target_preset": case.target_preset,
@@ -1501,6 +1997,7 @@ def run_micro_probe(
             "num_recycle": case.grad_recycles if mode == "grad" else case.val_recycles,
             "dropout": case.grad_dropout if mode == "grad" else case.val_dropout,
             "subbatch_size": "auto",
+            "attention_backend": attention_backend,
             "params_dir": os.path.realpath(params_dir),
             "warmup_reps": case.warmup_reps,
             "timed_reps": case.timed_reps,
@@ -1557,6 +2054,7 @@ def run_tier1_micros(
     gpu_index: int = 0,
     cuda_visible_devices: str | None = None,
     probe_filter: tuple[tuple[str, str], ...] | None = None,
+    attention_backend: str = "auto",
     extra_env: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     out: dict[str, Any] = {}
@@ -1590,6 +2088,7 @@ def run_tier1_micros(
                 arm_supports_fk=arm_supports_fk,
                 gpu_index=gpu_index,
                 cuda_visible_devices=cuda_visible_devices,
+                attention_backend=attention_backend,
                 extra_env=extra_env,
             )
             case_out[mode] = r
@@ -1660,6 +2159,8 @@ def _run_single_campaign_invocation(
             xdg_cache_dir=shared_cache_dirs["xdg_cache"],
             cuda_visible_devices=cuda_visible_devices,
             extra_env=extra_env,
+            verify_params=True,
+            required_models=AF2_CAMPAIGN_MODELS,
         )
     else:
         env, cache_paths = make_hermetic_env(
@@ -1668,6 +2169,8 @@ def _run_single_campaign_invocation(
             isolation_root=iso_dir,
             cuda_visible_devices=cuda_visible_devices,
             extra_env=extra_env,
+            verify_params=True,
+            required_models=AF2_CAMPAIGN_MODELS,
         )
 
     traj_header_ts: dict[int, float] = {}
@@ -1739,6 +2242,7 @@ def _run_single_campaign_invocation(
     if timing is not None:
         parsed["metaljax_timing"] = timing
     parsed["gpu_telemetry"] = telem
+    parsed["effective_env"] = snapshot_runtime_env(env)
     if effective_allocator_box:
         parsed["effective_allocator"] = effective_allocator_box[-1]
     cache_after = cache_dir_stats(cache_paths["jax_cache"])
@@ -1885,6 +2389,8 @@ def run_tier2_campaigns(
                         params_dir=params_dir,
                         isolation_root=iso_wu,
                         cuda_visible_devices=cuda_visible_devices,
+                        verify_params=True,
+                        required_models=AF2_CAMPAIGN_MODELS,
                     )
                     wu_args = build_warmup_cli_args(
                         example_path=example_path,
@@ -2022,6 +2528,7 @@ def run_tier3_capacity(
     gpu_index: int = 0,
     cuda_visible_devices: str | None = None,
     max_rung_len: int | None = None,
+    attention_backend: str = "auto",
     extra_env: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     """Run fresh-subprocess unchunked gradient ladder (179..1280 aa), separating OOM vs chunked fallback."""
@@ -2042,6 +2549,8 @@ def run_tier3_capacity(
                 isolation_root=iso_dir,
                 cuda_visible_devices=cuda_visible_devices,
                 extra_env=extra_env,
+                verify_params=True,
+                required_models=(rung.model,),
             )
             cfg = {
                 "total_len": rung.total_len,
@@ -2050,6 +2559,7 @@ def run_tier3_capacity(
                 "model_name": rung.model,
                 "num_recycle": rung.num_recycle,
                 "dropout": rung.dropout,
+                "attention_backend": attention_backend,
                 "params_dir": os.path.realpath(params_dir),
                 "scratch_dir": iso_dir,
                 "fast_kernels": fast_kernels if arm_supports_fk else None,
@@ -2302,12 +2812,18 @@ def main(argv: list[str] | None = None) -> int:
     repo_dir = os.path.realpath(args.repo_dir)
     # Preserve venv symlink path (abspath, NOT realpath!) before changing child cwd
     py_bin = os.path.abspath(args.py_bin)
-    telemetry = collect_host_telemetry(py_bin, cuda_visible_devices=args.cuda_visible_devices)
+    telemetry = collect_host_telemetry(
+        py_bin,
+        cuda_visible_devices=args.cuda_visible_devices,
+        repo_dir=repo_dir,
+    )
     backend = telemetry.get("backend", "cpu")
     sku = telemetry["hardware_sku"]
     gpu_index = int(telemetry.get("gpu_index", 0))
     pinned_cuda_vis = telemetry.get("pinned_cuda_visible_devices") if backend == "cuda" else args.cuda_visible_devices
-    epoch_id = args.epoch_id or (METAL_EPOCH_ID if backend == "metal" else CUDA13_EPOCH_ID)
+    epoch_id = args.epoch_id or (
+        METAL_EPOCH_ID if backend == "metal" else (TPU_EPOCH_ID if backend == "tpu" else CUDA13_EPOCH_ID)
+    )
     preflight = check_host_preflight(telemetry, expected_epoch=epoch_id)
     git_dirty = _git_is_dirty(repo_dir)
 
@@ -2340,6 +2856,14 @@ def main(argv: list[str] | None = None) -> int:
     if not args.params_dir or not os.path.isdir(args.params_dir):
         print(f"ERROR: --params-dir (or BINDCRAFT_AF2_PARAMS) must point to AF2 weights dir, got {args.params_dir!r}", file=sys.stderr)
         return 2
+    if backend in ("tpu", "cuda", "metal"):
+        try:
+            telemetry["checkpoint_fingerprint"] = validate_af2_params_dir(
+                args.params_dir, required_models=AF2_CAMPAIGN_MODELS
+            )
+        except ValueError as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return 2
 
     if not preflight["ok"] and not args.skip_preflight_fail:
         print(f"ERROR: Host preflight failed: {preflight['issues']}", file=sys.stderr)
@@ -2504,7 +3028,7 @@ def main(argv: list[str] | None = None) -> int:
                     max_rung_len=args.max_capacity_len,
                 )
                 for rung_rec in rec_tiers["capacity"].get("rungs", []):
-                    if rung_rec.get("status") in ("timeout", "error", "killed_sigkill"):
+                    if rung_rec.get("status") in ("timeout", "error", "killed_sigkill", "integrity_failed"):
                         all_ok = False
 
             arm_allocator_policy = _derive_arm_allocator_policy(

@@ -45,6 +45,9 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
+_wrap_tpu_remat = modules._wrap_tpu_remat
+_run_evoformer_layer_stack = modules._run_evoformer_layer_stack
+
 def create_extra_msa_feature(batch, num_extra_msa):
   """Expand extra_msa into 1hot and concat with other extra msa features.
   We do this as late as possible as the one_hot extra msa can be very large.
@@ -398,8 +401,7 @@ class EmbeddingsAndEvoformer(hk.Module):
             safe_key=safe_subkey)
         return (extra_evoformer_output, safe_key)
 
-      if gc.use_remat:
-        extra_evoformer_fn = hk.remat(extra_evoformer_fn)
+      extra_evoformer_fn = _wrap_tpu_remat(extra_evoformer_fn, gc)
 
       safe_key, safe_subkey = prng.safe_split(safe_key, skip=skip_all_dropout)
       extra_evoformer_stack = layer_stack.layer_stack(
@@ -437,16 +439,16 @@ class EmbeddingsAndEvoformer(hk.Module):
             safe_key=safe_subkey)
         return (evoformer_output, safe_key)
 
-      if gc.use_remat:
-        evoformer_fn = hk.remat(evoformer_fn)
-
       safe_key, safe_subkey = prng.safe_split(safe_key, skip=skip_all_dropout)
-      evoformer_stack = layer_stack.layer_stack(
-          c.evoformer_num_block, use_rng=not skip_all_dropout)(
-          evoformer_fn)
 
       def run_evoformer(evoformer_input):
-        evoformer_output, _ = evoformer_stack((evoformer_input, safe_subkey))
+        evoformer_output, _ = _run_evoformer_layer_stack(
+            c.evoformer_num_block,
+            evoformer_fn,
+            (evoformer_input, safe_subkey),
+            gc,
+            use_rng=not skip_all_dropout,
+        )
         return evoformer_output
 
       evoformer_output = run_evoformer(evoformer_input)
@@ -685,8 +687,7 @@ class SingleTemplateEmbedding(hk.Module):
           safe_key=safe_subkey)
       return (act, safe_key)
 
-    if gc.use_remat:
-      template_iteration_fn = hk.remat(template_iteration_fn)
+    template_iteration_fn = _wrap_tpu_remat(template_iteration_fn, gc)
 
     safe_key, safe_subkey = prng.safe_split(safe_key, skip=skip_all_dropout)
     template_stack = layer_stack.layer_stack(

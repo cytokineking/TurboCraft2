@@ -156,10 +156,12 @@ class _LayerStack(hk.Module):
       scanned = LayerStackScanned(i=jnp.arange(count, dtype=jnp.int32),
                                   args_ys=args_ys)
 
-      # Always use hk.scan (never raw jax.lax.scan): hk.remat and nested Haiku
-      # modules inside `layer` require hk.scan's internal_state threading and
-      # push_jax_trace_level() to avoid leaking uint32[2] RNG tracers.
-      # When self._use_rng is False, carry.rng is None so per-layer splits are skipped.
+      # Always use hk.scan (never raw jax.lax.scan): Haiku's internal trace-level
+      # and parameter frame stay consistent under JAX AOT lower().compile(), and
+      # hk.remat / nested Haiku modules inside `layer` require hk.scan's
+      # internal_state threading and push_jax_trace_level() to avoid leaking
+      # uint32[2] RNG tracers. When self._use_rng is False, carry.rng is None so
+      # per-layer PRNG splits are skipped.
       carry, zs = hk.scan(
           layer, carry, scanned, length=count, unroll=self._unroll)
       return carry.x, zs

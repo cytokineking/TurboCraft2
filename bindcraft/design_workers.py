@@ -67,6 +67,26 @@ def selected_design_gpus(gpu_ids: str | int | list | None=None) -> list[str]:
         raise ValueError(f'requested GPUs {missing} are not visible to this process')
     return list(dict.fromkeys(aliases[device] for device in requested))
 
+def visible_design_tpus() -> list[str]:
+    parent_chips = os.environ.get('BINDCRAFT_TPU_PARENT_CHIPS', '').strip()
+    if parent_chips:
+        return [tok.strip() for tok in parent_chips.split(',') if tok.strip()]
+    from bindcraft import _tpu
+    return _tpu.visible_tpu_chips()
+
+def selected_design_tpus(tpu_ids: str | int | list | None=None) -> list[str]:
+    chips = visible_design_tpus()
+    # Parent already resolved logical ordinals to physical chip IDs; never re-index them.
+    if os.environ.get('BINDCRAFT_TPU_PARENT_RESOLVED', '').strip() == '1' and os.environ.get('BINDCRAFT_TPU_PARENT_CHIPS', '').strip():
+        return chips
+    if os.environ.get('BINDCRAFT_TPU_SINGLE_CHIP_RESOLVED', '').strip() == '1' and len(chips) == 1:
+        return chips
+    from bindcraft import _tpu
+    selected, missing = _tpu.resolve_tpu_chip_selection(chips, tpu_ids)
+    if missing:
+        raise ValueError(f'requested TPU chips {missing} are not visible to this process')
+    return selected
+
 def design_gpu_memory_gb() -> dict[str, tuple[float, float]]:
     try:
         listing = subprocess.run(['nvidia-smi', '--query-gpu=uuid,memory.free,memory.total', '--format=csv,noheader,nounits'], capture_output=True, text=True, check=True).stdout
@@ -378,6 +398,11 @@ def worker_cpu_slices(worker_count: int) -> list[list[int]]:
 PACKED_LAUNCH_STAGGER_SECONDS = 0.0
 
 def design_worker_launch_stagger(settings: dict) -> float:
+    from bindcraft import _tpu
+    if _tpu.tpu_requested() or os.environ.get('BINDCRAFT_TPU_PARENT_CHIPS', '').strip():
+        tpu_stagger = os.environ.get('BC2_TPU_WORKER_STAGGER', '')
+        if tpu_stagger.strip() != '':
+            return max(0.0, float(tpu_stagger))
     return float(os.environ.get('BINDCRAFT_WORKER_LAUNCH_STAGGER', settings.get('worker_launch_stagger', PACKED_LAUNCH_STAGGER_SECONDS)))
 
 def campaign_length_buckets(settings: dict) -> tuple[tuple[int, ...], ...]:
@@ -414,7 +439,27 @@ def worker_residue_count(settings: dict, worker: dict, residue_count: int | None
     from bindcraft.protein_preparation import design_residue_count
     return design_residue_count({**settings, 'binder_lengths': list(worker['lengths'])}) if worker.get('lengths') else residue_count or 0
 
+def _plan_tpu_design_workers(settings: dict, residue_count: int | None=None, trajectory_budget: int | None=None) -> list[dict]:
+    selector = os.environ.get('BINDCRAFT_TPU_IDS', os.environ.get('BINDCRAFT_GPU_IDS', settings.get('gpu_ids')))
+    chips = selected_design_tpus(selector)
+    if not chips:
+        return []
+    worker_limit = int(os.environ.get('BINDCRAFT_DESIGN_WORKERS', settings.get('design_workers') or 0))
+    # One isolated worker process per physical TPU chip (libtpu requires 1x1x1 bounds per process).
+    plan = [{'tpu': chip, 'card': card, 'memory_fraction': 0.0} for card, chip in enumerate(chips)]
+    host_ceiling = max(1, host_memory_worker_ceiling(len(chips)) * len(chips))
+    worker_limits = [limit for limit in (worker_limit, trajectory_budget, host_ceiling) if limit]
+    plan = assign_worker_length_buckets(plan[:min(worker_limits)] if worker_limits else plan, campaign_length_buckets(settings))
+    for worker in plan:
+        worker['residue_count'] = worker_residue_count(settings, worker, residue_count)
+    for worker, cpus in zip(plan, worker_cpu_slices(len(plan))):
+        worker['cpus'] = cpus
+    return plan
+
 def plan_design_workers(settings: dict, residue_count: int | None=None, trajectory_budget: int | None=None) -> list[dict]:
+    from bindcraft import _tpu
+    if os.environ.get('BINDCRAFT_TPU_PARENT_CHIPS', '').strip() or _tpu.tpu_requested():
+        return _plan_tpu_design_workers(settings, residue_count, trajectory_budget)
     gpus = selected_design_gpus(os.environ.get('BINDCRAFT_GPU_IDS', settings.get('gpu_ids')))
     if not gpus and _metal_backend_selected():
         count = resolve_metal_worker_count(settings, residue_count, trajectory_budget=trajectory_budget)
@@ -512,12 +557,19 @@ def campaign_exit_status(exit_codes: list[int]) -> int:
     failure = next((exit_code for exit_code in exit_codes if exit_code), 0)
     return 128 - failure if failure < 0 else failure
 
+def _compile_logging_enabled() -> bool:
+    return os.environ.get('BC2_LOG_COMPILES', '').strip().lower() in ('1', 'true', 't', 'yes', 'y', 'on')
+
 def supervise_design_worker(process: subprocess.Popen, log_file, console: TrajectoryOrderedConsole, worker_index: int) -> None:
+    log_compiles = _compile_logging_enabled()
     try:
         relay_worker_output(process.stdout, log_file, console, worker_index)
     finally:
-        if process.wait():
-            console.aside(f'campaign lost design worker {worker_index}, {worker_stop_reason(process.returncode)} | {log_file.name}')
+        rc = process.wait()
+        if log_compiles:
+            console.aside(f'[tc2-compile] worker_exit worker={worker_index} t={time.monotonic():.3f} rc={rc}')
+        if rc:
+            console.aside(f'campaign lost design worker {worker_index}, {worker_stop_reason(rc)} | {log_file.name}')
 
 def report_campaign_close(project_folders: tuple[str, ...], requested_designs: int=0, max_trajectories: int | None=None, ranking_metric: str | None=None) -> None:
     from bindcraft._mol1 import has_mol1_scores
@@ -583,7 +635,8 @@ def launch_design_workers(plan: list[dict], log_directory: str, worker_command: 
     processes, session_pids, sigterm_sent, log_files, relays, console = [], set(), set(), [], [], TrajectoryOrderedConsole()
     workers_on_card, launch_order = {}, []
     for worker_index, worker in enumerate(plan):
-        rung = workers_on_card[worker['gpu']] = workers_on_card.get(worker['gpu'], -1) + 1
+        device_key = f"tpu:{worker['tpu']}" if worker.get('tpu') is not None else worker['gpu']
+        rung = workers_on_card[device_key] = workers_on_card.get(device_key, -1) + 1
         launch_order.append((rung, worker_index, worker))
     prev_handlers: dict[int, object] = {}
     term_signum: list[int] = []
@@ -606,16 +659,39 @@ def launch_design_workers(plan: list[dict], log_directory: str, worker_command: 
             prev_handlers[sig] = signal.getsignal(sig)
             signal.signal(sig, _handle_term_signal)
     launched_rung = 0
+    launched_tpu_count = 0
+    log_compiles = _compile_logging_enabled()
     try:
         try:
             for rung, worker_index, worker in sorted(launch_order):
-                if rung != launched_rung and launch_stagger_seconds:
+                is_tpu = worker.get('tpu') is not None
+                is_metal_worker = (not is_tpu) and worker.get('backend') == 'metal'
+                if is_tpu and launched_tpu_count > 0 and launch_stagger_seconds > 0.0:
+                    time.sleep(launch_stagger_seconds)
+                elif not is_tpu and rung != launched_rung and launch_stagger_seconds:
                     time.sleep(launch_stagger_seconds)
                 launched_rung = rung
-                gpu_shared = '1' if workers_on_card.get(worker['gpu'], 0) >= 1 else '0'
-                is_metal_worker = worker.get('backend') == 'metal'
+                if is_tpu:
+                    launched_tpu_count += 1
+                device_key = f"tpu:{worker['tpu']}" if is_tpu else worker['gpu']
+                gpu_shared = '0' if is_tpu else ('1' if workers_on_card.get(device_key, 0) >= 1 else '0')
                 environment = {**os.environ, 'BINDCRAFT_WORKER_ID': str(worker_index), 'BINDCRAFT_WORKER_COUNT': str(len(plan)), 'BINDCRAFT_GPU_SHARED': gpu_shared}
-                if is_metal_worker:
+                if is_tpu:
+                    environment.update({
+                        'TPU_VISIBLE_CHIPS': str(worker['tpu']),
+                        'TPU_CHIPS_PER_HOST_BOUNDS': '1,1,1',
+                        'TPU_HOST_BOUNDS': '1,1,1',
+                    })
+                    environment.pop('BINDCRAFT_TPU_PARENT_CHIPS', None)
+                    environment.pop('BINDCRAFT_TPU_PARENT_RESOLVED', None)
+                    environment.pop('BINDCRAFT_TPU_SINGLE_CHIP_RESOLVED', None)
+                    orig_jp = environment.pop('BINDCRAFT_TPU_PARENT_ORIG_JAX_PLATFORMS', None)
+                    if orig_jp is not None:
+                        if orig_jp == '__UNSET__':
+                            environment.pop('JAX_PLATFORMS', None)
+                        else:
+                            environment['JAX_PLATFORMS'] = orig_jp
+                elif is_metal_worker:
                     from bindcraft import _metal_memory_policy as mem_policy
                     mem_policy.strip_auto_mlx_cbuf_env(environment)
                     worker_res = worker.get('residue_count') or None
@@ -633,13 +709,14 @@ def launch_design_workers(plan: list[dict], log_directory: str, worker_command: 
                         environment['METALJAX_MEM_BUDGET_MB'] = str(int(worker['metal_budget_mb']))
                 else:
                     environment['CUDA_VISIBLE_DEVICES'] = worker['gpu']
-                if worker.get('memory_fraction'):
+                if not is_tpu and worker.get('memory_fraction'):
                     environment['XLA_PYTHON_CLIENT_MEM_FRACTION'] = str(worker['memory_fraction'])
                 if worker.get('lengths'):
                     environment['BINDCRAFT_BINDER_LENGTHS'] = ','.join(str(length) for length in worker['lengths'])
                 if worker.get('cpus'):
                     environment['BINDCRAFT_WORKER_CPUS'] = ','.join(str(cpu) for cpu in worker['cpus'])
-                log_file = open(os.path.join(log_directory, f'{os.getpid()}_worker_{worker_index:02d}_gpu_{worker["card"]}.log'), 'a', buffering=1)
+                dev_tag = f'tpu_{worker["card"]}' if is_tpu else f'gpu_{worker["card"]}'
+                log_file = open(os.path.join(log_directory, f'{os.getpid()}_worker_{worker_index:02d}_{dev_tag}.log'), 'a', buffering=1)
                 log_files.append(log_file)
                 process = subprocess.Popen(worker_command, env=environment, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1, start_new_session=is_metal_worker)
                 processes.append(process)
@@ -648,7 +725,11 @@ def launch_design_workers(plan: list[dict], log_directory: str, worker_command: 
                 relay = threading.Thread(target=supervise_design_worker, args=(process, log_file, console, worker_index), daemon=True)
                 relay.start()
                 relays.append(relay)
-                print(f'worker={worker_index} gpu={worker["card"]} log={log_file.name}', flush=True)
+                if is_tpu:
+                    extra = f' t={time.monotonic():.3f}' if log_compiles else ''
+                    print(f'worker={worker_index} tpu={worker["card"]} chip={worker["tpu"]} log={log_file.name}{extra}', flush=True)
+                else:
+                    print(f'worker={worker_index} gpu={worker["card"]} log={log_file.name}', flush=True)
             for relay in relays:
                 relay.join()
             exit_codes = [process.wait() for process in processes]
@@ -686,11 +767,18 @@ def dispatch_design_workers(settings: dict, log_directory: str, residue_count: i
         print(f'campaign fan-out held to {len(plan)} design worker(s) by a budget of {trajectory_budget} trajectories: a worker beyond the budget claims none', flush=True)
     if not plan:
         return None
-    visible = visible_design_gpus()
-    # Route even 1-worker CUDA `--mol1` runs through a child worker so JAX exits and releases
-    # 100% of GPU VRAM before end-of-campaign Mol-1 catch-up runs in the 0-VRAM parent.
-    if len(plan) == 1 and not settings.get('mol1') and (not visible or plan[0]['gpu'] == visible[0]):
-        return None
+    is_tpu_plan = all(worker.get('tpu') is not None for worker in plan)
+    if is_tpu_plan:
+        visible_tpus = visible_design_tpus()
+        parent_cpu_only = bool(os.environ.get('BINDCRAFT_TPU_PARENT_CHIPS', '').strip())
+        if len(plan) == 1 and not parent_cpu_only and (not visible_tpus or plan[0]['tpu'] == visible_tpus[0]):
+            return None
+    else:
+        visible = visible_design_gpus()
+        # Route even 1-worker CUDA `--mol1` runs through a child worker so JAX exits and releases
+        # 100% of GPU VRAM before end-of-campaign Mol-1 catch-up runs in the 0-VRAM parent.
+        if len(plan) == 1 and not settings.get('mol1') and (not visible or plan[0]['gpu'] == visible[0]):
+            return None
     worker_settings_path: str | None = None
     if worker_command is None:
         from bindcraft.campaign_output import json_compatible
@@ -703,15 +791,23 @@ def dispatch_design_workers(settings: dict, log_directory: str, residue_count: i
         worker_command = [sys.executable, '-u', '-m', 'bindcraft.cli', 'design', worker_settings_path, *worker_arguments]
     from bindcraft.settings import resolve_fast_kernels
     fast_kernels = resolve_fast_kernels(settings)
-    if plan[0].get('backend') == 'metal':
+    if is_tpu_plan:
+        print(f"campaign fan-out: {len(plan)} design workers on TPUs {','.join(str(worker['card']) for worker in plan)}", flush=True)
+        for worker_index, worker in enumerate(plan):
+            if worker.get('lengths'):
+                print(f"worker={worker_index} tpu={worker['card']} chip={worker['tpu']} draws {len(worker['lengths'])} binder lengths from {min(worker['lengths'])} to {max(worker['lengths'])}, folded at {worker['residue_count']} padded residues", flush=True)
+    elif plan[0].get('backend') == 'metal':
         budget_note = f" (budget {plan[0]['metal_budget_mb'] / 1024:.1f} GiB each)" if plan[0].get('metal_budget_mb') else ''
         print(f'campaign fan-out: {len(plan)} design workers on Apple Silicon Metal{budget_note}', flush=True)
+        for worker_index, worker in enumerate(plan):
+            if worker.get('lengths'):
+                print(f"worker={worker_index} gpu={worker['card']} draws {len(worker['lengths'])} binder lengths from {min(worker['lengths'])} to {max(worker['lengths'])}, folded at {worker['residue_count']} padded residues at {estimate_design_memory_gb(worker['residue_count'], fast_kernels=fast_kernels):.1f} GB", flush=True)
     else:
         memory_note = f' at {estimate_design_memory_gb(residue_count, fast_kernels=fast_kernels):.1f} GB each' if residue_count and (not any(worker.get('lengths') for worker in plan)) else ''
         print(f"campaign fan-out: {len(plan)} design workers on GPUs {','.join(str(worker['card']) for worker in plan)}{memory_note}", flush=True)
-    for worker_index, worker in enumerate(plan):
-        if worker.get('lengths'):
-            print(f"worker={worker_index} gpu={worker['card']} draws {len(worker['lengths'])} binder lengths from {min(worker['lengths'])} to {max(worker['lengths'])}, folded at {worker['residue_count']} padded residues at {estimate_design_memory_gb(worker['residue_count'], fast_kernels=fast_kernels):.1f} GB", flush=True)
+        for worker_index, worker in enumerate(plan):
+            if worker.get('lengths'):
+                print(f"worker={worker_index} gpu={worker['card']} draws {len(worker['lengths'])} binder lengths from {min(worker['lengths'])} to {max(worker['lengths'])}, folded at {worker['residue_count']} padded residues at {estimate_design_memory_gb(worker['residue_count'], fast_kernels=fast_kernels):.1f} GB", flush=True)
     try:
         return launch_design_workers(plan, log_directory, worker_command, design_worker_launch_stagger(settings), project_folders or tuple(folder for folder in (settings.get('project_folder'),) if folder), int(settings.get('number_of_final_designs', 1)), trajectory_budget, report_close=report_close)
     finally:

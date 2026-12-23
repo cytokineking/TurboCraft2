@@ -208,6 +208,15 @@ def run_gradient_design_stage(protein_states: ProteinStates, design_model: Diffe
     )
     pending = None
 
+    def _snapshot_rollback(include_key: bool = False, key_value=None):
+        rb_has_opt_count = hasattr(sequence_optimizer, 'sequence_update_count')
+        rb_opt_count = sequence_optimizer.sequence_update_count if rb_has_opt_count else None
+        rb_has_opt_state = hasattr(sequence_optimizer, 'optimizer_state')
+        rb_opt_state = sequence_optimizer.optimizer_state if rb_has_opt_state else None
+        rb_has_sched = hasattr(design_schedule, 'completed_sequence_updates')
+        rb_sched_updates = design_schedule.completed_sequence_updates if rb_has_sched else None
+        return (include_key, key_value, rb_has_opt_count, rb_opt_count, rb_has_opt_state, rb_opt_state, rb_has_sched, rb_sched_updates, sequence_updates)
+
     def _restore_rollback(rollback) -> None:
         nonlocal sequence_updates
         rb_has_key, rb_key, rb_has_opt_count, rb_opt_count, rb_has_opt_state, rb_opt_state, rb_has_sched, rb_sched_updates, rb_seq_updates = rollback
@@ -255,18 +264,16 @@ def run_gradient_design_stage(protein_states: ProteinStates, design_model: Diffe
         softmax_weight, one_hot_weight, temperature, logit_scale = sequence_optimizer.sequence_parameters()
         active_losses = losses_for_active_states(losses, active_protein_states)
         step_protein_states = protein_states
+        pre_grad_has_key = hasattr(design_model, 'key')
+        pre_grad_key = design_model.key if pre_grad_has_key else None
         predictions, chain_gradients, graph_design_loss = design_model.sequence_gradients(active_protein_states, active_losses, softmax_weight=softmax_weight, one_hot_weight=one_hot_weight, temperature=temperature, logit_scale=logit_scale, reference_predictions=reference_predictions)
         if async_pipeline:
-            # Snapshot exact post-grad / pre-update state so unrecoverable NaN restores bit-for-bit parity with sync mode.
-            rb_has_key = hasattr(design_model, 'key')
-            rb_key = design_model.key if rb_has_key else None
-            rb_has_opt_count = hasattr(sequence_optimizer, 'sequence_update_count')
-            rb_opt_count = sequence_optimizer.sequence_update_count if rb_has_opt_count else None
-            rb_has_opt_state = hasattr(sequence_optimizer, 'optimizer_state')
-            rb_opt_state = sequence_optimizer.optimizer_state if rb_has_opt_state else None
-            rb_has_sched = hasattr(design_schedule, 'completed_sequence_updates')
-            rb_sched_updates = design_schedule.completed_sequence_updates if rb_has_sched else None
-            step_rollback = (rb_has_key, rb_key, rb_has_opt_count, rb_opt_count, rb_has_opt_state, rb_opt_state, rb_has_sched, rb_sched_updates, sequence_updates)
+            # Snapshot post-grad key for pending[6] (matches sync break on NaN/nan_grad after step k-1 ran grad)
+            # and pre-grad key for rolling back speculative step k on early_exit / recorder exception.
+            post_grad_has_key = hasattr(design_model, 'key')
+            post_grad_key = design_model.key if post_grad_has_key else None
+            step_rollback = _snapshot_rollback(post_grad_has_key, post_grad_key)
+            spec_rollback = _snapshot_rollback(pre_grad_has_key, pre_grad_key)
             for name, chain_gradient in chain_gradients.items():
                 accumulated_gradients.setdefault(name, []).append(chain_gradient)
             step_update_num = None
@@ -279,14 +286,29 @@ def run_gradient_design_stage(protein_states: ProteinStates, design_model: Diffe
                 sequence_updates += 1
                 step_update_num = sequence_updates
             if pending is not None:
-                prev_status = _consume_pending(pending)
+                try:
+                    prev_status = _consume_pending(pending)
+                except Exception:
+                    protein_states = step_protein_states
+                    _restore_rollback(spec_rollback)
+                    if pending[7] is not None and hasattr(sequence_optimizer, 'last_update_valid'):
+                        sequence_optimizer.last_update_valid = pending[7]
+                    pending = None
+                    raise
                 if prev_status in ('nan', 'nan_grad'):
                     # Step k-1 had non-finite loss or gradient: roll back speculative step k & step k-1's update identically to sync break.
                     protein_states = pending[0]
                     _restore_rollback(pending[6])
+                    if prev_status == 'nan_grad' and hasattr(sequence_optimizer, 'last_update_valid'):
+                        sequence_optimizer.last_update_valid = False
                     pending = None
                     break
                 if prev_status == 'early_exit':
+                    # Step k-1 completed and triggered early exit: roll back only speculative step k to match sync mode.
+                    protein_states = step_protein_states
+                    _restore_rollback(spec_rollback)
+                    if pending[7] is not None and hasattr(sequence_optimizer, 'last_update_valid'):
+                        sequence_optimizer.last_update_valid = pending[7]
                     pending = None
                     break
             pending = (step_protein_states, active_protein_states, active_losses, predictions, graph_design_loss, step_update_num, step_rollback, step_update_valid)
@@ -308,21 +330,11 @@ def run_gradient_design_stage(protein_states: ProteinStates, design_model: Diffe
         for name, chain_gradient in chain_gradients.items():
             accumulated_gradients.setdefault(name, []).append(chain_gradient)
         if design_schedule.should_update_sequence(active_protein_states, predictions, accumulated_gradients):
-            rb_has_opt_count = hasattr(sequence_optimizer, 'sequence_update_count')
-            rb_opt_count = sequence_optimizer.sequence_update_count if rb_has_opt_count else None
-            rb_has_opt_state = hasattr(sequence_optimizer, 'optimizer_state')
-            rb_opt_state = sequence_optimizer.optimizer_state if rb_has_opt_state else None
-            rb_has_sched = hasattr(design_schedule, 'completed_sequence_updates')
-            rb_sched_updates = design_schedule.completed_sequence_updates if rb_has_sched else None
+            step_rollback = _snapshot_rollback()
             candidate_states = transfer_binder_sequences(protein_states, sequence_optimizer.update_sequence(active_protein_states, accumulated_gradients))
             update_valid = getattr(sequence_optimizer, 'last_update_valid', None)
             if update_valid is not None and not bool(update_valid):
-                if rb_has_opt_count:
-                    sequence_optimizer.sequence_update_count = rb_opt_count
-                if rb_has_opt_state:
-                    sequence_optimizer.optimizer_state = rb_opt_state
-                if rb_has_sched:
-                    design_schedule.completed_sequence_updates = rb_sched_updates
+                _restore_rollback(step_rollback)
                 break
             protein_states = candidate_states
             accumulated_gradients = {}
@@ -335,9 +347,12 @@ def run_gradient_design_stage(protein_states: ProteinStates, design_model: Diffe
             if refresh_reference_predictions is not None:
                 reference_predictions = refresh_reference_predictions(protein_states, sequence_updates, sequence_optimizer) or reference_predictions
     if pending is not None:
-        if _consume_pending(pending) in ('nan', 'nan_grad'):
+        tail_status = _consume_pending(pending)
+        if tail_status in ('nan', 'nan_grad'):
             protein_states = pending[0]
             _restore_rollback(pending[6])
+            if tail_status == 'nan_grad' and hasattr(sequence_optimizer, 'last_update_valid'):
+                sequence_optimizer.last_update_valid = False
     if shadow_checkpoint_steps and shadow_checkpoint_values is not None:
         # Single end-of-stage batched device transfer: zero per-step GPU synchronization.
         device_refs = [ref for _, ref in pending_shadow_scalars if ref is not None]

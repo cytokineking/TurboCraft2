@@ -39,6 +39,7 @@ cuda13 = [
     "cuequivariance-ops-jax-cu13>=0.14,<1.0",
 ]
 rocm = ["jax[rocm7-local]>=0.11,<0.12"]
+tpu = ["jax[tpu]>=0.11,<0.12"]
 # Native Apple Silicon Metal support: Darwin >= 25.6 (macOS 26.6.2+, vendored MLX minos 26.6.2;
 # M5 NAX + fbc7 super-kernels & T-batched FFI) uses metaljax 0.11.9+fbc7;
 # Darwin 23.0-25.5 (macOS 14-15 and 26.0-26.5) uses 0.11.9+fbc3.

@@ -135,9 +135,32 @@ def metal_backend_problems(design_settings: BinderDesignSettings) -> list[str]:
             problems.append('collective_softness requires QR/LU linear algebra solves unsupported by the active Metal JAX plugin; upgrade to metaljax>=0.11.9+fbc4 or drop collective_softness')
     return problems
 
+def _is_target_tpu_backend() -> bool:
+    from bindcraft import _accel_tpu, _tpu
+    return bool(
+        _accel_tpu.is_tpu_backend()
+        or os.environ.get('BINDCRAFT_TPU_PARENT_CHIPS', '').strip()
+        or _tpu.tpu_requested()
+    )
+
+def tpu_backend_problems(design_settings: BinderDesignSettings) -> list[str]:
+    if not _is_target_tpu_backend():
+        return []
+    problems = []
+    if design_settings.settings.get('use_cueq'):
+        problems.append('use_cueq is not supported on Google Cloud TPU; set use_cueq=false')
+    if design_settings.settings.get('mol1'):
+        problems.append('mol1 (native cf-af3) is CUDA/Metal-only and not yet supported on Google Cloud TPU; run with mol1=false on TPU and run post-hoc "turbocraft2 mol1-rank <folder>" on a GPU host')
+    attn_backend = str(design_settings.settings.get('attention_backend', 'auto') or 'auto').strip().lower()
+    if attn_backend == 'cudnn':
+        problems.append('attention_backend="cudnn" is CUDA-only and not supported on Google Cloud TPU; use "auto", "pallas", "xla", "chunked", or "stock"')
+    return problems
+
 def mol1_problems(design_settings: BinderDesignSettings) -> list[str]:
     if not design_settings.settings.get('mol1'):
         return []
+    if _is_target_tpu_backend():
+        return []  # reported cleanly by tpu_backend_problems()
     from bindcraft._mol1 import preflight_mol1
     try:
         preflight_mol1(design_settings.settings)
@@ -145,7 +168,7 @@ def mol1_problems(design_settings: BinderDesignSettings) -> list[str]:
         return [str(error)]
     return []
 
-FEATURE_VALIDATORS = (paratope_declaration_problems, target_rotation_problems, induced_fit_problems, feature_conflict_problems, modality_conflict_problems, metal_backend_problems, mol1_problems)
+FEATURE_VALIDATORS = (paratope_declaration_problems, target_rotation_problems, induced_fit_problems, feature_conflict_problems, modality_conflict_problems, metal_backend_problems, tpu_backend_problems, mol1_problems)
 
 def feature_problems(design_settings: BinderDesignSettings) -> list[str]:
     return [problem for validate in FEATURE_VALIDATORS for problem in validate(design_settings)]
