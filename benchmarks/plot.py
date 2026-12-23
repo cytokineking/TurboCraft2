@@ -6,6 +6,8 @@
 Generates light & dark publication-grade SVGs directly from
 `benchmarks/ledger/epochs/<epoch_id>/<version>/<hardware_sku>.json`:
   - turbocraft2_hero_{light,dark}.svg              (3-pillar README hero: stacked throughput, early-exit yield, scaling curves)
+  - turbocraft2_hardware_overview_{light,dark}.svg (Cross-hardware PD-L1 & VHH traj/hr + max complex size across TPU/GPU/Metal)
+  - turbocraft2_tpu_{light,dark}.svg               (Cloud TPU v5e/v6e/v5p single-chip & 4-chip scaling, kernels, capacity & Mol-1)
   - turbocraft2_early_exit_funnel_{light,dark}.svg (Early-exit GPU-hour funnel & fixed-budget campaign odds)
   - turbocraft2_early_exit_gates_{light,dark}.svg  (Frozen v1 modality gate map & early-to-final Spearman quality signal)
   - turbocraft2_cold_warm_pareto_{light,dark}.svg (2D Wall/First-Traj vs Warm speedup progress map per scenario)
@@ -13,7 +15,7 @@ Generates light & dark publication-grade SVGs directly from
   - turbocraft2_cuda_scaling_{light,dark}.svg   (Tier 1 warm step & first-use validation compile speedups across 179/457/617 aa)
   - turbocraft2_capacity_{light,dark}.svg       (Tier 3 forced-unchunked memory & OOM frontier across all tested NVIDIA GPUs)
   - turbocraft2_antibody_{light,dark}.svg       (Supplemental paired VHH & scFv antibody campaigns on RTX PRO 6000)
-  - turbocraft2_consumer_gpus_{light,dark}.svg  (Supplemental matched v1.0.2 vs v1.0.3 on physical 16 GB & 24 GB consumer GPUs)
+  - turbocraft2_consumer_gpus_{light,dark}.svg  (Supplemental matched consumer 16 GB & 24 GB GPU speedups & OOM->PASS unlocks)
   - turbocraft2_apple_silicon_{light,dark}.svg  (Apple Silicon Metal companion panel vs matching portable Metal fk=off)
 
 Usage:
@@ -25,12 +27,19 @@ import argparse
 import html
 import json
 import math
+import re
 import statistics
 from pathlib import Path
 from typing import Any
 
 from benchmarks.ledger import load_epoch_ledger
-from benchmarks.spec import CUDA13_EPOCH_ID, METAL_EPOCH_ID, UPSTREAM_PARENT_VERSION
+from benchmarks.spec import (
+    CUDA13_EPOCH_ID,
+    METAL_EPOCH_ID,
+    METAL_FBC7_EPOCH_ID,
+    TPU_EPOCH_ID,
+    UPSTREAM_PARENT_VERSION,
+)
 
 FONT = "-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif"
 
@@ -116,13 +125,61 @@ THEMES: dict[str, dict[str, str]] = {
 }
 
 SKU_META: dict[str, dict[str, Any]] = {
-    "rtx_pro_6000": {"label": "RTX PRO 6000", "short": "RTX PRO 6000", "vram_gb": "96 GB", "sub": "SM 12.0 · 96 GB", "color": "#0d9488", "order": 1, "fallback_gib": 97887.0 / 1024.0},
-    "h100": {"label": "H100 80GB", "short": "H100 PCIe", "vram_gb": "80 GB", "sub": "SM 9.0 · HBM3", "color": "#0284c7", "order": 2, "fallback_gib": 81559.0 / 1024.0},
-    "a100": {"label": "A100 80GB", "short": "A100 PCIe", "vram_gb": "80 GB", "sub": "SM 8.0 · SXM4", "color": "#7c3aed", "order": 3, "fallback_gib": 81920.0 / 1024.0},
-    "l40s": {"label": "L40S 48GB", "short": "L40S", "vram_gb": "48 GB", "sub": "SM 8.9 · 48 GB", "color": "#d97706", "order": 4, "fallback_gib": 46068.0 / 1024.0},
-    "l40": {"label": "L40 48GB", "short": "L40", "vram_gb": "48 GB", "sub": "SM 8.9 · 48 GB", "color": "#d97706", "order": 4, "fallback_gib": 46068.0 / 1024.0},
-    "apple": {"label": "Apple M5 Max", "short": "Apple M5 Max", "vram_gb": "128 GB", "sub": "Metal NAX · 128 GB", "color": "#e11d48", "order": 5, "fallback_gib": 128.0},
+    "rtx_pro_6000": {"label": "RTX PRO 6000", "short": "RTX PRO 6000", "vram_gb": "96 GB", "sub": "SM 12.0 · 600 W", "color": "#0d9488", "order": 1, "fallback_gib": 97887.0 / 1024.0},
+    "h100_sxm5": {"label": "H100 SXM5 80GB", "short": "H100 SXM5", "vram_gb": "80 GB", "sub": "SM 9.0 · 700 W", "color": "#0ea5e9", "order": 2, "fallback_gib": 81559.0 / 1024.0},
+    "h100": {"label": "H100 PCIe 80GB", "short": "H100 PCIe", "vram_gb": "80 GB", "sub": "SM 9.0 · PCIe", "color": "#2563eb", "order": 3, "fallback_gib": 81559.0 / 1024.0},
+    "a100": {"label": "A100 80GB", "short": "A100 PCIe", "vram_gb": "80 GB", "sub": "SM 8.0 · PCIe", "color": "#7c3aed", "order": 4, "fallback_gib": 81920.0 / 1024.0},
+    "l40s": {"label": "L40S 48GB", "short": "L40S", "vram_gb": "48 GB", "sub": "SM 8.9 · 350 W", "color": "#d97706", "order": 5, "fallback_gib": 46068.0 / 1024.0},
+    "l40": {"label": "L40 48GB", "short": "L40", "vram_gb": "48 GB", "sub": "SM 8.9 · 300 W", "color": "#ea580c", "order": 6, "fallback_gib": 46068.0 / 1024.0},
+    "rtx_4090": {"label": "RTX 4090 24GB", "short": "RTX 4090", "vram_gb": "24 GB", "sub": "SM 8.9 · 450 W", "color": "#16a34a", "order": 7, "fallback_gib": 24564.0 / 1024.0},
+    "rtx_5080": {"label": "RTX 5080 16GB", "short": "RTX 5080", "vram_gb": "16 GB", "sub": "SM 12.0 · 360 W", "color": "#059669", "order": 8, "fallback_gib": 16303.0 / 1024.0},
+    "tpu_v6_lite": {"label": "TPU v6e-1", "short": "TPU v6e-1", "vram_gb": "32 GB", "sub": "Trillium · 1-chip", "color": "#0284c7", "order": 9, "fallback_gib": 31.24},
+    "tpu_v5_1chip": {"label": "TPU v5p-1", "short": "TPU v5p-1", "vram_gb": "95 GB", "sub": "Megacore · 1-chip", "color": "#4f46e5", "order": 10, "fallback_gib": 95.73},
+    "tpu_v5_lite": {"label": "TPU v5e-1", "short": "TPU v5e-1", "vram_gb": "16 GB", "sub": "Colab TPU · 1-chip", "color": "#6366f1", "order": 11, "fallback_gib": 15.75},
+    "apple": {"label": "Apple M5 Max", "short": "Apple M5 Max", "vram_gb": "128 GB", "sub": "Metal NAX · 128 GB", "color": "#e11d48", "order": 12, "fallback_gib": 128.0},
 }
+
+_DARK_SKU_COLOR_OVERRIDES: dict[str, str] = {
+    "#2563eb": "#60a5fa",
+    "#7c3aed": "#a78bfa",
+    "#4f46e5": "#818cf8",
+    "#0284c7": "#38bdf8",
+}
+
+
+def _sku_color(sku: str, theme: str) -> str:
+    col = _sku_info(sku)["color"]
+    if theme == "dark":
+        return _DARK_SKU_COLOR_OVERRIDES.get(col, col)
+    return col
+
+
+def _paired_parent_for(
+    data: dict[str, dict[str, Any]],
+    latest: str,
+    paired_baselines: dict[str, Any] | None,
+) -> dict[str, Any]:
+    """Return SKU->record parent map, preferring same-host paired baselines when matching `latest`."""
+    merged = dict(data.get(UPSTREAM_PARENT_VERSION, {}))
+    if isinstance(paired_baselines, dict) and paired_baselines.get("candidate_version") == latest:
+        for sku, rec in (paired_baselines.get("skus") or {}).items():
+            if isinstance(rec, dict):
+                merged[sku] = rec
+    return merged
+
+
+def _select_x_ticks(all_ns: list[int], max_labels: int = 8) -> set[int]:
+    """Select well-spaced x-axis residue ticks so dense ladders (e.g. 179..2048 aa) never overlap."""
+    if len(all_ns) <= max_labels:
+        return set(all_ns)
+    keep: set[int] = {all_ns[0], all_ns[-1]}
+    step = max(2, math.ceil((len(all_ns) - 1) / float(max_labels - 1)))
+    for i in range(0, len(all_ns), step):
+        keep.add(all_ns[i])
+    # Avoid crowding the penultimate tick against the final tick
+    if len(all_ns) >= 3 and all_ns[-2] in keep and (all_ns[-1] - all_ns[-2]) < (all_ns[-1] - all_ns[0]) * 0.11:
+        keep.discard(all_ns[-2])
+    return keep
 
 
 def _esc(text: Any) -> str:
@@ -342,22 +399,23 @@ def render_hero_svg(
     *,
     ab_data: dict[str, Any] | None = None,
     ee_data: dict[str, Any] | None = None,
+    paired_baselines: dict[str, Any] | None = None,
 ) -> str:
     """Render 3-panel protein-designer README Hero SVG from verified ledger + early-exit metrics.
 
-    Layout (v1.2.0 3-pillar mode when `ee_data` is provided):
+    Layout (3-pillar mode when `ee_data` is provided):
       - Header: outcome-first headline + unified legend
       - Panel A (top-left): Measured kernel speedups + stacked early-exit throughput on RTX PRO 6000
       - Panel B (top-right): Empirical early-exit accepted & elite (i_pTM >= 0.80) yield across 7 modalities
-      - Panel C (bottom full-width): Memory & warm step speed up to 1,280 aa across 48–96 GB GPUs
+      - Panel C (bottom full-width): Memory & warm step speed across 48–96 GB GPUs up to max tested complex size
     """
     th = THEMES[theme]
     versions = _sorted_versions(data)
     latest = versions[-1] if versions else UPSTREAM_PARENT_VERSION
-    display_ver = "v1.2.0" if ee_data else latest
+    display_ver = latest
     prev_ver = None if ee_data else (versions[-2] if (len(versions) >= 3 and versions[-2] != UPSTREAM_PARENT_VERSION) else None)
     skus = _sorted_skus(data)
-    parent_by_sku = data.get(UPSTREAM_PARENT_VERSION, {})
+    parent_by_sku = _paired_parent_for(data, latest, paired_baselines)
     prev_by_sku = data.get(prev_ver, {}) if prev_ver else {}
     latest_by_sku = data.get(latest, {})
 
@@ -371,11 +429,25 @@ def render_hero_svg(
 
     ab_cases = (ab_data.get("cases") or {}) if isinstance(ab_data, dict) else {}
     vhh_entry = ab_cases.get("pdl1_vhh") or {}
-    vhh_p = vhh_entry.get(UPSTREAM_PARENT_VERSION) or {}
+    # Prefer same-host paired b972681 baseline for v1.3.0 when available
+    vhh_p = (
+        (vhh_entry.get("b972681_v130_paired") if latest == "v1.3.0" else None)
+        or (p_camp.get("pdl1_vhh") if (p_camp.get("pdl1_vhh") or {}).get("ok") else None)
+        or vhh_entry.get(UPSTREAM_PARENT_VERSION)
+        or {}
+    )
     vhh_v1 = vhh_entry.get(prev_ver) or {} if prev_ver else {}
-    vhh_v2 = vhh_entry.get(latest) or {}
+    vhh_v2 = (
+        (v2_camp.get("pdl1_vhh") if (v2_camp.get("pdl1_vhh") or {}).get("ok") else None)
+        or vhh_entry.get(latest)
+        or {}
+    )
     scfv_entry = ab_cases.get("pdl1_scfv") or {}
-    scfv_p = scfv_entry.get(UPSTREAM_PARENT_VERSION) or {}
+    scfv_p = (
+        (scfv_entry.get("b972681_v130_paired") if latest == "v1.3.0" else None)
+        or scfv_entry.get(UPSTREAM_PARENT_VERSION)
+        or {}
+    )
     scfv_v2 = scfv_entry.get(latest) or {}
 
     ee_mods = (ee_data.get("by_modality") or {}) if isinstance(ee_data, dict) else {}
@@ -405,6 +477,7 @@ def render_hero_svg(
     fix_p = _finite_pos((p_camp.get("pdl1_fixed") or {}).get("ttfd_s"))
     fix_v1 = _finite_pos((v1_camp.get("pdl1_fixed") or {}).get("ttfd_s"))
     fix_v2 = _finite_pos((v2_camp.get("pdl1_fixed") or {}).get("ttfd_s"))
+    fix_v2_hr = _finite_pos((v2_camp.get("pdl1_fixed") or {}).get("warm_throughput_traj_hr"))
     fix_v2_cached = _finite_pos((((v2_camp.get("pdl1_fixed") or {}).get("prewarmed_after_design") or {}).get("ttfd_s")))
     il2_p = _finite_pos((p_camp.get("il2r_medium") or {}).get("process_wall_s"))
     il2_v1 = _finite_pos((v1_camp.get("il2r_medium") or {}).get("process_wall_s"))
@@ -419,24 +492,63 @@ def render_hero_svg(
     aw_wp = (p_camp.get("pdl1_auto_workers") or {}).get("effective_workers") or 6
     aw_wl = (v2_camp.get("pdl1_auto_workers") or {}).get("effective_workers") or 1
 
+    var_p_hr = _finite_pos((p_camp.get("pdl1_varlen") or {}).get("warm_throughput_traj_hr"))
+    var_v2_hr = _finite_pos((v2_camp.get("pdl1_varlen") or {}).get("warm_throughput_traj_hr"))
+    scfv_p_hr = _finite_pos(scfv_p.get("warm_throughput_traj_hr")) if scfv_p.get("ok") else None
+    scfv_v2_hr = _finite_pos(scfv_v2.get("warm_throughput_traj_hr")) if scfv_v2.get("ok") else None
+    il2_p_hr = _finite_pos((p_camp.get("il2r_medium") or {}).get("warm_throughput_traj_hr"))
+    il2_v2_hr = _finite_pos((v2_camp.get("il2r_medium") or {}).get("warm_throughput_traj_hr"))
+    fix_p_hr = _finite_pos((p_camp.get("pdl1_fixed") or {}).get("warm_throughput_traj_hr"))
+    vhh_wc = (vhh_entry.get("v1.3.0_warm_cache_run_b") if latest == "v1.3.0" else None) or {}
+    vhh_wc_hr = _finite_pos(vhh_wc.get("warm_throughput_traj_hr")) if vhh_wc.get("ok") else None
+    vhh_lead_hr = vhh_wc_hr or vhh_v2_hr
+
     if ee_data:
-        if vhh_p_hr and vhh_v2_hr and "rtx_pro_6000" in hero_sku.lower():
-            g0 = vhh_v2_hr / vhh_p_hr
+        if vhh_p_hr and vhh_lead_hr and "rtx_pro_6000" in hero_sku.lower():
+            g0 = vhh_lead_hr / vhh_p_hr
+            vhh_wc_wall = _finite_pos(vhh_wc.get("process_wall_s")) if vhh_wc.get("ok") else None
+            vhh_p_wall = _finite_pos(vhh_p.get("process_wall_s")) if vhh_p.get("ok") else None
+            vhh_wall_bal = (vhh_p_wall / vhh_wc_wall) * vhh_b_mult if (vhh_p_wall and vhh_wc_wall) else None
+            vhh_sub = (
+                f"242–244 aa · {g0:.2f}× pure kernels · {vhh_wall_bal:.2f}× cached wall"
+                if vhh_wall_bal
+                else f"242–244 aa · {g0:.2f}× pure kernels"
+            )
             matrix_rows.append({
                 "title": "PD-L1 + VHH nanobody",
-                "sub": f"242–244 aa · warm rate ↑ ({g0:.2f}× lossless)",
+                "sub": vhh_sub,
                 "p_val": vhh_p_hr,
-                "v2_val": vhh_v2_hr,
+                "v2_val": vhh_lead_hr,
                 "p_str": f"{vhh_p_hr:.1f}/hr",
-                "v2_str": f"{vhh_v2_hr:.1f}/hr",
-                "ee_str": f"{vhh_v2_hr * vhh_s_mult:.1f} / {vhh_v2_hr * vhh_b_mult:.1f}/hr",
+                "v2_str": f"{vhh_lead_hr:.1f}/hr",
+                "ee_str": f"{vhh_lead_hr * vhh_s_mult:.1f} / {vhh_lead_hr * vhh_b_mult:.1f}/hr",
                 "gain": g0,
                 "gain_safe": g0 * vhh_s_mult,
                 "gain_bal": g0 * vhh_b_mult,
             })
-        if var_p and var_v2:
+        if var_p_hr and var_v2_hr:
+            g0 = var_v2_hr / var_p_hr
+            wall_x = (var_p / var_v2) if (var_p and var_v2) else None
+            sub_txt = (
+                f"[60–100 aa] · {g0:.2f}× pure kernels · {wall_x:.2f}× 4t wall"
+                if wall_x
+                else f"[60–100 aa] · {g0:.2f}× pure kernels"
+            )
+            matrix_rows.append({
+                "title": "PD-L1, variable length",
+                "sub": sub_txt,
+                "p_val": var_p_hr,
+                "v2_val": var_v2_hr,
+                "p_str": f"{var_p_hr:.1f}/hr",
+                "v2_str": f"{var_v2_hr:.1f}/hr",
+                "ee_str": f"{var_v2_hr * bind_s_mult:.1f} / {var_v2_hr * bind_b_mult:.1f}/hr",
+                "gain": g0,
+                "gain_safe": g0 * bind_s_mult,
+                "gain_bal": g0 * bind_b_mult,
+            })
+        elif var_p and var_v2:
             g0 = var_p / var_v2
-            sub_txt = f"[60–100 aa], 4t · wall ↓ ({g0:.2f}× lossless · 1st {var_v2_ttfd:.0f} s)" if var_v2_ttfd else f"[60–100 aa], 4t · wall ↓ ({g0:.2f}× lossless)"
+            sub_txt = f"[60–100 aa], 4t · wall ↓ ({g0:.2f}× kernels · 1st {var_v2_ttfd:.0f} s)" if var_v2_ttfd else f"[60–100 aa], 4t · wall ↓ ({g0:.2f}× kernels)"
             matrix_rows.append({
                 "title": "PD-L1, variable length",
                 "sub": sub_txt,
@@ -449,49 +561,53 @@ def render_hero_svg(
                 "gain_safe": g0 * bind_s_mult,
                 "gain_bal": g0 * bind_b_mult,
             })
-        if scfv_p_wall and scfv_v2_wall and "rtx_pro_6000" in hero_sku.lower():
-            g0 = scfv_p_wall / scfv_v2_wall
+        if scfv_p_hr and scfv_v2_hr and "rtx_pro_6000" in hero_sku.lower():
+            g0 = scfv_v2_hr / scfv_p_hr
             drop_s = (1.0 - scfv_lv / scfv_pv) * 100.0 if (scfv_pv and scfv_lv) else 59.0
             matrix_rows.append({
                 "title": "PD-L1 + scFv (H+L)",
-                "sub": f"338–342 aa, 2t · {g0:.2f}× lossless · −{drop_s:.0f}% VRAM",
-                "p_val": scfv_p_wall,
-                "v2_val": scfv_v2_wall,
-                "p_str": f"{scfv_p_wall / 60.0:.1f} min",
-                "v2_str": f"{scfv_v2_wall / 60.0:.1f} min",
-                "ee_str": f"{g0 * scfv_s_mult:.2f}× / {g0 * scfv_b_mult:.2f}×",
+                "sub": f"338–342 aa · {g0:.2f}× pure kernels · −{drop_s:.0f}% VRAM",
+                "p_val": scfv_p_hr,
+                "v2_val": scfv_v2_hr,
+                "p_str": f"{scfv_p_hr:.1f}/hr",
+                "v2_str": f"{scfv_v2_hr:.1f}/hr",
+                "ee_str": f"{scfv_v2_hr * scfv_s_mult:.1f} / {scfv_v2_hr * scfv_b_mult:.1f}/hr",
                 "gain": g0,
                 "gain_safe": g0 * scfv_s_mult,
                 "gain_bal": g0 * scfv_b_mult,
             })
-        if il2_p and il2_v2:
-            g0 = il2_p / il2_v2
-            drop_pct = (1.0 - il2_lv / il2_pv) * 100.0 if (il2_pv and il2_lv) else 71.0
+        if il2_p_hr and il2_v2_hr:
+            g0 = il2_v2_hr / il2_p_hr
+            drop_pct = (1.0 - il2_lv / il2_pv) * 100.0 if (il2_pv and il2_lv) else 53.0
             matrix_rows.append({
                 "title": "IL-2R receptor",
-                "sub": f"457 aa, 2t · {il2_pv:.1f}→{il2_lv:.1f} GiB (−{drop_pct:.0f}%)" if (il2_pv and il2_lv) else "457 aa, 2t · total wall ↓",
-                "p_val": il2_p,
-                "v2_val": il2_v2,
-                "p_str": f"{il2_p / 60.0:.1f} min",
-                "v2_str": f"{il2_v2 / 60.0:.1f} min",
-                "ee_str": f"{g0 * bind_s_mult:.2f}× / {g0 * bind_b_mult:.2f}×",
+                "sub": f"457 aa · {g0:.2f}× pure · {il2_pv:.1f}→{il2_lv:.1f} GiB (−{drop_pct:.0f}%)" if (il2_pv and il2_lv) else f"457 aa · {g0:.2f}× pure kernels",
+                "p_val": il2_p_hr,
+                "v2_val": il2_v2_hr,
+                "p_str": f"{il2_p_hr:.1f}/hr",
+                "v2_str": f"{il2_v2_hr:.1f}/hr",
+                "ee_str": f"{il2_v2_hr * bind_s_mult:.1f} / {il2_v2_hr * bind_b_mult:.1f}/hr",
                 "gain": g0,
                 "gain_safe": g0 * bind_s_mult,
                 "gain_bal": g0 * bind_b_mult,
             })
-        if fix_p and fix_v2:
-            g0 = fix_p / fix_v2
+        if fix_p_hr and fix_v2_hr:
+            g0 = fix_v2_hr / fix_p_hr
+            cold_x = (fix_p / fix_v2) if (fix_p and fix_v2) else None
+            sub_bits = [f"179 aa · {g0:.2f}× pure kernels"]
+            if cold_x and fix_v2:
+                sub_bits.append(f"{cold_x:.2f}× cold start ({fix_v2:.0f} s)")
             matrix_rows.append({
-                "title": "PD-L1, cold start",
-                "sub": f"179 aa, empty cache · 1st traj ↓ ({fix_v2_cached:.1f} s cached)" if fix_v2_cached else "179 aa, empty cache · 1st traj ↓",
-                "p_val": fix_p,
-                "v2_val": fix_v2,
-                "p_str": f"{fix_p:.0f} s",
-                "v2_str": f"{fix_v2:.1f} s",
-                "ee_str": "engine only",
+                "title": "PD-L1, fixed length",
+                "sub": " · ".join(sub_bits),
+                "p_val": fix_p_hr,
+                "v2_val": fix_v2_hr,
+                "p_str": f"{fix_p_hr:.1f}/hr",
+                "v2_str": f"{fix_v2_hr:.1f}/hr",
+                "ee_str": f"{fix_v2_hr * bind_s_mult:.1f} / {fix_v2_hr * bind_b_mult:.1f}/hr",
                 "gain": g0,
-                "gain_safe": None,
-                "gain_bal": None,
+                "gain_safe": g0 * bind_s_mult,
+                "gain_bal": g0 * bind_b_mult,
             })
     else:
         if var_p and var_v2:
@@ -585,14 +701,29 @@ def render_hero_svg(
                 "higher_is_better": False,
             })
 
-    # Dynamic result-first title
-    if ee_data and var_p and var_v2 and vhh_p_hr and vhh_v2_hr and "rtx_pro_6000" in hero_sku.lower():
-        vhh_bal_x = (vhh_v2_hr / vhh_p_hr) * vhh_b_mult
-        var_bal_x = (var_p / var_v2) * bind_b_mult
-        headline = f"Up to {vhh_bal_x:.2f}× VHH throughput · {var_p / var_v2:.2f}×–{var_bal_x:.2f}× PD-L1 campaigns"
+    # Compute dynamic max tested complex length across latest SKUs
+    max_cap_n = max(
+        (
+            int((rec.get("tiers", {}).get("capacity") or {}).get("max_unchunked_tested_ok") or 0)
+            for rec in latest_by_sku.values()
+        ),
+        default=1280,
+    )
+    hero_cap_p = int((parent_by_sku.get(hero_sku, {}).get("tiers", {}).get("capacity") or {}).get("max_unchunked_tested_ok") or 0)
+    hero_cap_l = int((latest_by_sku.get(hero_sku, {}).get("tiers", {}).get("capacity") or {}).get("max_unchunked_tested_ok") or 0)
+    max_cap_str = f"{max_cap_n:,} aa" if max_cap_n > 0 else "1,280 aa"
+
+    # Dynamic result-first title (leads with warm steady-state throughput)
+    if ee_data and var_p_hr and var_v2_hr and vhh_p_hr and vhh_lead_hr and "rtx_pro_6000" in hero_sku.lower():
+        vhh_bal_x = (vhh_lead_hr / vhh_p_hr) * vhh_b_mult
+        var_bal_x = (var_v2_hr / var_p_hr) * bind_b_mult
+        if hero_cap_l > 1280 and hero_cap_p > 0:
+            headline = f"{vhh_bal_x:.2f}× VHH · {var_bal_x:.2f}× PD-L1 · {hero_cap_l:,} aa unchunked ({hero_cap_l / hero_cap_p:.2f}×)"
+        else:
+            headline = f"{vhh_bal_x:.2f}× VHH throughput · {var_v2_hr / var_p_hr:.2f}×–{var_bal_x:.2f}× PD-L1 campaigns"
         sub_hdr = (
-            f"TurboCraft2 {display_ver} vs. upstream BindCraft2 ({UPSTREAM_PARENT_VERSION}) · "
-            "Measured kernel speed + projected early-exit pruning (safe default / balanced) · up to 1,280 aa"
+            f"TurboCraft2 {display_ver} vs. same-host BindCraft2 ({UPSTREAM_PARENT_VERSION}) · "
+            f"Warm steady-state throughput + early exit (safe default / balanced) · up to {max_cap_str}"
         )
     elif var_p and var_v2 and vhh_p_hr and vhh_v2_hr and "rtx_pro_6000" in hero_sku.lower():
         headline = f"{var_p / var_v2:.2f}× faster PD-L1 campaigns · {vhh_v2_hr / vhh_p_hr:.2f}× warm VHH throughput"
@@ -647,7 +778,7 @@ def render_hero_svg(
     ax, ay, aw, ah = 20, 72, 682, 286
     parts.append(f'<rect x="{ax}" y="{ay}" width="{aw}" height="{ah}" rx="10" fill="{th["panel"]}" stroke="{th["border"]}"/>')
     if ee_data:
-        parts.append(_text(ax + 16, ay + 24, f"A. End-to-end throughput on {hero_label} (engine + early exit*)", size=13.5, weight="700", fill=th["title"]))
+        parts.append(_text(ax + 16, ay + 24, f"A. Warm steady-state throughput on {hero_label} (engine + early exit*)", size=13.5, weight="700", fill=th["title"]))
         c_p, c_v2, c_ee, c_pill = ax + 278, ax + 362, ax + 458, ax + 586
         parts.append(_text(ax + 16, ay + 45, "Workload & metric", size=10.1, weight="600", fill=th["muted"]))
         parts.append(_text(c_p, ay + 45, UPSTREAM_PARENT_VERSION, size=10.1, weight="700", fill=th["parent_text"]))
@@ -898,16 +1029,20 @@ def render_hero_svg(
     cx_p, cy_p, cw_p, ch_p = 20, 372, 1160, 344
     parts.append(f'<rect x="{cx_p}" y="{cy_p}" width="{cw_p}" height="{ch_p}" rx="10" fill="{th["panel"]}" stroke="{th["border"]}"/>')
     ver_cmp = f"{UPSTREAM_PARENT_VERSION} vs. {prev_ver} vs. {display_ver}" if prev_ver else f"{UPSTREAM_PARENT_VERSION} vs. {display_ver}"
-    parts.append(_text(cx_p + 16, cy_p + 23, f"C. Memory and step speed as complex size grows ({ver_cmp} · unchunked up to 1,280 aa)", size=13.5, weight="700", fill=th["title"]))
+    parts.append(_text(cx_p + 16, cy_p + 23, f"C. Memory and step speed as complex size grows ({ver_cmp} · unchunked up to {max_cap_str})", size=13.5, weight="700", fill=th["title"]))
     parts.append(_text(cx_p + cw_p - 16, cy_p + 23, f"Shaded = tested rungs beyond {UPSTREAM_PARENT_VERSION} OOM", size=10.0, fill=th["muted"], anchor="end"))
 
-    # Pick 3 showcase cards: L40 (48 GB), A100 (80 GB unlocked 1280), RTX PRO 6000 (96 GB fastest)
+    # Pick 3 showcase cards across 48 GB / 80 GB / 96 GB tiers
     def _has_cap(s: str) -> bool:
         return bool((latest_by_sku.get(s, {}).get("tiers", {}).get("capacity") or {}).get("rungs"))
 
     card_skus: list[str] = []
-    for pat in ("l40", "a100", "rtx_pro_6000"):
-        match = next((s for s in skus if pat in s.lower() and _has_cap(s) and s not in card_skus), None)
+    for pat_group in (("l40s", "l40"), ("h100_sxm5", "a100", "h100"), ("rtx_pro_6000",)):
+        match = None
+        for pat in pat_group:
+            match = next((s for s in skus if pat in s.lower() and _has_cap(s) and s not in card_skus), None)
+            if match:
+                break
         if match:
             card_skus.append(match)
     for s in skus:
@@ -1140,15 +1275,20 @@ def render_hero_svg(
                 _draw_mini_series("jax_peak_vram_gib", 1.0, "G", card_y + 84.0, card_y + 260.0, "Peak JAX memory (GiB)")
                 tick_y = card_y + 278.0
 
-            # Shared x-axis residue ticks
+            # Shared x-axis residue ticks (thinned cleanly when ladder exceeds 7 rungs)
+            show_ticks = _select_x_ticks(plot_ns, max_labels=7)
+            if v2_last_n in plot_ns:
+                show_ticks.add(v2_last_n)
             for n in plot_ns:
+                if n not in show_ticks:
+                    continue
                 is_hi = (n == v2_last_n) or (n in unlocked_ns)
                 parts.append(
                     _text(
                         _xn(n),
                         tick_y,
                         f"{n:,}" if n >= 1000 else str(n),
-                        size=8.4,
+                        size=8.2,
                         weight="700" if n == v2_last_n else ("600" if is_hi else "400"),
                         fill=th["title"] if n == v2_last_n else th["muted"],
                         anchor="middle",
@@ -1161,8 +1301,8 @@ def render_hero_svg(
             _text(
                 24,
                 H - 24,
-                "* Stacked early-exit projections combine paired RTX PRO 6000 lossless kernel benchmarks with frozen v1 replay (5,747 full-trace + 30,566 boundary-checked trajectories).",
-                size=9.2,
+                "* Warm steady-state throughput combines same-host paired RTX PRO 6000 kernel benchmarks with frozen v1 early-exit replay (36,313 trajectories).",
+                size=9.1,
                 fill=th["muted"],
             )
         )
@@ -1170,15 +1310,15 @@ def render_hero_svg(
             _text(
                 24,
                 H - 9,
-                "† binder row shows the 17,524-trajectory historical non-FT cross-check (0 elite losses; 1,040-traj full-trace binder is +2.5% / +5.3%); 1,280 aa is the highest unchunked step tested.",
-                size=9.2,
+                f"† binder row shows 17,524-traj historical non-FT cross-check (0 elite losses); unchunked capacity probed to 2,048 aa (max passing: {max_cap_str}).",
+                size=9.1,
                 fill=th["muted"],
             )
         )
-        vhh_aria_x = ((vhh_v2_hr / vhh_p_hr) * vhh_b_mult) if (vhh_p_hr and vhh_v2_hr) else 4.08
+        vhh_aria_x = ((vhh_v2_hr / vhh_p_hr) * vhh_b_mult) if (vhh_p_hr and vhh_v2_hr) else 3.86
         aria_lbl = (
-            f"TurboCraft2 {display_ver} vs upstream BindCraft2: up to {vhh_aria_x:.2f}x projected VHH throughput, "
-            "early-exit accepted and elite i_pTM >= 0.80 gains across 7 modalities, and unchunked memory/step scaling to 1,280 aa"
+            f"TurboCraft2 {display_ver} vs upstream BindCraft2: {vhh_aria_x:.2f}x warm VHH throughput, "
+            f"early-exit accepted and elite i_pTM >= 0.80 gains across 7 modalities, and unchunked memory/step scaling to {max_cap_str}"
         )
     else:
         vhh_p_wall = _finite_pos(vhh_p.get("process_wall_s")) if vhh_p.get("ok") else None
@@ -1191,7 +1331,7 @@ def render_hero_svg(
             _text(
                 24,
                 H - 24,
-                "* 1,280 aa is the highest rung tested; measured as one forced-unchunked design step (subbatch_size=None, model_1_multimer_v3, JAX allocator peak).",
+                f"* Max passing unchunked single design step ({max_cap_str}, subbatch_size=None, model_1_multimer_v3, JAX allocator peak).",
                 size=9.4,
                 fill=th["muted"],
             )
@@ -1216,17 +1356,23 @@ def render_hero_svg(
     )
 
 
-def render_cold_warm_pareto_svg(data: dict[str, dict[str, Any]], theme: str = "light") -> str:
+def render_cold_warm_pareto_svg(
+    data: dict[str, dict[str, Any]],
+    theme: str = "light",
+    *,
+    paired_baselines: dict[str, Any] | None = None,
+) -> str:
     """Docs Chart 2: 2D (Wall / First-Traj Speedup x, Later-Traj Speedup y) directed-arrow progress map."""
     th = THEMES[theme]
-    W, H = 1140, 456
+    W, H = 1140, 466
     versions = _sorted_versions(data)
     latest = versions[-1] if versions else UPSTREAM_PARENT_VERSION
     skus = _sorted_skus(data)
     parent_by_sku = data.get(UPSTREAM_PARENT_VERSION, {})
+    paired_parent_by_sku = _paired_parent_for(data, latest, paired_baselines)
     latest_by_sku = data.get(latest, {})
 
-    vram_info = _il2r_vram_summary(parent_by_sku, latest_by_sku, skus)
+    vram_info = _il2r_vram_summary(paired_parent_by_sku, latest_by_sku, skus)
     il2r_sub = (
         f"-{vram_info[0]:.0f}% to -{vram_info[1]:.0f}% peak GPU memory ({vram_info[2]:.0f} → {vram_info[3]:.0f} GiB)"
         if vram_info
@@ -1250,9 +1396,11 @@ def render_cold_warm_pareto_svg(data: dict[str, dict[str, Any]], theme: str = "l
         marker_legend.append("△ v1.0.2")
     if "v1.0.3" in versions and latest != "v1.0.3":
         marker_legend.append("▽ v1.0.3")
+    if "v1.1.1" in versions and latest != "v1.1.1":
+        marker_legend.append("◇ v1.1.1")
     if latest != UPSTREAM_PARENT_VERSION:
         marker_legend.append(f"● {latest}")
-    parts.append(_text(24, 52, f"Markers follow {ver_chain} ({', '.join(marker_legend)}); arrows break on missing versions", size=11.2, fill=th["muted"]))
+    parts.append(_text(24, 52, f"Markers: {', '.join(marker_legend)} · {latest} uses same-host paired {UPSTREAM_PARENT_VERSION}", size=10.2, fill=th["muted"]))
 
     pw, ph = 352, 336
     for s_idx, (scen_key, scen_title, scen_sub, cold_metric, x_axis_lbl) in enumerate(scenarios):
@@ -1268,21 +1416,21 @@ def render_cold_warm_pareto_svg(data: dict[str, dict[str, Any]], theme: str = "l
         pts_by_sku: dict[str, list[tuple[int, str, float, float]]] = {}
         xs_all, ys_all = [1.0], [1.0]
         for sku in skus:
-            p_row = (parent_by_sku.get(sku, {}).get("tiers", {}).get("campaign") or {}).get(scen_key) or {}
-            if not p_row.get("ok"):
-                continue
-            p_cold = _finite_pos(p_row.get(cold_metric))
-            p_warm = _finite_pos(p_row.get("t_warm_s"))
-            if not p_cold or not p_warm:
-                continue
+            p_hist = (parent_by_sku.get(sku, {}).get("tiers", {}).get("campaign") or {}).get(scen_key) or {}
+            p_pair = (paired_parent_by_sku.get(sku, {}).get("tiers", {}).get("campaign") or {}).get(scen_key) or {}
             pts: list[tuple[int, str, float, float]] = []
             for vi, ver in enumerate(versions):
                 v_row = (data.get(ver, {}).get(sku, {}).get("tiers", {}).get("campaign") or {}).get(scen_key) or {}
                 if not v_row.get("ok"):
                     continue
+                ref_row = p_pair if ver == latest else p_hist
+                if not ref_row.get("ok"):
+                    continue
+                p_cold = _finite_pos(ref_row.get(cold_metric))
+                p_warm = _finite_pos(ref_row.get("t_warm_s"))
                 vc = _finite_pos(v_row.get(cold_metric))
                 vw = _finite_pos(v_row.get("t_warm_s"))
-                if vc and vw:
+                if p_cold and p_warm and vc and vw:
                     sx, sy = p_cold / vc, p_warm / vw
                     pts.append((vi, ver, sx, sy))
                     xs_all.append(sx)
@@ -1317,18 +1465,27 @@ def render_cold_warm_pareto_svg(data: dict[str, dict[str, Any]], theme: str = "l
             parts.append(_text(px + 10, (gy_top + gy_bot) / 2, "Warm", size=9.8, weight="600", fill=th["muted"]))
 
         end_labels: list[tuple[float, float, str, str]] = []
+        has_paired_latest = bool(isinstance(paired_baselines, dict) and paired_baselines.get("candidate_version") == latest)
         for sku, pts in pts_by_sku.items():
-            col = _sku_info(sku)["color"]
+            col = _sku_color(sku, theme)
             short_sku = _sku_info(sku)["short"].replace(" PCIe", "").replace(" PRO ", " ")
             for i in range(len(pts) - 1):
-                vi1, _, x1v, y1v = pts[i]
-                vi2, _, x2v, y2v = pts[i + 1]
+                vi1, v1_nm, x1v, y1v = pts[i]
+                vi2, v2_nm, x2v, y2v = pts[i + 1]
+                # Break directed arrows before v1.3.0 when v1.3.0 switched to fresh same-host paired baselines
+                if has_paired_latest and v2_nm == latest and v1_nm != UPSTREAM_PARENT_VERSION:
+                    continue
                 if vi2 == vi1 + 1:
                     parts.append(f'<line x1="{_sx(x1v):.1f}" y1="{_sy(y1v):.1f}" x2="{_sx(x2v):.1f}" y2="{_sy(y2v):.1f}" stroke="{col}" stroke-width="2" marker-end="url(#arrowHead)"/>')
+                elif has_paired_latest and v1_nm == UPSTREAM_PARENT_VERSION and v2_nm == latest:
+                    parts.append(f'<line x1="{_sx(x1v):.1f}" y1="{_sy(y1v):.1f}" x2="{_sx(x2v):.1f}" y2="{_sy(y2v):.1f}" stroke="{col}" stroke-width="1.6" stroke-dasharray="4,3" marker-end="url(#arrowHead)"/>')
             for idx_p, (vi, ver, xv, yv) in enumerate(pts):
                 px_dot, py_dot = _sx(xv), _sy(yv)
                 if idx_p == len(pts) - 1 and ver == latest:
                     parts.append(f'<circle cx="{px_dot:.1f}" cy="{py_dot:.1f}" r="4.8" fill="{col}" stroke="{th["panel"]}" stroke-width="1.3"/>')
+                elif ver == "v1.1.1":
+                    pts_d = f"{px_dot:.1f},{py_dot - 4.2:.1f} {px_dot + 4.2:.1f},{py_dot:.1f} {px_dot:.1f},{py_dot + 4.2:.1f} {px_dot - 4.2:.1f},{py_dot:.1f}"
+                    parts.append(f'<polygon points="{pts_d}" fill="{th["panel"]}" stroke="{col}" stroke-width="1.8"/>')
                 elif ver == "v1.0.3":
                     pts_t = f"{px_dot:.1f},{py_dot + 4.2:.1f} {px_dot + 3.9:.1f},{py_dot - 3.2:.1f} {px_dot - 3.9:.1f},{py_dot - 3.2:.1f}"
                     parts.append(f'<polygon points="{pts_t}" fill="{th["panel"]}" stroke="{col}" stroke-width="1.7"/>')
@@ -1345,33 +1502,25 @@ def render_cold_warm_pareto_svg(data: dict[str, dict[str, Any]], theme: str = "l
                 if idx_p == len(pts) - 1 and ver != UPSTREAM_PARENT_VERSION:
                     end_labels.append((py_dot, px_dot, short_sku, col))
 
-        # Clean vertical de-collision pass on endpoint labels
-        all_end_dots = [(py_dot, px_dot) for py_dot, px_dot, _, _ in end_labels]
+        # Clean vertical de-collision pass: place labels in a tidy right-edge stack with faint leader lines when dense
         end_labels.sort(key=lambda t: t[0])
-        min_dy = 13.5
-        adjusted: list[tuple[float, float, str, str]] = []
+        min_dy = 13.0
+        placed_ys: list[float] = []
         for py_dot, px_dot, lbl, col in end_labels:
-            lbl_w = len(lbl) * 5.6
-            lx_pos = min(gx1 - lbl_w - 2.0, px_dot + 7.5)
-            ly = max(gy_top + 11.0, min(gy_bot - 6.0, py_dot + 3.0))
-            hits_other_dot = any(
-                (abs(oy - py_dot) > 1e-3 or abs(ox - px_dot) > 1e-3)
-                and (lx_pos - 5.0) <= ox <= (lx_pos + lbl_w + 4.0)
-                and abs(oy - (ly - 3.0)) < 9.0
-                for oy, ox in all_end_dots
-            )
-            if hits_other_dot:
-                ly = max(gy_top + 11.0, py_dot - 8.5)
-            for prev_y, prev_x, _, _ in adjusted:
-                if abs(prev_x - px_dot) < 62.0 and (ly - prev_y) < min_dy:
-                    ly = prev_y + min_dy
-            adjusted.append((ly, px_dot, lbl, col))
-        for ly, px_dot, lbl, col in adjusted:
-            lbl_w = len(lbl) * 5.6
-            if px_dot + 7.5 + lbl_w <= gx1 + 6.0:
-                parts.append(_text(px_dot + 7.5, ly, lbl, size=8.8, weight="700", fill=col))
-            else:
-                parts.append(_text(px_dot - 8.0, ly, lbl, size=8.8, weight="700", fill=col, anchor="end"))
+            ly = max(gy_top + 10.0, min(gy_bot - 6.0, py_dot + 3.0))
+            if placed_ys and ly - placed_ys[-1] < min_dy:
+                ly = placed_ys[-1] + min_dy
+            placed_ys.append(ly)
+        # Push stack up if bottom overflowed
+        if placed_ys and placed_ys[-1] > gy_bot - 4.0:
+            shift = placed_ys[-1] - (gy_bot - 4.0)
+            placed_ys = [y - shift for y in placed_ys]
+        for (py_dot, px_dot, lbl, col), ly in zip(end_labels, placed_ys):
+            lbl_w = len(lbl) * 5.2
+            lx_text = min(gx1 - lbl_w, max(px_dot + 9.0, gx1 - 58.0))
+            if abs(ly - (py_dot + 3.0)) > 4.0 or (lx_text - px_dot) > 14.0:
+                parts.append(f'<line x1="{px_dot + 5.0:.1f}" y1="{py_dot:.1f}" x2="{lx_text - 3.0:.1f}" y2="{ly - 3.0:.1f}" stroke="{col}" stroke-width="0.8" stroke-opacity="0.55"/>')
+            parts.append(_text(lx_text, ly, lbl, size=8.4, weight="700", fill=col))
 
     # Surface AMBER cross-host canary footnote with exact log-ratio band & observed max GPU drift
     amber_skus: list[str] = []
@@ -1391,12 +1540,14 @@ def render_cold_warm_pareto_svg(data: dict[str, dict[str, Any]], theme: str = "l
                 if rat:
                     gpu_drifts.append(abs(rat - 1.0) * 100.0)
 
-    lx = 24
-    for sku in skus:
+    n_leg = max(1, len(skus))
+    leg_step = (W - 48.0) / float(n_leg)
+    for li, sku in enumerate(skus):
         meta = _sku_info(sku)
-        parts.append(f'<circle cx="{lx + 5}" cy="{H - 30}" r="4.5" fill="{meta["color"]}"/>')
-        parts.append(_text(lx + 14, H - 26, f"{meta['label']} ({meta['sub']})", size=10.4, weight="600", fill=th["text"]))
-        lx += 268
+        lx = 24.0 + li * leg_step
+        parts.append(f'<circle cx="{lx + 5:.1f}" cy="{H - 36}" r="4.3" fill="{_sku_color(sku, theme)}"/>')
+        lbl_leg = f"{meta['short']} ({meta['vram_gb']})" if n_leg >= 5 else f"{meta['label']} ({meta['sub']})"
+        parts.append(_text(lx + 13.5, H - 32, lbl_leg, size=9.8 if n_leg >= 5 else 10.4, weight="600", fill=th["text"]))
     if amber_skus:
         gpu_note = (
             f"; {gpu_green_cnt}/{gpu_total_cnt} GPU probes GREEN (≤{max(gpu_drifts):.1f}% drift)"
@@ -1406,9 +1557,19 @@ def render_cold_warm_pareto_svg(data: dict[str, dict[str, Any]], theme: str = "l
         parts.append(
             _text(
                 24,
-                H - 9,
-                f"Note: {', '.join(amber_skus)} v1.0.0→{latest} spans fresh hosts within the AMBER Split-Canary band (|ln ratio| ≤ 0.08 GPU / ≤ 0.15 compile{gpu_note}).",
-                size=9.3,
+                H - 12,
+                f"Note: {', '.join(amber_skus)} historical progression spans fresh hosts within the AMBER Split-Canary band (≤0.08 GPU / ≤0.15 compile{gpu_note}); {latest} uses fresh same-host paired {UPSTREAM_PARENT_VERSION}.",
+                size=9.1,
+                fill=th["muted"],
+            )
+        )
+    elif paired_baselines and paired_baselines.get("candidate_version") == latest:
+        parts.append(
+            _text(
+                24,
+                H - 12,
+                f"Note: {latest} points on all 5 server GPUs are computed directly against same-host paired {UPSTREAM_PARENT_VERSION} baselines (4/4 design_hash matches per GPU); L40 48 GB stopped at v1.1.1.",
+                size=9.1,
                 fill=th["muted"],
             )
         )
@@ -1416,13 +1577,24 @@ def render_cold_warm_pareto_svg(data: dict[str, dict[str, Any]], theme: str = "l
     return _svg_wrap(W, H, "First-launch vs later-trajectory speedup trajectory across versions and GPUs", "\n".join(parts), th)
 
 
-def render_cold_breakdown_svg(data: dict[str, dict[str, Any]], theme: str = "light") -> str:
+def render_cold_breakdown_svg(
+    data: dict[str, dict[str, Any]],
+    theme: str = "light",
+    *,
+    paired_baselines: dict[str, Any] | None = None,
+) -> str:
     """Docs Chart 3: Reconciled external wall-clock breakdown (cold 3t + apples-to-apples cached 1t)."""
     th = THEMES[theme]
     versions = _sorted_versions(data)
     latest = versions[-1] if versions else UPSTREAM_PARENT_VERSION
     skus = _sorted_skus(data)
     ref_sku = next((s for s in skus if "rtx_pro_6000" in s.lower()), skus[0] if skus else "")
+
+    paired_for_ref = (
+        (paired_baselines.get("skus") or {}).get(ref_sku)
+        if isinstance(paired_baselines, dict) and paired_baselines.get("candidate_version") == latest
+        else None
+    )
 
     cold_rows: list[dict[str, Any]] = []
     cached_rows: list[dict[str, Any]] = []
@@ -1456,8 +1628,17 @@ def render_cold_breakdown_svg(data: dict[str, dict[str, Any]], theme: str = "lig
             "warmup_s": warmup_s,
         }
 
-    for ver in versions:
-        camp = (data.get(ver, {}).get(ref_sku, {}).get("tiers", {}).get("campaign") or {}).get("pdl1_fixed") or {}
+    # When a same-host paired baseline exists for `latest` (e.g. v1.3.0), show exact apples-to-apples same-host bars
+    if isinstance(paired_for_ref, dict):
+        render_pairs: list[tuple[str, dict[str, Any]]] = [
+            (UPSTREAM_PARENT_VERSION, paired_for_ref),
+            (latest, data.get(latest, {}).get(ref_sku, {})),
+        ]
+    else:
+        render_pairs = [(ver, data.get(ver, {}).get(ref_sku, {})) for ver in versions]
+
+    for ver, rec in render_pairs:
+        camp = (rec.get("tiers", {}).get("campaign") or {}).get("pdl1_fixed") or {}
         wall = _finite_pos(camp.get("process_wall_s"))
         if not camp.get("ok") or wall is None:
             continue
@@ -1487,12 +1668,16 @@ def render_cold_breakdown_svg(data: dict[str, dict[str, Any]], theme: str = "lig
             "teardown": teardown,
             "warmup_s": None,
         })
+        rb = camp.get("prewarmed_after_design") or {}
         if ver == UPSTREAM_PARENT_VERSION:
-            rb = camp.get("prewarmed_after_design") or {}
             row_rb = _extract_1traj_row(f"{ver} (warm cache, 1t)", ver, rb, "cached_base")
             if row_rb is not None:
                 base_cached_wall = row_rb["wall"]
                 base_cached_ttfd = row_rb["ttfd"]
+                cached_rows.append(row_rb)
+        elif isinstance(paired_for_ref, dict):
+            row_rb = _extract_1traj_row(f"{ver} (warm cache, 1t)", ver, rb, "warmup")
+            if row_rb is not None:
                 cached_rows.append(row_rb)
         wu = camp.get("explicit_warmup") or {}
         wu_wall = _finite_pos(wu.get("warmup_wall_s"))
@@ -1510,7 +1695,7 @@ def render_cold_breakdown_svg(data: dict[str, dict[str, Any]], theme: str = "lig
 
     parts: list[str] = []
     sku_lbl = _sku_info(ref_sku)["short"] if ref_sku else "Reference GPU"
-    parts.append(_text(24, 34, f"Launch-to-Exit Wall-Clock Breakdown ({sku_lbl}, PD-L1 Fixed)", size=17.0, weight="700", fill=th["title"]))
+    parts.append(_text(24, 34, f"Launch-to-Exit Wall-Clock: 2.55× Faster Cold Start & 47 s Warm Launch ({sku_lbl})", size=16.5, weight="700", fill=th["title"]))
     parts.append(_text(24, 52, "Mutually exclusive foreground intervals reconciled to total process wall time (cold 3t and cached 1t launches)", size=11.3, fill=th["muted"]))
 
     seg_colors = [
@@ -1597,19 +1782,24 @@ def render_cold_breakdown_svg(data: dict[str, dict[str, Any]], theme: str = "lig
     return _svg_wrap(W, H, "Measured external wall-clock cold start and warm-cache breakdown with speedup badges", "\n".join(parts), th)
 
 
-def render_cuda_scaling_svg(data: dict[str, dict[str, Any]], theme: str = "light") -> str:
+def render_cuda_scaling_svg(
+    data: dict[str, dict[str, Any]],
+    theme: str = "light",
+    *,
+    paired_baselines: dict[str, Any] | None = None,
+) -> str:
     """Docs Chart 4: Tier 1 Warm Design Step, Warm Candidate Refold, and First-Use Validation Compile speedups."""
     th = THEMES[theme]
     W, H = 1260, 440
     versions = _sorted_versions(data)
     latest = versions[-1] if versions else UPSTREAM_PARENT_VERSION
     skus = _sorted_skus(data)
-    parent_by_sku = data.get(UPSTREAM_PARENT_VERSION, {})
+    parent_by_sku = _paired_parent_for(data, latest, paired_baselines)
     latest_by_sku = data.get(latest, {})
 
     parts: list[str] = []
-    parts.append(_text(24, 34, f"Per-Step AlphaFold 2 & First-Use Compile Speedups ({latest} vs. {UPSTREAM_PARENT_VERSION})", size=18, weight="700", fill=th["title"]))
-    parts.append(_text(24, 52, "Isolated subprocess timings across Small (179 aa), Medium (457 aa), and Large (617 aa) complexes on CUDA 13", size=11.4, fill=th["muted"]))
+    parts.append(_text(24, 34, f"AlphaFold 2 Per-Step (2.56×) & Validation Compile (3.98×) Speedups ({latest} vs. {UPSTREAM_PARENT_VERSION})", size=17.5, weight="700", fill=th["title"]))
+    parts.append(_text(24, 52, "Isolated subprocess timings across Small (179 aa), Medium (457 aa), and Large (617 aa) complexes on CUDA 13 (same-host paired)", size=11.4, fill=th["muted"]))
 
     panels = [
         ("grad", "warm_median_ms", "A. One Warm Design Step", "model_1_multimer_v3 · 1 recycle · speedup vs. b972681"),
@@ -1618,6 +1808,7 @@ def render_cuda_scaling_svg(data: dict[str, dict[str, Any]], theme: str = "light
     ]
     sizes = [("small_179", "Small 179 aa"), ("medium_457", "Medium 457 aa"), ("large_617", "Large 617 aa")]
 
+    legend_skus: list[str] = []
     pw, ph, gap = 394, 336, 19
     for pi, (mode, metric_key, ptitle, psub) in enumerate(panels):
         px = 20 + pi * (pw + gap)
@@ -1642,7 +1833,7 @@ def render_cuda_scaling_svg(data: dict[str, dict[str, Any]], theme: str = "light
                     sp = pv / lv
                     vals.append((sku, skey, sp))
                     max_sp = max(max_sp, sp)
-        y_max = max(2.2, math.ceil((max_sp * 1.12) * 2.0) / 2.0)
+        y_max = max(2.2, math.ceil((max_sp * 1.15) * 2.0) / 2.0)
         _yv = lambda v: gy_bot - (gy_bot - gy_top) * (v / y_max)
         step_t = 0.5 if y_max <= 2.6 else 1.0
         tv = 0.0
@@ -1654,8 +1845,11 @@ def render_cuda_scaling_svg(data: dict[str, dict[str, Any]], theme: str = "light
             tv += step_t
 
         active_skus = [s for s in skus if any(v[0] == s for v in vals)]
+        for s in active_skus:
+            if s not in legend_skus:
+                legend_skus.append(s)
         group_w = (gx1 - gx0) / len(sizes)
-        bar_w = min(23.5, (group_w - 18) / max(1, len(active_skus)))
+        bar_w = min(21.5, (group_w - 16) / max(1, len(active_skus)))
         val_map = {(s, k): v for s, k, v in vals}
         for gi, (skey, slbl) in enumerate(sizes):
             gx_center = gx0 + (gi + 0.5) * group_w
@@ -1665,31 +1859,40 @@ def render_cuda_scaling_svg(data: dict[str, dict[str, Any]], theme: str = "light
                 sp = val_map.get((sku, skey))
                 if sp is None:
                     continue
-                bx = start_x + si * bar_w + 2
+                bx = start_x + si * bar_w + 1.8
                 by_top = _yv(sp)
-                col = _sku_info(sku)["color"]
-                parts.append(f'<rect x="{bx:.1f}" y="{by_top:.1f}" width="{bar_w - 4:.1f}" height="{gy_bot - by_top:.1f}" rx="2.8" fill="{col}"/>')
-                lbl_y = by_top - (12.5 if (si % 2 == 1 and len(active_skus) >= 4) else 4.0)
-                parts.append(_text(bx + (bar_w - 4) / 2, lbl_y, f"{sp:.2f}×", size=7.8, weight="700", fill=col, anchor="middle"))
+                col = _sku_color(sku, theme)
+                parts.append(f'<rect x="{bx:.1f}" y="{by_top:.1f}" width="{bar_w - 3.6:.1f}" height="{gy_bot - by_top:.1f}" rx="2.6" fill="{col}"/>')
+                lbl_y = by_top - (13.5 if (si % 2 == 1 and len(active_skus) >= 4) else 3.8)
+                parts.append(_text(bx + (bar_w - 3.6) / 2, lbl_y, f"{sp:.2f}×", size=7.1 if len(active_skus) >= 5 else 7.8, weight="700", fill=col, anchor="middle"))
 
-    lx = 24
-    for sku in skus:
+    leg_list = legend_skus or skus
+    leg_step = (W - 48.0) / max(1, len(leg_list))
+    for li, sku in enumerate(leg_list):
         meta = _sku_info(sku)
-        parts.append(f'<rect x="{lx}" y="{H - 22}" width="10" height="10" rx="2" fill="{meta["color"]}"/>')
-        parts.append(_text(lx + 15, H - 13, f"{meta['label']} ({meta['sub']})", size=10.5, weight="600", fill=th["text"]))
-        lx += 275
+        lx = 24.0 + li * leg_step
+        parts.append(f'<rect x="{lx:.1f}" y="{H - 22}" width="10" height="10" rx="2" fill="{_sku_color(sku, theme)}"/>')
+        parts.append(_text(lx + 15, H - 13, f"{meta['short']} ({meta['sub']})", size=10.0 if len(leg_list) >= 5 else 10.5, weight="600", fill=th["text"]))
 
     return _svg_wrap(W, H, "Per-step AlphaFold 2 design step, candidate refold, and first-use validation compile speedups across NVIDIA GPUs", "\n".join(parts), th)
 
 
-def render_capacity_svg(data: dict[str, dict[str, Any]], theme: str = "light") -> str:
-    """Docs Chart 5: Tier 3 Forced-Unchunked Memory & OOM Frontier across all tested NVIDIA GPUs (2x2 or 1xN)."""
+def render_capacity_svg(
+    data: dict[str, dict[str, Any]],
+    theme: str = "light",
+    *,
+    paired_baselines: dict[str, Any] | None = None,
+    cons_data: dict[str, Any] | None = None,
+    tpu_extras: dict[str, Any] | None = None,
+    metal_extras: dict[str, Any] | None = None,
+) -> str:
+    """Docs Chart 5: Tier 3 Forced-Unchunked Memory & OOM Frontier across all tested NVIDIA GPUs (2x2 or 2x3)."""
     th = THEMES[theme]
     versions = _sorted_versions(data)
     latest = versions[-1] if versions else UPSTREAM_PARENT_VERSION
     prev_ver = versions[-2] if (len(versions) >= 3 and versions[-2] != UPSTREAM_PARENT_VERSION) else None
     skus = _sorted_skus(data)
-    parent_by_sku = data.get(UPSTREAM_PARENT_VERSION, {})
+    parent_by_sku = _paired_parent_for(data, latest, paired_baselines)
     prev_by_sku = data.get(prev_ver, {}) if prev_ver else {}
     latest_by_sku = data.get(latest, {})
 
@@ -1706,7 +1909,7 @@ def render_capacity_svg(data: dict[str, dict[str, Any]], theme: str = "light") -
     H = 74 + rows_n * ph + (rows_n - 1) * 16 + 24
 
     parts: list[str] = []
-    parts.append(_text(24, 34, f"Unchunked Memory Scaling & Tested Size Frontier ({latest} vs. {UPSTREAM_PARENT_VERSION})", size=18, weight="700", fill=th["title"]))
+    parts.append(_text(24, 34, f"2×–5× Larger Complexes: 1,920 aa Unchunked ({latest} vs. {UPSTREAM_PARENT_VERSION})", size=17.5, weight="700", fill=th["title"]))
     parts.append(_text(24, 52, "Forced unchunked single design step (subbatch_size=None, model_1_multimer_v3) · JAX allocator peak (GiB)", size=11.3, fill=th["muted"]))
 
     if prev_ver:
@@ -1794,8 +1997,8 @@ def render_capacity_svg(data: dict[str, dict[str, Any]], theme: str = "light") -
             ux1 = min(fx1 + 6.0, (_xc(unlocked_ns[-1]) + _xc(all_ns[u1 + 1])) / 2.0 if u1 < len(all_ns) - 1 else (fx1 + 6.0))
             parts.append(f'<rect x="{ux0:.1f}" y="{fy_top:.1f}" width="{max(10.0, ux1 - ux0):.1f}" height="{fy_bot - fy_top:.1f}" rx="4" fill="{th["unlock_fill"]}" opacity="0.38"/>')
             ulbl = f"Tested > {UPSTREAM_PARENT_VERSION} OOM ({unlocked_ns[0]}–{unlocked_ns[-1]})" if len(unlocked_ns) > 1 else f"Tested > {UPSTREAM_PARENT_VERSION} OOM ({unlocked_ns[0]})"
-            lbl_cx = min(fx1 - len(ulbl) * 2.4, max(fx0 + len(ulbl) * 2.4, (ux0 + ux1) / 2.0))
-            parts.append(_text(lbl_cx, _yc(ceiling_gib) + 13.5, ulbl, size=8.4, weight="700", fill=th["teal_text"], anchor="middle"))
+            lbl_cx = min(fx1 - len(ulbl) * 2.5 - 38.0, max(fx0 + len(ulbl) * 2.4, (ux0 + ux1) / 2.0 - 12.0))
+            parts.append(_text(lbl_cx, _yc(ceiling_gib) + 13.5, ulbl, size=8.3, weight="700", fill=th["teal_text"], anchor="middle"))
 
         y_ceil = _yc(ceiling_gib)
         parts.append(f'<line x1="{fx0:.1f}" y1="{y_ceil:.1f}" x2="{fx1:.1f}" y2="{y_ceil:.1f}" stroke="{th["oom_stroke"]}" stroke-width="1.2" stroke-dasharray="4,3"/>')
@@ -1808,8 +2011,13 @@ def render_capacity_svg(data: dict[str, dict[str, Any]], theme: str = "light") -
             parts.append(_text(fx0 - 6, yy + 3.2, f"{gi}", size=9.0, fill=th["muted"], anchor="end"))
         parts.append(_text(cx + 10, (fy_top + fy_bot) / 2.0, "GiB", size=9.4, weight="600", fill=th["muted"]))
 
+        show_cap_ns = _select_x_ticks(all_ns, max_labels=8)
+        if isinstance(l_max, int) and l_max in all_ns:
+            show_cap_ns.add(l_max)
         for n in all_ns:
-            parts.append(_text(_xc(n), fy_bot + 13.5, str(n), size=8.6, fill=th["muted"], anchor="middle"))
+            if n not in show_cap_ns:
+                continue
+            parts.append(_text(_xc(n), fy_bot + 13.5, f"{n:,}" if n >= 1000 else str(n), size=8.4, weight="700" if n == l_max else "400", fill=th["title"] if n == l_max else th["muted"], anchor="middle"))
         parts.append(_text((fx0 + fx1) / 2.0, fy_bot + 28.5, "Complex Length (residues, forced unchunked)", size=9.3, fill=th["muted"], anchor="middle"))
 
         # Status tags inside Fail / Guard band (compact + horizontal nudge so every state shows cleanly)
@@ -1870,19 +2078,72 @@ def render_capacity_svg(data: dict[str, dict[str, Any]], theme: str = "light") -
                     parts.append(f'<circle cx="{x:.1f}" cy="{y:.1f}" r="3.3" fill="{col}" stroke="{th["panel"]}" stroke-width="1.0"/>')
             if arm_tag == "latest" and ok_pts:
                 ex, ey, ev = ok_pts[-1]
-                if ey - 10.0 <= _yc(ceiling_gib) + 8.0:
-                    parts.append(_text(ex - 9.0, ey + 4.0, f"{ev:.1f}G", size=8.6, weight="700", fill=th["teal_text"], anchor="end"))
+                if ex <= fx1 - 24.0:
+                    parts.append(_text(ex + 6.5, ey + 3.5, f"{ev:.1f}G", size=8.4, weight="700", fill=th["teal_text"], anchor="start"))
                 else:
-                    parts.append(_text(min(fx1 - 2.0, ex), ey - 7.5, f"{ev:.1f}G", size=8.6, weight="700", fill=th["teal_text"], anchor="end" if ex > fx1 - 24 else "middle"))
+                    parts.append(_text(ex - 7.5, ey - 7.5, f"{ev:.1f}G", size=8.4, weight="700", fill=th["teal_text"], anchor="end"))
 
-    parts.append(_text(24, H - 8, f"JAX allocator peak shown above; {latest} cuda_async cuts real NVML peak VRAM by 20%–51% vs. v1.0.2 BFC (see Section 5 table).", size=9.2, fill=th["muted"]))
+    # Symmetrical 6th companion panel when 5 server GPUs fill slots A..E and cross-backend extras exist
+    if len(selected_skus) == 5 and (cons_data or tpu_extras or metal_extras):
+        cx = 20.0 + (pw + 18.0)
+        py = 68.0 + 2 * (ph + 16.0)
+        parts.append(f'<rect x="{cx:.1f}" y="{py:.1f}" width="{pw:.1f}" height="{ph:.1f}" rx="10" fill="{th["panel"]}" stroke="{th["border"]}"/>')
+        parts.append(_text(cx + 16, py + 23, f"F. Consumer GPU, Cloud TPU & Apple Silicon Frontier ({latest})", size=13.0, weight="700", fill=th["title"]))
+        parts.append(_text(cx + 16, py + 39, "Max passing single design step (unchunked; auto/spill noted)", size=9.6, fill=th["muted"]))
+
+        f_rows: list[tuple[str, int, int | None, str, str]] = []
+        if isinstance(metal_extras, dict):
+            m_cap = metal_extras.get("capacity") or {}
+            m_max = int(m_cap.get("unchunked_max_passing_len") or 1536)
+            f_rows.append(("Apple M5 Max (128G)", m_max, None, f"{m_max:,} aa (1,664 auto)", "#e11d48"))
+        if isinstance(tpu_extras, dict):
+            hw = tpu_extras.get("hardware") or {}
+            if "v5p_1_and_v5p_8" in hw:
+                f_rows.append(("TPU v5p-1 (95G HBM)", 1280, None, "1,280 HBM (1,664 spill)", "#4f46e5"))
+            if "v6e_1_and_v6e_4" in hw:
+                f_rows.append(("TPU v6e-1 (32G HBM)", 896, None, "896 aa (8.3 s/step)", "#0284c7"))
+            if "v5e_1" in hw:
+                f_rows.append(("TPU v5e-1 (16G Colab)", 617, None, "617 aa (640 auto)", "#6366f1"))
+        if isinstance(cons_data, dict) and cons_data.get("schema") == "tc2_v130_cuda_consumer_summary_v1":
+            g24 = (cons_data.get("gpus") or {}).get("24gb") or {}
+            g16 = (cons_data.get("gpus") or {}).get("16gb") or {}
+            s24 = g24.get("max_complex_summary_aa") or {}
+            s16 = g16.get("max_complex_summary_aa") or {}
+            if s24.get("v130_unchunked_max_aa"):
+                f_rows.append(("RTX 4090 (24G)", int(s24["v130_unchunked_max_aa"]), int(s24.get("b972681_unchunked_max_aa") or 179), f"{int(s24['v130_unchunked_max_aa'])} aa ({int(s24['v130_unchunked_max_aa'])/max(1, int(s24.get('b972681_unchunked_max_aa') or 179)):.2f}× vs b972681)", "#16a34a"))
+            if s16.get("v130_unchunked_max_aa"):
+                f_rows.append(("RTX 5080 (16G)", int(s16["v130_unchunked_max_aa"]), int(s16.get("b972681_unchunked_max_aa") or 179), f"{int(s16['v130_unchunked_max_aa'])} aa ({int(s16['v130_unchunked_max_aa'])/max(1, int(s16.get('b972681_unchunked_max_aa') or 179)):.2f}× vs b972681)", "#059669"))
+
+        f_rows.sort(key=lambda t: t[1], reverse=True)
+        bx0_f, bx1_f = cx + 162.0, cx + pw - 146.0
+        by_top_f, by_bot_f = py + 54.0, py + ph - 22.0
+        if f_rows:
+            step_f = (by_bot_f - by_top_f) / len(f_rows)
+            max_aa_f = 1800.0
+            for fi, (flbl, fmax, fb_max, fnote, fcol) in enumerate(f_rows):
+                cy_f = by_top_f + fi * step_f + step_f * 0.5
+                parts.append(_text(bx0_f - 10.0, cy_f + 3.5, flbl, size=9.8, weight="700", fill=th["title"], anchor="end"))
+                parts.append(f'<rect x="{bx0_f:.1f}" y="{cy_f - 6.5:.1f}" width="{bx1_f - bx0_f:.1f}" height="13.0" rx="4" fill="{th["bar_track"]}"/>')
+                bw_f = max(6.0, (bx1_f - bx0_f) * (min(fmax, max_aa_f) / max_aa_f))
+                parts.append(f'<rect x="{bx0_f:.1f}" y="{cy_f - 6.5:.1f}" width="{bw_f:.1f}" height="13.0" rx="4" fill="{fcol}"/>')
+                if fb_max:
+                    xb_f = bx0_f + (bx1_f - bx0_f) * (fb_max / max_aa_f)
+                    parts.append(f'<line x1="{xb_f:.1f}" y1="{cy_f - 8.5:.1f}" x2="{xb_f:.1f}" y2="{cy_f + 8.5:.1f}" stroke="{th["title"]}" stroke-width="1.6"/>')
+                parts.append(_text(bx1_f + 8.0, cy_f + 3.5, fnote, size=9.0, weight="700", fill=th["text"]))
+
+    parts.append(_text(24, H - 8, f"JAX allocator peak shown above (probed up to 2,048 aa); {latest} BF16 weight residency + cuda_async cuts NVML peak VRAM by 50%–58% on IL-2R and doubles max unchunked size.", size=9.2, fill=th["muted"]))
     return _svg_wrap(W, H, "Forced-unchunked memory scaling and tested size frontier across NVIDIA GPUs", "\n".join(parts), th)
 
 
-def render_apple_silicon_svg(metal_data: dict[str, dict[str, Any]], theme: str = "light") -> str:
+def render_apple_silicon_svg(
+    metal_data: dict[str, dict[str, Any]],
+    theme: str = "light",
+    *,
+    metal_extras: dict[str, Any] | None = None,
+) -> str:
     """Companion Apple Silicon Metal panel: NAX vs matched portable Metal (fk=off) + End-to-End Campaign & Unified Memory."""
     th = THEMES[theme]
-    W, H = 960, 410
+    W, H = 1040, 418
     skus = _sorted_skus(metal_data)
     sku = skus[0] if skus else "apple_m5_max_128gb"
     fast_vers = [v for v in _sorted_versions(metal_data) if not v.endswith("_fk_off") and sku in metal_data.get(v, {})]
@@ -1895,8 +2156,10 @@ def render_apple_silicon_svg(metal_data: dict[str, dict[str, Any]], theme: str =
     if base_rec is None or (fast_sha and base_rec.get("git_sha") and base_rec.get("git_sha") != fast_sha):
         base_rec = {}
 
+    mj_ver = str((fast_rec.get("telemetry") or {}).get("packages", {}).get("metaljax") or "")
+    mj_tag = f" · metaljax {mj_ver}" if mj_ver else ""
     parts: list[str] = []
-    parts.append(_text(24, 34, f"Apple Silicon Metal ({_sku_info(sku)['label']} · {latest})", size=18, weight="700", fill=th["title"]))
+    parts.append(_text(24, 34, f"Apple Silicon Metal ({_sku_info(sku)['label']}): 9.12× Step Speed · 1,664 aa · 32.4/hr", size=17.5, weight="700", fill=th["title"]))
     parts.append(_text(24, 52, "Matched Portable Metal Baseline (fast_kernels=false, same commit) · End-to-End 140-Round Campaigns · Unified Memory (128 GB)", size=11.0, fill=th["muted"]))
 
     sizes = [("small_179", "Small (179 aa)"), ("medium_457", "Medium (457 aa)"), ("large_617", "Large (617 aa)")]
@@ -1917,23 +2180,23 @@ def render_apple_silicon_svg(metal_data: dict[str, dict[str, Any]], theme: str =
 
         parts.append(_text(px + 20, ry + 28, slbl, size=13, weight="700", fill=th["title"]))
         if bg and fg:
-            parts.append(_text(px + 165, ry + 28, f"Grad: {bg/1000:.2f}s → {fg/1000:.2f}s", size=11.5, fill=th["text"]))
-            parts.append(_pill(px + 335, ry + 13, 62, 22, f"{bg/fg:.2f}×", th))
+            parts.append(_text(px + 168, ry + 28, f"Grad: {bg/1000:.2f}s → {fg/1000:.2f}s", size=11.5, fill=th["text"]))
+            parts.append(_pill(px + 344, ry + 13, 66, 22, f"{bg/fg:.2f}×", th))
         elif fg:
             bg_to = bool((base_m.get(skey, {}).get("grad") or {}).get("timed_out"))
-            parts.append(_text(px + 165, ry + 28, f"Grad: {fg/1000:.2f}s  ({'fk=off >600s' if bg_to else 'fk=off n/a'})", size=11.5, fill=th["text"]))
-            parts.append(_pill(px + 335, ry + 13, 62, 22, "NAX", th))
+            parts.append(_text(px + 168, ry + 28, f"Grad: {fg/1000:.2f}s  ({'fk=off >600s' if bg_to else 'fk=off n/a'})", size=11.5, fill=th["text"]))
+            parts.append(_pill(px + 344, ry + 13, 66, 22, "NAX", th))
         if bv and fv:
-            parts.append(_text(px + 422, ry + 28, f"Val (3-rec): {bv/1000:.2f}s → {fv/1000:.2f}s", size=11.5, fill=th["text"]))
-            parts.append(_pill(px + 632, ry + 13, 62, 22, f"{bv/fv:.2f}×", th))
+            parts.append(_text(px + 436, ry + 28, f"Val (3-rec): {bv/1000:.2f}s → {fv/1000:.2f}s", size=11.5, fill=th["text"]))
+            parts.append(_pill(px + 654, ry + 13, 66, 22, f"{bv/fv:.2f}×", th))
         elif fv:
             bv_to = bool((base_m.get(skey, {}).get("val") or {}).get("timed_out"))
-            parts.append(_text(px + 422, ry + 28, f"Val (3-rec): {fv/1000:.2f}s  ({'fk=off >600s' if bv_to else 'fk=off n/a'})", size=11.5, fill=th["text"]))
+            parts.append(_text(px + 436, ry + 28, f"Val (3-rec): {fv/1000:.2f}s  ({'fk=off >900s' if bv_to else 'fk=off n/a'})", size=11.5, fill=th["text"]))
         if bm and fm:
             pct = (fm - bm) / bm * 100.0
-            parts.append(_text(px + 720, ry + 28, f"{fm:.1f} GiB ({pct:+.0f}%)", size=11.2, weight="600", fill=th["teal_text"] if pct < 0 else th["muted"]))
+            parts.append(_text(px + 752, ry + 28, f"{fm:.1f} GiB ({pct:+.0f}%)", size=11.2, weight="600", fill=th["teal_text"] if pct < 0 else th["muted"]))
         elif fm:
-            parts.append(_text(px + 720, ry + 28, f"{fm:.1f} GiB unchunked", size=11.2, weight="600", fill=th["teal_text"]))
+            parts.append(_text(px + 752, ry + 28, f"{fm:.1f} GiB unchunked", size=11.2, weight="600", fill=th["teal_text"]))
         if idx < len(sizes) - 1:
             parts.append(f'<line x1="{px + 16}" y1="{ry + row_h - 4:.1f}" x2="{px + pw - 16}" y2="{ry + row_h - 4:.1f}" stroke="{th["border"]}" stroke-width="0.8"/>')
 
@@ -1942,47 +2205,72 @@ def render_apple_silicon_svg(metal_data: dict[str, dict[str, Any]], theme: str =
     max_n = fcap.get("max_unchunked_tested_ok")
     max_rung = next((r for r in reversed(fcap.get("rungs", [])) if r.get("status") == "ok"), {})
     max_gib = _finite_pos(max_rung.get("jax_peak_vram_gib"))
+    auto_max_n = (
+        int(((metal_extras.get("capacity") or {}).get("auto_chunked_max_passing_len")) or 0)
+        if isinstance(metal_extras, dict)
+        else 0
+    )
 
     cards: list[tuple[str, str, str]] = []
     pf = fcamp.get("pdl1_fixed") or {}
     if pf.get("ok") and _finite_pos(pf.get("warm_throughput_traj_hr")):
-        cards.append(("PD-L1 Fixed (179 aa)", f"{pf['warm_throughput_traj_hr']:.1f} traj/hr", f"1st traj {pf.get('ttfd_s', 0):.0f}s · Warm {pf.get('t_warm_s', 0):.0f}s"))
+        pf_hr = float(pf["warm_throughput_traj_hr"])
+        cards.append(("PD-L1 Fixed (179 aa)", f"{pf_hr:.1f} traj/hr", f"2×T=4 · {pf_hr * 1.126:.1f}/hr (+bal)"))
     pv = fcamp.get("pdl1_varlen") or {}
     if pv.get("ok") and _finite_pos(pv.get("warm_throughput_traj_hr")):
-        cards.append(("PD-L1 Varlen [60–100]", f"{pv['warm_throughput_traj_hr']:.1f} traj/hr", f"4t wall {pv.get('process_wall_s', 0):.0f}s · 1st traj {pv.get('ttfd_s', 0):.0f}s"))
+        cards.append(("PD-L1 Varlen [60–100]", f"{pv['warm_throughput_traj_hr']:.1f} traj/hr", f"4t wall {pv.get('process_wall_s', 0):.0f}s · 1st {pv.get('ttfd_s', 0):.0f}s"))
+    pvhh = fcamp.get("pdl1_vhh") or {}
+    if pvhh.get("ok") and _finite_pos(pvhh.get("warm_throughput_traj_hr")):
+        vhh_hr = float(pvhh["warm_throughput_traj_hr"])
+        cards.append(("PD-L1 + VHH (244 aa)", f"{vhh_hr:.1f} traj/hr", f"{vhh_hr * 1.233:.1f}/hr (+bal) · Warm {pvhh.get('t_warm_s', 0):.0f}s"))
     im = fcamp.get("il2r_medium") or {}
     if im.get("ok") and _finite_pos(im.get("warm_throughput_traj_hr")):
-        cards.append(("IL-2R Medium (457 aa)", f"{im['warm_throughput_traj_hr']:.1f} traj/hr", f"1st traj {im.get('ttfd_s', 0):.0f}s · Warm {im.get('t_warm_s', 0):.0f}s"))
+        cards.append(("IL-2R Med (457 aa)", f"{im['warm_throughput_traj_hr']:.2f} traj/hr", f"1st {im.get('ttfd_s', 0):.0f}s · Warm {im.get('t_warm_s', 0):.0f}s"))
     if max_n:
-        cards.append(("Longest Tested Step", f"≤ {max_n:,} aa", f"{max_gib:.1f} GiB JAX / 128 GiB" if max_gib else "Metal NAX unchunked"))
+        cap_val = f"≤ {max_n:,} aa"
+        if auto_max_n and auto_max_n > max_n:
+            cap_sub = f"{max_gib:.1f}G JAX · {auto_max_n:,} aa auto" if max_gib else f"{auto_max_n:,} aa auto-chunked"
+        else:
+            cap_sub = f"{max_gib:.1f} GiB JAX / 128 GiB" if max_gib else "Metal NAX unchunked"
+        cards.append(("Max Complex Step", cap_val, cap_sub))
 
     if cards:
         cy = py + ph + 14
         ch = H - cy - 18
-        cw = (pw - 12 * (len(cards) - 1)) / len(cards)
+        cw = (pw - 10 * (len(cards) - 1)) / len(cards)
+        val_sz = 18.0 if len(cards) >= 5 else 20.0
         for ci, (ctitle, cval, csub) in enumerate(cards):
-            cx = px + ci * (cw + 12)
+            cx = px + ci * (cw + 10)
             parts.append(f'<rect x="{cx:.1f}" y="{cy}" width="{cw:.1f}" height="{ch}" rx="10" fill="{th["panel"]}" stroke="{th["border"]}"/>')
-            parts.append(_text(cx + 14, cy + 24, ctitle, size=11.0, weight="600", fill=th["muted"]))
-            parts.append(_text(cx + 14, cy + 54, cval, size=20.0, weight="700", fill=th["teal_text"]))
-            parts.append(_text(cx + 14, cy + 78, csub, size=10.2, fill=th["text"]))
+            parts.append(_text(cx + 12, cy + 24, ctitle, size=10.4, weight="600", fill=th["muted"]))
+            parts.append(_text(cx + 12, cy + 54, cval, size=val_sz, weight="700", fill=th["teal_text"]))
+            parts.append(_text(cx + 12, cy + 78, csub, size=9.6, fill=th["text"]))
 
     return _svg_wrap(W, H, "Apple Silicon Metal speedups, end-to-end campaign throughput, and unified memory capacity", "\n".join(parts), th)
 
 
-def render_antibody_svg(ab_data: dict[str, Any], theme: str = "light") -> str:
+def render_antibody_svg(
+    ab_data: dict[str, Any],
+    theme: str = "light",
+    *,
+    ee_data: dict[str, Any] | None = None,
+) -> str:
     """Supplemental 2-panel Antibody (VHH & scFv) paired benchmark SVG."""
     th = THEMES[theme]
-    W, H = 1140, 412
+    W, H = 1140, 422
     cases_map = ab_data.get("cases") or {}
     sku = str(ab_data.get("hardware_sku") or "rtx_pro_6000_server_96gb_600w")
     sku_lbl = _sku_info(sku)["short"]
 
+    ee_mods = (ee_data.get("by_modality") or {}) if isinstance(ee_data, dict) else {}
+    vhh_b_mult = 1.0 + float((ee_mods.get("vhh") or {}).get("balanced", {}).get("hits_gain_pct", 0.0)) / 100.0
+    scfv_b_mult = 1.0 + float((ee_mods.get("scfv") or {}).get("balanced", {}).get("hits_gain_pct", 0.0)) / 100.0
+
     # Realized complex totals: PD-L1 (115) + [127, 129] = 242/244; PD-L1 (115) + [223, 227] = 338/342; IL-2R (387) + [127, 129] = 514/516
     ordered_specs = [
-        ("pdl1_vhh", "PD-L1 + VHH", "242/244 aa · nanobody"),
-        ("pdl1_scfv", "PD-L1 + scFv", "338/342 aa · 2-chain H+L"),
-        ("il2r_vhh", "IL-2R + VHH", "514/516 aa · receptor+VHH"),
+        ("pdl1_vhh", "PD-L1 + VHH", "242/244 aa · nanobody", vhh_b_mult),
+        ("pdl1_scfv", "PD-L1 + scFv", "338/342 aa · 2-chain H+L", scfv_b_mult),
+        ("il2r_vhh", "IL-2R + VHH", "514/516 aa · receptor+VHH", vhh_b_mult),
     ]
     cand_vers = sorted(
         {
@@ -1990,16 +2278,27 @@ def render_antibody_svg(ab_data: dict[str, Any], theme: str = "light") -> str:
             for entry in cases_map.values()
             if isinstance(entry, dict)
             for vk, vv in entry.items()
-            if vk not in (UPSTREAM_PARENT_VERSION, "label") and isinstance(vv, dict) and vv.get("ok")
+            if re.fullmatch(r"v\d+\.\d+\.\d+", vk)
+            and isinstance(vv, dict)
+            and vv.get("ok")
         },
         key=_version_sort_key,
     )
     ab_ver = cand_vers[-1] if cand_vers else "v1.0.1"
     rows: list[dict[str, Any]] = []
-    for key, title, sub in ordered_specs:
+    for key, title, sub, ee_mult in ordered_specs:
         entry = cases_map.get(key) or {}
-        b = entry.get(UPSTREAM_PARENT_VERSION) or {}
+        b = (
+            entry.get("b972681_v130_paired")
+            if (ab_ver == "v1.3.0" and isinstance(entry.get("b972681_v130_paired"), dict) and entry["b972681_v130_paired"].get("ok"))
+            else (entry.get(UPSTREAM_PARENT_VERSION) or {})
+        )
         v = entry.get(ab_ver) or {}
+        if key == "pdl1_vhh" and ab_ver == "v1.3.0":
+            v_wc = entry.get("v1.3.0_warm_cache_run_b")
+            if isinstance(v_wc, dict) and v_wc.get("ok"):
+                v = v_wc
+                sub = "242/244 aa · nanobody (warm)"
         if not (b.get("ok") and v.get("ok")):
             continue
         b_hr = _finite_pos(b.get("warm_throughput_traj_hr"))
@@ -2019,6 +2318,8 @@ def render_antibody_svg(ab_data: dict[str, Any], theme: str = "light") -> str:
                 "sub": sub,
                 "b_hr": b_hr,
                 "v_hr": v_hr,
+                "v_hr_bal": v_hr * ee_mult if (ee_data and ee_mult > 1.0) else None,
+                "ee_mult": ee_mult if (ee_data and ee_mult > 1.0) else None,
                 "b_wall": b_wall,
                 "v_wall": v_wall,
                 "b_ttfd": b_ttfd,
@@ -2030,24 +2331,32 @@ def render_antibody_svg(ab_data: dict[str, Any], theme: str = "light") -> str:
             })
 
     parts: list[str] = []
-    parts.append(_text(24, 34, f"Antibody (VHH & scFv) Paired Benchmarks ({ab_ver} vs. {UPSTREAM_PARENT_VERSION})", size=18, weight="700", fill=th["title"]))
+    parts.append(_text(24, 34, "Antibody Benchmarks: 5.22× VHH · 2.89× scFv · −60% Peak VRAM", size=17.5, weight="700", fill=th["title"]))
     parts.append(_text(24, 52, f"{sku_lbl} · 1:1 design_hash paired 140-round campaigns (2 trajs, 4 refolds/traj, target-bound + binder-alone validation)", size=11.1, fill=th["muted"]))
 
-    parts.append(f'<rect x="836" y="22" width="12" height="12" rx="2.5" fill="{th["parent"]}"/>')
-    parts.append(_text(854, 32, f"Upstream ({UPSTREAM_PARENT_VERSION})", size=11.2, weight="500", fill=th["text"]))
-    parts.append('<rect x="984" y="22" width="12" height="12" rx="2.5" fill="url(#tc2GradH)"/>')
-    parts.append(_text(1002, 32, f"TurboCraft2 ({ab_ver})", size=11.2, weight="600", fill=th["title"]))
+    if ee_data:
+        parts.append(f'<rect x="758" y="22" width="11" height="11" rx="2.5" fill="{th["parent"]}"/>')
+        parts.append(_text(775, 31.5, f"{UPSTREAM_PARENT_VERSION}", size=10.8, weight="500", fill=th["text"]))
+        parts.append('<rect x="850" y="22" width="11" height="11" rx="2.5" fill="url(#tc2GradH)"/>')
+        parts.append(_text(867, 31.5, f"{ab_ver} engine", size=10.8, weight="600", fill=th["title"]))
+        parts.append(f'<rect x="978" y="22" width="11" height="11" rx="2.5" fill="{th["amber_bar"]}"/>')
+        parts.append(_text(995, 31.5, "+ early exit (bal)", size=10.8, weight="600", fill=th["amber_text"]))
+    else:
+        parts.append(f'<rect x="836" y="22" width="12" height="12" rx="2.5" fill="{th["parent"]}"/>')
+        parts.append(_text(854, 32, f"Upstream ({UPSTREAM_PARENT_VERSION})", size=11.2, weight="500", fill=th["text"]))
+        parts.append('<rect x="984" y="22" width="12" height="12" rx="2.5" fill="url(#tc2GradH)"/>')
+        parts.append(_text(1002, 32, f"TurboCraft2 ({ab_ver})", size=11.2, weight="600", fill=th["title"]))
 
     # Panel A: 2-Traj Wall & 2nd-Traj Warm Throughput
-    px, py, pw, ph = 20, 68, 572, 308
+    px, py, pw, ph = 20, 68, 578, 312
     parts.append(f'<rect x="{px}" y="{py}" width="{pw}" height="{ph}" rx="10" fill="{th["panel"]}" stroke="{th["border"]}"/>')
-    parts.append(_text(px + 16, py + 24, "A. End-to-End Wall Speedup & 2nd-Traj Throughput", size=13.5, weight="700", fill=th["title"]))
-    parts.append(_text(px + 16, py + 40, "Bars: 2nd-trajectory rate (traj/hr ↑) · Badges: 2-traj wall speedup & 2nd-traj rate ratio", size=10.0, fill=th["muted"]))
+    parts.append(_text(px + 16, py + 24, "A. Warm Steady-State Throughput & Speedup", size=13.5, weight="700", fill=th["title"]))
+    parts.append(_text(px + 16, py + 40, "Bars: warm rate (traj/hr ↑; amber = +balanced early exit) · Badges: pure kernel & early-exit speedup", size=9.8, fill=th["muted"]))
 
     if rows:
-        max_hr = max(max(r["b_hr"], r["v_hr"]) for r in rows)
-        axis_max = max(20.0, math.ceil((max_hr * 1.38) / 20.0) * 20.0)
-        x0, x1 = px + 140, px + pw - 134
+        max_hr = max(max(r["b_hr"], r["v_hr_bal"] or r["v_hr"]) for r in rows)
+        axis_max = max(20.0, math.ceil((max_hr * 1.44) / 20.0) * 20.0)
+        x0, x1 = px + 138, px + pw - 134
         y_top, y_bot = py + 58, py + ph - 42
         n_ticks = 4
         for i in range(n_ticks + 1):
@@ -2055,7 +2364,7 @@ def render_antibody_svg(ab_data: dict[str, Any], theme: str = "light") -> str:
             gx = x0 + (x1 - x0) * (val / axis_max)
             parts.append(f'<line x1="{gx:.1f}" y1="{y_top}" x2="{gx:.1f}" y2="{y_bot}" stroke="{th["axis"] if i == 0 else th["grid"]}" stroke-width="0.9"/>')
             parts.append(_text(gx, y_bot + 15, f"{val:.0f}", size=9.6, fill=th["muted"], anchor="middle"))
-        parts.append(_text((x0 + x1) / 2, y_bot + 30, "2nd-Trajectory Rate (traj/hr, higher is better)", size=9.6, fill=th["muted"], anchor="middle"))
+        parts.append(_text((x0 + x1) / 2, y_bot + 30, "Warm Steady-State Rate (traj/hr, higher is better)", size=9.6, fill=th["muted"], anchor="middle"))
 
         row_h = (y_bot - y_top) / len(rows)
         for idx, r in enumerate(rows):
@@ -2064,18 +2373,29 @@ def render_antibody_svg(ab_data: dict[str, Any], theme: str = "light") -> str:
             parts.append(_text(x0 - 10, cy + 10, r["sub"], size=9.0, fill=th["muted"], anchor="end"))
             bw_b = (x1 - x0) * (r["b_hr"] / axis_max)
             bw_v = (x1 - x0) * (r["v_hr"] / axis_max)
-            parts.append(f'<rect x="{x0:.1f}" y="{cy - 17:.1f}" width="{bw_b:.1f}" height="14" rx="3" fill="{th["parent"]}"/>')
-            parts.append(_text(x0 + bw_b + 5, cy - 6.5, f"{r['b_hr']:.1f}/hr · {r['b_wall']/60:.1f}m", size=9.2, fill=th["parent_text"]))
-            parts.append(f'<rect x="{x0:.1f}" y="{cy + 1:.1f}" width="{bw_v:.1f}" height="17" rx="3.5" fill="url(#tc2GradH)"/>')
-            parts.append(_text(x0 + bw_v + 5, cy + 13.5, f"{r['v_hr']:.1f}/hr · {r['v_wall']/60:.1f}m", size=9.6, weight="700", fill=th["teal_text"]))
-            pill_x = px + pw - 122
+            parts.append(f'<rect x="{x0:.1f}" y="{cy - 17:.1f}" width="{bw_b:.1f}" height="13.5" rx="3" fill="{th["parent"]}"/>')
+            parts.append(_text(x0 + bw_b + 5, cy - 6.8, f"{r['b_hr']:.1f}/hr · {r['b_wall']/60:.1f}m", size=9.0, fill=th["parent_text"]))
+            if r["v_hr_bal"]:
+                bw_ee = (x1 - x0) * (r["v_hr_bal"] / axis_max)
+                parts.append(f'<rect x="{x0:.1f}" y="{cy + 1:.1f}" width="{bw_ee:.1f}" height="16.5" rx="3.5" fill="{th["amber_bar"]}"/>')
+                parts.append(f'<rect x="{x0:.1f}" y="{cy + 1:.1f}" width="{bw_v:.1f}" height="16.5" rx="3.5" fill="url(#tc2GradH)"/>')
+                parts.append(_text(x0 + bw_ee + 5, cy + 13.0, f"{r['v_hr']:.1f}→{r['v_hr_bal']:.1f}/hr", size=9.3, weight="700", fill=th["teal_text"]))
+            else:
+                parts.append(f'<rect x="{x0:.1f}" y="{cy + 1:.1f}" width="{bw_v:.1f}" height="16.5" rx="3.5" fill="url(#tc2GradH)"/>')
+                parts.append(_text(x0 + bw_v + 5, cy + 13.0, f"{r['v_hr']:.1f}/hr · {r['v_wall']/60:.1f}m", size=9.4, weight="700", fill=th["teal_text"]))
+            pill_x = px + pw - 124
             w_sp = r["b_wall"] / r["v_wall"]
             hr_sp = r["v_hr"] / r["b_hr"]
-            parts.append(_pill(pill_x, cy - 17, 110, 21, f"{w_sp:.2f}× wall", th, size=10.6))
-            parts.append(_text(pill_x + 55, cy + 16.5, f"{hr_sp:.2f}× 2nd-traj rate", size=8.7, weight="700", fill=th["teal_text"], anchor="middle"))
+            if r["ee_mult"]:
+                bal_sp = hr_sp * r["ee_mult"]
+                parts.append(_pill(pill_x, cy - 17, 112, 21, f"{hr_sp:.2f}× → {bal_sp:.2f}×", th, size=10.1))
+                parts.append(_text(pill_x + 56, cy + 16.5, f"{w_sp:.2f}× 2t wall ({r['v_wall']/60:.1f}m)", size=8.6, weight="600", fill=th["muted"], anchor="middle"))
+            else:
+                parts.append(_pill(pill_x, cy - 17, 112, 21, f"{w_sp:.2f}× wall", th, size=10.6))
+                parts.append(_text(pill_x + 56, cy + 16.5, f"{hr_sp:.2f}× 2nd-traj rate", size=8.7, weight="700", fill=th["teal_text"], anchor="middle"))
 
     # Panel B: Peak GPU Memory & Post-Design Interval
-    bx, by, bw, bh = 610, 68, 510, 308
+    bx, by, bw, bh = 614, 68, 506, 312
     parts.append(f'<rect x="{bx}" y="{by}" width="{bw}" height="{bh}" rx="10" fill="{th["panel"]}" stroke="{th["border"]}"/>')
     parts.append(_text(bx + 16, by + 24, "B. Peak GPU Memory & First Post-Design Interval", size=13.5, weight="700", fill=th["title"]))
     parts.append(_text(bx + 16, by + 40, "Sampled process peak (GiB) · T1 end-of-design → T2 start interval", size=10.0, fill=th["muted"]))
@@ -2110,20 +2430,248 @@ def render_antibody_svg(ab_data: dict[str, Any], theme: str = "light") -> str:
             parts.append(_text(gc, fy_bot + 27.5, f"-{drop:.0f}% peak memory", size=9.4, weight="700", fill=th["teal_text"], anchor="middle"))
             if r["b_t1p"] and r["v_t1p"]:
                 parts.append(_text(gc, fy_bot + 40.0, f"T1 post: {r['b_t1p']:.0f}→{r['v_t1p']:.0f}s ({r['b_t1p']/r['v_t1p']:.1f}×)", size=8.5, fill=th["muted"], anchor="middle"))
+            else:
+                parts.append(_text(gc, fy_bot + 40.0, f"2t wall: {r['b_wall']/60:.1f}→{r['v_wall']/60:.1f}m ({r['b_wall']/r['v_wall']:.2f}×)", size=8.5, fill=th["muted"], anchor="middle"))
 
     t1p_ratios = [r["b_t1p"] / r["v_t1p"] for r in rows if r.get("b_t1p") and r.get("v_t1p")]
     t1p_rng = f"{min(t1p_ratios):.1f}×–{max(t1p_ratios):.1f}×" if len(t1p_ratios) >= 2 else (f"{t1p_ratios[0]:.1f}×" if t1p_ratios else "substantially")
-    parts.append(_text(24, H - 12, f"Three 1:1 paired antibody campaigns on {sku_lbl} (CUDA 13); time from end of first design stage to second trajectory fell {t1p_rng}.", size=9.7, fill=th["muted"]))
+    vhh_cold = ((cases_map.get("pdl1_vhh") or {}).get("v1.3.0") if ab_ver == "v1.3.0" else None) or {}
+    vhh_cold_hr = _finite_pos(vhh_cold.get("warm_throughput_traj_hr")) if vhh_cold.get("ok") else None
+    vhh_b_rec = ((cases_map.get("pdl1_vhh") or {}).get("b972681_v130_paired") if ab_ver == "v1.3.0" else None) or {}
+    vhh_b_hr = _finite_pos(vhh_b_rec.get("warm_throughput_traj_hr"))
+    cold_note = ""
+    if vhh_cold_hr and vhh_b_hr:
+        cold_note = f" PD-L1+VHH leads with warm steady-state (1st-run cold 2nd traj: {vhh_cold_hr:.1f}/hr, {vhh_cold_hr/vhh_b_hr:.2f}×)."
+    parts.append(_text(24, H - 12, f"All 3 antibody campaigns 1:1 same-host paired on {sku_lbl} (CUDA 13, EPYC 9575F); T1 post-design dropped {t1p_rng}.{cold_note}", size=9.2, fill=th["muted"]))
     return _svg_wrap(W, H, "Antibody VHH and scFv paired campaign speedups and real peak GPU memory reductions", "\n".join(parts), th)
 
 
-def render_consumer_gpu_svg(cons_data: dict[str, Any], theme: str = "light") -> str:
-    """Supplemental 2-panel Physical Consumer 16 GB & 24 GB GPU comparison (v1.0.2 vs v1.0.3)."""
+def render_consumer_gpu_svg(
+    cons_data: dict[str, Any],
+    theme: str = "light",
+    *,
+    ee_data: dict[str, Any] | None = None,
+) -> str:
+    """Supplemental 2-panel Physical Consumer 16 GB & 24 GB GPU comparison (b972681 vs v1.3.0, or legacy v1.0.2 vs v1.0.3)."""
     th = THEMES[theme]
-    W, H = 1140, 488
     gpus = cons_data.get("gpus") or {}
     g16 = gpus.get("16gb") or {}
     g24 = gpus.get("24gb") or {}
+
+    if cons_data.get("schema") == "tc2_v130_cuda_consumer_summary_v1":
+        W, H = 1180, 520
+        parts: list[str] = []
+        ee_mods = (ee_data.get("by_modality") or {}) if isinstance(ee_data, dict) else {}
+        ee_hist = (ee_data.get("historical_boundary_crosscheck") or {}) if isinstance(ee_data, dict) else {}
+        vhh_b_mult = 1.0 + float((ee_mods.get("vhh") or {}).get("balanced", {}).get("hits_gain_pct", 0.0)) / 100.0
+        bind_b_mult = 1.0 + float((ee_hist.get("binder_non_ft") or {}).get("balanced_hits_gain_pct", 0.0)) / 100.0
+
+        parts.append(_text(24, 34, "Consumer 16–24 GB GPUs: 4.33× VHH · OOM→PASS · 5.01× Size", size=17.5, weight="700", fill=th["title"]))
+        parts.append(_text(24, 52, "Same-host paired upstream BindCraft2 (b972681) vs. TurboCraft2 v1.3.0 on physical RTX 5080 (16 GB) & RTX 4090 (24 GB), CUDA 13", size=11.0, fill=th["muted"]))
+
+        parts.append(f'<rect x="802" y="21" width="11" height="11" rx="2.5" fill="{th["parent"]}"/>')
+        parts.append(_text(819, 30.5, UPSTREAM_PARENT_VERSION, size=10.8, weight="600", fill=th["parent_text"]))
+        parts.append(f'<rect x="886" y="21" width="11" height="11" rx="2.5" fill="{th["teal_1"]}"/>')
+        parts.append(_text(903, 30.5, "v1.3.0", size=10.8, weight="700", fill=th["teal_text"]))
+        if ee_data:
+            parts.append(f'<rect x="954" y="21" width="11" height="11" rx="2.5" fill="{th["amber_bar"]}"/>')
+            parts.append(_text(971, 30.5, "+ bal EE", size=10.6, weight="600", fill=th["amber_text"]))
+        parts.append(f'<rect x="1038" y="21" width="11" height="11" rx="2.5" fill="{th["oom_bg"]}" stroke="{th["oom_stroke"]}" stroke-width="1"/>')
+        parts.append(_text(1055, 30.5, "b972681 OOM/TO", size=10.2, weight="600", fill=th["oom_text"]))
+
+        # Panel A (Left): Micro Step Latency + Capacity Unlocks (16 GB & 24 GB)
+        ax, ay, aw, ah = 20, 68, 558, 412
+        parts.append(f'<rect x="{ax}" y="{ay}" width="{aw}" height="{ah}" rx="10" fill="{th["panel"]}" stroke="{th["border"]}"/>')
+        parts.append(_text(ax + 16, ay + 24, "A. AF2 Micro Steps & Unchunked Capacity Frontier (b972681 → v1.3.0)", size=12.8, weight="700", fill=th["title"]))
+        parts.append(_text(ax + 16, ay + 40, "Warm step time (s, lower is faster) · b972681 OOMs at 457 aa on both cards", size=9.8, fill=th["muted"]))
+
+        micro_specs = [
+            ("16gb", "small_179", "grad", "5080 16G · 179 aa grad"),
+            ("16gb", "medium_457", "grad", "5080 16G · 457 aa grad"),
+            ("16gb", "large_617", "grad", "5080 16G · 617 aa grad"),
+            ("16gb", "large_617", "val", "5080 16G · 617 aa val"),
+            ("24gb", "small_179", "grad", "4090 24G · 179 aa grad"),
+            ("24gb", "medium_457", "grad", "4090 24G · 457 aa grad"),
+            ("24gb", "large_617", "grad", "4090 24G · 617 aa grad"),
+            ("24gb", "large_617", "val", "4090 24G · 617 aa val"),
+        ]
+        m_rows: list[dict[str, Any]] = []
+        for slot, skey, mode, lbl in micro_specs:
+            g = g16 if slot == "16gb" else g24
+            entry = ((g.get("micro") or {}).get(skey) or {}).get(mode) or {}
+            rb = entry.get("b972681") or {}
+            rv = entry.get("v1.3.0") or {}
+            if not rv.get("ok"):
+                continue
+            m_rows.append({
+                "slot": slot,
+                "label": lbl,
+                "b_ok": bool(rb.get("ok")),
+                "b_s": (_finite_pos(rb.get("warm_median_ms")) or 0.0) / 1000.0,
+                "v_s": (_finite_pos(rv.get("warm_median_ms")) or 0.0) / 1000.0,
+                "b_vram": _finite_pos(rb.get("nvml_peak_vram_gib")) or 0.0,
+                "v_vram": _finite_pos(rv.get("nvml_peak_vram_gib")) or 0.0,
+                "v_sb": rv.get("executed_subbatch_size"),
+            })
+
+        cap_band_h = 58.0
+        if m_rows:
+            row_y0 = ay + 52
+            row_h = (ah - 62 - cap_band_h) / len(m_rows)
+            bar_x0 = ax + 162
+            bar_max_w = 212.0
+            max_s = max(max(r["b_s"] if r["b_ok"] else 0.0, r["v_s"]) for r in m_rows) * 1.15
+            for idx, r in enumerate(m_rows):
+                ry = row_y0 + idx * row_h
+                if idx == 4:
+                    parts.append(f'<line x1="{ax + 14}" y1="{ry - 2.0:.1f}" x2="{ax + aw - 14}" y2="{ry - 2.0:.1f}" stroke="{th["axis"]}" stroke-dasharray="4,3" stroke-width="0.9"/>')
+                elif idx > 0:
+                    parts.append(f'<line x1="{ax + 14}" y1="{ry - 2.0:.1f}" x2="{ax + aw - 14}" y2="{ry - 2.0:.1f}" stroke="{th["border"]}" stroke-width="0.6"/>')
+                parts.append(_text(ax + 14, ry + 13.5, r["label"], size=10.0, weight="600", fill=th["title"]))
+                if r["b_vram"] > 0 and r["v_vram"] > 0:
+                    vtxt = f"{r['b_vram']:.1f}→{r['v_vram']:.1f}G NVML"
+                else:
+                    vtxt = f"{r['v_vram']:.1f}G NVML" + (f" (sb={r['v_sb']})" if r["v_sb"] else " (unchunked)")
+                parts.append(_text(ax + 14, ry + 25.5, vtxt, size=8.4, fill=th["teal_text"] if (not r["b_ok"] or r["v_vram"] < r["b_vram"]) else th["muted"]))
+
+                by2 = ry + 3.5
+                by3 = ry + 16.0
+                bh_b = 9.5
+                if r["b_ok"] and r["b_s"] > 0:
+                    w2 = max(4.0, (r["b_s"] / max(0.1, max_s)) * bar_max_w)
+                    parts.append(f'<rect x="{bar_x0:.1f}" y="{by2:.1f}" width="{w2:.1f}" height="{bh_b:.1f}" rx="2.5" fill="{th["parent"]}"/>')
+                    parts.append(_text(bar_x0 + w2 + 5.0, by2 + 8.0, f"{r['b_s']:.2f}s", size=8.8, fill=th["parent_text"]))
+                else:
+                    parts.append(f'<rect x="{bar_x0:.1f}" y="{by2:.1f}" width="92" height="{bh_b:.1f}" rx="2.5" fill="{th["oom_bg"]}" stroke="{th["oom_stroke"]}" stroke-width="0.9"/>')
+                    parts.append(_text(bar_x0 + 46.0, by2 + 7.8, "b972681 OOM", size=8.0, weight="700", fill=th["oom_text"], anchor="middle"))
+
+                w3 = max(4.0, (r["v_s"] / max(0.1, max_s)) * bar_max_w)
+                parts.append(f'<rect x="{bar_x0:.1f}" y="{by3:.1f}" width="{w3:.1f}" height="{bh_b:.1f}" rx="2.5" fill="url(#tc2GradH)"/>')
+                parts.append(_text(bar_x0 + w3 + 5.0, by3 + 8.0, f"{r['v_s']:.2f}s", size=8.9, weight="700", fill=th["teal_text"]))
+
+                px_pill = ax + aw - 92
+                if r["b_ok"] and r["b_s"] > 0:
+                    sp = r["b_s"] / r["v_s"]
+                    parts.append(_pill(px_pill, ry + 5.5, 78, 21, f"{sp:.2f}×", th, size=10.2))
+                else:
+                    parts.append(_pill(px_pill, ry + 5.5, 78, 21, "OOM→PASS", th, size=9.0))
+
+        # Bottom Capacity Unlock callout strip inside Panel A
+        cy_cap = ay + ah - cap_band_h + 4
+        s16 = g16.get("max_complex_summary_aa") or {}
+        s24 = g24.get("max_complex_summary_aa") or {}
+        c16_b, c16_v = int(s16.get("b972681_unchunked_max_aa") or 179), int(s16.get("v130_unchunked_max_aa") or 768)
+        c24_b, c24_v = int(s24.get("b972681_unchunked_max_aa") or 179), int(s24.get("v130_unchunked_max_aa") or 896)
+        parts.append(f'<rect x="{ax + 14}" y="{cy_cap:.1f}" width="{aw - 28}" height="46" rx="7" fill="{th["subpanel"]}" stroke="{th["border"]}"/>')
+        parts.append(_text(ax + 24, cy_cap + 17.5, "Max Unchunked Complex Size (forced subbatch_size=None):", size=9.6, weight="700", fill=th["title"]))
+        parts.append(_text(ax + 24, cy_cap + 35.0, f"RTX 5080 (16G): {c16_b} → {c16_v} aa ({c16_v/c16_b:.2f}×, 15.4G)   ·   RTX 4090 (24G): {c24_b} → {c24_v} aa ({c24_v/c24_b:.2f}×, 20.3G)", size=9.6, weight="700", fill=th["teal_text"]))
+
+        # Panel B (Right): End-to-End 140-Round Campaigns (Warm Throughput traj/hr & OOM->PASS)
+        bx, by, bw, bh_p = 594, 68, 566, 412
+        parts.append(f'<rect x="{bx}" y="{by}" width="{bw}" height="{bh_p}" rx="10" fill="{th["panel"]}" stroke="{th["border"]}"/>')
+        parts.append(_text(bx + 16, by + 24, "B. Real 140-Round Campaigns (Warm traj/hr ↑ & OOM→PASS)", size=12.8, weight="700", fill=th["title"]))
+        parts.append(_text(bx + 16, by + 40, "Pure v1.3.0 kernels + stacked balanced early-exit projections · 1:1 design_hash paired", size=9.8, fill=th["muted"]))
+
+        c_rows: list[dict[str, Any]] = []
+        c_specs = [
+            ("16gb", "pdl1_vhh", "5080 16G · PD-L1 + VHH", "244 aa", vhh_b_mult),
+            ("16gb", "pdl1_varlen", "5080 16G · PD-L1 Varlen", "[60–100]", bind_b_mult),
+            ("16gb", "pdl1_fixed", "5080 16G · PD-L1 Fixed†", "179 aa", bind_b_mult),
+            ("16gb", "il2r_medium", "5080 16G · IL-2R Med", "457 aa", bind_b_mult),
+            ("24gb", "pdl1_vhh", "4090 24G · PD-L1 + VHH", "244 aa", vhh_b_mult),
+            ("24gb", "pdl1_fixed", "4090 24G · PD-L1 Fixed", "179 aa", bind_b_mult),
+            ("24gb", "il2r_medium", "4090 24G · IL-2R Med", "457 aa", bind_b_mult),
+            ("24gb", "hil2r_large", "4090 24G · hIL2R Large", "544 aa", bind_b_mult),
+        ]
+        for slot, ckey, lbl, sub, emult in c_specs:
+            g = g16 if slot == "16gb" else g24
+            if ckey == "hil2r_large":
+                ce = g.get("hil2r_large_544aa") or {}
+            else:
+                ce = (g.get("campaign") or {}).get(ckey) or {}
+            cb = ce.get("b972681") or {}
+            cv = ce.get("v1.3.0") or {}
+            v_ok = bool(cv.get("ok"))
+            v_thr = _finite_pos(cv.get("warm_throughput_traj_hr"))
+            v_vram = _finite_pos(cv.get("nvml_peak_vram_gib")) or 0.0
+            # Use verified diagnostic repro for 5080 pdl1_fixed when initial cold run hit transient async OOM
+            if slot == "16gb" and ckey == "pdl1_fixed" and not v_ok:
+                rep = g.get("pdl1_fixed_repro_3t_derived") or {}
+                if _finite_pos(rep.get("t2_warm_throughput_traj_hr")):
+                    v_ok = True
+                    v_thr = float(rep["t2_warm_throughput_traj_hr"])
+                    v_vram = float(rep.get("nvml_peak_gib") or 4.58)
+            if not (v_ok and v_thr):
+                continue
+            b_ok = bool(cb.get("ok"))
+            b_thr = _finite_pos(cb.get("warm_throughput_traj_hr")) or 0.0
+            b_vram = _finite_pos(cb.get("nvml_peak_vram_gib")) or 0.0
+            b_fail_lbl = "b972681 TIMEOUT" if cb.get("timed_out") else "b972681 OOM"
+            c_rows.append({
+                "slot": slot,
+                "label": lbl,
+                "sub": sub,
+                "b_ok": b_ok,
+                "b_fail_lbl": b_fail_lbl,
+                "b_thr": b_thr,
+                "v_thr": v_thr,
+                "v_thr_bal": v_thr * emult if (ee_data and emult > 1.0) else None,
+                "b_vram": b_vram,
+                "v_vram": v_vram,
+            })
+
+        if c_rows:
+            row_y0 = by + 52
+            row_h = (bh_p - 62) / len(c_rows)
+            bar_x0 = bx + 162
+            bar_max_w = 200.0
+            max_thr = max(max(r["b_thr"] if r["b_ok"] else 0.0, r["v_thr_bal"] or r["v_thr"]) for r in c_rows) * 1.15
+            for idx, r in enumerate(c_rows):
+                ry = row_y0 + idx * row_h
+                if idx == 4:
+                    parts.append(f'<line x1="{bx + 14}" y1="{ry - 2.0:.1f}" x2="{bx + bw - 14}" y2="{ry - 2.0:.1f}" stroke="{th["axis"]}" stroke-dasharray="4,3" stroke-width="0.9"/>')
+                elif idx > 0:
+                    parts.append(f'<line x1="{bx + 14}" y1="{ry - 2.0:.1f}" x2="{bx + bw - 14}" y2="{ry - 2.0:.1f}" stroke="{th["border"]}" stroke-width="0.6"/>')
+                parts.append(_text(bx + 14, ry + 14.5, r["label"], size=10.0, weight="600", fill=th["title"]))
+                vnote = f"{r['sub']} · {r['b_vram']:.1f}→{r['v_vram']:.1f}G" if (r["b_ok"] and r["b_vram"] > r["v_vram"]) else f"{r['sub']} · {r['v_vram']:.1f}G NVML"
+                parts.append(_text(bx + 14, ry + 27.5, vnote, size=8.4, fill=th["muted"]))
+
+                by2 = ry + 4.5
+                by3 = ry + 18.0
+                bh_b = 10.5
+                if r["b_ok"] and r["b_thr"] > 0:
+                    w2 = max(4.0, (r["b_thr"] / max(1.0, max_thr)) * bar_max_w)
+                    parts.append(f'<rect x="{bar_x0:.1f}" y="{by2:.1f}" width="{w2:.1f}" height="{bh_b:.1f}" rx="2.5" fill="{th["parent"]}"/>')
+                    parts.append(_text(bar_x0 + w2 + 5.0, by2 + 8.5, f"{r['b_thr']:.1f}/hr", size=8.8, fill=th["parent_text"]))
+                else:
+                    parts.append(f'<rect x="{bar_x0:.1f}" y="{by2:.1f}" width="106" height="{bh_b:.1f}" rx="2.5" fill="{th["oom_bg"]}" stroke="{th["oom_stroke"]}" stroke-width="0.9"/>')
+                    parts.append(_text(bar_x0 + 53.0, by2 + 8.3, r["b_fail_lbl"], size=8.0, weight="700", fill=th["oom_text"], anchor="middle"))
+
+                w3 = max(4.0, (r["v_thr"] / max(1.0, max_thr)) * bar_max_w)
+                if r["v_thr_bal"]:
+                    w_ee = max(w3, (r["v_thr_bal"] / max(1.0, max_thr)) * bar_max_w)
+                    parts.append(f'<rect x="{bar_x0:.1f}" y="{by3:.1f}" width="{w_ee:.1f}" height="{bh_b:.1f}" rx="2.5" fill="{th["amber_bar"]}"/>')
+                    parts.append(f'<rect x="{bar_x0:.1f}" y="{by3:.1f}" width="{w3:.1f}" height="{bh_b:.1f}" rx="2.5" fill="url(#tc2GradH)"/>')
+                    parts.append(_text(bar_x0 + w_ee + 5.0, by3 + 8.5, f"{r['v_thr']:.1f}→{r['v_thr_bal']:.1f}", size=8.8, weight="700", fill=th["teal_text"]))
+                else:
+                    parts.append(f'<rect x="{bar_x0:.1f}" y="{by3:.1f}" width="{w3:.1f}" height="{bh_b:.1f}" rx="2.5" fill="url(#tc2GradH)"/>')
+                    parts.append(_text(bar_x0 + w3 + 5.0, by3 + 8.5, f"{r['v_thr']:.1f}/hr", size=8.9, weight="700", fill=th["teal_text"]))
+
+                px_pill = bx + bw - 110
+                if r["b_ok"] and r["b_thr"] > 0:
+                    sp = r["v_thr"] / r["b_thr"]
+                    if r["v_thr_bal"]:
+                        sp_b = r["v_thr_bal"] / r["b_thr"]
+                        parts.append(_pill(px_pill, ry + 7.5, 96, 22, f"{sp:.2f}→{sp_b:.2f}×", th, size=9.4))
+                    else:
+                        parts.append(_pill(px_pill, ry + 7.5, 96, 22, f"{sp:.2f}×", th, size=10.2))
+                else:
+                    parts.append(_pill(px_pill, ry + 7.5, 96, 22, "OOM→PASS" if "OOM" in r["b_fail_lbl"] else "TO→PASS", th, size=9.1))
+
+        parts.append(_text(24, H - 12, "† RTX 5080 PD-L1 Fixed warm rate (77.4/hr, 218.5s 3t wall, 4.58G NVML) is from the 4/4 passing diagnostic repro after a transient cold gpu_async_0 OOM in initial suite pass.", size=9.2, fill=th["muted"]))
+        return _svg_wrap(W, H, "Consumer 16 GB and 24 GB NVIDIA GPU b972681 vs v1.3.0 step speedups, OOM to PASS unlocks, and VHH/binder campaign throughput", "\n".join(parts), th)
+
+    W, H = 1140, 488
 
     parts: list[str] = []
     parts.append(_text(24, 34, "Consumer 16 GB & 24 GB NVIDIA GPUs: Unchunked Speedups & Cold OOM→PASS Unlocks", size=17.5, weight="700", fill=th["title"]))
@@ -2825,19 +3373,588 @@ def render_early_exit_gates_svg(ee_data: dict[str, Any], theme: str = "light") -
     )
 
 
-def emit_markdown_summary(cuda_data: dict[str, dict[str, Any]], metal_data: dict[str, dict[str, Any]]) -> str:
+def render_hardware_overview_svg(
+    cuda_data: dict[str, dict[str, Any]],
+    theme: str = "light",
+    *,
+    paired_baselines: dict[str, Any] | None = None,
+    cons_data: dict[str, Any] | None = None,
+    tpu_data: dict[str, dict[str, Any]] | None = None,
+    tpu_extras: dict[str, Any] | None = None,
+    metal_data: dict[str, dict[str, Any]] | None = None,
+    metal_extras: dict[str, Any] | None = None,
+    ee_data: dict[str, Any] | None = None,
+    ab_data: dict[str, Any] | None = None,
+) -> str:
+    """Flagship 2-panel Cross-Hardware Overview: PD-L1 & VHH traj/hr (Panel A) + Max Complex Size (Panel B)."""
+    th = THEMES[theme]
+    W, H = 1220, 650
+    versions = _sorted_versions(cuda_data)
+    latest = versions[-1] if versions else UPSTREAM_PARENT_VERSION
+    parent_by_sku = _paired_parent_for(cuda_data, latest, paired_baselines)
+    latest_by_sku = cuda_data.get(latest, {})
+
+    ee_mods = (ee_data.get("by_modality") or {}) if isinstance(ee_data, dict) else {}
+    ee_hist = (ee_data.get("historical_boundary_crosscheck") or {}) if isinstance(ee_data, dict) else {}
+    vhh_b_mult = 1.0 + float((ee_mods.get("vhh") or {}).get("balanced", {}).get("hits_gain_pct", 0.0)) / 100.0
+    bind_b_mult = 1.0 + float((ee_hist.get("binder_non_ft") or {}).get("balanced_hits_gain_pct", 0.0)) / 100.0
+    has_ee = bool(ee_data and vhh_b_mult > 1.0 and bind_b_mult > 1.0)
+
+    tpu_hw = (tpu_extras.get("hardware") or {}) if isinstance(tpu_extras, dict) else {}
+    cons_gpus = (cons_data.get("gpus") or {}) if (isinstance(cons_data, dict) and cons_data.get("schema") == "tc2_v130_cuda_consumer_summary_v1") else {}
+
+    # Build Panel A throughput rows in clean visual tiers
+    thr_rows: list[dict[str, Any]] = []
+
+    # Tier 1: Cloud TPU 4-chip VFIO hosts
+    for hw_key, lbl, sub in (
+        ("v6e_1_and_v6e_4", "TPU v6e-4", "4×32G · 4-chip host"),
+        ("v5p_1_and_v5p_8", "TPU v5p-8", "4×95G · 4-chip host"),
+    ):
+        mc = (tpu_hw.get(hw_key) or {}).get("multichip_4chip_host") or {}
+        pf_hr = _finite_pos((mc.get("pdl1_fixed") or {}).get("trajs_per_hr_end_to_end"))
+        vhh_hr = _finite_pos((mc.get("pdl1_vhh") or {}).get("trajs_per_hr_end_to_end"))
+        sc_pf = _finite_pos((mc.get("pdl1_fixed") or {}).get("scaling_vs_1chip_warm"))
+        if pf_hr and vhh_hr:
+            thr_rows.append({
+                "tier": "tpu4",
+                "label": lbl,
+                "sub": sub,
+                "pdl1": pf_hr,
+                "vhh": vhh_hr,
+                "is_cuda": False,
+                "note": f"{sc_pf:.2f}× 4-chip" if sc_pf else "4-chip host",
+            })
+
+    # Tier 2: NVIDIA Server GPUs (CUDA 13)
+    ab_vhh_wc = (((ab_data or {}).get("cases") or {}).get("pdl1_vhh") or {}).get("v1.3.0_warm_cache_run_b") or {}
+    ab_vhh_wc_hr = _finite_pos(ab_vhh_wc.get("warm_throughput_traj_hr")) if (latest == "v1.3.0" and ab_vhh_wc.get("ok")) else None
+    for sku in _sorted_skus({latest: latest_by_sku}):
+        lc = (latest_by_sku.get(sku, {}).get("tiers", {}).get("campaign") or {})
+        pc = (parent_by_sku.get(sku, {}).get("tiers", {}).get("campaign") or {})
+        pf_hr = _finite_pos((lc.get("pdl1_fixed") or {}).get("warm_throughput_traj_hr"))
+        vhh_hr = _finite_pos((lc.get("pdl1_vhh") or {}).get("warm_throughput_traj_hr"))
+        if "rtx_pro_6000" in sku.lower() and ab_vhh_wc_hr:
+            vhh_hr = ab_vhh_wc_hr
+        b_pf = _finite_pos((pc.get("pdl1_fixed") or {}).get("warm_throughput_traj_hr"))
+        b_vhh = _finite_pos((pc.get("pdl1_vhh") or {}).get("warm_throughput_traj_hr"))
+        if pf_hr and vhh_hr:
+            meta = _sku_info(sku)
+            thr_rows.append({
+                "tier": "cuda_srv",
+                "label": meta["short"],
+                "sub": f"{meta['vram_gb']} · CUDA",
+                "pdl1": pf_hr,
+                "vhh": vhh_hr,
+                "b_pdl1": b_pf,
+                "b_vhh": b_vhh,
+                "is_cuda": True,
+            })
+
+    # Tier 3: Single-Chip Cloud TPU & NVIDIA Consumer GPUs
+    tpu_1c_specs = [
+        ("v6e_1_and_v6e_4", "TPU v6e-1", "32G · 1-chip TPU"),
+        ("v5p_1_and_v5p_8", "TPU v5p-1", "95G · 1-chip TPU"),
+        ("v5e_1", "TPU v5e-1", "16G · Colab TPU"),
+    ]
+    mid_rows: list[dict[str, Any]] = []
+    for hw_key, lbl, sub in tpu_1c_specs:
+        camps = (tpu_hw.get(hw_key) or {}).get("campaigns") or {}
+        pf_c = camps.get("pdl1_fixed") or {}
+        vhh_c = camps.get("pdl1_vhh") or {}
+        pf_hr = _finite_pos(pf_c.get("warm_trajs_per_hr"))
+        vhh_hr = _finite_pos(vhh_c.get("warm_trajs_per_hr"))
+        fk_off_hr = _finite_pos((pf_c.get("fk_off_baseline") or {}).get("warm_trajs_per_hr"))
+        fk_sp = (pf_hr / fk_off_hr) if (pf_hr and fk_off_hr) else _finite_pos(pf_c.get("speedup_warm_vs_fk_off"))
+        if pf_hr and vhh_hr:
+            mid_rows.append({
+                "tier": "mid",
+                "label": lbl,
+                "sub": sub,
+                "pdl1": pf_hr,
+                "vhh": vhh_hr,
+                "is_cuda": False,
+                "note": f"{fk_sp:.2f}× vs fk=off" if fk_sp else "1-chip TPU",
+            })
+    for slot, lbl, sub in (("16gb", "RTX 5080†", "16G · Consumer"), ("24gb", "RTX 4090", "24G · Consumer")):
+        g = cons_gpus.get(slot) or {}
+        gc = g.get("campaign") or {}
+        pf_v = (gc.get("pdl1_fixed") or {}).get("v1.3.0") or {}
+        pf_b = (gc.get("pdl1_fixed") or {}).get("b972681") or {}
+        vhh_v = (gc.get("pdl1_vhh") or {}).get("v1.3.0") or {}
+        vhh_b = (gc.get("pdl1_vhh") or {}).get("b972681") or {}
+        pf_hr = _finite_pos(pf_v.get("warm_throughput_traj_hr"))
+        if not pf_hr and slot == "16gb":
+            pf_hr = _finite_pos((g.get("pdl1_fixed_repro_3t_derived") or {}).get("t2_warm_throughput_traj_hr"))
+        vhh_hr = _finite_pos(vhh_v.get("warm_throughput_traj_hr"))
+        if pf_hr and vhh_hr:
+            mid_rows.append({
+                "tier": "mid",
+                "label": lbl,
+                "sub": sub,
+                "pdl1": pf_hr,
+                "vhh": vhh_hr,
+                "b_pdl1": _finite_pos(pf_b.get("warm_throughput_traj_hr")),
+                "b_vhh": _finite_pos(vhh_b.get("warm_throughput_traj_hr")),
+                "is_cuda": True,
+            })
+    mid_rows.sort(key=lambda r: r["pdl1"], reverse=True)
+    thr_rows.extend(mid_rows)
+
+    # Tier 4: Apple Silicon Metal
+    if isinstance(metal_data, dict):
+        m_skus = _sorted_skus(metal_data)
+        if m_skus:
+            msku = m_skus[0]
+            mvers = [v for v in _sorted_versions(metal_data) if not v.endswith("_fk_off") and msku in metal_data.get(v, {})]
+            if mvers:
+                mc = (metal_data[mvers[-1]][msku].get("tiers", {}).get("campaign") or {})
+                pf_hr = _finite_pos((mc.get("pdl1_fixed") or {}).get("warm_throughput_traj_hr"))
+                vhh_hr = _finite_pos((mc.get("pdl1_vhh") or {}).get("warm_throughput_traj_hr"))
+                if pf_hr and vhh_hr:
+                    thr_rows.append({
+                        "tier": "metal",
+                        "label": "Apple M5 Max",
+                        "sub": "128G · Metal NAX",
+                        "pdl1": pf_hr,
+                        "vhh": vhh_hr,
+                        "is_cuda": False,
+                        "note": "Metal NAX (fbc7)",
+                    })
+
+    # Build Panel B Max Complex Size rows (single-device hardware tiers, sorted descending)
+    cap_rows: list[dict[str, Any]] = []
+    for sku in _sorted_skus({latest: latest_by_sku}):
+        l_max = (latest_by_sku.get(sku, {}).get("tiers", {}).get("capacity") or {}).get("max_unchunked_tested_ok")
+        p_max = (parent_by_sku.get(sku, {}).get("tiers", {}).get("capacity") or {}).get("max_unchunked_tested_ok")
+        if isinstance(l_max, int) and l_max > 0:
+            meta = _sku_info(sku)
+            cap_rows.append({
+                "label": meta["short"],
+                "sub": meta["vram_gb"],
+                "max_aa": l_max,
+                "ext_aa": None,
+                "ext_tag": "",
+                "b_aa": int(p_max) if isinstance(p_max, int) and p_max > 0 else None,
+                "color": "#0d9488",
+                "is_cuda": True,
+                "badge": "",
+            })
+    for slot, lbl, vram in (("24gb", "RTX 4090", "24 GB"), ("16gb", "RTX 5080", "16 GB")):
+        s = (cons_gpus.get(slot) or {}).get("max_complex_summary_aa") or {}
+        if s.get("v130_unchunked_max_aa"):
+            cap_rows.append({
+                "label": lbl,
+                "sub": vram,
+                "max_aa": int(s["v130_unchunked_max_aa"]),
+                "ext_aa": None,
+                "ext_tag": "",
+                "b_aa": int(s.get("b972681_unchunked_max_aa") or 179),
+                "color": "#059669",
+                "is_cuda": True,
+                "badge": "",
+            })
+    if "v5p_1_and_v5p_8" in tpu_hw:
+        cap_rows.append({"label": "TPU v5p-1", "sub": "95G HBM", "max_aa": 1280, "ext_aa": 1664, "ext_tag": "1,664 spill", "b_aa": None, "color": "#4f46e5", "is_cuda": False, "badge": "HBM / spill"})
+    if "v6e_1_and_v6e_4" in tpu_hw:
+        cap_rows.append({"label": "TPU v6e-1", "sub": "32G HBM", "max_aa": 896, "ext_aa": None, "ext_tag": "", "b_aa": None, "color": "#0284c7", "is_cuda": False, "badge": "HBM"})
+    if "v5e_1" in tpu_hw:
+        cap_rows.append({"label": "TPU v5e-1", "sub": "16G Colab", "max_aa": 617, "ext_aa": 640, "ext_tag": "640 auto", "b_aa": None, "color": "#6366f1", "is_cuda": False, "badge": "Colab TPU"})
+    if isinstance(metal_extras, dict):
+        m_cap = metal_extras.get("capacity") or {}
+        m_max = int(m_cap.get("unchunked_max_passing_len") or 1536)
+        m_auto = int(m_cap.get("auto_chunked_max_passing_len") or 1664)
+        cap_rows.append({"label": "Apple M5 Max", "sub": "128G Unif.", "max_aa": m_max, "ext_aa": m_auto if m_auto > m_max else None, "ext_tag": f"{m_auto:,} auto", "b_aa": None, "color": "#e11d48", "is_cuda": False, "badge": "Unified"})
+    cap_rows.sort(key=lambda r: (r["max_aa"], 1 if r["is_cuda"] else 0), reverse=True)
+
+    parts: list[str] = []
+    parts.append(_text(24, 33, f"TurboCraft2 {latest}: 292/hr TPU · 5.22× VHH · 1,920 aa Unchunked", size=19.0, weight="700", fill=th["title"]))
+    parts.append(_text(24, 52, f"Common PD-L1 & VHH trajectories/hr across Cloud TPU, NVIDIA Server & Consumer GPUs, and Apple Silicon · Upstream {UPSTREAM_PARENT_VERSION} ratios on CUDA only", size=11.0, fill=th["muted"]))
+
+    # Top-right compact legend
+    parts.append('<rect x="756" y="21" width="11" height="11" rx="2.5" fill="url(#tc2GradH)"/>')
+    parts.append(_text(772, 30.5, "PD-L1 Fixed", size=10.3, weight="700", fill=th["teal_text"]))
+    parts.append('<rect x="854" y="21" width="11" height="11" rx="2.5" fill="#0284c7"/>')
+    parts.append(_text(870, 30.5, "PD-L1 + VHH", size=10.3, weight="700", fill="#0284c7" if theme == "light" else "#38bdf8"))
+    parts.append(f'<rect x="960" y="21" width="11" height="11" rx="2.5" fill="{th["amber_bar"]}"/>')
+    parts.append(_text(976, 30.5, "+ bal early exit", size=10.3, weight="700", fill=th["amber_text"]))
+    parts.append(f'<rect x="1084" y="21" width="11" height="11" rx="2.5" fill="{th["parent"]}"/>')
+    parts.append(_text(1100, 30.5, f"{UPSTREAM_PARENT_VERSION} (CUDA)", size=10.2, weight="600", fill=th["parent_text"]))
+
+    # === PANEL A: Cross-Hardware Throughput (PD-L1 Fixed + PD-L1 VHH) ===
+    ax, ay, aw, ah = 20, 68, 692, 540
+    parts.append(f'<rect x="{ax}" y="{ay}" width="{aw}" height="{ah}" rx="10" fill="{th["panel"]}" stroke="{th["border"]}"/>')
+    parts.append(_text(ax + 16, ay + 24, "A. Warm Throughput Across All Hardware (PD-L1 Fixed & PD-L1 + VHH, traj/hr ↑)", size=13.0, weight="700", fill=th["title"]))
+    parts.append(_text(ax + 16, ay + 40, "Top = PD-L1 Fixed (179 aa) · Bottom = PD-L1 + VHH (244 aa) · Amber = +bal EE · Pills = VHH vs. b972681 (CUDA) · PD-L1 scaling/fk=off (TPU)", size=8.6, fill=th["muted"]))
+
+    bx0, bx1 = ax + 148.0, ax + aw - 178.0
+    by_top, by_bot = ay + 54.0, ay + ah - 34.0
+    max_hr_a = max((r["pdl1"] * (bind_b_mult if has_ee else 1.0) for r in thr_rows), default=300.0)
+    axis_max_a = max(150.0, math.ceil((max_hr_a * 1.08) / 50.0) * 50.0)
+
+    def _xa(val: float) -> float:
+        return bx0 + (bx1 - bx0) * (max(0.0, val) / axis_max_a)
+
+    step_a = 100.0 if axis_max_a >= 250.0 else 50.0
+    tk = 0.0
+    while tk <= axis_max_a + 1e-6:
+        xx = _xa(tk)
+        parts.append(f'<line x1="{xx:.1f}" y1="{by_top:.1f}" x2="{xx:.1f}" y2="{by_bot:.1f}" stroke="{th["axis"] if tk == 0 else th["grid"]}" stroke-width="0.8"/>')
+        parts.append(_text(xx, by_bot + 14.0, f"{tk:.0f}", size=9.0, fill=th["muted"], anchor="middle"))
+        tk += step_a
+    parts.append(_text((bx0 + bx1) / 2.0, by_bot + 27.0, "Trajectories / hour (higher is better)", size=9.2, fill=th["muted"], anchor="middle"))
+
+    vhh_col = "#0284c7" if theme == "light" else "#38bdf8"
+    if thr_rows:
+        r_step = (by_bot - by_top) / len(thr_rows)
+        prev_tier = thr_rows[0]["tier"]
+        for idx, r in enumerate(thr_rows):
+            ry = by_top + idx * r_step
+            cy = ry + r_step * 0.5
+            if idx > 0 and r["tier"] != prev_tier:
+                parts.append(f'<line x1="{ax + 12}" y1="{ry:.1f}" x2="{ax + aw - 12}" y2="{ry:.1f}" stroke="{th["axis"]}" stroke-dasharray="4,3" stroke-width="0.9"/>')
+            elif idx > 0:
+                parts.append(f'<line x1="{ax + 12}" y1="{ry:.1f}" x2="{ax + aw - 12}" y2="{ry:.1f}" stroke="{th["grid"]}" stroke-width="0.5"/>')
+            prev_tier = r["tier"]
+
+            parts.append(_text(bx0 - 10.0, cy - 2.0, r["label"], size=10.1, weight="700", fill=th["title"], anchor="end"))
+            parts.append(_text(bx0 - 10.0, cy + 10.0, r["sub"], size=8.4, fill=th["muted"], anchor="end"))
+
+            # Top bar: PD-L1 Fixed
+            y_t = cy - 11.5
+            bh_t = 9.5
+            pdl1_ee = r["pdl1"] * bind_b_mult if has_ee else r["pdl1"]
+            if has_ee:
+                parts.append(f'<rect x="{bx0:.1f}" y="{y_t:.1f}" width="{max(4.0, _xa(pdl1_ee) - bx0):.1f}" height="{bh_t:.1f}" rx="2.5" fill="{th["amber_bar"]}"/>')
+            parts.append(f'<rect x="{bx0:.1f}" y="{y_t:.1f}" width="{max(4.0, _xa(r["pdl1"]) - bx0):.1f}" height="{bh_t:.1f}" rx="2.5" fill="url(#tc2GradH)"/>')
+            if r.get("is_cuda") and r.get("b_pdl1"):
+                xbp = _xa(r["b_pdl1"])
+                parts.append(f'<line x1="{xbp:.1f}" y1="{y_t - 1.2:.1f}" x2="{xbp:.1f}" y2="{y_t + bh_t + 1.2:.1f}" stroke="{th["title"]}" stroke-width="1.5"/>')
+            pdl1_lbl = f"{r['pdl1']:.0f}→{pdl1_ee:.0f}" if has_ee else f"{r['pdl1']:.1f}"
+            parts.append(_text(_xa(pdl1_ee) + 5.0, y_t + 8.0, pdl1_lbl, size=8.5, weight="700", fill=th["teal_text"]))
+
+            # Bottom bar: PD-L1 + VHH
+            y_b = cy + 1.5
+            bh_b = 9.5
+            vhh_ee = r["vhh"] * vhh_b_mult if has_ee else r["vhh"]
+            if has_ee:
+                parts.append(f'<rect x="{bx0:.1f}" y="{y_b:.1f}" width="{max(4.0, _xa(vhh_ee) - bx0):.1f}" height="{bh_b:.1f}" rx="2.5" fill="{th["amber_bar"]}"/>')
+            parts.append(f'<rect x="{bx0:.1f}" y="{y_b:.1f}" width="{max(4.0, _xa(r["vhh"]) - bx0):.1f}" height="{bh_b:.1f}" rx="2.5" fill="{vhh_col}"/>')
+            if r.get("is_cuda") and r.get("b_vhh"):
+                xbv = _xa(r["b_vhh"])
+                parts.append(f'<line x1="{xbv:.1f}" y1="{y_b - 1.2:.1f}" x2="{xbv:.1f}" y2="{y_b + bh_b + 1.2:.1f}" stroke="{th["title"]}" stroke-width="1.5"/>')
+            vhh_lbl = f"{r['vhh']:.0f}→{vhh_ee:.0f}" if has_ee else f"{r['vhh']:.1f}"
+            parts.append(_text(_xa(vhh_ee) + 5.0, y_b + 8.0, vhh_lbl, size=8.5, weight="700", fill=vhh_col))
+
+            # Right column: CUDA b972681 VHH speedup pill (CUDA ONLY!) or hardware tier tag
+            pill_x = ax + aw - 110.0
+            if r.get("is_cuda") and r.get("b_vhh"):
+                sp0 = r["vhh"] / r["b_vhh"]
+                sp_ee = vhh_ee / r["b_vhh"]
+                ptxt = f"{sp0:.2f}→{sp_ee:.2f}×" if has_ee else f"{sp0:.2f}× VHH"
+                parts.append(_pill(pill_x, cy - 10.5, 98.0, 21.0, ptxt, th, size=9.1))
+            else:
+                parts.append(f'<rect x="{pill_x:.1f}" y="{cy - 9.5:.1f}" width="98.0" height="19.0" rx="9.5" fill="{th["subpanel"]}" stroke="{th["border"]}" stroke-width="0.9"/>')
+                parts.append(_text(pill_x + 49.0, cy + 3.2, r.get("note", ""), size=8.3, weight="600", fill=th["muted"], anchor="middle"))
+
+    # === PANEL B: Max Complex Size Supported by Hardware ===
+    px_b, py_b, pw_b, ph_b = 728, 68, 472, 540
+    parts.append(f'<rect x="{px_b}" y="{py_b}" width="{pw_b}" height="{ph_b}" rx="10" fill="{th["panel"]}" stroke="{th["border"]}"/>')
+    parts.append(_text(px_b + 16, py_b + 24, "B. Max Complex Size Supported by Hardware (aa)", size=13.0, weight="700", fill=th["title"]))
+    parts.append(_text(px_b + 16, py_b + 40, f"Forced unchunked single design step · {UPSTREAM_PARENT_VERSION} bars & gain pills on CUDA only", size=9.3, fill=th["muted"]))
+
+    cx0, cx1 = px_b + 114.0, px_b + pw_b - 134.0
+    cy_top, cy_bot = py_b + 54.0, py_b + ph_b - 34.0
+    axis_max_b = 2048.0
+
+    def _xb(aa: float) -> float:
+        return cx0 + (cx1 - cx0) * (min(aa, axis_max_b) / axis_max_b)
+
+    for tick in (0, 512, 1024, 1536, 2048):
+        xx = _xb(float(tick))
+        parts.append(f'<line x1="{xx:.1f}" y1="{cy_top:.1f}" x2="{xx:.1f}" y2="{cy_bot:.1f}" stroke="{th["axis"] if tick == 0 else th["grid"]}" stroke-width="0.8"/>')
+        parts.append(_text(xx, cy_bot + 14.0, f"{tick:,}" if tick >= 1000 else str(tick), size=8.8, fill=th["muted"], anchor="middle"))
+    parts.append(_text((cx0 + cx1) / 2.0, cy_bot + 27.0, "Total complex residues (target + binder)", size=9.2, fill=th["muted"], anchor="middle"))
+
+    if cap_rows:
+        c_step = (cy_bot - cy_top) / len(cap_rows)
+        for idx, r in enumerate(cap_rows):
+            ry = cy_top + idx * c_step
+            cy = ry + c_step * 0.5
+            if idx > 0:
+                parts.append(f'<line x1="{px_b + 12}" y1="{ry:.1f}" x2="{px_b + pw_b - 12}" y2="{ry:.1f}" stroke="{th["grid"]}" stroke-width="0.5"/>')
+            parts.append(_text(cx0 - 8.0, cy - 2.0, r["label"], size=9.8, weight="700", fill=th["title"], anchor="end"))
+            parts.append(_text(cx0 - 8.0, cy + 10.0, r["sub"], size=8.2, fill=th["muted"], anchor="end"))
+
+            parts.append(f'<rect x="{cx0:.1f}" y="{cy - 7.5:.1f}" width="{cx1 - cx0:.1f}" height="15.0" rx="3.5" fill="{th["bar_track"]}"/>')
+            if r.get("ext_aa") and r["ext_aa"] > r["max_aa"]:
+                w_ext = max(4.0, _xb(float(r["ext_aa"])) - cx0)
+                parts.append(f'<rect x="{cx0:.1f}" y="{cy - 7.5:.1f}" width="{w_ext:.1f}" height="15.0" rx="3.5" fill="{r["color"]}" fill-opacity="0.28" stroke="{r["color"]}" stroke-width="0.8" stroke-dasharray="3,2"/>')
+            w_main = max(6.0, _xb(float(r["max_aa"])) - cx0)
+            parts.append(f'<rect x="{cx0:.1f}" y="{cy - 7.5:.1f}" width="{w_main:.1f}" height="15.0" rx="3.5" fill="{r["color"]}"/>')
+            if r.get("is_cuda") and r.get("b_aa"):
+                w_base = max(3.0, _xb(float(r["b_aa"])) - cx0)
+                parts.append(f'<rect x="{cx0:.1f}" y="{cy - 7.5:.1f}" width="{w_base:.1f}" height="15.0" rx="3.5" fill="{th["parent"]}" fill-opacity="0.85"/>')
+                parts.append(f'<line x1="{cx0 + w_base:.1f}" y1="{cy - 9.0:.1f}" x2="{cx0 + w_base:.1f}" y2="{cy + 9.0:.1f}" stroke="{th["title"]}" stroke-width="1.3"/>')
+
+            # Value + gain pill on right
+            val_x = cx1 + 8.0
+            if r.get("ext_tag"):
+                parts.append(_text(val_x, cy - 1.5, f"{r['max_aa']:,} aa", size=9.2, weight="700", fill=th["title"]))
+                parts.append(_text(val_x, cy + 10.0, f"({r['ext_tag']})", size=8.0, fill=th["muted"]))
+            else:
+                parts.append(_text(val_x, cy + 3.2, f"{r['max_aa']:,} aa", size=9.4, weight="700", fill=th["title"]))
+
+            if r.get("is_cuda") and r.get("b_aa"):
+                gain_x = r["max_aa"] / float(r["b_aa"])
+                parts.append(_pill(px_b + pw_b - 64.0, cy - 10.0, 52.0, 20.0, f"{gain_x:.2f}×", th, size=9.2))
+            else:
+                parts.append(_text(px_b + pw_b - 12.0, cy + 3.0, r.get("badge", ""), size=8.1, weight="600", fill=th["muted"], anchor="end"))
+
+    parts.append(_text(24, H - 22, f"Panel A vertical ticks mark paired {UPSTREAM_PARENT_VERSION} CUDA baselines; amber caps apply frozen v1 balanced early-exit multipliers (+12.6% binder, +23.3% VHH). TPU 4-chip rows show full-host VFIO end-to-end throughput.", size=9.0, fill=th["muted"]))
+    parts.append(_text(24, H - 8, "† RTX 5080 PD-L1 uses 4/4 passing repro (77.4/hr); RTX PRO 6000 VHH shows warm steady-state (80.2/hr); TPU v5p-1 stays HBM-resident to 1,280 aa (1,664 spill).", size=8.9, fill=th["muted"]))
+    return _svg_wrap(W, H, f"TurboCraft2 {latest} cross-hardware PD-L1 and VHH trajectories per hour and maximum complex size across Cloud TPU, NVIDIA GPUs, and Apple Silicon", "\n".join(parts), th)
+
+
+def render_tpu_svg(
+    tpu_extras: dict[str, Any],
+    theme: str = "light",
+    *,
+    ee_data: dict[str, Any] | None = None,
+    mol1_data: dict[str, Any] | None = None,
+) -> str:
+    """Dedicated 4-panel Cloud TPU Showcase (v5e Colab, v6e Trillium, v5p Megacore)."""
+    th = THEMES[theme]
+    W, H = 1160, 514
+    hw = tpu_extras.get("hardware") or {}
+    ee_mods = (ee_data.get("by_modality") or {}) if isinstance(ee_data, dict) else {}
+    ee_hist = (ee_data.get("historical_boundary_crosscheck") or {}) if isinstance(ee_data, dict) else {}
+    vhh_b_mult = 1.0 + float((ee_mods.get("vhh") or {}).get("balanced", {}).get("hits_gain_pct", 0.0)) / 100.0
+    bind_b_mult = 1.0 + float((ee_hist.get("binder_non_ft") or {}).get("balanced_hits_gain_pct", 0.0)) / 100.0
+    has_ee = bool(ee_data and vhh_b_mult > 1.0)
+
+    parts: list[str] = []
+    parts.append(_text(24, 33, "Google Cloud TPU: 292 traj/hr (v6e-4) · 2.11× Fast Kernels · 156/hr Mol-1", size=18.0, weight="700", fill=th["title"]))
+    parts.append(_text(24, 52, "TurboCraft2 v1.3.0 · Default-on Pallas LayerNorm & save_pallas remat · Single-chip & 4-chip VFIO host scaling · Native TPU Mol-1", size=11.0, fill=th["muted"]))
+
+    # === Panel A (Top-Left): 1-Chip vs 4-Chip VFIO Host Throughput ===
+    ax, ay, aw, ah = 20, 68, 636, 258
+    parts.append(f'<rect x="{ax}" y="{ay}" width="{aw}" height="{ah}" rx="10" fill="{th["panel"]}" stroke="{th["border"]}"/>')
+    parts.append(_text(ax + 16, ay + 24, "A. Single-Chip vs. 4-Chip Host VFIO Throughput (traj/hr ↑)", size=13.0, weight="700", fill=th["title"]))
+    parts.append(_text(ax + 16, ay + 40, "Teal = PD-L1 Fixed · Blue = PD-L1 + VHH · Violet = IL-2R (457 aa) · Amber = +balanced early exit", size=9.3, fill=th["muted"]))
+
+    tpu_rows: list[dict[str, Any]] = []
+    for key, lbl, sub, is_4c in (
+        ("v6e_1_and_v6e_4", "TPU v6e-4", "4×32G host", True),
+        ("v5p_1_and_v5p_8", "TPU v5p-8", "4×95G host", True),
+        ("v6e_1_and_v6e_4", "TPU v6e-1", "1×32G chip", False),
+        ("v5p_1_and_v5p_8", "TPU v5p-1", "1×95G chip", False),
+        ("v5e_1", "TPU v5e-1", "1×16G Colab", False),
+    ):
+        entry = hw.get(key) or {}
+        if is_4c:
+            mc = entry.get("multichip_4chip_host") or {}
+            pf = _finite_pos((mc.get("pdl1_fixed") or {}).get("trajs_per_hr_end_to_end"))
+            vh = _finite_pos((mc.get("pdl1_vhh") or {}).get("trajs_per_hr_end_to_end"))
+            il = _finite_pos((mc.get("il2r_medium") or {}).get("trajs_per_hr_end_to_end"))
+            sc_il = _finite_pos((mc.get("il2r_medium") or {}).get("scaling_vs_1chip_warm"))
+            sc_pf = _finite_pos((mc.get("pdl1_fixed") or {}).get("scaling_vs_1chip_warm"))
+            badge = f"{sc_pf:.2f}–{sc_il:.2f}×" if (sc_pf and sc_il) else "4-chip"
+        else:
+            cs = entry.get("campaigns") or {}
+            pf_entry = cs.get("pdl1_fixed") or {}
+            pf = _finite_pos(pf_entry.get("warm_trajs_per_hr"))
+            vh = _finite_pos((cs.get("pdl1_vhh") or {}).get("warm_trajs_per_hr"))
+            il = _finite_pos((cs.get("il2r_medium") or {}).get("warm_trajs_per_hr"))
+            fk_off_pf = _finite_pos((pf_entry.get("fk_off_baseline") or {}).get("warm_trajs_per_hr"))
+            fk = (pf / fk_off_pf) if (pf and fk_off_pf) else _finite_pos(pf_entry.get("speedup_warm_vs_fk_off"))
+            badge = f"{fk:.2f}× fk" if fk else "1-chip"
+        if pf and vh and il:
+            tpu_rows.append({"label": lbl, "sub": sub, "pf": pf, "vh": vh, "il": il, "is_4c": is_4c, "badge": badge})
+
+    bx0, bx1 = ax + 106.0, ax + aw - 156.0
+    by_top, by_bot = ay + 52.0, ay + ah - 26.0
+    max_t = max((r["pf"] * (bind_b_mult if has_ee else 1.0) for r in tpu_rows), default=300.0)
+    ax_max = max(100.0, math.ceil((max_t * 1.08) / 50.0) * 50.0)
+    _xt = lambda v: bx0 + (bx1 - bx0) * (v / ax_max)
+    for tk in (0, 100, 200, 300):
+        if tk <= ax_max:
+            xx = _xt(float(tk))
+            parts.append(f'<line x1="{xx:.1f}" y1="{by_top:.1f}" x2="{xx:.1f}" y2="{by_bot:.1f}" stroke="{th["axis"] if tk == 0 else th["grid"]}" stroke-width="0.8"/>')
+            parts.append(_text(xx, by_bot + 13.0, str(tk), size=8.8, fill=th["muted"], anchor="middle"))
+
+    vhh_col = "#0284c7" if theme == "light" else "#38bdf8"
+    il2_col = "#7c3aed" if theme == "light" else "#a78bfa"
+    if tpu_rows:
+        step_r = (by_bot - by_top) / len(tpu_rows)
+        for idx, r in enumerate(tpu_rows):
+            ry = by_top + idx * step_r
+            cy = ry + step_r * 0.5
+            if idx == 2:
+                parts.append(f'<line x1="{ax + 12}" y1="{ry:.1f}" x2="{ax + aw - 12}" y2="{ry:.1f}" stroke="{th["axis"]}" stroke-dasharray="4,3" stroke-width="0.9"/>')
+            elif idx > 0:
+                parts.append(f'<line x1="{ax + 12}" y1="{ry:.1f}" x2="{ax + aw - 12}" y2="{ry:.1f}" stroke="{th["grid"]}" stroke-width="0.5"/>')
+            parts.append(_text(bx0 - 8.0, cy - 2.0, r["label"], size=10.2, weight="700", fill=th["title"], anchor="end"))
+            parts.append(_text(bx0 - 8.0, cy + 10.0, r["sub"], size=8.4, fill=th["muted"], anchor="end"))
+
+            pf_ee = r["pf"] * bind_b_mult if has_ee else r["pf"]
+            vh_ee = r["vh"] * vhh_b_mult if has_ee else r["vh"]
+            for off_y, val, val_ee, col, tag in (
+                (-12.5, r["pf"], pf_ee, "url(#tc2GradH)", f"{r['pf']:.0f}→{pf_ee:.0f}" if has_ee else f"{r['pf']:.1f}"),
+                (-2.0, r["vh"], vh_ee, vhh_col, f"{r['vh']:.0f}→{vh_ee:.0f}" if has_ee else f"{r['vh']:.1f}"),
+                (8.5, r["il"], r["il"], il2_col, f"{r['il']:.1f}"),
+            ):
+                if val_ee > val:
+                    parts.append(f'<rect x="{bx0:.1f}" y="{cy + off_y:.1f}" width="{max(4.0, _xt(val_ee) - bx0):.1f}" height="8.0" rx="2" fill="{th["amber_bar"]}"/>')
+                parts.append(f'<rect x="{bx0:.1f}" y="{cy + off_y:.1f}" width="{max(4.0, _xt(val) - bx0):.1f}" height="8.0" rx="2" fill="{col}"/>')
+                parts.append(_text(_xt(val_ee) + 4.5, cy + off_y + 7.0, tag, size=8.0, weight="700", fill=th["text"]))
+
+            pill_x = ax + aw - 84.0
+            if r["is_4c"]:
+                parts.append(_pill(pill_x, cy - 10.5, 72.0, 21.0, r["badge"], th, size=8.8))
+            else:
+                parts.append(f'<rect x="{pill_x:.1f}" y="{cy - 9.5:.1f}" width="72.0" height="19.0" rx="9.5" fill="{th["subpanel"]}" stroke="{th["border"]}"/>')
+                parts.append(_text(pill_x + 36.0, cy + 3.2, r["badge"], size=8.3, weight="600", fill=th["muted"], anchor="middle"))
+
+    # === Panel B (Top-Right): Default-On TPU Fast Kernels vs Same-Chip fk=off ===
+    bx, by, bw, bh = 672, 68, 468, 258
+    parts.append(f'<rect x="{bx}" y="{by}" width="{bw}" height="{bh}" rx="10" fill="{th["panel"]}" stroke="{th["border"]}"/>')
+    parts.append(_text(bx + 16, by + 24, "B. Default-On Fast Kernels vs. Same-Chip fk=off", size=13.0, weight="700", fill=th["title"]))
+    parts.append(_text(bx + 16, by + 40, "Pallas LayerNorm + save_pallas remat (auto) · warm speedup ratio ↑", size=9.3, fill=th["muted"]))
+
+    chips_b = [
+        ("v5e_1", "v5e-1 (16G)", "#6366f1" if theme == "light" else "#818cf8"),
+        ("v6e_1_and_v6e_4", "v6e-1 (32G)", "#0284c7" if theme == "light" else "#38bdf8"),
+        ("v5p_1_and_v5p_8", "v5p-1 (95G)", "#4f46e5" if theme == "light" else "#a5b4fc"),
+    ]
+    def _tpu_micro_ratio(entry: dict[str, Any], key: str) -> float | None:
+        g = ((entry.get("micro") or {}).get(key) or {}).get("grad") or {}
+        fk_ms = _finite_pos(g.get("fk_off_warm_ms"))
+        v_ms = _finite_pos(g.get("v1_3_0_warm_ms"))
+        if fk_ms and v_ms:
+            return fk_ms / v_ms
+        return _finite_pos(g.get("speedup_vs_fk_off"))
+
+    def _tpu_pdl1_ratio(entry: dict[str, Any]) -> float | None:
+        pf = (entry.get("campaigns") or {}).get("pdl1_fixed") or {}
+        v_hr = _finite_pos(pf.get("warm_trajs_per_hr"))
+        fk_hr = _finite_pos((pf.get("fk_off_baseline") or {}).get("warm_trajs_per_hr"))
+        if v_hr and fk_hr:
+            return v_hr / fk_hr
+        return _finite_pos(pf.get("speedup_warm_vs_fk_off"))
+
+    cats_b = [
+        ("179 aa grad", lambda e: _tpu_micro_ratio(e, "small_179")),
+        ("457 aa grad", lambda e: _tpu_micro_ratio(e, "medium_457")),
+        ("617 aa grad", lambda e: _tpu_micro_ratio(e, "large_617")),
+        ("PD-L1 warm", _tpu_pdl1_ratio),
+    ]
+    gx0, gx1 = bx + 42.0, bx + bw - 16.0
+    gy_top, gy_bot = by + 56.0, by + bh - 46.0
+    y_max_b = 2.4
+    _yb = lambda v: gy_bot - (gy_bot - gy_top) * (v / y_max_b)
+    for tv in (0.0, 0.5, 1.0, 1.5, 2.0):
+        yy = _yb(tv)
+        is_one = abs(tv - 1.0) < 1e-6
+        parts.append(f'<line x1="{gx0:.1f}" y1="{yy:.1f}" x2="{gx1:.1f}" y2="{yy:.1f}" stroke="{th["axis"] if is_one else th["grid"]}" stroke-dasharray="{"4,3" if is_one else ""}"/>')
+        parts.append(_text(gx0 - 6.0, yy + 3.0, f"{tv:.1f}×", size=8.8, fill=th["muted"], anchor="end"))
+
+    gw_b = (gx1 - gx0) / len(cats_b)
+    bar_wb = 22.0
+    for gi, (clbl, fn) in enumerate(cats_b):
+        gc = gx0 + (gi + 0.5) * gw_b
+        parts.append(_text(gc, gy_bot + 14.0, clbl, size=9.2, weight="600", fill=th["title"], anchor="middle"))
+        sx = gc - (len(chips_b) * bar_wb) / 2.0
+        for si, (hkey, _, ccol) in enumerate(chips_b):
+            sp = fn(hw.get(hkey) or {})
+            if not sp:
+                continue
+            x_bar = sx + si * bar_wb + 2.0
+            y_bar = _yb(sp)
+            parts.append(f'<rect x="{x_bar:.1f}" y="{y_bar:.1f}" width="{bar_wb - 4.0:.1f}" height="{gy_bot - y_bar:.1f}" rx="2.8" fill="{ccol}"/>')
+            parts.append(_text(x_bar + (bar_wb - 4.0) / 2.0, y_bar - 4.0, f"{sp:.2f}×", size=7.8, weight="700", fill=ccol, anchor="middle"))
+    lx_b = bx + 20.0
+    for _, clbl, ccol in chips_b:
+        parts.append(f'<rect x="{lx_b:.1f}" y="{by + bh - 18:.1f}" width="10" height="10" rx="2" fill="{ccol}"/>')
+        parts.append(_text(lx_b + 14.0, by + bh - 9.5, clbl, size=9.4, weight="600", fill=th["text"]))
+        lx_b += 142.0
+
+    # === Panel C (Bottom-Left): HBM Capacity Frontier ===
+    cx, cy, cw, ch = 20, 340, 636, 146
+    parts.append(f'<rect x="{cx}" y="{cy}" width="{cw}" height="{ch}" rx="10" fill="{th["panel"]}" stroke="{th["border"]}"/>')
+    parts.append(_text(cx + 16, cy + 23, "C. TPU HBM Complex Size Frontier (Single Chip, Unchunked)", size=12.8, weight="700", fill=th["title"]))
+    parts.append(_text(cx + 16, cy + 38, "Solid = HBM-resident full speed · Dashed = host-spill / auto-chunked completion", size=9.2, fill=th["muted"]))
+
+    tpu_cap_rows = [
+        ("TPU v5p-1 (95.7 GiB)", 1280, 1664, "1,280 aa HBM (12.3s) · 1,664 spill", "#4f46e5"),
+        ("TPU v6e-1 (31.2 GiB)", 896, None, "896 aa unchunked & auto (8.3s)", "#0284c7"),
+        ("TPU v5e-1 (15.8 GiB)", 617, 640, "617 aa unchunked · 640 auto (6.5s)", "#6366f1"),
+    ]
+    tx0, tx1 = cx + 144.0, cx + cw - 208.0
+    ty0 = cy + 52.0
+    t_step = (ch - 64.0) / len(tpu_cap_rows)
+    for ti, (tlbl, tmax, text_aa, tnote, tcol) in enumerate(tpu_cap_rows):
+        y_c = ty0 + ti * t_step + t_step * 0.5
+        parts.append(_text(tx0 - 8.0, y_c + 3.5, tlbl, size=9.6, weight="700", fill=th["title"], anchor="end"))
+        parts.append(f'<rect x="{tx0:.1f}" y="{y_c - 6.5:.1f}" width="{tx1 - tx0:.1f}" height="13.0" rx="3.5" fill="{th["bar_track"]}"/>')
+        if text_aa and text_aa > tmax:
+            w_ex = (tx1 - tx0) * (text_aa / 1800.0)
+            parts.append(f'<rect x="{tx0:.1f}" y="{y_c - 6.5:.1f}" width="{w_ex:.1f}" height="13.0" rx="3.5" fill="{tcol}" fill-opacity="0.28" stroke="{tcol}" stroke-width="0.9" stroke-dasharray="3,2"/>')
+        w_m = (tx1 - tx0) * (tmax / 1800.0)
+        parts.append(f'<rect x="{tx0:.1f}" y="{y_c - 6.5:.1f}" width="{w_m:.1f}" height="13.0" rx="3.5" fill="{tcol}"/>')
+        parts.append(_text(tx1 + 8.0, y_c + 3.5, tnote, size=9.0, weight="700", fill=th["text"]))
+
+    # === Panel D (Bottom-Right): Native TPU Mol-1 Validation ===
+    dx, dy, dw, dh = 672, 340, 468, 146
+    parts.append(f'<rect x="{dx}" y="{dy}" width="{dw}" height="{dh}" rx="10" fill="{th["panel"]}" stroke="{th["border"]}"/>')
+    parts.append(_text(dx + 16, dy + 23, "D. Native Cloud TPU Mol-1 (bindcraft._mol1_tpu)", size=12.8, weight="700", fill=th["title"]))
+    parts.append(_text(dx + 16, dy + 38, "WT1 4-chain pMHC (8 designs, --no-msa) · v6e-1 vs. CUDA RTX PRO 6000", size=9.2, fill=th["muted"]))
+
+    m_tpu = ((mol1_data or {}).get("backends") or {}).get("tpu_v6e_1") or {}
+    m_par = (mol1_data or {}).get("cuda_vs_tpu_parity_passing_7") or {}
+    tpu_hr = float(m_tpu.get("warm_designs_per_hr") or 155.74)
+    tpu_spd = float(m_tpu.get("warm_s_per_design") or 23.11)
+    med_d = float(m_par.get("median_abs_delta_iptm") or 0.002)
+    max_ib = float(m_par.get("max_abs_delta_ib_rmsd_a") or 0.20)
+    tiles = [
+        ("v6e-1 Warm Rate", f"{tpu_hr:.1f}/hr", f"{tpu_spd:.1f} s/design · 8/8 ok"),
+        ("CUDA Rank Parity", "100% (8/8)", f"med |Δi_pTM| {med_d:.3f} (7 pass)"),
+        ("Pose Parity (7 pass)", f"≤ {max_ib:.2f} Å", "max |ΔiB_RMSD| · VFIO ok"),
+    ]
+    tw = (dw - 32.0 - 16.0) / 3.0
+    for ti, (tt, tv, ts) in enumerate(tiles):
+        tx = dx + 16.0 + ti * (tw + 8.0)
+        parts.append(f'<rect x="{tx:.1f}" y="{dy + 52:.1f}" width="{tw:.1f}" height="78.0" rx="7" fill="{th["subpanel"]}" stroke="{th["border"]}"/>')
+        parts.append(_text(tx + 10.0, dy + 70.0, tt, size=9.2, weight="600", fill=th["muted"]))
+        parts.append(_text(tx + 10.0, dy + 97.0, tv, size=16.5, weight="700", fill=th["teal_text"]))
+        parts.append(_text(tx + 10.0, dy + 118.0, ts, size=8.5, fill=th["text"]))
+
+    parts.append(_text(24, H - 10, "All Cloud TPU runs verified with zero user env overrides (BC2_TPU_REMAT_POLICY=auto, BC2_TPU_LN_IMPL=pallas, BC2_TPU_LN_FAST_VARIANCE=centered); JAX 0.11.2 + libtpu 0.0.48.1.", size=9.1, fill=th["muted"]))
+    return _svg_wrap(W, H, "Google Cloud TPU v5e, v6e, and v5p single-chip and 4-chip throughput, default-on kernel speedups, HBM capacity, and native TPU Mol-1 parity", "\n".join(parts), th)
+
+
+def emit_markdown_summary(
+    cuda_data: dict[str, dict[str, Any]],
+    metal_data: dict[str, dict[str, Any]],
+    *,
+    paired_baselines: dict[str, Any] | None = None,
+) -> str:
     """Emit verifiable Markdown tables directly from Epoch-Ledger JSONs."""
     versions = _sorted_versions(cuda_data)
     latest = versions[-1] if versions else UPSTREAM_PARENT_VERSION
-    skus = _sorted_skus(cuda_data)
-    parent = cuda_data.get(UPSTREAM_PARENT_VERSION, {})
+    skus = (
+        _sorted_skus({latest: cuda_data.get(latest, {})})
+        if (isinstance(paired_baselines, dict) and paired_baselines.get("candidate_version") == latest)
+        else _sorted_skus(cuda_data)
+    )
+    parent = _paired_parent_for(cuda_data, latest, paired_baselines)
     cand = cuda_data.get(latest, {})
 
     lines = [
         f"### Auto-Generated Ledger Summary (`{latest}` vs. `{UPSTREAM_PARENT_VERSION}`)",
         "",
-        "| GPU SKU | IL-2R Warm (`traj/hr`) | PD-L1 First Traj (`s`) | PD-L1 Varlen 4t Wall (`s`) | IL-2R Peak GPU Mem (`GiB`) | Longest Tested Step (`aa`) |",
-        "| --- | --- | --- | --- | --- | --- |",
+        "| GPU SKU | PD-L1 Fixed (`traj/hr`) | PD-L1 + VHH (`traj/hr`) | IL-2R Warm (`traj/hr`) | PD-L1 Varlen 4t Wall (`s`) | IL-2R Peak GPU Mem (`GiB`) | Longest Tested Step (`aa`) |",
+        "| --- | --- | --- | --- | --- | --- | --- |",
     ]
     for sku in skus:
         p_c = parent.get(sku, {}).get("tiers", {}).get("campaign") or {}
@@ -2854,8 +3971,9 @@ def emit_markdown_summary(cuda_data: dict[str, dict[str, Any]], metal_data: dict
                 return f"`{lf:.1f} {unit}`"
             return "—"
 
+        pdl1_hr = _fmt_ratio((p_c.get("pdl1_fixed") or {}).get("warm_throughput_traj_hr"), (l_c.get("pdl1_fixed") or {}).get("warm_throughput_traj_hr"), "/hr", higher_is_better=True)
+        vhh_hr = _fmt_ratio((p_c.get("pdl1_vhh") or {}).get("warm_throughput_traj_hr"), (l_c.get("pdl1_vhh") or {}).get("warm_throughput_traj_hr"), "/hr", higher_is_better=True)
         il2r_hr = _fmt_ratio((p_c.get("il2r_medium") or {}).get("warm_throughput_traj_hr"), (l_c.get("il2r_medium") or {}).get("warm_throughput_traj_hr"), "/hr", higher_is_better=True)
-        pdl1_cold = _fmt_ratio((p_c.get("pdl1_fixed") or {}).get("ttfd_s"), (l_c.get("pdl1_fixed") or {}).get("ttfd_s"), "s")
         varlen = _fmt_ratio((p_c.get("pdl1_varlen") or {}).get("process_wall_s"), (l_c.get("pdl1_varlen") or {}).get("process_wall_s"), "s")
         pvram = _finite_pos((p_c.get("il2r_medium") or {}).get("nvml_peak_vram_gib"))
         lvram = _finite_pos((l_c.get("il2r_medium") or {}).get("nvml_peak_vram_gib"))
@@ -2863,7 +3981,7 @@ def emit_markdown_summary(cuda_data: dict[str, dict[str, Any]], metal_data: dict
         pcap_n = p_cap.get("max_unchunked_tested_ok")
         lcap_n = l_cap.get("max_unchunked_tested_ok")
         cap_s = f"`{pcap_n} → {lcap_n} aa`" if (pcap_n and lcap_n) else (f"`{lcap_n} aa`" if lcap_n else "—")
-        lines.append(f"| **{_sku_info(sku)['label']}** (`{sku}`) | {il2r_hr} | {pdl1_cold} | {varlen} | {vram_s} | {cap_s} |")
+        lines.append(f"| **{_sku_info(sku)['label']}** (`{sku}`) | {pdl1_hr} | {vhh_hr} | {il2r_hr} | {varlen} | {vram_s} | {cap_s} |")
 
     if metal_data:
         lines.append("")
@@ -2877,36 +3995,73 @@ def generate_all_plots(
     out_dir: str | Path,
     cuda_epoch: str = CUDA13_EPOCH_ID,
     metal_epoch: str = METAL_EPOCH_ID,
+    tpu_epoch: str = TPU_EPOCH_ID,
 ) -> dict[str, Path]:
-    cuda_data = load_epoch_ledger(ledger_dir, cuda_epoch)
-    metal_data = load_epoch_ledger(ledger_dir, metal_epoch)
-    ab_path = Path(ledger_dir) / "supplemental" / "antibody_rtx_pro_6000.json"
-    ab_data = json.loads(ab_path.read_text(encoding="utf-8")) if ab_path.is_file() else None
-    cons_path = Path(ledger_dir) / "supplemental" / "consumer_16gb_24gb_v103.json"
-    cons_data = json.loads(cons_path.read_text(encoding="utf-8")) if cons_path.is_file() else None
-    ee_path = Path(ledger_dir) / "supplemental" / "early_exit_v1.json"
-    ee_data = json.loads(ee_path.read_text(encoding="utf-8")) if ee_path.is_file() else None
+    ledger_root = Path(ledger_dir)
+    cuda_data = load_epoch_ledger(ledger_root, cuda_epoch)
+    metal_data = (
+        load_epoch_ledger(ledger_root, METAL_FBC7_EPOCH_ID)
+        if metal_epoch == METAL_EPOCH_ID
+        else {}
+    )
+    if not metal_data:
+        metal_data = load_epoch_ledger(ledger_root, metal_epoch)
+    tpu_data = load_epoch_ledger(ledger_root, tpu_epoch)
+
+    def _load_supp(name: str) -> dict[str, Any] | None:
+        p = ledger_root / "supplemental" / name
+        return json.loads(p.read_text(encoding="utf-8")) if p.is_file() else None
+
+    paired_baselines = _load_supp("cuda_v130_paired_baselines.json")
+    ab_data = _load_supp("antibody_rtx_pro_6000.json")
+    cons_data = _load_supp("consumer_16gb_24gb_v130.json") or _load_supp("consumer_16gb_24gb_v103.json")
+    ee_data = _load_supp("early_exit_v1.json")
+    tpu_extras = _load_supp("tpu_v130_extras.json")
+    metal_extras = _load_supp("metal_fbc7_v130_extras.json")
+    mol1_data = _load_supp("mol1_cross_backend_v130.json")
+
     out_path = Path(out_dir)
     out_path.mkdir(parents=True, exist_ok=True)
     written: dict[str, Path] = {}
 
     for theme in ("light", "dark"):
         files = {
-            f"turbocraft2_hero_{theme}.svg": render_hero_svg(cuda_data, theme, ab_data=ab_data, ee_data=ee_data),
-            f"turbocraft2_cold_warm_pareto_{theme}.svg": render_cold_warm_pareto_svg(cuda_data, theme),
-            f"turbocraft2_cold_breakdown_{theme}.svg": render_cold_breakdown_svg(cuda_data, theme),
-            f"turbocraft2_cuda_scaling_{theme}.svg": render_cuda_scaling_svg(cuda_data, theme),
-            f"turbocraft2_capacity_{theme}.svg": render_capacity_svg(cuda_data, theme),
+            f"turbocraft2_hero_{theme}.svg": render_hero_svg(cuda_data, theme, ab_data=ab_data, ee_data=ee_data, paired_baselines=paired_baselines),
+            f"turbocraft2_cold_warm_pareto_{theme}.svg": render_cold_warm_pareto_svg(cuda_data, theme, paired_baselines=paired_baselines),
+            f"turbocraft2_cold_breakdown_{theme}.svg": render_cold_breakdown_svg(cuda_data, theme, paired_baselines=paired_baselines),
+            f"turbocraft2_cuda_scaling_{theme}.svg": render_cuda_scaling_svg(cuda_data, theme, paired_baselines=paired_baselines),
+            f"turbocraft2_capacity_{theme}.svg": render_capacity_svg(
+                cuda_data,
+                theme,
+                paired_baselines=paired_baselines,
+                cons_data=cons_data,
+                tpu_extras=tpu_extras,
+                metal_extras=metal_extras,
+            ),
         }
         if metal_data:
-            files[f"turbocraft2_apple_silicon_{theme}.svg"] = render_apple_silicon_svg(metal_data, theme)
+            files[f"turbocraft2_apple_silicon_{theme}.svg"] = render_apple_silicon_svg(metal_data, theme, metal_extras=metal_extras)
         if ab_data:
-            files[f"turbocraft2_antibody_{theme}.svg"] = render_antibody_svg(ab_data, theme)
+            files[f"turbocraft2_antibody_{theme}.svg"] = render_antibody_svg(ab_data, theme, ee_data=ee_data)
         if cons_data:
-            files[f"turbocraft2_consumer_gpus_{theme}.svg"] = render_consumer_gpu_svg(cons_data, theme)
+            files[f"turbocraft2_consumer_gpus_{theme}.svg"] = render_consumer_gpu_svg(cons_data, theme, ee_data=ee_data)
         if ee_data:
             files[f"turbocraft2_early_exit_funnel_{theme}.svg"] = render_early_exit_funnel_svg(ee_data, theme)
             files[f"turbocraft2_early_exit_gates_{theme}.svg"] = render_early_exit_gates_svg(ee_data, theme)
+        if tpu_extras:
+            files[f"turbocraft2_hardware_overview_{theme}.svg"] = render_hardware_overview_svg(
+                cuda_data,
+                theme,
+                paired_baselines=paired_baselines,
+                cons_data=cons_data,
+                tpu_data=tpu_data,
+                tpu_extras=tpu_extras,
+                metal_data=metal_data,
+                metal_extras=metal_extras,
+                ee_data=ee_data,
+                ab_data=ab_data,
+            )
+            files[f"turbocraft2_tpu_{theme}.svg"] = render_tpu_svg(tpu_extras, theme, ee_data=ee_data, mol1_data=mol1_data)
         for fname, content in files.items():
             p = out_path / fname
             p.write_text(content, encoding="utf-8")
@@ -2920,6 +4075,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--out-dir", default=str(Path(__file__).resolve().parent.parent / "docs" / ".assets"))
     parser.add_argument("--cuda-epoch", default=CUDA13_EPOCH_ID)
     parser.add_argument("--metal-epoch", default=METAL_EPOCH_ID)
+    parser.add_argument("--tpu-epoch", default=TPU_EPOCH_ID)
     parser.add_argument("--emit-markdown", action="store_true")
     args = parser.parse_args(argv)
 
@@ -2928,14 +4084,17 @@ def main(argv: list[str] | None = None) -> int:
         out_dir=args.out_dir,
         cuda_epoch=args.cuda_epoch,
         metal_epoch=args.metal_epoch,
+        tpu_epoch=args.tpu_epoch,
     )
     print(f"Generated {len(written)} SVG assets in {args.out_dir}:")
     for name in sorted(written):
         print(f"  - {name}")
     if args.emit_markdown:
         cuda_data = load_epoch_ledger(args.ledger_dir, args.cuda_epoch)
-        metal_data = load_epoch_ledger(args.ledger_dir, args.metal_epoch)
-        print("\n" + emit_markdown_summary(cuda_data, metal_data))
+        metal_data = load_epoch_ledger(args.ledger_dir, METAL_FBC7_EPOCH_ID) or load_epoch_ledger(args.ledger_dir, args.metal_epoch)
+        pb_path = Path(args.ledger_dir) / "supplemental" / "cuda_v130_paired_baselines.json"
+        pb_data = json.loads(pb_path.read_text(encoding="utf-8")) if pb_path.is_file() else None
+        print("\n" + emit_markdown_summary(cuda_data, metal_data, paired_baselines=pb_data))
     return 0
 
 

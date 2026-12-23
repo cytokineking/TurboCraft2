@@ -1,0 +1,1016 @@
+{
+  "target_sha": "835a5a0377ef0daae4ef338a0741cfea15c9c89d",
+  "epoch_id": "tpu-jax0.11.2-libtpu0.0.48.1-e1",
+  "stack": {
+    "python": "3.12.16",
+    "jax": "0.11.2",
+    "jaxlib": "0.11.2",
+    "libtpu": "0.0.48.1",
+    "zstandard": "0.26.0",
+    "default_env_verified_zero_overrides": {
+      "BC2_TPU_REMAT_POLICY": "auto",
+      "BC2_TPU_LN_IMPL": "pallas",
+      "BC2_TPU_LN_FAST_VARIANCE": "centered",
+      "fk_off_remat_policy": "block"
+    }
+  },
+  "hardware": {
+    "v5e_1": {
+      "label": "v5e-1 (v5litepod-1, 16 GB HBM)",
+      "hardware_sku": "tpu_v5_lite_1chip_16gb",
+      "ledger_path": "<bench_scratch>/tpu/v5e1_out/ledger/epochs/tpu-jax0.11.2-libtpu0.0.48.1-e1/v1.3.0/tpu_v5_lite_1chip_16gb.json",
+      "fk_off_path": "<bench_scratch>/tpu/v5e1_out/fk_off_baseline_tpu_v5_lite_1chip_16gb.json",
+      "auto_capacity_path": "<bench_scratch>/tpu/v5e1_out/auto_capacity_tpu_v5_lite_1chip_16gb.json",
+      "promoted_canonical": true,
+      "device_kind": "TPU v5 lite",
+      "tpu_chip_version": "v5e",
+      "tpu_hbm_gib_reported": 16.02,
+      "tpu_hbm_usable_gib": 15.75,
+      "tpu_bytes_limit": 16909336064,
+      "tpu_vmem_mib": 128.0,
+      "tpu_mxu_column_size": 128,
+      "pytest": {
+        "passed": 108,
+        "subtests_passed": 26,
+        "warnings": 6,
+        "duration_s": 269.65,
+        "log": "<bench_scratch>/tpu/logs/v5e1_preempted_run1.log"
+      },
+      "micro": {
+        "small_179": {
+          "grad": {
+            "v1_3_0_warm_ms": 368.972,
+            "v1_3_0_iqr_ms": 0.544,
+            "v1_3_0_cold_s": 72.9716,
+            "v1_3_0_compile_s": 72.6026,
+            "v1_3_0_subbatch": null,
+            "v1_3_0_attn": "pallas",
+            "v1_3_0_jax_peak_gib": 0.5496,
+            "fk_off_warm_ms": 548.075,
+            "fk_off_cold_s": 72.2282,
+            "fk_off_subbatch": null,
+            "fk_off_attn": "pallas",
+            "speedup_vs_fk_off": 1.485
+          },
+          "val": {
+            "v1_3_0_warm_ms": 242.602,
+            "v1_3_0_iqr_ms": 0.103,
+            "v1_3_0_cold_s": 28.4853,
+            "v1_3_0_compile_s": 28.2427,
+            "v1_3_0_subbatch": null,
+            "v1_3_0_attn": "pallas",
+            "v1_3_0_jax_peak_gib": 0.4339,
+            "fk_off_warm_ms": 398.244,
+            "fk_off_cold_s": 61.8501,
+            "fk_off_subbatch": null,
+            "fk_off_attn": "pallas",
+            "speedup_vs_fk_off": 1.642
+          }
+        },
+        "medium_457": {
+          "grad": {
+            "v1_3_0_warm_ms": 3368.482,
+            "v1_3_0_iqr_ms": 0.252,
+            "v1_3_0_cold_s": 80.7294,
+            "v1_3_0_compile_s": 77.3609,
+            "v1_3_0_subbatch": null,
+            "v1_3_0_attn": "pallas",
+            "v1_3_0_jax_peak_gib": 0.5774,
+            "fk_off_warm_ms": 5844.687,
+            "fk_off_cold_s": 103.9787,
+            "fk_off_subbatch": 256,
+            "fk_off_attn": "pallas",
+            "speedup_vs_fk_off": 1.735
+          },
+          "val": {
+            "v1_3_0_warm_ms": 2621.14,
+            "v1_3_0_iqr_ms": 0.314,
+            "v1_3_0_cold_s": 31.942,
+            "v1_3_0_compile_s": 29.3208,
+            "v1_3_0_subbatch": null,
+            "v1_3_0_attn": "pallas",
+            "v1_3_0_jax_peak_gib": 0.4597,
+            "fk_off_warm_ms": 3968.615,
+            "fk_off_cold_s": 67.8521,
+            "fk_off_subbatch": 256,
+            "fk_off_attn": "pallas",
+            "speedup_vs_fk_off": 1.514
+          }
+        },
+        "large_617": {
+          "grad": {
+            "v1_3_0_warm_ms": 6477.144,
+            "v1_3_0_iqr_ms": 0.168,
+            "v1_3_0_cold_s": 84.3757,
+            "v1_3_0_compile_s": 77.8985,
+            "v1_3_0_subbatch": null,
+            "v1_3_0_attn": "pallas",
+            "v1_3_0_jax_peak_gib": 0.5924,
+            "fk_off_warm_ms": 13662.291,
+            "fk_off_cold_s": 119.2388,
+            "fk_off_subbatch": 256,
+            "fk_off_attn": "pallas",
+            "speedup_vs_fk_off": 2.109
+          },
+          "val": {
+            "v1_3_0_warm_ms": 5182.898,
+            "v1_3_0_iqr_ms": 0.159,
+            "v1_3_0_cold_s": 34.8584,
+            "v1_3_0_compile_s": 29.6755,
+            "v1_3_0_subbatch": null,
+            "v1_3_0_attn": "pallas",
+            "v1_3_0_jax_peak_gib": 0.4627,
+            "fk_off_warm_ms": 8671.066,
+            "fk_off_cold_s": 72.724,
+            "fk_off_subbatch": 256,
+            "fk_off_attn": "pallas",
+            "speedup_vs_fk_off": 1.673
+          }
+        }
+      },
+      "campaigns": {
+        "pdl1_fixed": {
+          "ok": true,
+          "wall_s": 295.5,
+          "ttfd_s": 181.053,
+          "warm_traj_s": 56.069,
+          "warm_trajs_per_hr": 64.207,
+          "integrity_errors": [],
+          "explicit_warmup": {
+            "ok": true,
+            "warmup_wall_s": 166.1359,
+            "after_warmup_1traj_s": 83.758,
+            "before_large_files": 5,
+            "delta_large_files": 0,
+            "cache_hits": 345,
+            "cache_misses": 192,
+            "integrity_errors": []
+          },
+          "fk_off_baseline": {
+            "ok": true,
+            "wall_s": 502.8,
+            "ttfd_s": 328.205,
+            "warm_traj_s": 85.907,
+            "warm_trajs_per_hr": 41.906
+          },
+          "speedup_warm_vs_fk_off": 1.532,
+          "speedup_ttfd_vs_fk_off": 1.813
+        },
+        "pdl1_varlen": {
+          "ok": true,
+          "wall_s": 417.7,
+          "ttfd_s": 176.841,
+          "warm_traj_s": 79.099,
+          "warm_trajs_per_hr": 45.513,
+          "integrity_errors": [],
+          "explicit_warmup": null
+        },
+        "il2r_medium": {
+          "ok": true,
+          "wall_s": 1021.2,
+          "ttfd_s": 562.645,
+          "warm_traj_s": 455.424,
+          "warm_trajs_per_hr": 7.905,
+          "integrity_errors": [],
+          "explicit_warmup": null
+        },
+        "pdl1_vhh": {
+          "ok": true,
+          "wall_s": 319.1,
+          "ttfd_s": 220.472,
+          "warm_traj_s": 95.923,
+          "warm_trajs_per_hr": 37.53,
+          "integrity_errors": [],
+          "explicit_warmup": null
+        }
+      },
+      "capacity_unchunked": {
+        "first_non_unchunked_len": 768,
+        "first_confirmed_oom_len": 768,
+        "rungs": [
+          {
+            "total_len": 179,
+            "grad_padded_len": 192,
+            "status": "ok",
+            "ok": true,
+            "warm_grad_ms": 367.41,
+            "auto_unchunked_eligible": true,
+            "jax_peak_vram_gib": 0.5489
+          },
+          {
+            "total_len": 457,
+            "grad_padded_len": 480,
+            "status": "ok",
+            "ok": true,
+            "warm_grad_ms": 3363.487,
+            "auto_unchunked_eligible": true,
+            "jax_peak_vram_gib": 0.5757
+          },
+          {
+            "total_len": 617,
+            "grad_padded_len": 640,
+            "status": "ok",
+            "ok": true,
+            "warm_grad_ms": 6469.597,
+            "auto_unchunked_eligible": true,
+            "jax_peak_vram_gib": 0.59
+          },
+          {
+            "total_len": 768,
+            "grad_padded_len": null,
+            "status": "device_oom",
+            "ok": false,
+            "warm_grad_ms": null,
+            "auto_unchunked_eligible": null,
+            "jax_peak_vram_gib": null,
+            "error_tail": "e \"<REPO_ROOT>/.venv/lib/python3.12/site-packages/jax/_src/compiler.py\", line 395, in backend_compile_and_load\n    return backend.compile_and_load(\n           ^^^^^^^^^^^^^^^^^^^^^^^^^\njax.errors.JaxRuntimeError: RESOURCE_EXHAUSTED: Ran out of memory on HBM, the total memory required for HLO temporaries (18.30G) exceeds available HBM (15.75G). HLO module: jit_sequence_design_loss."
+          }
+        ]
+      },
+      "capacity_subbatch_auto": {
+        "max_ok_len": 640,
+        "first_fail_len": 768,
+        "rungs": [
+          {
+            "total_len": 512,
+            "grad_padded_len": 512,
+            "status": "ok",
+            "executed_subbatch_size": null,
+            "warm_grad_ms": 3813.742,
+            "jax_peak_vram_gib": 0.5814
+          },
+          {
+            "total_len": 640,
+            "grad_padded_len": 640,
+            "status": "ok",
+            "executed_subbatch_size": null,
+            "warm_grad_ms": 6469.977,
+            "jax_peak_vram_gib": 0.5895
+          },
+          {
+            "total_len": 768,
+            "grad_padded_len": null,
+            "status": "device_oom",
+            "executed_subbatch_size": null,
+            "warm_grad_ms": null,
+            "jax_peak_vram_gib": null,
+            "error_tail": "e \"<REPO_ROOT>/.venv/lib/python3.12/site-packages/jax/_src/compiler.py\", line 395, in backend_compile_and_load\n    return backend.compile_and_load(\n           ^^^^^^^^^^^^^^^^^^^^^^^^^\njax.errors.JaxRuntimeError: RESOURCE_EXHAUSTED: Ran out of memory on HBM, the total memory required for HLO temporaries (15.88G) exceeds available HBM (15.75G). HLO module: jit_sequence_design_loss."
+          }
+        ]
+      }
+    },
+    "v6e_1_and_v6e_4": {
+      "label": "v6e-1 / v6e-4 (32 GB HBM/chip)",
+      "hardware_sku": "tpu_v6_lite_1chip_32gb",
+      "ledger_path": "<bench_scratch>/tpu/v6e4_out/ledger/epochs/tpu-jax0.11.2-libtpu0.0.48.1-e1/v1.3.0/replicates/tpu_v6_lite_1chip_32gb_20261222T201049Z_69242_f3cb24fe.json",
+      "fk_off_path": "<bench_scratch>/tpu/v6e4_out/fk_off_baseline_tpu_v6_lite_1chip_32gb.json",
+      "auto_capacity_path": "<bench_scratch>/tpu/v6e4_out/auto_capacity_tpu_v6_lite_1chip_32gb.json",
+      "promoted_canonical": false,
+      "device_kind": "TPU v6 lite",
+      "tpu_chip_version": "v6e",
+      "tpu_hbm_gib_reported": 32.04,
+      "tpu_hbm_usable_gib": 31.24,
+      "tpu_bytes_limit": 33546042880,
+      "tpu_vmem_mib": 128.0,
+      "tpu_mxu_column_size": 256,
+      "pytest": {
+        "passed": 123,
+        "subtests_passed": 26,
+        "warnings": 6,
+        "duration_s": 293.65,
+        "includes_test_mol1_tpu": true,
+        "log": "<bench_scratch>/tpu/logs/v6e4_preempted_run1.log"
+      },
+      "micro": {
+        "small_179": {
+          "grad": {
+            "v1_3_0_warm_ms": 272.594,
+            "v1_3_0_iqr_ms": 0.047,
+            "v1_3_0_cold_s": 57.429,
+            "v1_3_0_compile_s": 57.1565,
+            "v1_3_0_subbatch": null,
+            "v1_3_0_attn": "pallas",
+            "v1_3_0_jax_peak_gib": 0.581,
+            "fk_off_warm_ms": 355.773,
+            "fk_off_cold_s": 74.9987,
+            "fk_off_subbatch": null,
+            "fk_off_attn": "pallas",
+            "speedup_vs_fk_off": 1.305
+          },
+          "val": {
+            "v1_3_0_warm_ms": 205.796,
+            "v1_3_0_iqr_ms": 0.029,
+            "v1_3_0_cold_s": 24.9962,
+            "v1_3_0_compile_s": 24.7904,
+            "v1_3_0_subbatch": null,
+            "v1_3_0_attn": "pallas",
+            "v1_3_0_jax_peak_gib": 0.4494,
+            "fk_off_warm_ms": 268.928,
+            "fk_off_cold_s": 57.8892,
+            "fk_off_subbatch": null,
+            "fk_off_attn": "pallas",
+            "speedup_vs_fk_off": 1.307
+          }
+        },
+        "medium_457": {
+          "grad": {
+            "v1_3_0_warm_ms": 1777.334,
+            "v1_3_0_iqr_ms": 0.34,
+            "v1_3_0_cold_s": 58.6072,
+            "v1_3_0_compile_s": 56.8299,
+            "v1_3_0_subbatch": null,
+            "v1_3_0_attn": "pallas",
+            "v1_3_0_jax_peak_gib": 0.5919,
+            "fk_off_warm_ms": 3334.138,
+            "fk_off_cold_s": 106.2212,
+            "fk_off_subbatch": 256,
+            "fk_off_attn": "pallas",
+            "speedup_vs_fk_off": 1.876
+          },
+          "val": {
+            "v1_3_0_warm_ms": 1506.256,
+            "v1_3_0_iqr_ms": 0.082,
+            "v1_3_0_cold_s": 26.4242,
+            "v1_3_0_compile_s": 24.9179,
+            "v1_3_0_subbatch": null,
+            "v1_3_0_attn": "pallas",
+            "v1_3_0_jax_peak_gib": 0.4641,
+            "fk_off_warm_ms": 2274.267,
+            "fk_off_cold_s": 73.8795,
+            "fk_off_subbatch": 256,
+            "fk_off_attn": "pallas",
+            "speedup_vs_fk_off": 1.51
+          }
+        },
+        "large_617": {
+          "grad": {
+            "v1_3_0_warm_ms": 3893.299,
+            "v1_3_0_iqr_ms": 0.251,
+            "v1_3_0_cold_s": 64.7441,
+            "v1_3_0_compile_s": 60.8508,
+            "v1_3_0_subbatch": null,
+            "v1_3_0_attn": "pallas",
+            "v1_3_0_jax_peak_gib": 0.603,
+            "fk_off_warm_ms": 7833.162,
+            "fk_off_cold_s": 119.3971,
+            "fk_off_subbatch": 256,
+            "fk_off_attn": "pallas",
+            "speedup_vs_fk_off": 2.012
+          },
+          "val": {
+            "v1_3_0_warm_ms": 3162.906,
+            "v1_3_0_iqr_ms": 0.16,
+            "v1_3_0_cold_s": 28.0566,
+            "v1_3_0_compile_s": 24.8936,
+            "v1_3_0_subbatch": null,
+            "v1_3_0_attn": "pallas",
+            "v1_3_0_jax_peak_gib": 0.4648,
+            "fk_off_warm_ms": 5054.611,
+            "fk_off_cold_s": 74.0448,
+            "fk_off_subbatch": 256,
+            "fk_off_attn": "pallas",
+            "speedup_vs_fk_off": 1.598
+          }
+        }
+      },
+      "campaigns": {
+        "pdl1_fixed": {
+          "ok": true,
+          "wall_s": 227.0,
+          "ttfd_s": 139.329,
+          "warm_traj_s": 42.309,
+          "warm_trajs_per_hr": 85.088,
+          "integrity_errors": [],
+          "explicit_warmup": {
+            "ok": false,
+            "warmup_wall_s": 160.3965,
+            "after_warmup_1traj_s": 72.86,
+            "before_large_files": 6,
+            "delta_large_files": 1,
+            "cache_hits": 345,
+            "cache_misses": 194,
+            "integrity_errors": [
+              "persistent cache hit verification failed: before_large=6, delta_large=1, hits=345, misses=194"
+            ]
+          },
+          "fk_off_baseline": {
+            "ok": true,
+            "wall_s": 448.9,
+            "ttfd_s": 331.813,
+            "warm_traj_s": 56.917,
+            "warm_trajs_per_hr": 63.251
+          },
+          "speedup_warm_vs_fk_off": 1.345,
+          "speedup_ttfd_vs_fk_off": 2.382
+        },
+        "pdl1_varlen": {
+          "ok": true,
+          "wall_s": 326.8,
+          "ttfd_s": 135.464,
+          "warm_traj_s": 62.33,
+          "warm_trajs_per_hr": 57.757,
+          "integrity_errors": [],
+          "explicit_warmup": null
+        },
+        "il2r_medium": {
+          "ok": true,
+          "wall_s": 586.3,
+          "ttfd_s": 341.164,
+          "warm_traj_s": 242.063,
+          "warm_trajs_per_hr": 14.872,
+          "integrity_errors": [],
+          "explicit_warmup": null
+        },
+        "pdl1_vhh": {
+          "ok": true,
+          "wall_s": 235.7,
+          "ttfd_s": 164.14,
+          "warm_traj_s": 68.132,
+          "warm_trajs_per_hr": 52.839,
+          "integrity_errors": [],
+          "explicit_warmup": null
+        }
+      },
+      "capacity_unchunked": {
+        "first_non_unchunked_len": 1024,
+        "first_confirmed_oom_len": 1024,
+        "rungs": [
+          {
+            "total_len": 179,
+            "grad_padded_len": 192,
+            "status": "ok",
+            "ok": true,
+            "warm_grad_ms": 270.793,
+            "auto_unchunked_eligible": true,
+            "jax_peak_vram_gib": 0.5803
+          },
+          {
+            "total_len": 457,
+            "grad_padded_len": 480,
+            "status": "ok",
+            "ok": true,
+            "warm_grad_ms": 1773.245,
+            "auto_unchunked_eligible": true,
+            "jax_peak_vram_gib": 0.5902
+          },
+          {
+            "total_len": 617,
+            "grad_padded_len": 640,
+            "status": "ok",
+            "ok": true,
+            "warm_grad_ms": 3884.844,
+            "auto_unchunked_eligible": true,
+            "jax_peak_vram_gib": 0.6007
+          },
+          {
+            "total_len": 768,
+            "grad_padded_len": 768,
+            "status": "ok",
+            "ok": true,
+            "warm_grad_ms": 5650.864,
+            "auto_unchunked_eligible": true,
+            "jax_peak_vram_gib": 0.6068
+          },
+          {
+            "total_len": 896,
+            "grad_padded_len": 896,
+            "status": "ok",
+            "ok": true,
+            "warm_grad_ms": 8312.144,
+            "auto_unchunked_eligible": true,
+            "jax_peak_vram_gib": 0.6375
+          },
+          {
+            "total_len": 1024,
+            "grad_padded_len": null,
+            "status": "device_oom",
+            "ok": false,
+            "warm_grad_ms": null,
+            "auto_unchunked_eligible": null,
+            "jax_peak_vram_gib": null,
+            "error_tail": "e \"<REPO_ROOT>/.venv/lib/python3.12/site-packages/jax/_src/compiler.py\", line 395, in backend_compile_and_load\n    return backend.compile_and_load(\n           ^^^^^^^^^^^^^^^^^^^^^^^^^\njax.errors.JaxRuntimeError: RESOURCE_EXHAUSTED: Ran out of memory on HBM, the total memory required for HLO temporaries (36.81G) exceeds available HBM (31.24G). HLO module: jit_sequence_design_loss."
+          }
+        ]
+      },
+      "capacity_subbatch_auto": {
+        "max_ok_len": 896,
+        "first_fail_len": 1024,
+        "rungs": [
+          {
+            "total_len": 640,
+            "grad_padded_len": 640,
+            "status": "ok",
+            "executed_subbatch_size": null,
+            "warm_grad_ms": 3862.901,
+            "jax_peak_vram_gib": 0.6001
+          },
+          {
+            "total_len": 768,
+            "grad_padded_len": 768,
+            "status": "ok",
+            "executed_subbatch_size": null,
+            "warm_grad_ms": 5607.421,
+            "jax_peak_vram_gib": 0.6068
+          },
+          {
+            "total_len": 896,
+            "grad_padded_len": 896,
+            "status": "ok",
+            "executed_subbatch_size": null,
+            "warm_grad_ms": 8246.287,
+            "jax_peak_vram_gib": 0.6375
+          },
+          {
+            "total_len": 1024,
+            "grad_padded_len": null,
+            "status": "error",
+            "executed_subbatch_size": null,
+            "warm_grad_ms": null,
+            "jax_peak_vram_gib": null,
+            "error_tail": "rad', residue_total, attention_backend, best_compiled[1], best_compiled[6]))\nMemoryError: Memory admission rejected (grad, N=1024, backend=chunked, subbatch=256): status=rejected_over_budget, metric=peak_memory_in_bytes, estimate=28.84 GiB (+0.02 GiB extra resident) vs threshold=24.99 GiB (budget=31.24 GiB, reason=tpu_peak_validated). Set BC2_TPU_ALLOW_OVER_BUDGET=1 to override for forced probes."
+          }
+        ]
+      },
+      "multichip_4chip_host": {
+        "pdl1_fixed": {
+          "max_trajectories": 12,
+          "seq_candidates": 10,
+          "warmup_wall_s": 160.819,
+          "run_rc": 0,
+          "run_wall_s": 166.784,
+          "trajs_per_hr_end_to_end": 259.02,
+          "scaling_vs_1chip_warm": 3.044,
+          "unique_single_chip_workers": [
+            "0",
+            "1",
+            "2",
+            "3"
+          ],
+          "worker_log_count": 4
+        },
+        "pdl1_vhh": {
+          "max_trajectories": 8,
+          "seq_candidates": 4,
+          "warmup_wall_s": 154.351,
+          "run_rc": 0,
+          "run_wall_s": 168.554,
+          "trajs_per_hr_end_to_end": 170.87,
+          "scaling_vs_1chip_warm": 3.234,
+          "unique_single_chip_workers": [
+            "0",
+            "1",
+            "2",
+            "3"
+          ],
+          "worker_log_count": 4
+        },
+        "il2r_medium": {
+          "max_trajectories": 8,
+          "seq_candidates": 2,
+          "warmup_wall_s": 140.847,
+          "run_rc": 0,
+          "run_wall_s": 524.22,
+          "trajs_per_hr_end_to_end": 54.94,
+          "scaling_vs_1chip_warm": 3.694,
+          "unique_single_chip_workers": [
+            "0",
+            "1",
+            "2",
+            "3"
+          ],
+          "worker_log_count": 4
+        }
+      }
+    },
+    "v5p_1_and_v5p_8": {
+      "label": "v5p-1 / v5p-8 (Megacore, 95.73 GiB usable HBM/chip)",
+      "hardware_sku": "tpu_v5_1chip_48gb",
+      "ledger_path": "<bench_scratch>/tpu/v5p8_out/ledger/epochs/tpu-jax0.11.2-libtpu0.0.48.1-e1/v1.3.0/tpu_v5_1chip_48gb.json",
+      "fk_off_path": "<bench_scratch>/tpu/v5p8_out/fk_off_baseline_tpu_v5_1chip_48gb.json",
+      "auto_capacity_path": "<bench_scratch>/tpu/v5p8_out/auto_capacity_tpu_v5_1chip_48gb.json",
+      "promoted_canonical": true,
+      "device_kind": "TPU v5",
+      "tpu_chip_version": "v5p",
+      "tpu_hbm_gib_reported": 47.96,
+      "tpu_hbm_usable_gib": 95.73,
+      "tpu_bytes_limit": 102786661888,
+      "tpu_vmem_mib": 64.0,
+      "tpu_mxu_column_size": 128,
+      "pytest": {
+        "passed": 108,
+        "subtests_passed": 26,
+        "warnings": 6,
+        "duration_s": 266.18,
+        "log": "<bench_scratch>/tpu/v5p8_out/pytest.log"
+      },
+      "micro": {
+        "small_179": {
+          "grad": {
+            "v1_3_0_warm_ms": 283.907,
+            "v1_3_0_iqr_ms": 0.399,
+            "v1_3_0_cold_s": 54.0747,
+            "v1_3_0_compile_s": 53.7908,
+            "v1_3_0_subbatch": null,
+            "v1_3_0_attn": "pallas",
+            "v1_3_0_jax_peak_gib": 0.5292,
+            "fk_off_warm_ms": 340.117,
+            "fk_off_cold_s": 51.6229,
+            "fk_off_subbatch": null,
+            "fk_off_attn": "pallas",
+            "speedup_vs_fk_off": 1.198
+          },
+          "val": {
+            "v1_3_0_warm_ms": 235.129,
+            "v1_3_0_iqr_ms": 0.216,
+            "v1_3_0_cold_s": 24.2202,
+            "v1_3_0_compile_s": 23.9851,
+            "v1_3_0_subbatch": null,
+            "v1_3_0_attn": "pallas",
+            "v1_3_0_jax_peak_gib": 0.429,
+            "fk_off_warm_ms": 272.733,
+            "fk_off_cold_s": 44.1291,
+            "fk_off_subbatch": null,
+            "fk_off_attn": "pallas",
+            "speedup_vs_fk_off": 1.16
+          }
+        },
+        "medium_457": {
+          "grad": {
+            "v1_3_0_warm_ms": 1264.329,
+            "v1_3_0_iqr_ms": 0.434,
+            "v1_3_0_cold_s": 56.8885,
+            "v1_3_0_compile_s": 55.6242,
+            "v1_3_0_subbatch": null,
+            "v1_3_0_attn": "pallas",
+            "v1_3_0_jax_peak_gib": 0.5715,
+            "fk_off_warm_ms": 2323.666,
+            "fk_off_cold_s": 72.5859,
+            "fk_off_subbatch": 256,
+            "fk_off_attn": "pallas",
+            "speedup_vs_fk_off": 1.838
+          },
+          "val": {
+            "v1_3_0_warm_ms": 1122.524,
+            "v1_3_0_iqr_ms": 0.246,
+            "v1_3_0_cold_s": 24.2131,
+            "v1_3_0_compile_s": 23.0905,
+            "v1_3_0_subbatch": null,
+            "v1_3_0_attn": "pallas",
+            "v1_3_0_jax_peak_gib": 0.453,
+            "fk_off_warm_ms": 1680.371,
+            "fk_off_cold_s": 55.848,
+            "fk_off_subbatch": 256,
+            "fk_off_attn": "pallas",
+            "speedup_vs_fk_off": 1.497
+          }
+        },
+        "large_617": {
+          "grad": {
+            "v1_3_0_warm_ms": 2381.69,
+            "v1_3_0_iqr_ms": 0.194,
+            "v1_3_0_cold_s": 62.9996,
+            "v1_3_0_compile_s": 60.6179,
+            "v1_3_0_subbatch": null,
+            "v1_3_0_attn": "pallas",
+            "v1_3_0_jax_peak_gib": 0.578,
+            "fk_off_warm_ms": 4858.396,
+            "fk_off_cold_s": 87.5116,
+            "fk_off_subbatch": 256,
+            "fk_off_attn": "pallas",
+            "speedup_vs_fk_off": 2.04
+          },
+          "val": {
+            "v1_3_0_warm_ms": 2119.656,
+            "v1_3_0_iqr_ms": 0.311,
+            "v1_3_0_cold_s": 25.5473,
+            "v1_3_0_compile_s": 23.4276,
+            "v1_3_0_subbatch": null,
+            "v1_3_0_attn": "pallas",
+            "v1_3_0_jax_peak_gib": 0.456,
+            "fk_off_warm_ms": 3346.89,
+            "fk_off_cold_s": 62.2789,
+            "fk_off_subbatch": 256,
+            "fk_off_attn": "pallas",
+            "speedup_vs_fk_off": 1.579
+          }
+        }
+      },
+      "campaigns": {
+        "pdl1_fixed": {
+          "ok": true,
+          "wall_s": 240.8,
+          "ttfd_s": 146.438,
+          "warm_traj_s": 45.719,
+          "warm_trajs_per_hr": 78.742,
+          "integrity_errors": [],
+          "explicit_warmup": {
+            "ok": true,
+            "warmup_wall_s": 134.1255,
+            "after_warmup_1traj_s": 73.591,
+            "before_large_files": 5,
+            "delta_large_files": 0,
+            "cache_hits": 345,
+            "cache_misses": 194,
+            "integrity_errors": []
+          },
+          "fk_off_baseline": {
+            "ok": true,
+            "wall_s": 378.3,
+            "ttfd_s": 261.766,
+            "warm_traj_s": 56.299,
+            "warm_trajs_per_hr": 63.944
+          },
+          "speedup_warm_vs_fk_off": 1.231,
+          "speedup_ttfd_vs_fk_off": 1.788
+        },
+        "pdl1_varlen": {
+          "ok": true,
+          "wall_s": 336.5,
+          "ttfd_s": 143.274,
+          "warm_traj_s": 62.936,
+          "warm_trajs_per_hr": 57.201,
+          "integrity_errors": [],
+          "explicit_warmup": null
+        },
+        "il2r_medium": {
+          "ok": true,
+          "wall_s": 439.0,
+          "ttfd_s": 261.83,
+          "warm_traj_s": 174.282,
+          "warm_trajs_per_hr": 20.656,
+          "integrity_errors": [],
+          "explicit_warmup": null
+        },
+        "pdl1_vhh": {
+          "ok": true,
+          "wall_s": 253.8,
+          "ttfd_s": 177.17,
+          "warm_traj_s": 73.131,
+          "warm_trajs_per_hr": 49.227,
+          "integrity_errors": [],
+          "explicit_warmup": null
+        }
+      },
+      "capacity_unchunked": {
+        "first_non_unchunked_len": 1792,
+        "first_confirmed_oom_len": 1792,
+        "rungs": [
+          {
+            "total_len": 179,
+            "grad_padded_len": 192,
+            "status": "ok",
+            "ok": true,
+            "warm_grad_ms": 282.444,
+            "auto_unchunked_eligible": true,
+            "jax_peak_vram_gib": 0.5283
+          },
+          {
+            "total_len": 457,
+            "grad_padded_len": 480,
+            "status": "ok",
+            "ok": true,
+            "warm_grad_ms": 1262.721,
+            "auto_unchunked_eligible": true,
+            "jax_peak_vram_gib": 0.5696
+          },
+          {
+            "total_len": 617,
+            "grad_padded_len": 640,
+            "status": "ok",
+            "ok": true,
+            "warm_grad_ms": 2376.842,
+            "auto_unchunked_eligible": true,
+            "jax_peak_vram_gib": 0.5755
+          },
+          {
+            "total_len": 768,
+            "grad_padded_len": 768,
+            "status": "ok",
+            "ok": true,
+            "warm_grad_ms": 3402.912,
+            "auto_unchunked_eligible": true,
+            "jax_peak_vram_gib": 0.5904
+          },
+          {
+            "total_len": 896,
+            "grad_padded_len": 896,
+            "status": "ok",
+            "ok": true,
+            "warm_grad_ms": 5260.931,
+            "auto_unchunked_eligible": true,
+            "jax_peak_vram_gib": 0.6183
+          },
+          {
+            "total_len": 1024,
+            "grad_padded_len": 1024,
+            "status": "ok",
+            "ok": true,
+            "warm_grad_ms": 6892.758,
+            "auto_unchunked_eligible": true,
+            "jax_peak_vram_gib": 0.6348
+          },
+          {
+            "total_len": 1152,
+            "grad_padded_len": 1152,
+            "status": "ok",
+            "ok": true,
+            "warm_grad_ms": 9703.811,
+            "auto_unchunked_eligible": true,
+            "jax_peak_vram_gib": 0.6629
+          },
+          {
+            "total_len": 1280,
+            "grad_padded_len": 1280,
+            "status": "ok",
+            "ok": true,
+            "warm_grad_ms": 12260.43,
+            "auto_unchunked_eligible": true,
+            "jax_peak_vram_gib": 0.6891
+          },
+          {
+            "total_len": 1408,
+            "grad_padded_len": 1408,
+            "status": "ok",
+            "ok": true,
+            "warm_grad_ms": 153002.734,
+            "auto_unchunked_eligible": false,
+            "jax_peak_vram_gib": 0.6938
+          },
+          {
+            "total_len": 1536,
+            "grad_padded_len": 1536,
+            "status": "ok",
+            "ok": true,
+            "warm_grad_ms": 196978.019,
+            "auto_unchunked_eligible": false,
+            "jax_peak_vram_gib": 0.7169
+          },
+          {
+            "total_len": 1664,
+            "grad_padded_len": 1664,
+            "status": "ok",
+            "ok": true,
+            "warm_grad_ms": 251825.699,
+            "auto_unchunked_eligible": false,
+            "jax_peak_vram_gib": 0.769
+          },
+          {
+            "total_len": 1792,
+            "grad_padded_len": null,
+            "status": "device_oom",
+            "ok": false,
+            "warm_grad_ms": null,
+            "auto_unchunked_eligible": null,
+            "jax_peak_vram_gib": null,
+            "error_tail": "\"<REPO_ROOT>/.venv/lib/python3.12/site-packages/jax/_src/compiler.py\", line 395, in backend_compile_and_load\n    return backend.compile_and_load(\n           ^^^^^^^^^^^^^^^^^^^^^^^^^\njax.errors.JaxRuntimeError: RESOURCE_EXHAUSTED: Ran out of memory on HBM, the total memory required for HLO temporaries (165.45G) exceeds available HBM (95.73G). HLO module: jit_sequence_design_loss."
+          }
+        ]
+      },
+      "capacity_subbatch_auto": {
+        "max_ok_len": 1664,
+        "first_fail_len": 1792,
+        "rungs": [
+          {
+            "total_len": 1024,
+            "grad_padded_len": 1024,
+            "status": "ok",
+            "executed_subbatch_size": null,
+            "warm_grad_ms": 6893.617,
+            "jax_peak_vram_gib": 0.6348
+          },
+          {
+            "total_len": 1152,
+            "grad_padded_len": 1152,
+            "status": "ok",
+            "executed_subbatch_size": null,
+            "warm_grad_ms": 9704.197,
+            "jax_peak_vram_gib": 0.6629
+          },
+          {
+            "total_len": 1280,
+            "grad_padded_len": 1280,
+            "status": "ok",
+            "executed_subbatch_size": null,
+            "warm_grad_ms": 12262.023,
+            "jax_peak_vram_gib": 0.6891
+          },
+          {
+            "total_len": 1408,
+            "grad_padded_len": 1408,
+            "status": "chunked_fallback",
+            "executed_subbatch_size": 256,
+            "warm_grad_ms": 155338.449,
+            "jax_peak_vram_gib": 0.7369
+          },
+          {
+            "total_len": 1536,
+            "grad_padded_len": 1536,
+            "status": "chunked_fallback",
+            "executed_subbatch_size": 256,
+            "warm_grad_ms": 199887.415,
+            "jax_peak_vram_gib": 0.7225
+          },
+          {
+            "total_len": 1664,
+            "grad_padded_len": 1664,
+            "status": "chunked_fallback",
+            "executed_subbatch_size": 256,
+            "warm_grad_ms": 253919.165,
+            "jax_peak_vram_gib": 0.8122
+          },
+          {
+            "total_len": 1792,
+            "grad_padded_len": null,
+            "status": "error",
+            "executed_subbatch_size": null,
+            "warm_grad_ms": null,
+            "jax_peak_vram_gib": null,
+            "error_tail": "rad', residue_total, attention_backend, best_compiled[1], best_compiled[6]))\nMemoryError: Memory admission rejected (grad, N=1792, backend=chunked, subbatch=256): status=rejected_over_budget, metric=peak_memory_in_bytes, estimate=85.51 GiB (+0.02 GiB extra resident) vs threshold=76.58 GiB (budget=95.73 GiB, reason=tpu_peak_validated). Set BC2_TPU_ALLOW_OVER_BUDGET=1 to override for forced probes."
+          }
+        ]
+      },
+      "multichip_4chip_host": {
+        "pdl1_fixed": {
+          "max_trajectories": 12,
+          "seq_candidates": 10,
+          "warmup_wall_s": 135.694,
+          "run_rc": 0,
+          "run_wall_s": 169.247,
+          "trajs_per_hr_end_to_end": 255.25,
+          "scaling_vs_1chip_warm": 3.242,
+          "unique_single_chip_workers": [
+            "0",
+            "1",
+            "2",
+            "3"
+          ],
+          "worker_log_count": 4
+        },
+        "pdl1_vhh": {
+          "max_trajectories": 8,
+          "seq_candidates": 4,
+          "warmup_wall_s": 141.679,
+          "run_rc": 0,
+          "run_wall_s": 173.652,
+          "trajs_per_hr_end_to_end": 165.85,
+          "scaling_vs_1chip_warm": 3.369,
+          "unique_single_chip_workers": [
+            "0",
+            "1",
+            "2",
+            "3"
+          ],
+          "worker_log_count": 4
+        },
+        "il2r_medium": {
+          "max_trajectories": 8,
+          "seq_candidates": 2,
+          "warmup_wall_s": 122.064,
+          "run_rc": 0,
+          "run_wall_s": 381.627,
+          "trajs_per_hr_end_to_end": 75.47,
+          "scaling_vs_1chip_warm": 3.654,
+          "unique_single_chip_workers": [
+            "0",
+            "1",
+            "2",
+            "3"
+          ],
+          "worker_log_count": 4
+        }
+      }
+    }
+  },
+  "mol1_tpu_v6e": {
+    "backend": "bindcraft._mol1_tpu (colabfold-cpp @ 5a877db cpu af3-featurise + mol1.int8.bin.zst)",
+    "corpus": "wt1_campaign (8 designs, --no-msa)",
+    "v6e_1_cold_wall_s": 305.664,
+    "v6e_1_warm_batch_wall_s": 184.918,
+    "v6e_4_batch_wall_s": 377.829,
+    "v6e_4_batch_note": "Slower than 1-chip warm on 8 designs because 4 workers each initialize PJRT + compile/warm distinct length buckets with only 2 designs/chip.",
+    "ok_count": 8,
+    "total_designs": 8,
+    "csv_exact_parity_cold_eq_warm": true,
+    "csv_exact_parity_cold_eq_4chip": true,
+    "ranked_csv_paths": {
+      "1chip_cold": "<bench_scratch>/tpu/mol1_wt1/1chip_cold/3_Ranked/!_Ranked.csv",
+      "1chip_warm": "<bench_scratch>/tpu/mol1_wt1/1chip_warm/3_Ranked/!_Ranked.csv",
+      "4chip_batch": "<bench_scratch>/tpu/mol1_wt1/4chip_batch/3_Ranked/!_Ranked.csv"
+    },
+    "vfio_handoff_smoke_pdl1_1traj": {
+      "status": "ok",
+      "deferred_inline_verified": true,
+      "catchup_verified": true,
+      "result_line": "mol1 [1/1] pdl1_denovo_l146_b836057b67575e99_seq0: status=ok i_pTM=0.892 iB_RMSD=1.66A R_E=1.40A Fnat=0.82 pose_RMSD=1.42A",
+      "log": "<bench_scratch>/tpu/v6e4_out/mol1_vfio_smoke_v2.log"
+    }
+  },
+  "findings_and_caveats": [
+    "On v6e-1, explicit_warmup recorded 345 cache hits (delta_large=1, after_warmup_1traj=72.86 s); all 6 microbenchmarks, 4 campaigns, and capacity rungs N=179..896 passed.",
+    "On v5p Megacore 1-chip (TPU_VISIBLE_CHIPS=0, 1,1,1 bounds), runtime metadata reports tpu_hbm_gib=47.96 per TensorCore while usable Megacore HBM is 95.73 GiB (tpu_bytes_limit=102786661888). Unchunked execution stays HBM-resident through N=1280 (12.26 s, auto_unchunked=True), completes N=1408..1664 via host-memory spilling (153-252 s, auto_unchunked=False), and hits HBM OOM at N=1792 (165.45 GiB > 95.73 GiB).",
+    "On v6e-1 with subbatch_size='auto', N=1024 is cleanly rejected at memory admission (estimate=28.84 GiB vs threshold=24.99 GiB, budget=31.24 GiB, reason=tpu_peak_validated).",
+    "On v5e-1, both unchunked and subbatch_size='auto' pass through N=617/640 aa (6.47 s) and OOM at N=768 (18.30 GiB > 15.75 GiB).",
+    "On v5p-1 with subbatch_size='auto', N=1792 is rejected at memory admission (status=rejected_over_budget, estimate=85.51 GiB vs threshold=76.58 GiB of 95.73 GiB budget; override with BC2_TPU_ALLOW_OVER_BUDGET=1).",
+    "All 4-chip host VFIO benchmarks (v6e-4 and v5p-8) completed all requested trajectories across 4 exclusive chip workers with exit status 0."
+  ]
+}

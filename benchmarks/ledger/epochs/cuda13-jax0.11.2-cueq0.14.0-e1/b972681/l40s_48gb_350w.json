@@ -1,0 +1,4200 @@
+{
+  "schema_version": "tc2_bench_v1",
+  "epoch_id": "cuda13-jax0.11.2-cueq0.14.0-e1",
+  "version": "b972681",
+  "git_sha": "b972681f4910fd4e343f06b70d6b86cde0b22896",
+  "git_dirty": false,
+  "hardware_sku": "l40s_48gb_350w",
+  "allocator_policy": "default",
+  "timestamp_utc": "2026-12-22T18:13:43.045410+00:00",
+  "telemetry": {
+    "hostname": "l40s-host-1",
+    "os": "Linux-6.8.0-149-generic-x86_64-with-glibc2.39",
+    "python": "3.12.3",
+    "cpu_model": "INTEL(R) XEON(R) PLATINUM 8558",
+    "cpu_count_logical": 192,
+    "system_ram_gib": 2015.5,
+    "cuda_visible_devices_requested": null,
+    "git_sha": "835a5a0377ef0daae4ef338a0741cfea15c9c89d",
+    "git_tree_hash": "b7e99ae472a0692cd20683962d9a73b85d70098e",
+    "git_dirty": false,
+    "env_snapshot": {
+      "BINDCRAFT_AF2_PARAMS": "<AF2_PARAMS>"
+    },
+    "cpu_affinity_count": 192,
+    "packages": {
+      "biotite": "2.0.0",
+      "cuequivariance": "0.14.0",
+      "cuequivariance-jax": "0.14.0",
+      "cuequivariance-ops-cu13": "0.14.0",
+      "cuequivariance-ops-jax-cu13": "0.14.0",
+      "dm-haiku": "0.0.17",
+      "jax": "0.11.2",
+      "jax-cuda13-pjrt": "0.11.2",
+      "jax-cuda13-plugin": "0.11.2",
+      "jaxlib": "0.11.2",
+      "numpy": "2.5.5",
+      "nvidia-cudnn-cu13": "9.29.0.40",
+      "optax": "0.2.9",
+      "scipy": "1.18.1"
+    },
+    "jax_version": "0.11.2",
+    "jaxlib_version": "0.11.2",
+    "host_gpu_count": 1,
+    "backend": "cuda",
+    "gpu_index": 0,
+    "gpu_name": "NVIDIA L40S",
+    "gpu_uuid": "GPU-l40s-host-1",
+    "pci_bus_id": "00000000:A2:00.0",
+    "pci_device_id": "0x26B910DE",
+    "gpu_memory_total_mib": 46068.0,
+    "gpu_memory_total_gib": 44.99,
+    "idle_memory_used_mib": 0.0,
+    "driver_version": "595.91.07",
+    "compute_capability": "8.9",
+    "power_limit_w": 350.0,
+    "power_default_limit_w": 350.0,
+    "power_max_limit_w": 350.0,
+    "idle_temp_c": 50.0,
+    "max_sm_clock_mhz": 2520.0,
+    "idle_sm_clock_mhz": 2520.0,
+    "mig_mode": "[N/A]",
+    "pinned_cuda_visible_devices": "GPU-l40s-host-1",
+    "hardware_sku": "l40s_48gb_350w",
+    "checkpoint_fingerprint": {
+      "fingerprint": "f2dd00ed94d5e314",
+      "resolved_params_dir": "<AF2_PARAMS>",
+      "file_count": 15,
+      "total_bytes": 5587937914,
+      "present_models": [
+        "model_1",
+        "model_1_multimer_v3",
+        "model_1_ptm",
+        "model_2",
+        "model_2_multimer_v3",
+        "model_2_ptm",
+        "model_3",
+        "model_3_multimer_v3",
+        "model_3_ptm",
+        "model_4",
+        "model_4_multimer_v3",
+        "model_4_ptm",
+        "model_5",
+        "model_5_multimer_v3",
+        "model_5_ptm"
+      ],
+      "files": [
+        {
+          "name": "params_model_1.npz",
+          "size_bytes": 373069562,
+          "header_tail_sha256": "afe58a9f13583728"
+        },
+        {
+          "name": "params_model_1_multimer_v3.npz",
+          "size_bytes": 373043148,
+          "header_tail_sha256": "15da61ec54a9edbc"
+        },
+        {
+          "name": "params_model_1_ptm.npz",
+          "size_bytes": 373103340,
+          "header_tail_sha256": "27af82c470dde22a"
+        },
+        {
+          "name": "params_model_2.npz",
+          "size_bytes": 373069562,
+          "header_tail_sha256": "569a8094aa9e0b72"
+        },
+        {
+          "name": "params_model_2_multimer_v3.npz",
+          "size_bytes": 373043148,
+          "header_tail_sha256": "a9fe85e7036e954a"
+        },
+        {
+          "name": "params_model_2_ptm.npz",
+          "size_bytes": 373103340,
+          "header_tail_sha256": "23413f416e900096"
+        },
+        {
+          "name": "params_model_3.npz",
+          "size_bytes": 371712506,
+          "header_tail_sha256": "b1e52421a1754a85"
+        },
+        {
+          "name": "params_model_3_multimer_v3.npz",
+          "size_bytes": 373043148,
+          "header_tail_sha256": "5b15b4adc5bd1bf0"
+        },
+        {
+          "name": "params_model_3_ptm.npz",
+          "size_bytes": 371746284,
+          "header_tail_sha256": "ef93be461d8d3dba"
+        },
+        {
+          "name": "params_model_4.npz",
+          "size_bytes": 371712506,
+          "header_tail_sha256": "8d3d50f7a0980747"
+        },
+        {
+          "name": "params_model_4_multimer_v3.npz",
+          "size_bytes": 373043148,
+          "header_tail_sha256": "bffb7e9799031393"
+        },
+        {
+          "name": "params_model_4_ptm.npz",
+          "size_bytes": 371746284,
+          "header_tail_sha256": "6b9f827e9cc6c15f"
+        },
+        {
+          "name": "params_model_5.npz",
+          "size_bytes": 371712506,
+          "header_tail_sha256": "e8db04551a3a9637"
+        },
+        {
+          "name": "params_model_5_multimer_v3.npz",
+          "size_bytes": 373043148,
+          "header_tail_sha256": "b5ebd2b17943162e"
+        },
+        {
+          "name": "params_model_5_ptm.npz",
+          "size_bytes": 371746284,
+          "header_tail_sha256": "713190726bfc60af"
+        }
+      ]
+    }
+  },
+  "preflight": {
+    "ok": true,
+    "issues": [],
+    "warnings": []
+  },
+  "canary_gate": null,
+  "cuda_qualification": null,
+  "tiers": {
+    "micro": {
+      "small_179": {
+        "size_label": "Small (179 aa)",
+        "expected_real_len": 179,
+        "expected_grad_pad": 179,
+        "expected_grad_pad_legacy": 179,
+        "expected_grad_pad_aligned": 192,
+        "expected_val_pad": 192,
+        "grad": {
+          "ok": true,
+          "integrity_errors": [],
+          "execution_record_source": "missing",
+          "execution_record": null,
+          "provenance": {
+            "git_sha": "b972681f4910fd4e343f06b70d6b86cde0b22896",
+            "git_tree": "4068c80a11ad47e38d35cb16b89c169b8fe2bc85",
+            "device_kind": "NVIDIA L40S",
+            "chip_count": 1,
+            "python": "3.12.3",
+            "jax": "0.11.2",
+            "jaxlib": "0.11.2",
+            "libtpu": null,
+            "checkpoint_fingerprint": {
+              "fingerprint": "f2dd00ed94d5e314",
+              "file_count": 15,
+              "total_bytes": 5587937914
+            },
+            "LIBTPU_INIT_ARGS": "",
+            "XLA_FLAGS": "--xla_gpu_enable_triton_gemm=false",
+            "BC2_ENV": {}
+          },
+          "mode": "grad",
+          "model_name": "model_1_multimer_v3",
+          "real_len": 179,
+          "padded_len": 179,
+          "cold_total_s": 72.6559,
+          "warm_median_ms": 591.047,
+          "warm_iqr_ms": 1.733,
+          "net_compile_s": 72.0649,
+          "samples_ms": [
+            591.593,
+            591.65,
+            591.067,
+            591.047,
+            589.9,
+            587.391,
+            589.86
+          ],
+          "jax_peak_vram_gib": 1.624,
+          "jax_memory_stats": {
+            "bytes_in_use": 402639616,
+            "peak_bytes_in_use": 1743795200,
+            "bytes_reserved": 0,
+            "peak_bytes_reserved": 0
+          },
+          "memory_analysis": {},
+          "hlo_routing": {},
+          "fallback_history": [],
+          "native_tpu_routing": null,
+          "tpu_runtime_summary": {},
+          "device_memory_stats_before": {
+            "num_allocs": 4,
+            "bytes_in_use": 512,
+            "peak_bytes_in_use": 768,
+            "largest_alloc_size": 256,
+            "bytes_limit": 35752247296,
+            "bytes_reserved": 0,
+            "peak_bytes_reserved": 0,
+            "largest_free_block_bytes": 2096384,
+            "pool_bytes": 2097152,
+            "peak_pool_bytes": 2097152
+          },
+          "device_memory_stats_after": {
+            "num_allocs": 7483,
+            "bytes_in_use": 402639616,
+            "peak_bytes_in_use": 1743795200,
+            "largest_alloc_size": 1149466368,
+            "bytes_limit": 35752247296,
+            "bytes_reserved": 0,
+            "peak_bytes_reserved": 0,
+            "largest_free_block_bytes": 2147483648,
+            "pool_bytes": 4297064448,
+            "peak_pool_bytes": 4297064448
+          },
+          "output_summary": {
+            "loss": 17.228031,
+            "loss_finite": true,
+            "grad_l2_norms": {
+              "binder": 6.063634,
+              "target_hPDL1": 18.49635
+            }
+          },
+          "requested_attention_backend": "auto",
+          "policy_attention_backend": "cudnn",
+          "executed_attention_backend": "cudnn",
+          "executed_subbatch_size": null,
+          "tri_mul_mode": "stock",
+          "metal_kernels_active": null,
+          "metal_plugin_sha256": null,
+          "metal_plugin_caps": null,
+          "metal_env_overrides": {},
+          "fast_kernels": false,
+          "backend": "gpu",
+          "effective_env": {
+            "BINDCRAFT_AF2_PARAMS": "<AF2_PARAMS>",
+            "JAX_COMPILATION_CACHE_DIR": "<BENCH_WORK_DIR>",
+            "JAX_PERSISTENT_CACHE_ENABLE_XLA_CACHES": "none",
+            "JAX_PERSISTENT_CACHE_MIN_COMPILE_TIME_SECS": "0",
+            "JAX_PERSISTENT_CACHE_MIN_ENTRY_SIZE_BYTES": "-1",
+            "TPU_SKIP_MDS_QUERY": "1",
+            "XLA_FLAGS": "--xla_gpu_enable_triton_gemm=false"
+          },
+          "effective_allocator": "default",
+          "effective_jax_cache_dir": "<BENCH_WORK_DIR>",
+          "effective_min_compile_secs": 0.0,
+          "effective_min_entry_bytes": -1,
+          "process_wall_s": 84.1186,
+          "nvml_peak_vram_gib": 4.49,
+          "nvml_peak_source": "pid",
+          "metal_peak_phys_footprint_gib": null,
+          "macos_pageouts_delta": null,
+          "gpu_telemetry": {
+            "instrument": "pynvml_50ms",
+            "sample_count": 1600,
+            "pid_samples_seen": 1574,
+            "peak_source": "pid",
+            "baseline_board_gib": 0.594,
+            "peak_board_gib": 5.092,
+            "peak_pid_gib": 4.49,
+            "effective_peak_gib": 4.49,
+            "peak_host_rss_gib": null,
+            "peak_phys_footprint_gib": null,
+            "peak_phys_footprint_sampled_gib": null,
+            "peak_phys_footprint_lifetime_gib": null,
+            "macos_pageouts_before": null,
+            "macos_pageouts_after": null,
+            "macos_pageouts_delta": null,
+            "sm_clock_mhz_p50": 2520.0,
+            "sm_clock_mhz_p95": 2520.0,
+            "power_draw_w_p50": 116.4,
+            "power_draw_w_p95": 301.8,
+            "temp_c_max": 62.0
+          }
+        },
+        "val": {
+          "ok": true,
+          "integrity_errors": [],
+          "execution_record_source": "missing",
+          "execution_record": null,
+          "provenance": {
+            "git_sha": "b972681f4910fd4e343f06b70d6b86cde0b22896",
+            "git_tree": "4068c80a11ad47e38d35cb16b89c169b8fe2bc85",
+            "device_kind": "NVIDIA L40S",
+            "chip_count": 1,
+            "python": "3.12.3",
+            "jax": "0.11.2",
+            "jaxlib": "0.11.2",
+            "libtpu": null,
+            "checkpoint_fingerprint": {
+              "fingerprint": "f2dd00ed94d5e314",
+              "file_count": 15,
+              "total_bytes": 5587937914
+            },
+            "LIBTPU_INIT_ARGS": "",
+            "XLA_FLAGS": "--xla_gpu_enable_triton_gemm=false",
+            "BC2_ENV": {}
+          },
+          "mode": "val",
+          "model_name": "model_4_multimer_v3",
+          "real_len": 179,
+          "padded_len": 192,
+          "cold_total_s": 67.1419,
+          "warm_median_ms": 519.191,
+          "warm_iqr_ms": 1.841,
+          "net_compile_s": 66.6227,
+          "samples_ms": [
+            520.243,
+            519.085,
+            520.679,
+            522.345,
+            517.61,
+            518.838,
+            519.191
+          ],
+          "jax_peak_vram_gib": 0.6108,
+          "jax_memory_stats": {
+            "bytes_in_use": 402446848,
+            "peak_bytes_in_use": 655870720,
+            "bytes_reserved": 0,
+            "peak_bytes_reserved": 0
+          },
+          "memory_analysis": {},
+          "hlo_routing": {},
+          "fallback_history": [],
+          "native_tpu_routing": null,
+          "tpu_runtime_summary": {},
+          "device_memory_stats_before": {
+            "num_allocs": 4,
+            "bytes_in_use": 512,
+            "peak_bytes_in_use": 768,
+            "largest_alloc_size": 256,
+            "bytes_limit": 35752247296,
+            "bytes_reserved": 0,
+            "peak_bytes_reserved": 0,
+            "largest_free_block_bytes": 2096384,
+            "pool_bytes": 2097152,
+            "peak_pool_bytes": 2097152
+          },
+          "device_memory_stats_after": {
+            "num_allocs": 5341,
+            "bytes_in_use": 402446848,
+            "peak_bytes_in_use": 655870720,
+            "largest_alloc_size": 195375616,
+            "bytes_limit": 35752247296,
+            "bytes_reserved": 0,
+            "peak_bytes_reserved": 0,
+            "largest_free_block_bytes": 536870912,
+            "pool_bytes": 1075838976,
+            "peak_pool_bytes": 1075838976
+          },
+          "output_summary": {
+            "iptm": 0.161705,
+            "ptm": 0.62358,
+            "plddt": 0.646146
+          },
+          "requested_attention_backend": "auto",
+          "policy_attention_backend": "cudnn",
+          "executed_attention_backend": "cudnn",
+          "executed_subbatch_size": null,
+          "tri_mul_mode": "stock",
+          "metal_kernels_active": null,
+          "metal_plugin_sha256": null,
+          "metal_plugin_caps": null,
+          "metal_env_overrides": {},
+          "fast_kernels": false,
+          "backend": "gpu",
+          "effective_env": {
+            "BINDCRAFT_AF2_PARAMS": "<AF2_PARAMS>",
+            "JAX_COMPILATION_CACHE_DIR": "<BENCH_WORK_DIR>",
+            "JAX_PERSISTENT_CACHE_ENABLE_XLA_CACHES": "none",
+            "JAX_PERSISTENT_CACHE_MIN_COMPILE_TIME_SECS": "0",
+            "JAX_PERSISTENT_CACHE_MIN_ENTRY_SIZE_BYTES": "-1",
+            "TPU_SKIP_MDS_QUERY": "1",
+            "XLA_FLAGS": "--xla_gpu_enable_triton_gemm=false"
+          },
+          "effective_allocator": "default",
+          "effective_jax_cache_dir": "<BENCH_WORK_DIR>",
+          "effective_min_compile_secs": 0.0,
+          "effective_min_entry_bytes": -1,
+          "process_wall_s": 79.411,
+          "nvml_peak_vram_gib": 1.477,
+          "nvml_peak_source": "pid",
+          "metal_peak_phys_footprint_gib": null,
+          "macos_pageouts_delta": null,
+          "gpu_telemetry": {
+            "instrument": "pynvml_50ms",
+            "sample_count": 1521,
+            "pid_samples_seen": 1486,
+            "peak_source": "pid",
+            "baseline_board_gib": 0.594,
+            "peak_board_gib": 2.079,
+            "peak_pid_gib": 1.477,
+            "effective_peak_gib": 1.477,
+            "peak_host_rss_gib": null,
+            "peak_phys_footprint_gib": null,
+            "peak_phys_footprint_sampled_gib": null,
+            "peak_phys_footprint_lifetime_gib": null,
+            "macos_pageouts_before": null,
+            "macos_pageouts_after": null,
+            "macos_pageouts_delta": null,
+            "sm_clock_mhz_p50": 2520.0,
+            "sm_clock_mhz_p95": 2520.0,
+            "power_draw_w_p50": 117.5,
+            "power_draw_w_p95": 289.2,
+            "temp_c_max": 62.0
+          }
+        },
+        "combined_jax_peak_vram_gib": 1.624,
+        "combined_nvml_peak_vram_gib": 4.49
+      },
+      "medium_457": {
+        "size_label": "Medium (457 aa)",
+        "expected_real_len": 457,
+        "expected_grad_pad": 483,
+        "expected_grad_pad_legacy": 483,
+        "expected_grad_pad_aligned": 480,
+        "expected_val_pad": 480,
+        "grad": {
+          "ok": true,
+          "integrity_errors": [],
+          "execution_record_source": "missing",
+          "execution_record": null,
+          "provenance": {
+            "git_sha": "b972681f4910fd4e343f06b70d6b86cde0b22896",
+            "git_tree": "4068c80a11ad47e38d35cb16b89c169b8fe2bc85",
+            "device_kind": "NVIDIA L40S",
+            "chip_count": 1,
+            "python": "3.12.3",
+            "jax": "0.11.2",
+            "jaxlib": "0.11.2",
+            "libtpu": null,
+            "checkpoint_fingerprint": {
+              "fingerprint": "f2dd00ed94d5e314",
+              "file_count": 15,
+              "total_bytes": 5587937914
+            },
+            "LIBTPU_INIT_ARGS": "",
+            "XLA_FLAGS": "--xla_gpu_enable_triton_gemm=false",
+            "BC2_ENV": {}
+          },
+          "mode": "grad",
+          "model_name": "model_1_multimer_v3",
+          "real_len": 457,
+          "padded_len": 483,
+          "cold_total_s": 85.3685,
+          "warm_median_ms": 7347.206,
+          "warm_iqr_ms": 9.219,
+          "net_compile_s": 78.0213,
+          "samples_ms": [
+            7344.533,
+            7348.542,
+            7351.795,
+            7347.206,
+            7337.366
+          ],
+          "jax_peak_vram_gib": 9.7616,
+          "jax_memory_stats": {
+            "bytes_in_use": 402706176,
+            "peak_bytes_in_use": 10481453824,
+            "bytes_reserved": 0,
+            "peak_bytes_reserved": 0
+          },
+          "memory_analysis": {},
+          "hlo_routing": {},
+          "fallback_history": [],
+          "native_tpu_routing": null,
+          "tpu_runtime_summary": {},
+          "device_memory_stats_before": {
+            "num_allocs": 4,
+            "bytes_in_use": 512,
+            "peak_bytes_in_use": 768,
+            "largest_alloc_size": 256,
+            "bytes_limit": 35752247296,
+            "bytes_reserved": 0,
+            "peak_bytes_reserved": 0,
+            "largest_free_block_bytes": 2096384,
+            "pool_bytes": 2097152,
+            "peak_pool_bytes": 2097152
+          },
+          "device_memory_stats_after": {
+            "num_allocs": 8371,
+            "bytes_in_use": 402706176,
+            "peak_bytes_in_use": 10481453824,
+            "largest_alloc_size": 10017790464,
+            "bytes_limit": 35752247296,
+            "bytes_reserved": 0,
+            "peak_bytes_reserved": 0,
+            "largest_free_block_bytes": 17179869184,
+            "pool_bytes": 35435577344,
+            "peak_pool_bytes": 35435577344
+          },
+          "output_summary": {
+            "loss": 14.245783,
+            "loss_finite": true,
+            "grad_l2_norms": {
+              "binder": 0.752932,
+              "target_hIL2R": 5.173794
+            }
+          },
+          "requested_attention_backend": "auto",
+          "policy_attention_backend": "cudnn",
+          "executed_attention_backend": "cudnn",
+          "executed_subbatch_size": null,
+          "tri_mul_mode": "stock",
+          "metal_kernels_active": null,
+          "metal_plugin_sha256": null,
+          "metal_plugin_caps": null,
+          "metal_env_overrides": {},
+          "fast_kernels": false,
+          "backend": "gpu",
+          "effective_env": {
+            "BINDCRAFT_AF2_PARAMS": "<AF2_PARAMS>",
+            "JAX_COMPILATION_CACHE_DIR": "<BENCH_WORK_DIR>",
+            "JAX_PERSISTENT_CACHE_ENABLE_XLA_CACHES": "none",
+            "JAX_PERSISTENT_CACHE_MIN_COMPILE_TIME_SECS": "0",
+            "JAX_PERSISTENT_CACHE_MIN_ENTRY_SIZE_BYTES": "-1",
+            "TPU_SKIP_MDS_QUERY": "1",
+            "XLA_FLAGS": "--xla_gpu_enable_triton_gemm=false"
+          },
+          "effective_allocator": "default",
+          "effective_jax_cache_dir": "<BENCH_WORK_DIR>",
+          "effective_min_compile_secs": 0.0,
+          "effective_min_entry_bytes": -1,
+          "process_wall_s": 145.4132,
+          "nvml_peak_vram_gib": 34.145,
+          "nvml_peak_source": "pid",
+          "metal_peak_phys_footprint_gib": null,
+          "macos_pageouts_delta": null,
+          "gpu_telemetry": {
+            "instrument": "pynvml_50ms",
+            "sample_count": 2762,
+            "pid_samples_seen": 2727,
+            "peak_source": "pid",
+            "baseline_board_gib": 0.594,
+            "peak_board_gib": 34.747,
+            "peak_pid_gib": 34.145,
+            "effective_peak_gib": 34.145,
+            "peak_host_rss_gib": null,
+            "peak_phys_footprint_gib": null,
+            "peak_phys_footprint_sampled_gib": null,
+            "peak_phys_footprint_lifetime_gib": null,
+            "macos_pageouts_before": null,
+            "macos_pageouts_after": null,
+            "macos_pageouts_delta": null,
+            "sm_clock_mhz_p50": 2520.0,
+            "sm_clock_mhz_p95": 2520.0,
+            "power_draw_w_p50": 118.5,
+            "power_draw_w_p95": 350.6,
+            "temp_c_max": 74.0
+          }
+        },
+        "val": {
+          "ok": true,
+          "integrity_errors": [],
+          "execution_record_source": "missing",
+          "execution_record": null,
+          "provenance": {
+            "git_sha": "b972681f4910fd4e343f06b70d6b86cde0b22896",
+            "git_tree": "4068c80a11ad47e38d35cb16b89c169b8fe2bc85",
+            "device_kind": "NVIDIA L40S",
+            "chip_count": 1,
+            "python": "3.12.3",
+            "jax": "0.11.2",
+            "jaxlib": "0.11.2",
+            "libtpu": null,
+            "checkpoint_fingerprint": {
+              "fingerprint": "f2dd00ed94d5e314",
+              "file_count": 15,
+              "total_bytes": 5587937914
+            },
+            "LIBTPU_INIT_ARGS": "",
+            "XLA_FLAGS": "--xla_gpu_enable_triton_gemm=false",
+            "BC2_ENV": {}
+          },
+          "mode": "val",
+          "model_name": "model_4_multimer_v3",
+          "real_len": 457,
+          "padded_len": 480,
+          "cold_total_s": 78.5782,
+          "warm_median_ms": 5328.089,
+          "warm_iqr_ms": 0.994,
+          "net_compile_s": 73.2501,
+          "samples_ms": [
+            5328.141,
+            5326.275,
+            5328.156,
+            5328.089,
+            5328.034
+          ],
+          "jax_peak_vram_gib": 1.2966,
+          "jax_memory_stats": {
+            "bytes_in_use": 402614528,
+            "peak_bytes_in_use": 1392258304,
+            "bytes_reserved": 0,
+            "peak_bytes_reserved": 0
+          },
+          "memory_analysis": {},
+          "hlo_routing": {},
+          "fallback_history": [],
+          "native_tpu_routing": null,
+          "tpu_runtime_summary": {},
+          "device_memory_stats_before": {
+            "num_allocs": 4,
+            "bytes_in_use": 512,
+            "peak_bytes_in_use": 768,
+            "largest_alloc_size": 256,
+            "bytes_limit": 35752247296,
+            "bytes_reserved": 0,
+            "peak_bytes_reserved": 0,
+            "largest_free_block_bytes": 2096384,
+            "pool_bytes": 2097152,
+            "peak_pool_bytes": 2097152
+          },
+          "device_memory_stats_after": {
+            "num_allocs": 5461,
+            "bytes_in_use": 402614528,
+            "peak_bytes_in_use": 1392258304,
+            "largest_alloc_size": 929312000,
+            "bytes_limit": 35752247296,
+            "bytes_reserved": 0,
+            "peak_bytes_reserved": 0,
+            "largest_free_block_bytes": 1073741824,
+            "pool_bytes": 2149580800,
+            "peak_pool_bytes": 2149580800
+          },
+          "output_summary": {
+            "iptm": 0.150259,
+            "ptm": 0.745214,
+            "plddt": 0.798395
+          },
+          "requested_attention_backend": "auto",
+          "policy_attention_backend": "cudnn",
+          "executed_attention_backend": "cudnn",
+          "executed_subbatch_size": 256,
+          "tri_mul_mode": "stock",
+          "metal_kernels_active": null,
+          "metal_plugin_sha256": null,
+          "metal_plugin_caps": null,
+          "metal_env_overrides": {},
+          "fast_kernels": false,
+          "backend": "gpu",
+          "effective_env": {
+            "BINDCRAFT_AF2_PARAMS": "<AF2_PARAMS>",
+            "JAX_COMPILATION_CACHE_DIR": "<BENCH_WORK_DIR>",
+            "JAX_PERSISTENT_CACHE_ENABLE_XLA_CACHES": "none",
+            "JAX_PERSISTENT_CACHE_MIN_COMPILE_TIME_SECS": "0",
+            "JAX_PERSISTENT_CACHE_MIN_ENTRY_SIZE_BYTES": "-1",
+            "TPU_SKIP_MDS_QUERY": "1",
+            "XLA_FLAGS": "--xla_gpu_enable_triton_gemm=false"
+          },
+          "effective_allocator": "default",
+          "effective_jax_cache_dir": "<BENCH_WORK_DIR>",
+          "effective_min_compile_secs": 0.0,
+          "effective_min_entry_bytes": -1,
+          "process_wall_s": 123.1848,
+          "nvml_peak_vram_gib": 2.482,
+          "nvml_peak_source": "pid",
+          "metal_peak_phys_footprint_gib": null,
+          "macos_pageouts_delta": null,
+          "gpu_telemetry": {
+            "instrument": "pynvml_50ms",
+            "sample_count": 2363,
+            "pid_samples_seen": 2332,
+            "peak_source": "pid",
+            "baseline_board_gib": 0.594,
+            "peak_board_gib": 3.085,
+            "peak_pid_gib": 2.482,
+            "effective_peak_gib": 2.482,
+            "peak_host_rss_gib": null,
+            "peak_phys_footprint_gib": null,
+            "peak_phys_footprint_sampled_gib": null,
+            "peak_phys_footprint_lifetime_gib": null,
+            "macos_pageouts_before": null,
+            "macos_pageouts_after": null,
+            "macos_pageouts_delta": null,
+            "sm_clock_mhz_p50": 2520.0,
+            "sm_clock_mhz_p95": 2520.0,
+            "power_draw_w_p50": 127.3,
+            "power_draw_w_p95": 351.3,
+            "temp_c_max": 73.0
+          }
+        },
+        "combined_jax_peak_vram_gib": 9.7616,
+        "combined_nvml_peak_vram_gib": 34.145
+      },
+      "large_617": {
+        "size_label": "Large (617 aa)",
+        "expected_real_len": 617,
+        "expected_grad_pad": 643,
+        "expected_grad_pad_legacy": 643,
+        "expected_grad_pad_aligned": 640,
+        "expected_val_pad": 640,
+        "grad": {
+          "ok": true,
+          "integrity_errors": [],
+          "execution_record_source": "missing",
+          "execution_record": null,
+          "provenance": {
+            "git_sha": "b972681f4910fd4e343f06b70d6b86cde0b22896",
+            "git_tree": "4068c80a11ad47e38d35cb16b89c169b8fe2bc85",
+            "device_kind": "NVIDIA L40S",
+            "chip_count": 1,
+            "python": "3.12.3",
+            "jax": "0.11.2",
+            "jaxlib": "0.11.2",
+            "libtpu": null,
+            "checkpoint_fingerprint": {
+              "fingerprint": "f2dd00ed94d5e314",
+              "file_count": 15,
+              "total_bytes": 5587937914
+            },
+            "LIBTPU_INIT_ARGS": "",
+            "XLA_FLAGS": "--xla_gpu_enable_triton_gemm=false",
+            "BC2_ENV": {}
+          },
+          "mode": "grad",
+          "model_name": "model_1_multimer_v3",
+          "real_len": 617,
+          "padded_len": 643,
+          "cold_total_s": 113.7251,
+          "warm_median_ms": 14113.482,
+          "warm_iqr_ms": 9.507,
+          "net_compile_s": 99.6116,
+          "samples_ms": [
+            14114.087,
+            14110.546,
+            14113.482,
+            14109.624,
+            14125.097
+          ],
+          "jax_peak_vram_gib": 18.7899,
+          "jax_memory_stats": {
+            "bytes_in_use": 402611456,
+            "peak_bytes_in_use": 20175474944,
+            "bytes_reserved": 0,
+            "peak_bytes_reserved": 0
+          },
+          "memory_analysis": {},
+          "hlo_routing": {},
+          "fallback_history": [],
+          "native_tpu_routing": null,
+          "tpu_runtime_summary": {},
+          "device_memory_stats_before": {
+            "num_allocs": 4,
+            "bytes_in_use": 512,
+            "peak_bytes_in_use": 768,
+            "largest_alloc_size": 256,
+            "bytes_limit": 35752247296,
+            "bytes_reserved": 0,
+            "peak_bytes_reserved": 0,
+            "largest_free_block_bytes": 2096384,
+            "pool_bytes": 2097152,
+            "peak_pool_bytes": 2097152
+          },
+          "device_memory_stats_after": {
+            "num_allocs": 7960,
+            "bytes_in_use": 402611456,
+            "peak_bytes_in_use": 20175474944,
+            "largest_alloc_size": 19635133440,
+            "bytes_limit": 35752247296,
+            "bytes_reserved": 0,
+            "peak_bytes_reserved": 0,
+            "largest_free_block_bytes": 30918311936,
+            "pool_bytes": 35752247296,
+            "peak_pool_bytes": 35752247296
+          },
+          "output_summary": {
+            "loss": 19.985781,
+            "loss_finite": true,
+            "grad_l2_norms": {
+              "binder": 1.822321,
+              "target_hIL2R": 8.101545
+            }
+          },
+          "requested_attention_backend": "auto",
+          "policy_attention_backend": "cudnn",
+          "executed_attention_backend": "cudnn",
+          "executed_subbatch_size": null,
+          "tri_mul_mode": "stock",
+          "metal_kernels_active": null,
+          "metal_plugin_sha256": null,
+          "metal_plugin_caps": null,
+          "metal_env_overrides": {},
+          "fast_kernels": false,
+          "backend": "gpu",
+          "effective_env": {
+            "BINDCRAFT_AF2_PARAMS": "<AF2_PARAMS>",
+            "JAX_COMPILATION_CACHE_DIR": "<BENCH_WORK_DIR>",
+            "JAX_PERSISTENT_CACHE_ENABLE_XLA_CACHES": "none",
+            "JAX_PERSISTENT_CACHE_MIN_COMPILE_TIME_SECS": "0",
+            "JAX_PERSISTENT_CACHE_MIN_ENTRY_SIZE_BYTES": "-1",
+            "TPU_SKIP_MDS_QUERY": "1",
+            "XLA_FLAGS": "--xla_gpu_enable_triton_gemm=false"
+          },
+          "effective_allocator": "default",
+          "effective_jax_cache_dir": "<BENCH_WORK_DIR>",
+          "effective_min_compile_secs": 0.0,
+          "effective_min_entry_bytes": -1,
+          "process_wall_s": 221.2895,
+          "nvml_peak_vram_gib": 34.459,
+          "nvml_peak_source": "pid",
+          "metal_peak_phys_footprint_gib": null,
+          "macos_pageouts_delta": null,
+          "gpu_telemetry": {
+            "instrument": "pynvml_50ms",
+            "sample_count": 4243,
+            "pid_samples_seen": 4207,
+            "peak_source": "pid",
+            "baseline_board_gib": 0.594,
+            "peak_board_gib": 35.061,
+            "peak_pid_gib": 34.459,
+            "effective_peak_gib": 34.459,
+            "peak_host_rss_gib": null,
+            "peak_phys_footprint_gib": null,
+            "peak_phys_footprint_sampled_gib": null,
+            "peak_phys_footprint_lifetime_gib": null,
+            "macos_pageouts_before": null,
+            "macos_pageouts_after": null,
+            "macos_pageouts_delta": null,
+            "sm_clock_mhz_p50": 2520.0,
+            "sm_clock_mhz_p95": 2520.0,
+            "power_draw_w_p50": 321.6,
+            "power_draw_w_p95": 351.2,
+            "temp_c_max": 78.0
+          }
+        },
+        "val": {
+          "ok": true,
+          "integrity_errors": [],
+          "execution_record_source": "missing",
+          "execution_record": null,
+          "provenance": {
+            "git_sha": "b972681f4910fd4e343f06b70d6b86cde0b22896",
+            "git_tree": "4068c80a11ad47e38d35cb16b89c169b8fe2bc85",
+            "device_kind": "NVIDIA L40S",
+            "chip_count": 1,
+            "python": "3.12.3",
+            "jax": "0.11.2",
+            "jaxlib": "0.11.2",
+            "libtpu": null,
+            "checkpoint_fingerprint": {
+              "fingerprint": "f2dd00ed94d5e314",
+              "file_count": 15,
+              "total_bytes": 5587937914
+            },
+            "LIBTPU_INIT_ARGS": "",
+            "XLA_FLAGS": "--xla_gpu_enable_triton_gemm=false",
+            "BC2_ENV": {}
+          },
+          "mode": "val",
+          "model_name": "model_4_multimer_v3",
+          "real_len": 617,
+          "padded_len": 640,
+          "cold_total_s": 103.8173,
+          "warm_median_ms": 10884.366,
+          "warm_iqr_ms": 21.928,
+          "net_compile_s": 92.933,
+          "samples_ms": [
+            10872.09,
+            10889.708,
+            10878.511,
+            10904.748,
+            10884.366
+          ],
+          "jax_peak_vram_gib": 2.5035,
+          "jax_memory_stats": {
+            "bytes_in_use": 402715136,
+            "peak_bytes_in_use": 2688120064,
+            "bytes_reserved": 0,
+            "peak_bytes_reserved": 0
+          },
+          "memory_analysis": {},
+          "hlo_routing": {},
+          "fallback_history": [],
+          "native_tpu_routing": null,
+          "tpu_runtime_summary": {},
+          "device_memory_stats_before": {
+            "num_allocs": 4,
+            "bytes_in_use": 512,
+            "peak_bytes_in_use": 768,
+            "largest_alloc_size": 256,
+            "bytes_limit": 35752247296,
+            "bytes_reserved": 0,
+            "peak_bytes_reserved": 0,
+            "largest_free_block_bytes": 2096384,
+            "pool_bytes": 2097152,
+            "peak_pool_bytes": 2097152
+          },
+          "device_memory_stats_after": {
+            "num_allocs": 5599,
+            "bytes_in_use": 402715136,
+            "peak_bytes_in_use": 2688120064,
+            "largest_alloc_size": 2147483648,
+            "bytes_limit": 35752247296,
+            "bytes_reserved": 0,
+            "peak_bytes_reserved": 0,
+            "largest_free_block_bytes": 2147483648,
+            "pool_bytes": 4297064448,
+            "peak_pool_bytes": 4297064448
+          },
+          "output_summary": {
+            "iptm": 0.175617,
+            "ptm": 0.611876,
+            "plddt": 0.66943
+          },
+          "requested_attention_backend": "auto",
+          "policy_attention_backend": "cudnn",
+          "executed_attention_backend": "cudnn",
+          "executed_subbatch_size": 256,
+          "tri_mul_mode": "stock",
+          "metal_kernels_active": null,
+          "metal_plugin_sha256": null,
+          "metal_plugin_caps": null,
+          "metal_env_overrides": {},
+          "fast_kernels": false,
+          "backend": "gpu",
+          "effective_env": {
+            "BINDCRAFT_AF2_PARAMS": "<AF2_PARAMS>",
+            "JAX_COMPILATION_CACHE_DIR": "<BENCH_WORK_DIR>",
+            "JAX_PERSISTENT_CACHE_ENABLE_XLA_CACHES": "none",
+            "JAX_PERSISTENT_CACHE_MIN_COMPILE_TIME_SECS": "0",
+            "JAX_PERSISTENT_CACHE_MIN_ENTRY_SIZE_BYTES": "-1",
+            "TPU_SKIP_MDS_QUERY": "1",
+            "XLA_FLAGS": "--xla_gpu_enable_triton_gemm=false"
+          },
+          "effective_allocator": "default",
+          "effective_jax_cache_dir": "<BENCH_WORK_DIR>",
+          "effective_min_compile_secs": 0.0,
+          "effective_min_entry_bytes": -1,
+          "process_wall_s": 189.6078,
+          "nvml_peak_vram_gib": 4.496,
+          "nvml_peak_source": "pid",
+          "metal_peak_phys_footprint_gib": null,
+          "macos_pageouts_delta": null,
+          "gpu_telemetry": {
+            "instrument": "pynvml_50ms",
+            "sample_count": 3648,
+            "pid_samples_seen": 3613,
+            "peak_source": "pid",
+            "baseline_board_gib": 0.594,
+            "peak_board_gib": 5.098,
+            "peak_pid_gib": 4.496,
+            "effective_peak_gib": 4.496,
+            "peak_host_rss_gib": null,
+            "peak_phys_footprint_gib": null,
+            "peak_phys_footprint_sampled_gib": null,
+            "peak_phys_footprint_lifetime_gib": null,
+            "macos_pageouts_before": null,
+            "macos_pageouts_after": null,
+            "macos_pageouts_delta": null,
+            "sm_clock_mhz_p50": 2520.0,
+            "sm_clock_mhz_p95": 2520.0,
+            "power_draw_w_p50": 135.9,
+            "power_draw_w_p95": 355.3,
+            "temp_c_max": 77.0
+          }
+        },
+        "combined_jax_peak_vram_gib": 18.7899,
+        "combined_nvml_peak_vram_gib": 34.459
+      }
+    },
+    "campaign": {
+      "pdl1_fixed": {
+        "ok": true,
+        "integrity_errors": [],
+        "returncode": 0,
+        "timed_out": false,
+        "is_concurrent": false,
+        "is_batched": false,
+        "design_batch_size": 1,
+        "batch_summary": [],
+        "effective_workers": 1,
+        "process_wall_s": 619.6984,
+        "launch_to_t1_start_s": 92.886,
+        "campaign_done_s": 615.002,
+        "teardown_s": 4.697,
+        "ttfd_s": 412.221,
+        "t_warm_s": 101.39,
+        "warm_throughput_traj_hr": 35.506,
+        "warm_spread_pct": 1.62,
+        "net_cold_overhead_s": 310.831,
+        "concurrent_throughput_traj_hr": null,
+        "mpnn_start_ts_s": [
+          245.536,
+          495.824,
+          597.891
+        ],
+        "completed_trajs": 3,
+        "refolded_count": 30,
+        "refold_accepted_count": 0,
+        "refold_failure_reasons": {
+          "Receptor_Chains_Contacted (not measured)": 30
+        },
+        "design_hashes": [
+          "ee1761a8d2b02b76",
+          "c1cf18c158a4c726",
+          "6dd213556fd06977"
+        ],
+        "output_hashes": [
+          "9eef424e83f3ff54",
+          "5416b4146af7bc65",
+          "147274167544711e"
+        ],
+        "output_hash_schema_v": 2,
+        "binder_sequences": [
+          "SMDPDQKDQMYQVFMWVMFAYVHNNEEVMRRLISMGYPEDLLERAYTEFMNGQPEVGMRLFVHA",
+          "PMPAAEIEWFINFVAQWALEHPKRHPHRTPTRYAPKDFLRMDPARQRVVSRDYAERMVIGPRPS",
+          "SPMSNRVKRRLENMVNHFMAEVRETGGMNRDERRHVARMIRHIMRNHQVNSTQLEEMLDVFVNM"
+        ],
+        "realized_lengths": [
+          64,
+          64,
+          64
+        ],
+        "losses_rows_per_traj": [
+          140,
+          140,
+          140
+        ],
+        "stage_counts_per_traj": [
+          {
+            "screen": 50,
+            "refine": 25,
+            "anneal": 45,
+            "harden": 5,
+            "mutate": 15
+          },
+          {
+            "screen": 50,
+            "refine": 25,
+            "anneal": 45,
+            "harden": 5,
+            "mutate": 15
+          },
+          {
+            "screen": 50,
+            "refine": 25,
+            "anneal": 45,
+            "harden": 5,
+            "mutate": 15
+          }
+        ],
+        "per_trajectory": [
+          {
+            "trajectory": 1,
+            "design": "pdl1_denovo_l64_ee1761a8d2b02b76",
+            "hash": "ee1761a8d2b02b76",
+            "Binder_Sequence": "SMDPDQKDQMYQVFMWVMFAYVHNNEEVMRRLISMGYPEDLLERAYTEFMNGQPEVGMRLFVHA",
+            "output_hash": "9eef424e83f3ff54",
+            "output_hash_schema_v": 2,
+            "length": 64,
+            "terminated": "",
+            "design_s": 152.62,
+            "start_epoch_s": 1797957789.41,
+            "worker_id": "0.0",
+            "compiled_flag": 1,
+            "refolded_count": 10,
+            "losses_rows": 140,
+            "stage_counts": {
+              "screen": 50,
+              "refine": 25,
+              "anneal": 45,
+              "harden": 5,
+              "mutate": 15
+            },
+            "stage_rounds_valid": true,
+            "header_ts_s": 92.8861,
+            "full_cycle_s": 319.335,
+            "post_design_s": 166.715
+          },
+          {
+            "trajectory": 2,
+            "design": "pdl1_denovo_l64_c1cf18c158a4c726",
+            "hash": "c1cf18c158a4c726",
+            "Binder_Sequence": "PMPAAEIEWFINFVAQWALEHPKRHPHRTPTRYAPKDFLRMDPARQRVVSRDYAERMVIGPRPS",
+            "output_hash": "5416b4146af7bc65",
+            "output_hash_schema_v": 2,
+            "length": 64,
+            "terminated": "",
+            "design_s": 83.57,
+            "start_epoch_s": 1797958108.75,
+            "worker_id": "0.0",
+            "compiled_flag": 0,
+            "refolded_count": 10,
+            "losses_rows": 140,
+            "stage_counts": {
+              "screen": 50,
+              "refine": 25,
+              "anneal": 45,
+              "harden": 5,
+              "mutate": 15
+            },
+            "stage_rounds_valid": true,
+            "header_ts_s": 412.2211,
+            "full_cycle_s": 100.57,
+            "post_design_s": 17.0
+          },
+          {
+            "trajectory": 3,
+            "design": "pdl1_denovo_l64_6dd213556fd06977",
+            "hash": "6dd213556fd06977",
+            "Binder_Sequence": "SPMSNRVKRRLENMVNHFMAEVRETGGMNRDERRHVARMIRHIMRNHQVNSTQLEEMLDVFVNM",
+            "output_hash": "147274167544711e",
+            "output_hash_schema_v": 2,
+            "length": 64,
+            "terminated": "",
+            "design_s": 85.07,
+            "start_epoch_s": 1797958209.32,
+            "worker_id": "0.0",
+            "compiled_flag": 0,
+            "refolded_count": 10,
+            "losses_rows": 140,
+            "stage_counts": {
+              "screen": 50,
+              "refine": 25,
+              "anneal": 45,
+              "harden": 5,
+              "mutate": 15
+            },
+            "stage_rounds_valid": true,
+            "header_ts_s": 512.7915,
+            "full_cycle_s": 102.21,
+            "post_design_s": 17.14
+          }
+        ],
+        "trajectory_table": "1_Trajectories/!_Trajectories.csv",
+        "refold_table": "2_Refolded/!_Refolded.csv",
+        "campaign_metadata": {
+          "checkpoints": {
+            "<AF2_PARAMS>/params_model_1_multimer_v3.npz": "611da8fc7478928f68de12e8b226260ef1f4ce62bcc29b008572e52f4f212959",
+            "<AF2_PARAMS>/params_model_1_ptm.npz": "5e564f79af5bcd54ccef6e2a6bb0ff01015d01650ebc41d4575e35f0de9ecc84",
+            "<AF2_PARAMS>/params_model_2_multimer_v3.npz": "51362b0844382ae0f5720c59b81dd13a43eea40fbf9995dd2573bdab88865378",
+            "<AF2_PARAMS>/params_model_2_ptm.npz": "23645d9a82c4af2ed54cd48a7b3c1c2575dc6aa9fe931adb4d7203ca5f0dc398",
+            "<AF2_PARAMS>/params_model_3_multimer_v3.npz": "46d9bcad288edc7ad5a6362ee8e5f84307a69712e00e6c36b1ef9daf96ebc9ce",
+            "<AF2_PARAMS>/params_model_4_multimer_v3.npz": "59bdabd2d69c07fe26b37882d544acbd1b9f89f196828f4220da49e0610b572c",
+            "<AF2_PARAMS>/params_model_5_multimer_v3.npz": "917742be5a105d6b80f13f1f13f20459f27ec3fdcd34ea088b359f4502d6177f",
+            "<WORKTREE>/bindcraft/weights/proteinmpnn/weights_negative/v_48_020.npz": "b166276f80a45cb3de24bceb3b47b2f47a60ff654660f09837cd775846411ad1"
+          },
+          "metadata": {
+            "settings_core": "benchmark",
+            "settings_modality": "binder",
+            "settings_overrides": "core=[\"benchmark\"] project_folder=<BENCH_WORK_DIR> workers_per_gpu=1 resume=false max_trajectories=3 number_of_final_designs=40 sequence_candidates=10 enough_passing_sequences=10 binder_lengths=[64, 64] save_failed_refolds=true min_plddt_screen=0 min_plddt_refine=0 min_plddt_anneal=0 min_plddt_harden=0 min_plddt_mutate=0 min_plddt_final=0 min_iptm_anneal=0 min_iptm_harden=0 min_iptm_mutate=0 min_iptm_final=0 confidence_floor=0 min_receptor_chains_contacted_final=0 betasheet_reopt_trigger=1.0 filters.Unbound_Binder_pLDDT.threshold=0 filters.Unbound_Binder_pLDDT.higher=true filters.pTM.threshold=0 filters.pTM.higher=true filters.i_pTM.threshold=0 filters.i_pTM.higher=true filters.i_pAE.threshold=100 filters.i_pAE.higher=false filters.Backbone_Clashes.threshold=9999 filters.Backbone_Clashes.higher=false filters.Interface_Residues.threshold=0 filters.Interface_Residues.higher=true filters.Binder_RMSD.threshold=999 filters.Binder_RMSD.higher=false",
+            "settings_target": "hPDL1"
+          },
+          "resolved": {
+            "binder_chains": [
+              "binder"
+            ],
+            "campaign_seed": 0,
+            "cyclic_offset_mode": "direction",
+            "design_models": [
+              "model_1_multimer_v3",
+              "model_2_multimer_v3",
+              "model_3_multimer_v3",
+              "model_4_multimer_v3",
+              "model_5_multimer_v3"
+            ],
+            "design_stage_steps": {
+              "anneal": 45,
+              "harden": 5,
+              "mutate": 15,
+              "refine": 25,
+              "screen": 50
+            },
+            "length_bucket_size": 32,
+            "oligomer_tie": "symmetric",
+            "validation_model": "monomer",
+            "validation_models": [
+              "model_1_ptm",
+              "model_2_ptm"
+            ]
+          },
+          "revision": "b972681f4910fd4e343f06b70d6b86cde0b22896",
+          "sampled_binder_lengths": "64",
+          "settings": {
+            "aa_bias": {
+              "C": 0
+            },
+            "archive_trajectories": false,
+            "attention_backend": "auto",
+            "autotune": false,
+            "betasheet_reopt_extra_anneal_steps": 0,
+            "betasheet_reopt_extra_refine_steps": 0,
+            "betasheet_reopt_trigger": 1.0,
+            "binder_lengths": [
+              64,
+              64
+            ],
+            "campaign_name": "pdl1",
+            "campaign_seed": 0,
+            "confidence_floor": 0,
+            "core": [
+              "benchmark"
+            ],
+            "design_dropout": true,
+            "design_recycles": 1,
+            "desperation": false,
+            "enough_passing_sequences": 10,
+            "filters": {
+              "All_Atom_Clashes": {
+                "higher": false,
+                "mandatory": false,
+                "threshold": "Infinity"
+              },
+              "Backbone_Clashes": {
+                "higher": false,
+                "threshold": 9999
+              },
+              "Binder_BetaSheet_Fraction": {
+                "higher": false,
+                "mandatory": false,
+                "threshold": "Infinity"
+              },
+              "Binder_Cysteines": {
+                "higher": false,
+                "mandatory": false,
+                "threshold": "Infinity"
+              },
+              "Binder_Disulfides": {
+                "higher": false,
+                "mandatory": false,
+                "threshold": "Infinity"
+              },
+              "Binder_Extinction": {
+                "higher": false,
+                "mandatory": false,
+                "threshold": "Infinity"
+              },
+              "Binder_Free_Cysteines": {
+                "higher": false,
+                "mandatory": false,
+                "threshold": "Infinity"
+              },
+              "Binder_Helix_Fraction": {
+                "higher": false,
+                "mandatory": false,
+                "threshold": "Infinity"
+              },
+              "Binder_Loop_Fraction": {
+                "higher": false,
+                "mandatory": false,
+                "threshold": "Infinity"
+              },
+              "Binder_Mass_kDa": {
+                "higher": false,
+                "mandatory": false,
+                "threshold": "Infinity"
+              },
+              "Binder_Net_Charge": {
+                "higher": false,
+                "mandatory": false,
+                "threshold": "Infinity"
+              },
+              "Binder_RMSD": {
+                "higher": false,
+                "threshold": 999
+              },
+              "Binder_pI": {
+                "higher": false,
+                "mandatory": false,
+                "threshold": "Infinity"
+              },
+              "Epitope_Residues_Contacted": {
+                "higher": true,
+                "mandatory": false,
+                "threshold": 0.0
+              },
+              "Hotspot_Contact_Fraction": {
+                "higher": true,
+                "mandatory": false,
+                "threshold": 0.0
+              },
+              "Interface_BetaSheet_Fraction": {
+                "higher": false,
+                "mandatory": false,
+                "threshold": "Infinity"
+              },
+              "Interface_BuriedArea": {
+                "higher": true,
+                "mandatory": false,
+                "threshold": 0.0
+              },
+              "Interface_BuriedArea_Fraction": {
+                "higher": true,
+                "mandatory": false,
+                "threshold": 0.0
+              },
+              "Interface_Helix_Fraction": {
+                "higher": false,
+                "mandatory": false,
+                "threshold": "Infinity"
+              },
+              "Interface_Hydrophobicity": {
+                "higher": false,
+                "mandatory": false,
+                "threshold": "Infinity"
+              },
+              "Interface_Loop_Fraction": {
+                "higher": false,
+                "mandatory": false,
+                "threshold": "Infinity"
+              },
+              "Interface_Residues": {
+                "higher": true,
+                "threshold": 0
+              },
+              "Off_Epitope_Contact_Fraction": {
+                "higher": false,
+                "mandatory": false,
+                "threshold": 1.0
+              },
+              "Receptor_Chains_Contacted": {
+                "higher": true,
+                "mandatory": true,
+                "threshold": 0.0
+              },
+              "SS_pLDDT": {
+                "higher": true,
+                "mandatory": false,
+                "threshold": 0.0
+              },
+              "Surface_Hydrophobicity": {
+                "higher": false,
+                "mandatory": false,
+                "threshold": "Infinity"
+              },
+              "Target_RMSD": {
+                "higher": false,
+                "mandatory": false,
+                "threshold": "Infinity"
+              },
+              "Target_pLDDT": {
+                "higher": true,
+                "mandatory": false,
+                "threshold": 0.0
+              },
+              "Unbound_Binder_pLDDT": {
+                "higher": true,
+                "threshold": 0
+              },
+              "i_pAE": {
+                "higher": false,
+                "threshold": 100
+              },
+              "i_pTM": {
+                "higher": true,
+                "threshold": 0
+              },
+              "pTM": {
+                "higher": true,
+                "threshold": 0
+              }
+            },
+            "forced_targeting": false,
+            "hard_target": false,
+            "hash_design_names": true,
+            "kept_sequences": 1,
+            "large_complex_initialization": false,
+            "losses": {
+              "binder_contacts": {
+                "params": {
+                  "chain": "binder",
+                  "prediction_state": "complex"
+                }
+              },
+              "binder_helicity": {
+                "params": {
+                  "chain": "binder",
+                  "prediction_state": "complex"
+                }
+              },
+              "binder_pae": {
+                "params": {
+                  "chain": "binder",
+                  "prediction_state": "complex"
+                }
+              },
+              "compactness": {
+                "params": {
+                  "chain": "binder",
+                  "prediction_state": "complex"
+                }
+              },
+              "interface_contacts": {
+                "params": {
+                  "contacts_per_residue": 2,
+                  "cutoff": 20.0
+                }
+              },
+              "plddt_loss": {
+                "params": {
+                  "chain": "binder",
+                  "prediction_state": "complex"
+                }
+              }
+            },
+            "max_trajectories": 3,
+            "min_iptm_anneal": 0,
+            "min_iptm_final": 0,
+            "min_iptm_harden": 0,
+            "min_iptm_mutate": 0,
+            "min_monomer_plddt_final": 0.7,
+            "min_plddt_anneal": 0,
+            "min_plddt_final": 0,
+            "min_plddt_harden": 0,
+            "min_plddt_mutate": 0,
+            "min_plddt_refine": 0,
+            "min_plddt_screen": 0,
+            "min_receptor_chains_contacted_final": 0,
+            "modality": "binder",
+            "mpnn_model": "v_48_020",
+            "mpnn_variant": "negative",
+            "number_of_final_designs": 40,
+            "project_folder": "<BENCH_WORK_DIR>",
+            "redesign_interface": false,
+            "relax_accepted_designs": false,
+            "resume": false,
+            "save_binder_monomers": true,
+            "save_design_animations": false,
+            "save_design_frames": false,
+            "save_design_sequences": false,
+            "save_failed_refolds": true,
+            "save_failed_trajectories": true,
+            "save_loss_plots": false,
+            "sequence_candidates": 10,
+            "subbatch_size": "auto",
+            "target": "hPDL1",
+            "target_flexibility": 0.0,
+            "targets": [
+              {
+                "chains": "A",
+                "hotspots": "54,56,66,115",
+                "name": "hPDL1",
+                "target_path": "<BENCH_WORK_DIR>"
+              }
+            ],
+            "trajectory_only": false,
+            "use_cueq": false,
+            "use_remat": true,
+            "validation_crop_flank": 5,
+            "validation_recycles": 3,
+            "weights_binder_contacts": 1.0,
+            "weights_binder_helicity": -0.3,
+            "weights_binder_pae": 0.4,
+            "weights_compactness": 0.5,
+            "weights_interface_contacts": 1.0,
+            "weights_interface_pae": 0.1,
+            "weights_iptm_loss": 0.05,
+            "weights_plddt_loss": 0.1,
+            "workers_per_gpu": 1
+          },
+          "settings_digest": "61bbc3625d37",
+          "settings_path": "<BENCH_WORK_DIR>",
+          "version": "BindCraft 2 v1.0.4"
+        },
+        "nvml_peak_vram_gib": 8.549,
+        "nvml_peak_source": "pid",
+        "metal_peak_phys_footprint_gib": null,
+        "macos_pageouts_delta": null,
+        "metal_env_overrides": {},
+        "gpu_telemetry": {
+          "instrument": "pynvml_50ms",
+          "sample_count": 11886,
+          "pid_samples_seen": 11850,
+          "peak_source": "pid",
+          "baseline_board_gib": 0.594,
+          "peak_board_gib": 9.151,
+          "peak_pid_gib": 8.549,
+          "effective_peak_gib": 8.549,
+          "peak_host_rss_gib": null,
+          "peak_phys_footprint_gib": null,
+          "peak_phys_footprint_sampled_gib": null,
+          "peak_phys_footprint_lifetime_gib": null,
+          "macos_pageouts_before": null,
+          "macos_pageouts_after": null,
+          "macos_pageouts_delta": null,
+          "sm_clock_mhz_p50": 2520.0,
+          "sm_clock_mhz_p95": 2520.0,
+          "power_draw_w_p50": 133.6,
+          "power_draw_w_p95": 337.0,
+          "temp_c_max": 76.0
+        },
+        "effective_env": {
+          "BINDCRAFT_AF2_PARAMS": "<AF2_PARAMS>",
+          "JAX_COMPILATION_CACHE_DIR": "<BENCH_WORK_DIR>",
+          "JAX_PERSISTENT_CACHE_MIN_COMPILE_TIME_SECS": "0",
+          "JAX_PERSISTENT_CACHE_MIN_ENTRY_SIZE_BYTES": "-1"
+        },
+        "effective_allocator": "default",
+        "jax_cache_stats": {
+          "files": 709,
+          "total_mib": 16.92,
+          "large_files_ge_1mib": 4
+        },
+        "jax_cache_before_large_files": 0,
+        "jax_cache_delta_files": 709,
+        "jax_cache_delta_large_files": 4,
+        "jax_cache_hits": 9,
+        "jax_cache_misses": 709,
+        "jax_cache_events": {
+          "/jax/compilation_cache/cache_hits": 9,
+          "/jax/compilation_cache/cache_misses": 709,
+          "/jax/compilation_cache/compile_requests_use_cache": 718,
+          "/jax/compilation_cache/tasks_using_cache": 1
+        },
+        "persistent_cache_hit_verified": false,
+        "error_tail": "",
+        "prewarmed_after_design": {
+          "ok": true,
+          "integrity_errors": [],
+          "returncode": 0,
+          "timed_out": false,
+          "is_concurrent": false,
+          "is_batched": false,
+          "design_batch_size": 1,
+          "batch_summary": [],
+          "effective_workers": 1,
+          "process_wall_s": 171.2596,
+          "launch_to_t1_start_s": 25.839,
+          "campaign_done_s": 169.203,
+          "teardown_s": 2.056,
+          "ttfd_s": 169.203,
+          "t_warm_s": null,
+          "warm_throughput_traj_hr": null,
+          "warm_spread_pct": null,
+          "net_cold_overhead_s": null,
+          "concurrent_throughput_traj_hr": null,
+          "mpnn_start_ts_s": [
+            123.055
+          ],
+          "completed_trajs": 1,
+          "refolded_count": 10,
+          "refold_accepted_count": 0,
+          "refold_failure_reasons": {
+            "Receptor_Chains_Contacted (not measured)": 10
+          },
+          "design_hashes": [
+            "ee1761a8d2b02b76"
+          ],
+          "output_hashes": [
+            "9eef424e83f3ff54"
+          ],
+          "output_hash_schema_v": 2,
+          "binder_sequences": [
+            "SMDPDQKDQMYQVFMWVMFAYVHNNEEVMRRLISMGYPEDLLERAYTEFMNGQPEVGMRLFVHA"
+          ],
+          "realized_lengths": [
+            64
+          ],
+          "losses_rows_per_traj": [
+            140
+          ],
+          "stage_counts_per_traj": [
+            {
+              "screen": 50,
+              "refine": 25,
+              "anneal": 45,
+              "harden": 5,
+              "mutate": 15
+            }
+          ],
+          "per_trajectory": [
+            {
+              "trajectory": 1,
+              "design": "pdl1_denovo_l64_ee1761a8d2b02b76",
+              "hash": "ee1761a8d2b02b76",
+              "Binder_Sequence": "SMDPDQKDQMYQVFMWVMFAYVHNNEEVMRRLISMGYPEDLLERAYTEFMNGQPEVGMRLFVHA",
+              "output_hash": "9eef424e83f3ff54",
+              "output_hash_schema_v": 2,
+              "length": 64,
+              "terminated": "",
+              "design_s": 97.19,
+              "start_epoch_s": 1797958342.12,
+              "worker_id": "0.0",
+              "compiled_flag": 1,
+              "refolded_count": 10,
+              "losses_rows": 140,
+              "stage_counts": {
+                "screen": 50,
+                "refine": 25,
+                "anneal": 45,
+                "harden": 5,
+                "mutate": 15
+              },
+              "stage_rounds_valid": true,
+              "header_ts_s": 25.839,
+              "full_cycle_s": 143.364,
+              "post_design_s": 46.174
+            }
+          ],
+          "trajectory_table": "1_Trajectories/!_Trajectories.csv",
+          "refold_table": "2_Refolded/!_Refolded.csv",
+          "campaign_metadata": {
+            "checkpoints": {
+              "<AF2_PARAMS>/params_model_1_multimer_v3.npz": "611da8fc7478928f68de12e8b226260ef1f4ce62bcc29b008572e52f4f212959",
+              "<AF2_PARAMS>/params_model_1_ptm.npz": "5e564f79af5bcd54ccef6e2a6bb0ff01015d01650ebc41d4575e35f0de9ecc84",
+              "<AF2_PARAMS>/params_model_2_multimer_v3.npz": "51362b0844382ae0f5720c59b81dd13a43eea40fbf9995dd2573bdab88865378",
+              "<AF2_PARAMS>/params_model_2_ptm.npz": "23645d9a82c4af2ed54cd48a7b3c1c2575dc6aa9fe931adb4d7203ca5f0dc398",
+              "<AF2_PARAMS>/params_model_3_multimer_v3.npz": "46d9bcad288edc7ad5a6362ee8e5f84307a69712e00e6c36b1ef9daf96ebc9ce",
+              "<AF2_PARAMS>/params_model_4_multimer_v3.npz": "59bdabd2d69c07fe26b37882d544acbd1b9f89f196828f4220da49e0610b572c",
+              "<AF2_PARAMS>/params_model_5_multimer_v3.npz": "917742be5a105d6b80f13f1f13f20459f27ec3fdcd34ea088b359f4502d6177f",
+              "<WORKTREE>/bindcraft/weights/proteinmpnn/weights_negative/v_48_020.npz": "b166276f80a45cb3de24bceb3b47b2f47a60ff654660f09837cd775846411ad1"
+            },
+            "metadata": {
+              "settings_core": "benchmark",
+              "settings_modality": "binder",
+              "settings_overrides": "core=[\"benchmark\"] project_folder=<BENCH_WORK_DIR> workers_per_gpu=1 resume=false max_trajectories=1 number_of_final_designs=20 sequence_candidates=10 enough_passing_sequences=10 binder_lengths=[64, 64] save_failed_refolds=true min_plddt_screen=0 min_plddt_refine=0 min_plddt_anneal=0 min_plddt_harden=0 min_plddt_mutate=0 min_plddt_final=0 min_iptm_anneal=0 min_iptm_harden=0 min_iptm_mutate=0 min_iptm_final=0 confidence_floor=0 min_receptor_chains_contacted_final=0 betasheet_reopt_trigger=1.0 filters.Unbound_Binder_pLDDT.threshold=0 filters.Unbound_Binder_pLDDT.higher=true filters.pTM.threshold=0 filters.pTM.higher=true filters.i_pTM.threshold=0 filters.i_pTM.higher=true filters.i_pAE.threshold=100 filters.i_pAE.higher=false filters.Backbone_Clashes.threshold=9999 filters.Backbone_Clashes.higher=false filters.Interface_Residues.threshold=0 filters.Interface_Residues.higher=true filters.Binder_RMSD.threshold=999 filters.Binder_RMSD.higher=false",
+              "settings_target": "hPDL1"
+            },
+            "resolved": {
+              "binder_chains": [
+                "binder"
+              ],
+              "campaign_seed": 0,
+              "cyclic_offset_mode": "direction",
+              "design_models": [
+                "model_1_multimer_v3",
+                "model_2_multimer_v3",
+                "model_3_multimer_v3",
+                "model_4_multimer_v3",
+                "model_5_multimer_v3"
+              ],
+              "design_stage_steps": {
+                "anneal": 45,
+                "harden": 5,
+                "mutate": 15,
+                "refine": 25,
+                "screen": 50
+              },
+              "length_bucket_size": 32,
+              "oligomer_tie": "symmetric",
+              "validation_model": "monomer",
+              "validation_models": [
+                "model_1_ptm",
+                "model_2_ptm"
+              ]
+            },
+            "revision": "b972681f4910fd4e343f06b70d6b86cde0b22896",
+            "sampled_binder_lengths": "64",
+            "settings": {
+              "aa_bias": {
+                "C": 0
+              },
+              "archive_trajectories": false,
+              "attention_backend": "auto",
+              "autotune": false,
+              "betasheet_reopt_extra_anneal_steps": 0,
+              "betasheet_reopt_extra_refine_steps": 0,
+              "betasheet_reopt_trigger": 1.0,
+              "binder_lengths": [
+                64,
+                64
+              ],
+              "campaign_name": "pdl1",
+              "campaign_seed": 0,
+              "confidence_floor": 0,
+              "core": [
+                "benchmark"
+              ],
+              "design_dropout": true,
+              "design_recycles": 1,
+              "desperation": false,
+              "enough_passing_sequences": 10,
+              "filters": {
+                "All_Atom_Clashes": {
+                  "higher": false,
+                  "mandatory": false,
+                  "threshold": "Infinity"
+                },
+                "Backbone_Clashes": {
+                  "higher": false,
+                  "threshold": 9999
+                },
+                "Binder_BetaSheet_Fraction": {
+                  "higher": false,
+                  "mandatory": false,
+                  "threshold": "Infinity"
+                },
+                "Binder_Cysteines": {
+                  "higher": false,
+                  "mandatory": false,
+                  "threshold": "Infinity"
+                },
+                "Binder_Disulfides": {
+                  "higher": false,
+                  "mandatory": false,
+                  "threshold": "Infinity"
+                },
+                "Binder_Extinction": {
+                  "higher": false,
+                  "mandatory": false,
+                  "threshold": "Infinity"
+                },
+                "Binder_Free_Cysteines": {
+                  "higher": false,
+                  "mandatory": false,
+                  "threshold": "Infinity"
+                },
+                "Binder_Helix_Fraction": {
+                  "higher": false,
+                  "mandatory": false,
+                  "threshold": "Infinity"
+                },
+                "Binder_Loop_Fraction": {
+                  "higher": false,
+                  "mandatory": false,
+                  "threshold": "Infinity"
+                },
+                "Binder_Mass_kDa": {
+                  "higher": false,
+                  "mandatory": false,
+                  "threshold": "Infinity"
+                },
+                "Binder_Net_Charge": {
+                  "higher": false,
+                  "mandatory": false,
+                  "threshold": "Infinity"
+                },
+                "Binder_RMSD": {
+                  "higher": false,
+                  "threshold": 999
+                },
+                "Binder_pI": {
+                  "higher": false,
+                  "mandatory": false,
+                  "threshold": "Infinity"
+                },
+                "Epitope_Residues_Contacted": {
+                  "higher": true,
+                  "mandatory": false,
+                  "threshold": 0.0
+                },
+                "Hotspot_Contact_Fraction": {
+                  "higher": true,
+                  "mandatory": false,
+                  "threshold": 0.0
+                },
+                "Interface_BetaSheet_Fraction": {
+                  "higher": false,
+                  "mandatory": false,
+                  "threshold": "Infinity"
+                },
+                "Interface_BuriedArea": {
+                  "higher": true,
+                  "mandatory": false,
+                  "threshold": 0.0
+                },
+                "Interface_BuriedArea_Fraction": {
+                  "higher": true,
+                  "mandatory": false,
+                  "threshold": 0.0
+                },
+                "Interface_Helix_Fraction": {
+                  "higher": false,
+                  "mandatory": false,
+                  "threshold": "Infinity"
+                },
+                "Interface_Hydrophobicity": {
+                  "higher": false,
+                  "mandatory": false,
+                  "threshold": "Infinity"
+                },
+                "Interface_Loop_Fraction": {
+                  "higher": false,
+                  "mandatory": false,
+                  "threshold": "Infinity"
+                },
+                "Interface_Residues": {
+                  "higher": true,
+                  "threshold": 0
+                },
+                "Off_Epitope_Contact_Fraction": {
+                  "higher": false,
+                  "mandatory": false,
+                  "threshold": 1.0
+                },
+                "Receptor_Chains_Contacted": {
+                  "higher": true,
+                  "mandatory": true,
+                  "threshold": 0.0
+                },
+                "SS_pLDDT": {
+                  "higher": true,
+                  "mandatory": false,
+                  "threshold": 0.0
+                },
+                "Surface_Hydrophobicity": {
+                  "higher": false,
+                  "mandatory": false,
+                  "threshold": "Infinity"
+                },
+                "Target_RMSD": {
+                  "higher": false,
+                  "mandatory": false,
+                  "threshold": "Infinity"
+                },
+                "Target_pLDDT": {
+                  "higher": true,
+                  "mandatory": false,
+                  "threshold": 0.0
+                },
+                "Unbound_Binder_pLDDT": {
+                  "higher": true,
+                  "threshold": 0
+                },
+                "i_pAE": {
+                  "higher": false,
+                  "threshold": 100
+                },
+                "i_pTM": {
+                  "higher": true,
+                  "threshold": 0
+                },
+                "pTM": {
+                  "higher": true,
+                  "threshold": 0
+                }
+              },
+              "forced_targeting": false,
+              "hard_target": false,
+              "hash_design_names": true,
+              "kept_sequences": 1,
+              "large_complex_initialization": false,
+              "losses": {
+                "binder_contacts": {
+                  "params": {
+                    "chain": "binder",
+                    "prediction_state": "complex"
+                  }
+                },
+                "binder_helicity": {
+                  "params": {
+                    "chain": "binder",
+                    "prediction_state": "complex"
+                  }
+                },
+                "binder_pae": {
+                  "params": {
+                    "chain": "binder",
+                    "prediction_state": "complex"
+                  }
+                },
+                "compactness": {
+                  "params": {
+                    "chain": "binder",
+                    "prediction_state": "complex"
+                  }
+                },
+                "interface_contacts": {
+                  "params": {
+                    "contacts_per_residue": 2,
+                    "cutoff": 20.0
+                  }
+                },
+                "plddt_loss": {
+                  "params": {
+                    "chain": "binder",
+                    "prediction_state": "complex"
+                  }
+                }
+              },
+              "max_trajectories": 1,
+              "min_iptm_anneal": 0,
+              "min_iptm_final": 0,
+              "min_iptm_harden": 0,
+              "min_iptm_mutate": 0,
+              "min_monomer_plddt_final": 0.7,
+              "min_plddt_anneal": 0,
+              "min_plddt_final": 0,
+              "min_plddt_harden": 0,
+              "min_plddt_mutate": 0,
+              "min_plddt_refine": 0,
+              "min_plddt_screen": 0,
+              "min_receptor_chains_contacted_final": 0,
+              "modality": "binder",
+              "mpnn_model": "v_48_020",
+              "mpnn_variant": "negative",
+              "number_of_final_designs": 20,
+              "project_folder": "<BENCH_WORK_DIR>",
+              "redesign_interface": false,
+              "relax_accepted_designs": false,
+              "resume": false,
+              "save_binder_monomers": true,
+              "save_design_animations": false,
+              "save_design_frames": false,
+              "save_design_sequences": false,
+              "save_failed_refolds": true,
+              "save_failed_trajectories": true,
+              "save_loss_plots": false,
+              "sequence_candidates": 10,
+              "subbatch_size": "auto",
+              "target": "hPDL1",
+              "target_flexibility": 0.0,
+              "targets": [
+                {
+                  "chains": "A",
+                  "hotspots": "54,56,66,115",
+                  "name": "hPDL1",
+                  "target_path": "<BENCH_WORK_DIR>"
+                }
+              ],
+              "trajectory_only": false,
+              "use_cueq": false,
+              "use_remat": true,
+              "validation_crop_flank": 5,
+              "validation_recycles": 3,
+              "weights_binder_contacts": 1.0,
+              "weights_binder_helicity": -0.3,
+              "weights_binder_pae": 0.4,
+              "weights_compactness": 0.5,
+              "weights_interface_contacts": 1.0,
+              "weights_interface_pae": 0.1,
+              "weights_iptm_loss": 0.05,
+              "weights_plddt_loss": 0.1,
+              "workers_per_gpu": 1
+            },
+            "settings_digest": "e713a22f7c99",
+            "settings_path": "<BENCH_WORK_DIR>",
+            "version": "BindCraft 2 v1.0.4"
+          },
+          "nvml_peak_vram_gib": 4.514,
+          "nvml_peak_source": "pid",
+          "metal_peak_phys_footprint_gib": null,
+          "macos_pageouts_delta": null,
+          "metal_env_overrides": {},
+          "gpu_telemetry": {
+            "instrument": "pynvml_50ms",
+            "sample_count": 3297,
+            "pid_samples_seen": 3263,
+            "peak_source": "pid",
+            "baseline_board_gib": 0.594,
+            "peak_board_gib": 5.116,
+            "peak_pid_gib": 4.514,
+            "effective_peak_gib": 4.514,
+            "peak_host_rss_gib": null,
+            "peak_phys_footprint_gib": null,
+            "peak_phys_footprint_sampled_gib": null,
+            "peak_phys_footprint_lifetime_gib": null,
+            "macos_pageouts_before": null,
+            "macos_pageouts_after": null,
+            "macos_pageouts_delta": null,
+            "sm_clock_mhz_p50": 2505.0,
+            "sm_clock_mhz_p95": 2520.0,
+            "power_draw_w_p50": 211.5,
+            "power_draw_w_p95": 339.5,
+            "temp_c_max": 76.0
+          },
+          "effective_env": {
+            "BINDCRAFT_AF2_PARAMS": "<AF2_PARAMS>",
+            "JAX_COMPILATION_CACHE_DIR": "<BENCH_WORK_DIR>",
+            "JAX_PERSISTENT_CACHE_MIN_COMPILE_TIME_SECS": "0",
+            "JAX_PERSISTENT_CACHE_MIN_ENTRY_SIZE_BYTES": "-1"
+          },
+          "effective_allocator": "default",
+          "jax_cache_stats": {
+            "files": 709,
+            "total_mib": 16.92,
+            "large_files_ge_1mib": 4
+          },
+          "jax_cache_before_large_files": 4,
+          "jax_cache_delta_files": 0,
+          "jax_cache_delta_large_files": 0,
+          "jax_cache_hits": 718,
+          "jax_cache_misses": 0,
+          "jax_cache_events": {
+            "/jax/compilation_cache/cache_hits": 718,
+            "/jax/compilation_cache/compile_requests_use_cache": 718,
+            "/jax/compilation_cache/tasks_using_cache": 1
+          },
+          "persistent_cache_hit_verified": true,
+          "error_tail": ""
+        }
+      },
+      "pdl1_varlen": {
+        "ok": true,
+        "integrity_errors": [],
+        "returncode": 0,
+        "timed_out": false,
+        "is_concurrent": false,
+        "is_batched": false,
+        "design_batch_size": 1,
+        "batch_summary": [],
+        "effective_workers": 1,
+        "process_wall_s": 1002.0365,
+        "launch_to_t1_start_s": 89.621,
+        "campaign_done_s": 997.468,
+        "teardown_s": 4.569,
+        "ttfd_s": 414.738,
+        "t_warm_s": 194.243,
+        "warm_throughput_traj_hr": 18.533,
+        "warm_spread_pct": 51.65,
+        "net_cold_overhead_s": 220.495,
+        "concurrent_throughput_traj_hr": null,
+        "mpnn_start_ts_s": [
+          262.368,
+          520.795,
+          742.385,
+          918.042
+        ],
+        "completed_trajs": 4,
+        "refolded_count": 8,
+        "refold_accepted_count": 0,
+        "refold_failure_reasons": {
+          "Receptor_Chains_Contacted (not measured)": 8
+        },
+        "design_hashes": [
+          "1c41f4ee9c1b333d",
+          "280641eb4b07df0e",
+          "cdedc1de8e8cbb51",
+          "81141f8875921d04"
+        ],
+        "output_hashes": [
+          "1b345596433b0dc6",
+          "3cc1970dcf5b1e28",
+          "0edf26aca2430b37",
+          "5cf7c67e7a25c775"
+        ],
+        "output_hash_schema_v": 2,
+        "binder_sequences": [
+          "SKREANREEQYYRVFAFVYHRMMTYGMDNTTFKYEVKNSNGVAHVATVTVKSRHWKDFWEAMRELYQWMIEHDI",
+          "SIRNMTLPEMEVEITTLMERFAEMGENLRRTGARPTQEVWWNVHSIAHRVFKLEDMIRERRAS",
+          "PAPPRMSMAEAKAMVEEYLRRYRFVRENRLWHTEAHHRHKYLWMMMMHNMHVRMAPSEIETMWGMIMSAM",
+          "EERKERNMSPWQRVKYMHKKYHRRIFKDGPPPRNEMRRMVPRLETLLAMSKAHWRQSQYNSITNGMPREIVVEHLVIYVRVMEMVEIVREWLRG"
+        ],
+        "realized_lengths": [
+          74,
+          63,
+          70,
+          94
+        ],
+        "losses_rows_per_traj": [
+          140,
+          140,
+          140,
+          140
+        ],
+        "stage_counts_per_traj": [
+          {
+            "screen": 50,
+            "refine": 25,
+            "anneal": 45,
+            "harden": 5,
+            "mutate": 15
+          },
+          {
+            "screen": 50,
+            "refine": 25,
+            "anneal": 45,
+            "harden": 5,
+            "mutate": 15
+          },
+          {
+            "screen": 50,
+            "refine": 25,
+            "anneal": 45,
+            "harden": 5,
+            "mutate": 15
+          },
+          {
+            "screen": 50,
+            "refine": 25,
+            "anneal": 45,
+            "harden": 5,
+            "mutate": 15
+          }
+        ],
+        "per_trajectory": [
+          {
+            "trajectory": 1,
+            "design": "pdl1_denovo_l74_1c41f4ee9c1b333d",
+            "hash": "1c41f4ee9c1b333d",
+            "Binder_Sequence": "SKREANREEQYYRVFAFVYHRMMTYGMDNTTFKYEVKNSNGVAHVATVTVKSRHWKDFWEAMRELYQWMIEHDI",
+            "output_hash": "1b345596433b0dc6",
+            "output_hash_schema_v": 2,
+            "length": 74,
+            "terminated": "",
+            "design_s": 171.64,
+            "start_epoch_s": 1797958578.33,
+            "worker_id": "0.0",
+            "compiled_flag": 1,
+            "refolded_count": 2,
+            "losses_rows": 140,
+            "stage_counts": {
+              "screen": 50,
+              "refine": 25,
+              "anneal": 45,
+              "harden": 5,
+              "mutate": 15
+            },
+            "stage_rounds_valid": true,
+            "header_ts_s": 89.621,
+            "full_cycle_s": 325.117,
+            "post_design_s": 153.477
+          },
+          {
+            "trajectory": 2,
+            "design": "pdl1_denovo_l63_280641eb4b07df0e",
+            "hash": "280641eb4b07df0e",
+            "Binder_Sequence": "SIRNMTLPEMEVEITTLMERFAEMGENLRRTGARPTQEVWWNVHSIAHRVFKLEDMIRERRAS",
+            "output_hash": "3cc1970dcf5b1e28",
+            "output_hash_schema_v": 2,
+            "length": 63,
+            "terminated": "",
+            "design_s": 105.24,
+            "start_epoch_s": 1797958903.15,
+            "worker_id": "0.0",
+            "compiled_flag": 0,
+            "refolded_count": 2,
+            "losses_rows": 140,
+            "stage_counts": {
+              "screen": 50,
+              "refine": 25,
+              "anneal": 45,
+              "harden": 5,
+              "mutate": 15
+            },
+            "stage_rounds_valid": true,
+            "header_ts_s": 414.7383,
+            "full_cycle_s": 185.154,
+            "post_design_s": 79.914
+          },
+          {
+            "trajectory": 3,
+            "design": "pdl1_denovo_l70_cdedc1de8e8cbb51",
+            "hash": "cdedc1de8e8cbb51",
+            "Binder_Sequence": "PAPPRMSMAEAKAMVEEYLRRYRFVRENRLWHTEAHHRHKYLWMMMMHNMHVRMAPSEIETMWGMIMSAM",
+            "output_hash": "0edf26aca2430b37",
+            "output_hash_schema_v": 2,
+            "length": 70,
+            "terminated": "",
+            "design_s": 141.68,
+            "start_epoch_s": 1797959088.3,
+            "worker_id": "0.0",
+            "compiled_flag": 0,
+            "refolded_count": 2,
+            "losses_rows": 140,
+            "stage_counts": {
+              "screen": 50,
+              "refine": 25,
+              "anneal": 45,
+              "harden": 5,
+              "mutate": 15
+            },
+            "stage_rounds_valid": true,
+            "header_ts_s": 599.8924,
+            "full_cycle_s": 148.629,
+            "post_design_s": 6.949
+          },
+          {
+            "trajectory": 4,
+            "design": "pdl1_denovo_l94_81141f8875921d04",
+            "hash": "81141f8875921d04",
+            "Binder_Sequence": "EERKERNMSPWQRVKYMHKKYHRRIFKDGPPPRNEMRRMVPRLETLLAMSKAHWRQSQYNSITNGMPREIVVEHLVIYVRVMEMVEIVREWLRG",
+            "output_hash": "5cf7c67e7a25c775",
+            "output_hash_schema_v": 2,
+            "length": 94,
+            "terminated": "",
+            "design_s": 168.74,
+            "start_epoch_s": 1797959236.91,
+            "worker_id": "0.0",
+            "compiled_flag": 0,
+            "refolded_count": 2,
+            "losses_rows": 140,
+            "stage_counts": {
+              "screen": 50,
+              "refine": 25,
+              "anneal": 45,
+              "harden": 5,
+              "mutate": 15
+            },
+            "stage_rounds_valid": true,
+            "header_ts_s": 748.5217,
+            "full_cycle_s": 248.946,
+            "post_design_s": 80.206
+          }
+        ],
+        "trajectory_table": "1_Trajectories/!_Trajectories.csv",
+        "refold_table": "2_Refolded/!_Refolded.csv",
+        "campaign_metadata": {
+          "checkpoints": {
+            "<AF2_PARAMS>/params_model_1_multimer_v3.npz": "611da8fc7478928f68de12e8b226260ef1f4ce62bcc29b008572e52f4f212959",
+            "<AF2_PARAMS>/params_model_1_ptm.npz": "5e564f79af5bcd54ccef6e2a6bb0ff01015d01650ebc41d4575e35f0de9ecc84",
+            "<AF2_PARAMS>/params_model_2_multimer_v3.npz": "51362b0844382ae0f5720c59b81dd13a43eea40fbf9995dd2573bdab88865378",
+            "<AF2_PARAMS>/params_model_2_ptm.npz": "23645d9a82c4af2ed54cd48a7b3c1c2575dc6aa9fe931adb4d7203ca5f0dc398",
+            "<AF2_PARAMS>/params_model_3_multimer_v3.npz": "46d9bcad288edc7ad5a6362ee8e5f84307a69712e00e6c36b1ef9daf96ebc9ce",
+            "<AF2_PARAMS>/params_model_4_multimer_v3.npz": "59bdabd2d69c07fe26b37882d544acbd1b9f89f196828f4220da49e0610b572c",
+            "<AF2_PARAMS>/params_model_5_multimer_v3.npz": "917742be5a105d6b80f13f1f13f20459f27ec3fdcd34ea088b359f4502d6177f",
+            "<WORKTREE>/bindcraft/weights/proteinmpnn/weights_negative/v_48_020.npz": "b166276f80a45cb3de24bceb3b47b2f47a60ff654660f09837cd775846411ad1"
+          },
+          "metadata": {
+            "settings_core": "benchmark",
+            "settings_modality": "binder",
+            "settings_overrides": "core=[\"benchmark\"] project_folder=<BENCH_WORK_DIR> workers_per_gpu=1 resume=false max_trajectories=4 number_of_final_designs=18 sequence_candidates=2 enough_passing_sequences=2 binder_lengths=[60, 100] save_failed_refolds=true min_plddt_screen=0 min_plddt_refine=0 min_plddt_anneal=0 min_plddt_harden=0 min_plddt_mutate=0 min_plddt_final=0 min_iptm_anneal=0 min_iptm_harden=0 min_iptm_mutate=0 min_iptm_final=0 confidence_floor=0 min_receptor_chains_contacted_final=0 betasheet_reopt_trigger=1.0 filters.Unbound_Binder_pLDDT.threshold=0 filters.Unbound_Binder_pLDDT.higher=true filters.pTM.threshold=0 filters.pTM.higher=true filters.i_pTM.threshold=0 filters.i_pTM.higher=true filters.i_pAE.threshold=100 filters.i_pAE.higher=false filters.Backbone_Clashes.threshold=9999 filters.Backbone_Clashes.higher=false filters.Interface_Residues.threshold=0 filters.Interface_Residues.higher=true filters.Binder_RMSD.threshold=999 filters.Binder_RMSD.higher=false",
+            "settings_target": "hPDL1"
+          },
+          "resolved": {
+            "binder_chains": [
+              "binder"
+            ],
+            "campaign_seed": 0,
+            "cyclic_offset_mode": "direction",
+            "design_models": [
+              "model_1_multimer_v3",
+              "model_2_multimer_v3",
+              "model_3_multimer_v3",
+              "model_4_multimer_v3",
+              "model_5_multimer_v3"
+            ],
+            "design_stage_steps": {
+              "anneal": 45,
+              "harden": 5,
+              "mutate": 15,
+              "refine": 25,
+              "screen": 50
+            },
+            "length_bucket_size": 32,
+            "oligomer_tie": "symmetric",
+            "validation_model": "monomer",
+            "validation_models": [
+              "model_1_ptm",
+              "model_2_ptm"
+            ]
+          },
+          "revision": "b972681f4910fd4e343f06b70d6b86cde0b22896",
+          "sampled_binder_lengths": "60 to 100",
+          "settings": {
+            "aa_bias": {
+              "C": 0
+            },
+            "archive_trajectories": false,
+            "attention_backend": "auto",
+            "autotune": false,
+            "betasheet_reopt_extra_anneal_steps": 0,
+            "betasheet_reopt_extra_refine_steps": 0,
+            "betasheet_reopt_trigger": 1.0,
+            "binder_lengths": [
+              60,
+              100
+            ],
+            "campaign_name": "pdl1",
+            "campaign_seed": 0,
+            "confidence_floor": 0,
+            "core": [
+              "benchmark"
+            ],
+            "design_dropout": true,
+            "design_recycles": 1,
+            "desperation": false,
+            "enough_passing_sequences": 2,
+            "filters": {
+              "All_Atom_Clashes": {
+                "higher": false,
+                "mandatory": false,
+                "threshold": "Infinity"
+              },
+              "Backbone_Clashes": {
+                "higher": false,
+                "threshold": 9999
+              },
+              "Binder_BetaSheet_Fraction": {
+                "higher": false,
+                "mandatory": false,
+                "threshold": "Infinity"
+              },
+              "Binder_Cysteines": {
+                "higher": false,
+                "mandatory": false,
+                "threshold": "Infinity"
+              },
+              "Binder_Disulfides": {
+                "higher": false,
+                "mandatory": false,
+                "threshold": "Infinity"
+              },
+              "Binder_Extinction": {
+                "higher": false,
+                "mandatory": false,
+                "threshold": "Infinity"
+              },
+              "Binder_Free_Cysteines": {
+                "higher": false,
+                "mandatory": false,
+                "threshold": "Infinity"
+              },
+              "Binder_Helix_Fraction": {
+                "higher": false,
+                "mandatory": false,
+                "threshold": "Infinity"
+              },
+              "Binder_Loop_Fraction": {
+                "higher": false,
+                "mandatory": false,
+                "threshold": "Infinity"
+              },
+              "Binder_Mass_kDa": {
+                "higher": false,
+                "mandatory": false,
+                "threshold": "Infinity"
+              },
+              "Binder_Net_Charge": {
+                "higher": false,
+                "mandatory": false,
+                "threshold": "Infinity"
+              },
+              "Binder_RMSD": {
+                "higher": false,
+                "threshold": 999
+              },
+              "Binder_pI": {
+                "higher": false,
+                "mandatory": false,
+                "threshold": "Infinity"
+              },
+              "Epitope_Residues_Contacted": {
+                "higher": true,
+                "mandatory": false,
+                "threshold": 0.0
+              },
+              "Hotspot_Contact_Fraction": {
+                "higher": true,
+                "mandatory": false,
+                "threshold": 0.0
+              },
+              "Interface_BetaSheet_Fraction": {
+                "higher": false,
+                "mandatory": false,
+                "threshold": "Infinity"
+              },
+              "Interface_BuriedArea": {
+                "higher": true,
+                "mandatory": false,
+                "threshold": 0.0
+              },
+              "Interface_BuriedArea_Fraction": {
+                "higher": true,
+                "mandatory": false,
+                "threshold": 0.0
+              },
+              "Interface_Helix_Fraction": {
+                "higher": false,
+                "mandatory": false,
+                "threshold": "Infinity"
+              },
+              "Interface_Hydrophobicity": {
+                "higher": false,
+                "mandatory": false,
+                "threshold": "Infinity"
+              },
+              "Interface_Loop_Fraction": {
+                "higher": false,
+                "mandatory": false,
+                "threshold": "Infinity"
+              },
+              "Interface_Residues": {
+                "higher": true,
+                "threshold": 0
+              },
+              "Off_Epitope_Contact_Fraction": {
+                "higher": false,
+                "mandatory": false,
+                "threshold": 1.0
+              },
+              "Receptor_Chains_Contacted": {
+                "higher": true,
+                "mandatory": true,
+                "threshold": 0.0
+              },
+              "SS_pLDDT": {
+                "higher": true,
+                "mandatory": false,
+                "threshold": 0.0
+              },
+              "Surface_Hydrophobicity": {
+                "higher": false,
+                "mandatory": false,
+                "threshold": "Infinity"
+              },
+              "Target_RMSD": {
+                "higher": false,
+                "mandatory": false,
+                "threshold": "Infinity"
+              },
+              "Target_pLDDT": {
+                "higher": true,
+                "mandatory": false,
+                "threshold": 0.0
+              },
+              "Unbound_Binder_pLDDT": {
+                "higher": true,
+                "threshold": 0
+              },
+              "i_pAE": {
+                "higher": false,
+                "threshold": 100
+              },
+              "i_pTM": {
+                "higher": true,
+                "threshold": 0
+              },
+              "pTM": {
+                "higher": true,
+                "threshold": 0
+              }
+            },
+            "forced_targeting": false,
+            "hard_target": false,
+            "hash_design_names": true,
+            "kept_sequences": 1,
+            "large_complex_initialization": false,
+            "losses": {
+              "binder_contacts": {
+                "params": {
+                  "chain": "binder",
+                  "prediction_state": "complex"
+                }
+              },
+              "binder_helicity": {
+                "params": {
+                  "chain": "binder",
+                  "prediction_state": "complex"
+                }
+              },
+              "binder_pae": {
+                "params": {
+                  "chain": "binder",
+                  "prediction_state": "complex"
+                }
+              },
+              "compactness": {
+                "params": {
+                  "chain": "binder",
+                  "prediction_state": "complex"
+                }
+              },
+              "interface_contacts": {
+                "params": {
+                  "contacts_per_residue": 2,
+                  "cutoff": 20.0
+                }
+              },
+              "plddt_loss": {
+                "params": {
+                  "chain": "binder",
+                  "prediction_state": "complex"
+                }
+              }
+            },
+            "max_trajectories": 4,
+            "min_iptm_anneal": 0,
+            "min_iptm_final": 0,
+            "min_iptm_harden": 0,
+            "min_iptm_mutate": 0,
+            "min_monomer_plddt_final": 0.7,
+            "min_plddt_anneal": 0,
+            "min_plddt_final": 0,
+            "min_plddt_harden": 0,
+            "min_plddt_mutate": 0,
+            "min_plddt_refine": 0,
+            "min_plddt_screen": 0,
+            "min_receptor_chains_contacted_final": 0,
+            "modality": "binder",
+            "mpnn_model": "v_48_020",
+            "mpnn_variant": "negative",
+            "number_of_final_designs": 18,
+            "project_folder": "<BENCH_WORK_DIR>",
+            "redesign_interface": false,
+            "relax_accepted_designs": false,
+            "resume": false,
+            "save_binder_monomers": true,
+            "save_design_animations": false,
+            "save_design_frames": false,
+            "save_design_sequences": false,
+            "save_failed_refolds": true,
+            "save_failed_trajectories": true,
+            "save_loss_plots": false,
+            "sequence_candidates": 2,
+            "subbatch_size": "auto",
+            "target": "hPDL1",
+            "target_flexibility": 0.0,
+            "targets": [
+              {
+                "chains": "A",
+                "hotspots": "54,56,66,115",
+                "name": "hPDL1",
+                "target_path": "<BENCH_WORK_DIR>"
+              }
+            ],
+            "trajectory_only": false,
+            "use_cueq": false,
+            "use_remat": true,
+            "validation_crop_flank": 5,
+            "validation_recycles": 3,
+            "weights_binder_contacts": 1.0,
+            "weights_binder_helicity": -0.3,
+            "weights_binder_pae": 0.4,
+            "weights_compactness": 0.5,
+            "weights_interface_contacts": 1.0,
+            "weights_interface_pae": 0.1,
+            "weights_iptm_loss": 0.05,
+            "weights_plddt_loss": 0.1,
+            "workers_per_gpu": 1
+          },
+          "settings_digest": "03429cdbdb80",
+          "settings_path": "<BENCH_WORK_DIR>",
+          "version": "BindCraft 2 v1.0.4"
+        },
+        "nvml_peak_vram_gib": 8.594,
+        "nvml_peak_source": "pid",
+        "metal_peak_phys_footprint_gib": null,
+        "macos_pageouts_delta": null,
+        "metal_env_overrides": {},
+        "gpu_telemetry": {
+          "instrument": "pynvml_50ms",
+          "sample_count": 19192,
+          "pid_samples_seen": 19168,
+          "peak_source": "pid",
+          "baseline_board_gib": 0.594,
+          "peak_board_gib": 9.196,
+          "peak_pid_gib": 8.594,
+          "effective_peak_gib": 8.594,
+          "peak_host_rss_gib": null,
+          "peak_phys_footprint_gib": null,
+          "peak_phys_footprint_sampled_gib": null,
+          "peak_phys_footprint_lifetime_gib": null,
+          "macos_pageouts_before": null,
+          "macos_pageouts_after": null,
+          "macos_pageouts_delta": null,
+          "sm_clock_mhz_p50": 2520.0,
+          "sm_clock_mhz_p95": 2520.0,
+          "power_draw_w_p50": 135.7,
+          "power_draw_w_p95": 341.5,
+          "temp_c_max": 76.0
+        },
+        "effective_env": {
+          "BINDCRAFT_AF2_PARAMS": "<AF2_PARAMS>",
+          "JAX_COMPILATION_CACHE_DIR": "<BENCH_WORK_DIR>",
+          "JAX_PERSISTENT_CACHE_MIN_COMPILE_TIME_SECS": "0",
+          "JAX_PERSISTENT_CACHE_MIN_ENTRY_SIZE_BYTES": "-1"
+        },
+        "effective_allocator": "default",
+        "jax_cache_stats": {
+          "files": 2102,
+          "total_mib": 41.44,
+          "large_files_ge_1mib": 9
+        },
+        "jax_cache_before_large_files": 0,
+        "jax_cache_delta_files": 2102,
+        "jax_cache_delta_large_files": 9,
+        "jax_cache_hits": 21,
+        "jax_cache_misses": 2102,
+        "jax_cache_events": {
+          "/jax/compilation_cache/cache_hits": 21,
+          "/jax/compilation_cache/cache_misses": 2102,
+          "/jax/compilation_cache/compile_requests_use_cache": 2123,
+          "/jax/compilation_cache/tasks_using_cache": 1
+        },
+        "persistent_cache_hit_verified": false,
+        "error_tail": ""
+      },
+      "il2r_medium": {
+        "ok": true,
+        "integrity_errors": [],
+        "returncode": 0,
+        "timed_out": false,
+        "is_concurrent": false,
+        "is_batched": false,
+        "design_batch_size": 1,
+        "batch_summary": [],
+        "effective_workers": 1,
+        "process_wall_s": 2334.1223,
+        "launch_to_t1_start_s": 101.203,
+        "campaign_done_s": 2330.488,
+        "teardown_s": 3.634,
+        "ttfd_s": 1334.676,
+        "t_warm_s": 995.812,
+        "warm_throughput_traj_hr": 3.615,
+        "warm_spread_pct": 0.0,
+        "net_cold_overhead_s": 338.864,
+        "concurrent_throughput_traj_hr": null,
+        "mpnn_start_ts_s": [
+          1144.559,
+          2303.437
+        ],
+        "completed_trajs": 2,
+        "refolded_count": 4,
+        "refold_accepted_count": 4,
+        "refold_failure_reasons": {},
+        "design_hashes": [
+          "d760cdc95704abae",
+          "b066de5a2a8fd8e6"
+        ],
+        "output_hashes": [
+          "c4d0567db90a505c",
+          "c60aba970d813a5c"
+        ],
+        "output_hash_schema_v": 2,
+        "binder_sequences": [
+          "SREAVVGMVVTHVAKVVRAMINHYRANGEEYDGWRVFEPMAMVVRRLQYDYDLTWEERDVVMAVVYKMVF",
+          "HALNVGVYTQEEIIHMNPWYLIKHAENMAEFEFMKVMYLYKEIRDNPDGDHEEEIRELYTLMNHRTKAAL"
+        ],
+        "realized_lengths": [
+          70,
+          70
+        ],
+        "losses_rows_per_traj": [
+          140,
+          140
+        ],
+        "stage_counts_per_traj": [
+          {
+            "screen": 50,
+            "refine": 25,
+            "anneal": 45,
+            "harden": 5,
+            "mutate": 15
+          },
+          {
+            "screen": 50,
+            "refine": 25,
+            "anneal": 45,
+            "harden": 5,
+            "mutate": 15
+          }
+        ],
+        "per_trajectory": [
+          {
+            "trajectory": 1,
+            "design": "design_l70_d760cdc95704abae",
+            "hash": "d760cdc95704abae",
+            "Binder_Sequence": "SREAVVGMVVTHVAKVVRAMINHYRANGEEYDGWRVFEPMAMVVRRLQYDYDLTWEERDVVMAVVYKMVF",
+            "output_hash": "c4d0567db90a505c",
+            "output_hash_schema_v": 2,
+            "length": 70,
+            "terminated": "",
+            "design_s": 1043.31,
+            "start_epoch_s": 1797959591.05,
+            "worker_id": "0.0",
+            "compiled_flag": 1,
+            "refolded_count": 2,
+            "losses_rows": 140,
+            "stage_counts": {
+              "screen": 50,
+              "refine": 25,
+              "anneal": 45,
+              "harden": 5,
+              "mutate": 15
+            },
+            "stage_rounds_valid": true,
+            "header_ts_s": 101.2029,
+            "full_cycle_s": 1233.473,
+            "post_design_s": 190.163
+          },
+          {
+            "trajectory": 2,
+            "design": "design_l70_b066de5a2a8fd8e6",
+            "hash": "b066de5a2a8fd8e6",
+            "Binder_Sequence": "HALNVGVYTQEEIIHMNPWYLIKHAENMAEFEFMKVMYLYKEIRDNPDGDHEEEIRELYTLMNHRTKAAL",
+            "output_hash": "c60aba970d813a5c",
+            "output_hash_schema_v": 2,
+            "length": 70,
+            "terminated": "",
+            "design_s": 968.69,
+            "start_epoch_s": 1797960824.55,
+            "worker_id": "0.0",
+            "compiled_flag": 0,
+            "refolded_count": 2,
+            "losses_rows": 140,
+            "stage_counts": {
+              "screen": 50,
+              "refine": 25,
+              "anneal": 45,
+              "harden": 5,
+              "mutate": 15
+            },
+            "stage_rounds_valid": true,
+            "header_ts_s": 1334.6761,
+            "full_cycle_s": 995.812,
+            "post_design_s": 27.122
+          }
+        ],
+        "trajectory_table": "1_Trajectories/!_Trajectories.csv",
+        "refold_table": "2_Refolded/!_Refolded.csv",
+        "campaign_metadata": {
+          "checkpoints": {
+            "<AF2_PARAMS>/params_model_1_multimer_v3.npz": "611da8fc7478928f68de12e8b226260ef1f4ce62bcc29b008572e52f4f212959",
+            "<AF2_PARAMS>/params_model_1_ptm.npz": "5e564f79af5bcd54ccef6e2a6bb0ff01015d01650ebc41d4575e35f0de9ecc84",
+            "<AF2_PARAMS>/params_model_2_multimer_v3.npz": "51362b0844382ae0f5720c59b81dd13a43eea40fbf9995dd2573bdab88865378",
+            "<AF2_PARAMS>/params_model_2_ptm.npz": "23645d9a82c4af2ed54cd48a7b3c1c2575dc6aa9fe931adb4d7203ca5f0dc398",
+            "<AF2_PARAMS>/params_model_3_multimer_v3.npz": "46d9bcad288edc7ad5a6362ee8e5f84307a69712e00e6c36b1ef9daf96ebc9ce",
+            "<AF2_PARAMS>/params_model_4_multimer_v3.npz": "59bdabd2d69c07fe26b37882d544acbd1b9f89f196828f4220da49e0610b572c",
+            "<AF2_PARAMS>/params_model_5_multimer_v3.npz": "917742be5a105d6b80f13f1f13f20459f27ec3fdcd34ea088b359f4502d6177f",
+            "<WORKTREE>/bindcraft/weights/proteinmpnn/weights_negative/v_48_020.npz": "b166276f80a45cb3de24bceb3b47b2f47a60ff654660f09837cd775846411ad1"
+          },
+          "metadata": {
+            "settings_core": "benchmark",
+            "settings_modality": "binder",
+            "settings_overrides": "core=[\"benchmark\"] project_folder=<BENCH_WORK_DIR> workers_per_gpu=1 resume=false max_trajectories=2 number_of_final_designs=14 sequence_candidates=2 enough_passing_sequences=2 binder_lengths=[70, 70] save_failed_refolds=true min_plddt_screen=0 min_plddt_refine=0 min_plddt_anneal=0 min_plddt_harden=0 min_plddt_mutate=0 min_plddt_final=0 min_iptm_anneal=0 min_iptm_harden=0 min_iptm_mutate=0 min_iptm_final=0 confidence_floor=0 min_receptor_chains_contacted_final=0 betasheet_reopt_trigger=1.0 filters.Unbound_Binder_pLDDT.threshold=0 filters.Unbound_Binder_pLDDT.higher=true filters.pTM.threshold=0 filters.pTM.higher=true filters.i_pTM.threshold=0 filters.i_pTM.higher=true filters.i_pAE.threshold=100 filters.i_pAE.higher=false filters.Backbone_Clashes.threshold=9999 filters.Backbone_Clashes.higher=false filters.Interface_Residues.threshold=0 filters.Interface_Residues.higher=true filters.Binder_RMSD.threshold=999 filters.Binder_RMSD.higher=false",
+            "settings_target": "hIL2R"
+          },
+          "resolved": {
+            "binder_chains": [
+              "binder"
+            ],
+            "campaign_seed": 0,
+            "cyclic_offset_mode": "direction",
+            "design_models": [
+              "model_1_multimer_v3",
+              "model_2_multimer_v3",
+              "model_3_multimer_v3",
+              "model_4_multimer_v3",
+              "model_5_multimer_v3"
+            ],
+            "design_stage_steps": {
+              "anneal": 45,
+              "harden": 5,
+              "mutate": 15,
+              "refine": 25,
+              "screen": 50
+            },
+            "length_bucket_size": 32,
+            "oligomer_tie": "symmetric",
+            "validation_model": "monomer",
+            "validation_models": [
+              "model_1_ptm",
+              "model_2_ptm"
+            ]
+          },
+          "revision": "b972681f4910fd4e343f06b70d6b86cde0b22896",
+          "sampled_binder_lengths": "70",
+          "settings": {
+            "aa_bias": {
+              "C": 0
+            },
+            "archive_trajectories": false,
+            "attention_backend": "auto",
+            "autotune": false,
+            "betasheet_reopt_extra_anneal_steps": 0,
+            "betasheet_reopt_extra_refine_steps": 0,
+            "betasheet_reopt_trigger": 1.0,
+            "binder_lengths": [
+              70,
+              70
+            ],
+            "campaign_seed": 0,
+            "confidence_floor": 0,
+            "core": [
+              "benchmark"
+            ],
+            "design_dropout": true,
+            "design_recycles": 1,
+            "desperation": false,
+            "enough_passing_sequences": 2,
+            "filters": {
+              "All_Atom_Clashes": {
+                "higher": false,
+                "mandatory": false,
+                "threshold": "Infinity"
+              },
+              "Backbone_Clashes": {
+                "higher": false,
+                "threshold": 9999
+              },
+              "Binder_BetaSheet_Fraction": {
+                "higher": false,
+                "mandatory": false,
+                "threshold": "Infinity"
+              },
+              "Binder_Cysteines": {
+                "higher": false,
+                "mandatory": false,
+                "threshold": "Infinity"
+              },
+              "Binder_Disulfides": {
+                "higher": false,
+                "mandatory": false,
+                "threshold": "Infinity"
+              },
+              "Binder_Extinction": {
+                "higher": false,
+                "mandatory": false,
+                "threshold": "Infinity"
+              },
+              "Binder_Free_Cysteines": {
+                "higher": false,
+                "mandatory": false,
+                "threshold": "Infinity"
+              },
+              "Binder_Helix_Fraction": {
+                "higher": false,
+                "mandatory": false,
+                "threshold": "Infinity"
+              },
+              "Binder_Loop_Fraction": {
+                "higher": false,
+                "mandatory": false,
+                "threshold": "Infinity"
+              },
+              "Binder_Mass_kDa": {
+                "higher": false,
+                "mandatory": false,
+                "threshold": "Infinity"
+              },
+              "Binder_Net_Charge": {
+                "higher": false,
+                "mandatory": false,
+                "threshold": "Infinity"
+              },
+              "Binder_RMSD": {
+                "higher": false,
+                "threshold": 999
+              },
+              "Binder_pI": {
+                "higher": false,
+                "mandatory": false,
+                "threshold": "Infinity"
+              },
+              "Epitope_Residues_Contacted": {
+                "higher": true,
+                "mandatory": false,
+                "threshold": 0.0
+              },
+              "Hotspot_Contact_Fraction": {
+                "higher": true,
+                "mandatory": false,
+                "threshold": 0.0
+              },
+              "Interface_BetaSheet_Fraction": {
+                "higher": false,
+                "mandatory": false,
+                "threshold": "Infinity"
+              },
+              "Interface_BuriedArea": {
+                "higher": true,
+                "mandatory": false,
+                "threshold": 0.0
+              },
+              "Interface_BuriedArea_Fraction": {
+                "higher": true,
+                "mandatory": false,
+                "threshold": 0.0
+              },
+              "Interface_Helix_Fraction": {
+                "higher": false,
+                "mandatory": false,
+                "threshold": "Infinity"
+              },
+              "Interface_Hydrophobicity": {
+                "higher": false,
+                "mandatory": false,
+                "threshold": "Infinity"
+              },
+              "Interface_Loop_Fraction": {
+                "higher": false,
+                "mandatory": false,
+                "threshold": "Infinity"
+              },
+              "Interface_Residues": {
+                "higher": true,
+                "threshold": 0
+              },
+              "Off_Epitope_Contact_Fraction": {
+                "higher": false,
+                "mandatory": false,
+                "threshold": 1.0
+              },
+              "Receptor_Chains_Contacted": {
+                "higher": true,
+                "mandatory": true,
+                "threshold": 0.0
+              },
+              "SS_pLDDT": {
+                "higher": true,
+                "mandatory": false,
+                "threshold": 0.0
+              },
+              "Surface_Hydrophobicity": {
+                "higher": false,
+                "mandatory": false,
+                "threshold": "Infinity"
+              },
+              "Target_RMSD": {
+                "higher": false,
+                "mandatory": false,
+                "threshold": "Infinity"
+              },
+              "Target_pLDDT": {
+                "higher": true,
+                "mandatory": false,
+                "threshold": 0.0
+              },
+              "Unbound_Binder_pLDDT": {
+                "higher": true,
+                "threshold": 0
+              },
+              "i_pAE": {
+                "higher": false,
+                "threshold": 100
+              },
+              "i_pTM": {
+                "higher": true,
+                "threshold": 0
+              },
+              "pTM": {
+                "higher": true,
+                "threshold": 0
+              }
+            },
+            "forced_targeting": false,
+            "hard_target": false,
+            "hash_design_names": true,
+            "kept_sequences": 1,
+            "large_complex_initialization": false,
+            "losses": {
+              "binder_contacts": {
+                "params": {
+                  "chain": "binder",
+                  "prediction_state": "complex"
+                }
+              },
+              "binder_helicity": {
+                "params": {
+                  "chain": "binder",
+                  "prediction_state": "complex"
+                }
+              },
+              "binder_pae": {
+                "params": {
+                  "chain": "binder",
+                  "prediction_state": "complex"
+                }
+              },
+              "compactness": {
+                "params": {
+                  "chain": "binder",
+                  "prediction_state": "complex"
+                }
+              },
+              "interface_contacts": {
+                "params": {
+                  "contacts_per_residue": 2,
+                  "cutoff": 20.0
+                }
+              },
+              "plddt_loss": {
+                "params": {
+                  "chain": "binder",
+                  "prediction_state": "complex"
+                }
+              }
+            },
+            "max_trajectories": 2,
+            "min_iptm_anneal": 0,
+            "min_iptm_final": 0,
+            "min_iptm_harden": 0,
+            "min_iptm_mutate": 0,
+            "min_monomer_plddt_final": 0.7,
+            "min_plddt_anneal": 0,
+            "min_plddt_final": 0,
+            "min_plddt_harden": 0,
+            "min_plddt_mutate": 0,
+            "min_plddt_refine": 0,
+            "min_plddt_screen": 0,
+            "min_receptor_chains_contacted_final": 0,
+            "mpnn_model": "v_48_020",
+            "mpnn_variant": "negative",
+            "number_of_final_designs": 14,
+            "project_folder": "<BENCH_WORK_DIR>",
+            "redesign_interface": false,
+            "relax_accepted_designs": false,
+            "resume": false,
+            "save_binder_monomers": true,
+            "save_design_animations": false,
+            "save_design_frames": false,
+            "save_design_sequences": false,
+            "save_failed_refolds": true,
+            "save_failed_trajectories": true,
+            "save_loss_plots": false,
+            "sequence_candidates": 2,
+            "subbatch_size": "auto",
+            "target": "hIL2R",
+            "target_flexibility": 0.0,
+            "targets": [
+              {
+                "chains": "A,B",
+                "hotspots": "A67,A68,A96,A99,A101,A159,A160,B125,B181,B229-231",
+                "name": "hIL2R",
+                "target_path": "<BENCH_WORK_DIR>"
+              }
+            ],
+            "trajectory_only": false,
+            "use_cueq": false,
+            "use_remat": true,
+            "validation_crop_flank": 5,
+            "validation_recycles": 3,
+            "weights_binder_contacts": 1.0,
+            "weights_binder_helicity": -0.3,
+            "weights_binder_pae": 0.4,
+            "weights_compactness": 0.5,
+            "weights_interface_contacts": 1.0,
+            "weights_interface_pae": 0.1,
+            "weights_iptm_loss": 0.05,
+            "weights_plddt_loss": 0.1,
+            "weights_target_rigidity": 1.0,
+            "workers_per_gpu": 1
+          },
+          "settings_digest": "fe1783d16d72",
+          "settings_path": "<BENCH_WORK_DIR>",
+          "version": "BindCraft 2 v1.0.4"
+        },
+        "nvml_peak_vram_gib": 33.211,
+        "nvml_peak_source": "pid",
+        "metal_peak_phys_footprint_gib": null,
+        "macos_pageouts_delta": null,
+        "metal_env_overrides": {},
+        "gpu_telemetry": {
+          "instrument": "pynvml_50ms",
+          "sample_count": 44759,
+          "pid_samples_seen": 44724,
+          "peak_source": "pid",
+          "baseline_board_gib": 0.594,
+          "peak_board_gib": 33.813,
+          "peak_pid_gib": 33.211,
+          "effective_peak_gib": 33.211,
+          "peak_host_rss_gib": null,
+          "peak_phys_footprint_gib": null,
+          "peak_phys_footprint_sampled_gib": null,
+          "peak_phys_footprint_lifetime_gib": null,
+          "macos_pageouts_before": null,
+          "macos_pageouts_after": null,
+          "macos_pageouts_delta": null,
+          "sm_clock_mhz_p50": 2475.0,
+          "sm_clock_mhz_p95": 2520.0,
+          "power_draw_w_p50": 348.4,
+          "power_draw_w_p95": 352.1,
+          "temp_c_max": 78.0
+        },
+        "effective_env": {
+          "BINDCRAFT_AF2_PARAMS": "<AF2_PARAMS>",
+          "JAX_COMPILATION_CACHE_DIR": "<BENCH_WORK_DIR>",
+          "JAX_PERSISTENT_CACHE_MIN_COMPILE_TIME_SECS": "0",
+          "JAX_PERSISTENT_CACHE_MIN_ENTRY_SIZE_BYTES": "-1"
+        },
+        "effective_allocator": "default",
+        "jax_cache_stats": {
+          "files": 796,
+          "total_mib": 18.18,
+          "large_files_ge_1mib": 4
+        },
+        "jax_cache_before_large_files": 0,
+        "jax_cache_delta_files": 796,
+        "jax_cache_delta_large_files": 4,
+        "jax_cache_hits": 9,
+        "jax_cache_misses": 796,
+        "jax_cache_events": {
+          "/jax/compilation_cache/cache_hits": 9,
+          "/jax/compilation_cache/cache_misses": 796,
+          "/jax/compilation_cache/compile_requests_use_cache": 805,
+          "/jax/compilation_cache/tasks_using_cache": 1
+        },
+        "persistent_cache_hit_verified": false,
+        "error_tail": ""
+      },
+      "pdl1_vhh": {
+        "ok": true,
+        "integrity_errors": [],
+        "returncode": 0,
+        "timed_out": false,
+        "is_concurrent": false,
+        "is_batched": false,
+        "design_batch_size": 1,
+        "batch_summary": [],
+        "effective_workers": 1,
+        "process_wall_s": 831.8676,
+        "launch_to_t1_start_s": 100.813,
+        "campaign_done_s": 826.997,
+        "teardown_s": 4.871,
+        "ttfd_s": 486.095,
+        "t_warm_s": 340.902,
+        "warm_throughput_traj_hr": 10.56,
+        "warm_spread_pct": 0.0,
+        "net_cold_overhead_s": 145.193,
+        "concurrent_throughput_traj_hr": null,
+        "mpnn_start_ts_s": [
+          324.817,
+          733.988
+        ],
+        "completed_trajs": 2,
+        "refolded_count": 8,
+        "refold_accepted_count": 0,
+        "refold_failure_reasons": {
+          "Receptor_Chains_Contacted (not measured)": 8
+        },
+        "design_hashes": [
+          "35e02d68adc3e760",
+          "dafac699c7d8411d"
+        ],
+        "output_hashes": [
+          "3da2286aad77945d",
+          "6d46ba66841fff5e"
+        ],
+        "output_hash_schema_v": 2,
+        "binder_sequences": [
+          "EVQLLESGGGLVQPGGSLRLSCAASGGEMEPFMMQWHRQAPGKGKERVSQIVGETATDYADSVKGRFTISRDNSKNTLYLQMNSLRAEDTAVYYCKQLAYSKRRAEAGQKTKLTPYWGQGTLVTVSS",
+          "EVQLLESGGGLVQPGGSLRLSCAASGSHMQIITMNWHRQAPGKGKEDVSEIFVLFNLTEYADSVKGRFTISRDNSKNTLYLQMNSLRAEDTAVYYCQIRGNPPPDAKPSEDDYTMEKHWGQGTLVTVSS"
+        ],
+        "realized_lengths": [
+          127,
+          129
+        ],
+        "losses_rows_per_traj": [
+          140,
+          140
+        ],
+        "stage_counts_per_traj": [
+          {
+            "screen": 50,
+            "refine": 25,
+            "anneal": 45,
+            "harden": 5,
+            "mutate": 15
+          },
+          {
+            "screen": 50,
+            "refine": 25,
+            "anneal": 45,
+            "harden": 5,
+            "mutate": 15
+          }
+        ],
+        "per_trajectory": [
+          {
+            "trajectory": 1,
+            "design": "design_l127_35e02d68adc3e760",
+            "hash": "35e02d68adc3e760",
+            "Binder_Sequence": "EVQLLESGGGLVQPGGSLRLSCAASGGEMEPFMMQWHRQAPGKGKERVSQIVGETATDYADSVKGRFTISRDNSKNTLYLQMNSLRAEDTAVYYCKQLAYSKRRAEAGQKTKLTPYWGQGTLVTVSS",
+            "output_hash": "3da2286aad77945d",
+            "output_hash_schema_v": 2,
+            "length": 127,
+            "terminated": "",
+            "design_s": 222.9,
+            "start_epoch_s": 1797961925.93,
+            "worker_id": "0.0",
+            "compiled_flag": 1,
+            "refolded_count": 4,
+            "losses_rows": 140,
+            "stage_counts": {
+              "screen": 50,
+              "refine": 25,
+              "anneal": 45,
+              "harden": 5,
+              "mutate": 15
+            },
+            "stage_rounds_valid": true,
+            "header_ts_s": 100.8132,
+            "full_cycle_s": 385.282,
+            "post_design_s": 162.382
+          },
+          {
+            "trajectory": 2,
+            "design": "design_l129_dafac699c7d8411d",
+            "hash": "dafac699c7d8411d",
+            "Binder_Sequence": "EVQLLESGGGLVQPGGSLRLSCAASGSHMQIITMNWHRQAPGKGKEDVSEIFVLFNLTEYADSVKGRFTISRDNSKNTLYLQMNSLRAEDTAVYYCQIRGNPPPDAKPSEDDYTMEKHWGQGTLVTVSS",
+            "output_hash": "6d46ba66841fff5e",
+            "output_hash_schema_v": 2,
+            "length": 129,
+            "terminated": "",
+            "design_s": 247.47,
+            "start_epoch_s": 1797962310.53,
+            "worker_id": "0.0",
+            "compiled_flag": 0,
+            "refolded_count": 4,
+            "losses_rows": 140,
+            "stage_counts": {
+              "screen": 50,
+              "refine": 25,
+              "anneal": 45,
+              "harden": 5,
+              "mutate": 15
+            },
+            "stage_rounds_valid": true,
+            "header_ts_s": 486.0951,
+            "full_cycle_s": 340.902,
+            "post_design_s": 93.432
+          }
+        ],
+        "trajectory_table": "1_Trajectories/!_Trajectories.csv",
+        "refold_table": "2_Refolded/!_Refolded.csv",
+        "campaign_metadata": {
+          "checkpoints": {
+            "<AF2_PARAMS>/params_model_1_multimer_v3.npz": "611da8fc7478928f68de12e8b226260ef1f4ce62bcc29b008572e52f4f212959",
+            "<AF2_PARAMS>/params_model_2_multimer_v3.npz": "51362b0844382ae0f5720c59b81dd13a43eea40fbf9995dd2573bdab88865378",
+            "<AF2_PARAMS>/params_model_3_multimer_v3.npz": "46d9bcad288edc7ad5a6362ee8e5f84307a69712e00e6c36b1ef9daf96ebc9ce",
+            "<AF2_PARAMS>/params_model_4_multimer_v3.npz": "59bdabd2d69c07fe26b37882d544acbd1b9f89f196828f4220da49e0610b572c",
+            "<AF2_PARAMS>/params_model_5_multimer_v3.npz": "917742be5a105d6b80f13f1f13f20459f27ec3fdcd34ea088b359f4502d6177f",
+            "<WORKTREE>/bindcraft/weights/proteinmpnn/weights_negative/v_48_020.npz": "b166276f80a45cb3de24bceb3b47b2f47a60ff654660f09837cd775846411ad1"
+          },
+          "metadata": {
+            "settings_core": "benchmark",
+            "settings_modality": "VHH",
+            "settings_overrides": "core=[\"benchmark\"] project_folder=<BENCH_WORK_DIR> workers_per_gpu=1 resume=false max_trajectories=2 number_of_final_designs=18 sequence_candidates=4 enough_passing_sequences=4 save_failed_refolds=true min_plddt_screen=0 min_plddt_refine=0 min_plddt_anneal=0 min_plddt_harden=0 min_plddt_mutate=0 min_plddt_final=0 min_iptm_anneal=0 min_iptm_harden=0 min_iptm_mutate=0 min_iptm_final=0 confidence_floor=0 min_receptor_chains_contacted_final=0 betasheet_reopt_trigger=1.0 filters.Unbound_Binder_pLDDT.threshold=0 filters.Unbound_Binder_pLDDT.higher=true filters.pTM.threshold=0 filters.pTM.higher=true filters.i_pTM.threshold=0 filters.i_pTM.higher=true filters.i_pAE.threshold=100 filters.i_pAE.higher=false filters.Backbone_Clashes.threshold=9999 filters.Backbone_Clashes.higher=false filters.Interface_Residues.threshold=0 filters.Interface_Residues.higher=true filters.Binder_RMSD.threshold=999 filters.Binder_RMSD.higher=false min_scaffold_sequence_retained_final=0 min_monomer_plddt_final=0 max_off_paratope_contact_final=1.0 filters.Framework_Packing_Fraction.threshold=1.0 filters.Framework_Packing_Fraction.higher=false",
+            "settings_target": "hPDL1"
+          },
+          "resolved": {
+            "binder_chains": [
+              "binder"
+            ],
+            "campaign_seed": 0,
+            "cyclic_offset_mode": "direction",
+            "design_models": [
+              "model_1_multimer_v3",
+              "model_4_multimer_v3",
+              "model_5_multimer_v3"
+            ],
+            "design_stage_steps": {
+              "anneal": 45,
+              "harden": 5,
+              "mutate": 15,
+              "refine": 25,
+              "screen": 50
+            },
+            "length_bucket_size": 32,
+            "oligomer_tie": "symmetric",
+            "validation_model": "multimer",
+            "validation_models": [
+              "model_2_multimer_v3",
+              "model_3_multimer_v3"
+            ]
+          },
+          "revision": "b972681f4910fd4e343f06b70d6b86cde0b22896",
+          "settings": {
+            "aa_bias": {
+              "C": 0.0,
+              "F": 0.9,
+              "W": 0.3,
+              "Y": 0.9
+            },
+            "archive_trajectories": false,
+            "attention_backend": "auto",
+            "autotune": false,
+            "betasheet_reopt_extra_anneal_steps": 0,
+            "betasheet_reopt_extra_refine_steps": 0,
+            "betasheet_reopt_trigger": 1.0,
+            "binder_scaffold": "<BENCH_WORK_DIR>",
+            "campaign_seed": 0,
+            "confidence_floor": 0,
+            "core": [
+              "benchmark"
+            ],
+            "design_dropout": true,
+            "design_models": 3,
+            "design_recycles": 1,
+            "desperation": false,
+            "enough_passing_sequences": 4,
+            "filters": {
+              "All_Atom_Clashes": {
+                "higher": false,
+                "mandatory": false,
+                "threshold": "Infinity"
+              },
+              "Backbone_Clashes": {
+                "higher": false,
+                "threshold": 9999
+              },
+              "Binder_BetaSheet_Fraction": {
+                "higher": false,
+                "mandatory": false,
+                "threshold": "Infinity"
+              },
+              "Binder_Cysteines": {
+                "higher": false,
+                "mandatory": false,
+                "threshold": "Infinity"
+              },
+              "Binder_Disulfides": {
+                "higher": false,
+                "mandatory": false,
+                "threshold": "Infinity"
+              },
+              "Binder_Extinction": {
+                "higher": false,
+                "mandatory": false,
+                "threshold": "Infinity"
+              },
+              "Binder_Free_Cysteines": {
+                "higher": false,
+                "mandatory": false,
+                "threshold": "Infinity"
+              },
+              "Binder_Helix_Fraction": {
+                "higher": false,
+                "mandatory": false,
+                "threshold": "Infinity"
+              },
+              "Binder_Loop_Fraction": {
+                "higher": false,
+                "mandatory": false,
+                "threshold": "Infinity"
+              },
+              "Binder_Mass_kDa": {
+                "higher": false,
+                "mandatory": false,
+                "threshold": "Infinity"
+              },
+              "Binder_Net_Charge": {
+                "higher": false,
+                "mandatory": false,
+                "threshold": "Infinity"
+              },
+              "Binder_RMSD": {
+                "higher": false,
+                "threshold": 999
+              },
+              "Binder_pI": {
+                "higher": false,
+                "mandatory": false,
+                "threshold": "Infinity"
+              },
+              "Epitope_Residues_Contacted": {
+                "higher": true,
+                "mandatory": false,
+                "threshold": 0.0
+              },
+              "Framework_Packing_Fraction": {
+                "higher": false,
+                "threshold": 1.0
+              },
+              "Hotspot_Contact_Fraction": {
+                "higher": true,
+                "mandatory": false,
+                "threshold": 0.0
+              },
+              "Interface_BetaSheet_Fraction": {
+                "higher": false,
+                "mandatory": false,
+                "threshold": "Infinity"
+              },
+              "Interface_BuriedArea": {
+                "higher": true,
+                "mandatory": false,
+                "threshold": 0.0
+              },
+              "Interface_BuriedArea_Fraction": {
+                "higher": true,
+                "mandatory": false,
+                "threshold": 0.0
+              },
+              "Interface_Helix_Fraction": {
+                "higher": false,
+                "mandatory": false,
+                "threshold": "Infinity"
+              },
+              "Interface_Hydrophobicity": {
+                "higher": false,
+                "mandatory": false,
+                "threshold": "Infinity"
+              },
+              "Interface_Loop_Fraction": {
+                "higher": false,
+                "mandatory": false,
+                "threshold": "Infinity"
+              },
+              "Interface_Residues": {
+                "higher": true,
+                "threshold": 0
+              },
+              "Off_Epitope_Contact_Fraction": {
+                "higher": false,
+                "mandatory": false,
+                "threshold": 1.0
+              },
+              "Off_Paratope_Contact_Fraction": {
+                "higher": false,
+                "mandatory": true,
+                "threshold": 1.0
+              },
+              "Receptor_Chains_Contacted": {
+                "higher": true,
+                "mandatory": true,
+                "threshold": 0.0
+              },
+              "SS_pLDDT": {
+                "higher": true,
+                "mandatory": false,
+                "threshold": 0.0
+              },
+              "Scaffold_Framework_RMSD": {
+                "higher": false,
+                "mandatory": false,
+                "params": {
+                  "scaffold": "<BENCH_WORK_DIR>",
+                  "scaffold_edits": "A26!,A27-33,A34!,A35*,A37*,A45*,A47*,A50*,A51!,A52-57(5-7),A58!,A59,A95-96!,A97-99*,A100-114(3-25),A115,A116"
+                },
+                "threshold": "Infinity"
+              },
+              "Scaffold_Sequence_Retained_Fraction": {
+                "higher": true,
+                "mandatory": true,
+                "params": {
+                  "scaffold": "<BENCH_WORK_DIR>",
+                  "scaffold_edits": "A26!,A27-33,A34!,A35*,A37*,A45*,A47*,A50*,A51!,A52-57(5-7),A58!,A59,A95-96!,A97-99*,A100-114(3-25),A115,A116"
+                },
+                "threshold": 0.0
+              },
+              "Surface_Hydrophobicity": {
+                "higher": false,
+                "mandatory": false,
+                "threshold": "Infinity"
+              },
+              "Target_RMSD": {
+                "higher": false,
+                "mandatory": false,
+                "threshold": "Infinity"
+              },
+              "Target_pLDDT": {
+                "higher": true,
+                "mandatory": false,
+                "threshold": 0.0
+              },
+              "Unbound_Binder_pLDDT": {
+                "higher": true,
+                "threshold": 0
+              },
+              "i_pAE": {
+                "higher": false,
+                "threshold": 100
+              },
+              "i_pTM": {
+                "higher": true,
+                "threshold": 0
+              },
+              "pTM": {
+                "higher": true,
+                "threshold": 0
+              }
+            },
+            "forced_targeting": false,
+            "hard_target": false,
+            "hash_design_names": true,
+            "kept_sequences": 1,
+            "large_complex_initialization": false,
+            "losses": {
+              "binder_contacts": {
+                "params": {
+                  "chain": "binder",
+                  "prediction_state": "complex"
+                }
+              },
+              "binder_helicity": {
+                "params": {
+                  "chain": "binder",
+                  "prediction_state": "complex"
+                }
+              },
+              "binder_pae": {
+                "params": {
+                  "chain": "binder",
+                  "prediction_state": "complex"
+                }
+              },
+              "compactness": {
+                "params": {
+                  "chain": "binder",
+                  "prediction_state": "complex"
+                }
+              },
+              "interface_contacts": {
+                "params": {
+                  "contacts_per_residue": 2,
+                  "cutoff": 20.0
+                }
+              },
+              "plddt_loss": {
+                "params": {
+                  "chain": "binder",
+                  "prediction_state": "complex"
+                }
+              }
+            },
+            "max_off_paratope_contact_final": 1.0,
+            "max_trajectories": 2,
+            "min_iptm_anneal": 0,
+            "min_iptm_final": 0,
+            "min_iptm_harden": 0,
+            "min_iptm_mutate": 0,
+            "min_monomer_plddt_final": 0,
+            "min_plddt_anneal": 0,
+            "min_plddt_final": 0,
+            "min_plddt_harden": 0,
+            "min_plddt_mutate": 0,
+            "min_plddt_refine": 0,
+            "min_plddt_screen": 0,
+            "min_receptor_chains_contacted_final": 0,
+            "min_scaffold_sequence_retained_final": 0,
+            "modality": "VHH",
+            "mpnn_model": "v_48_020",
+            "mpnn_variant": "negative",
+            "mutate_positions": "A26!,A27-33,A34!,A35*,A37*,A45*,A47*,A50*,A51!,A52-57(5-7),A58!,A59,A95-96!,A97-99*,A100-114(3-25),A115,A116",
+            "number_of_final_designs": 18,
+            "paratope_conformations": [
+              "extended",
+              "folded_back"
+            ],
+            "project_folder": "<BENCH_WORK_DIR>",
+            "redesign_interface": false,
+            "relax_accepted_designs": false,
+            "resume": false,
+            "save_binder_monomers": true,
+            "save_design_animations": false,
+            "save_design_frames": false,
+            "save_design_sequences": false,
+            "save_failed_refolds": true,
+            "save_failed_trajectories": true,
+            "save_loss_plots": false,
+            "sequence_candidates": 4,
+            "subbatch_size": "auto",
+            "target": "hPDL1",
+            "target_flexibility": 0.0,
+            "targets": [
+              {
+                "chains": "A",
+                "hotspots": "54,56,66,115",
+                "name": "hPDL1",
+                "target_path": "<BENCH_WORK_DIR>"
+              }
+            ],
+            "trajectory_only": false,
+            "use_cueq": false,
+            "use_remat": true,
+            "validation_crop_flank": 5,
+            "validation_model": "multimer",
+            "validation_recycles": 3,
+            "weights_binder_coldspot": 1.0,
+            "weights_binder_contacts": 1.0,
+            "weights_binder_helicity": -0.3,
+            "weights_binder_intra_coldspot": 1.0,
+            "weights_binder_pae": 0.4,
+            "weights_compactness": 0.5,
+            "weights_interface_contacts": 1.0,
+            "weights_interface_pae": 0.1,
+            "weights_iptm_loss": 0.05,
+            "weights_plddt_loss": 0.1,
+            "workers_per_gpu": 1
+          },
+          "settings_digest": "49c9b10cc4e3",
+          "settings_path": "<BENCH_WORK_DIR>",
+          "version": "BindCraft 2 v1.0.4"
+        },
+        "nvml_peak_vram_gib": 8.572,
+        "nvml_peak_source": "pid",
+        "metal_peak_phys_footprint_gib": null,
+        "macos_pageouts_delta": null,
+        "metal_env_overrides": {},
+        "gpu_telemetry": {
+          "instrument": "pynvml_50ms",
+          "sample_count": 15909,
+          "pid_samples_seen": 15873,
+          "peak_source": "pid",
+          "baseline_board_gib": 0.594,
+          "peak_board_gib": 9.174,
+          "peak_pid_gib": 8.572,
+          "effective_peak_gib": 8.572,
+          "peak_host_rss_gib": null,
+          "peak_phys_footprint_gib": null,
+          "peak_phys_footprint_sampled_gib": null,
+          "peak_phys_footprint_lifetime_gib": null,
+          "macos_pageouts_before": null,
+          "macos_pageouts_after": null,
+          "macos_pageouts_delta": null,
+          "sm_clock_mhz_p50": 2520.0,
+          "sm_clock_mhz_p95": 2520.0,
+          "power_draw_w_p50": 223.3,
+          "power_draw_w_p95": 347.5,
+          "temp_c_max": 76.0
+        },
+        "effective_env": {
+          "BINDCRAFT_AF2_PARAMS": "<AF2_PARAMS>",
+          "JAX_COMPILATION_CACHE_DIR": "<BENCH_WORK_DIR>",
+          "JAX_PERSISTENT_CACHE_MIN_COMPILE_TIME_SECS": "0",
+          "JAX_PERSISTENT_CACHE_MIN_ENTRY_SIZE_BYTES": "-1"
+        },
+        "effective_allocator": "default",
+        "jax_cache_stats": {
+          "files": 1309,
+          "total_mib": 29.75,
+          "large_files_ge_1mib": 6
+        },
+        "jax_cache_before_large_files": 0,
+        "jax_cache_delta_files": 1309,
+        "jax_cache_delta_large_files": 6,
+        "jax_cache_hits": 13,
+        "jax_cache_misses": 1309,
+        "jax_cache_events": {
+          "/jax/compilation_cache/cache_hits": 13,
+          "/jax/compilation_cache/cache_misses": 1309,
+          "/jax/compilation_cache/compile_requests_use_cache": 1322,
+          "/jax/compilation_cache/tasks_using_cache": 1
+        },
+        "persistent_cache_hit_verified": false,
+        "error_tail": ""
+      }
+    },
+    "capacity": {
+      "max_unchunked_tested_ok": 617,
+      "first_non_unchunked_len": 768,
+      "first_confirmed_oom_len": 768,
+      "rungs": [
+        {
+          "status": "ok",
+          "ok": true,
+          "integrity_errors": [],
+          "execution_record_source": "missing",
+          "execution_record": null,
+          "provenance": {
+            "git_sha": "b972681f4910fd4e343f06b70d6b86cde0b22896",
+            "git_tree": "4068c80a11ad47e38d35cb16b89c169b8fe2bc85",
+            "device_kind": "NVIDIA L40S",
+            "chip_count": 1,
+            "python": "3.12.3",
+            "jax": "0.11.2",
+            "jaxlib": "0.11.2",
+            "libtpu": null,
+            "checkpoint_fingerprint": {
+              "fingerprint": "f2dd00ed94d5e314",
+              "file_count": 15,
+              "total_bytes": 5587937914
+            },
+            "LIBTPU_INIT_ARGS": "",
+            "XLA_FLAGS": "--xla_gpu_enable_triton_gemm=false",
+            "BC2_ENV": {}
+          },
+          "total_len": 179,
+          "real_len": 179,
+          "grad_padded_len": 179,
+          "cold_total_s": 78.2191,
+          "warm_grad_ms": 597.311,
+          "warm_samples_ms": [
+            589.917,
+            604.706
+          ],
+          "jax_peak_vram_gib": 1.624,
+          "jax_memory_stats": {
+            "bytes_in_use": 402637568,
+            "peak_bytes_in_use": 1743793152,
+            "bytes_reserved": 0,
+            "peak_bytes_reserved": 0
+          },
+          "memory_analysis": {},
+          "hlo_routing": {},
+          "fallback_history": [],
+          "fallback_occurred": false,
+          "tpu_routing": {
+            "is_tpu": false,
+            "requested_attention_backend": "auto",
+            "executed_attention_backend": "cudnn",
+            "executed_subbatch_size": null,
+            "fallback_occurred": false,
+            "tpu_mosaic_expected": false,
+            "tpu_mosaic_verified": null,
+            "tpu_bchunk_expected": false,
+            "tpu_bchunk_verified": null,
+            "has_tc2_tri_attn_call": false,
+            "tc2_tri_attn_count": 0,
+            "other_mosaic_count": 0,
+            "has_bchunk": false,
+            "has_query_chunk": false,
+            "has_mosaic_custom_call": false,
+            "tpu_custom_call_count": 0,
+            "hlo_has_tpu_custom_call": false,
+            "hlo_has_mosaic": false,
+            "hlo_custom_call_targets": [],
+            "mosaic_call_names": [],
+            "native_tpu_routing": null,
+            "tpu_runtime_summary": {}
+          },
+          "device_memory_stats_before": {
+            "num_allocs": 4,
+            "bytes_in_use": 512,
+            "peak_bytes_in_use": 768,
+            "largest_alloc_size": 256,
+            "bytes_limit": 35752247296,
+            "bytes_reserved": 0,
+            "peak_bytes_reserved": 0,
+            "largest_free_block_bytes": 2096384,
+            "pool_bytes": 2097152,
+            "peak_pool_bytes": 2097152
+          },
+          "device_memory_stats_after": {
+            "num_allocs": 6944,
+            "bytes_in_use": 402637568,
+            "peak_bytes_in_use": 1743793152,
+            "largest_alloc_size": 1149466368,
+            "bytes_limit": 35752247296,
+            "bytes_reserved": 0,
+            "peak_bytes_reserved": 0,
+            "largest_free_block_bytes": 2147483648,
+            "pool_bytes": 4297064448,
+            "peak_pool_bytes": 4297064448
+          },
+          "output_summary": {
+            "loss": 17.145355,
+            "loss_finite": true,
+            "grad_l2_norms": {
+              "binder": 2.291145,
+              "target_hPDL1": 6.021618
+            }
+          },
+          "requested_attention_backend": "auto",
+          "policy_attention_backend": "cudnn",
+          "executed_attention_backend": "cudnn",
+          "executed_subbatch_size": null,
+          "tri_mul_mode": "stock",
+          "metal_kernels_active": null,
+          "metal_plugin_sha256": null,
+          "metal_plugin_caps": null,
+          "metal_env_overrides": {},
+          "auto_unchunked_eligible": true,
+          "fast_kernels": false,
+          "backend": "gpu",
+          "effective_env": {
+            "BINDCRAFT_AF2_PARAMS": "<AF2_PARAMS>",
+            "JAX_COMPILATION_CACHE_DIR": "<BENCH_WORK_DIR>",
+            "JAX_PERSISTENT_CACHE_ENABLE_XLA_CACHES": "none",
+            "JAX_PERSISTENT_CACHE_MIN_COMPILE_TIME_SECS": "0",
+            "JAX_PERSISTENT_CACHE_MIN_ENTRY_SIZE_BYTES": "-1",
+            "TPU_SKIP_MDS_QUERY": "1",
+            "XLA_FLAGS": "--xla_gpu_enable_triton_gemm=false"
+          },
+          "effective_allocator": "default",
+          "nvml_peak_vram_gib": 4.49,
+          "nvml_peak_source": "pid",
+          "metal_peak_phys_footprint_gib": null,
+          "macos_pageouts_delta": null,
+          "gpu_telemetry": {
+            "instrument": "pynvml_50ms",
+            "sample_count": 1668,
+            "pid_samples_seen": 1632,
+            "peak_source": "pid",
+            "baseline_board_gib": 0.594,
+            "peak_board_gib": 5.092,
+            "peak_pid_gib": 4.49,
+            "effective_peak_gib": 4.49,
+            "peak_host_rss_gib": null,
+            "peak_phys_footprint_gib": null,
+            "peak_phys_footprint_sampled_gib": null,
+            "peak_phys_footprint_lifetime_gib": null,
+            "macos_pageouts_before": null,
+            "macos_pageouts_after": null,
+            "macos_pageouts_delta": null,
+            "sm_clock_mhz_p50": 2520.0,
+            "sm_clock_mhz_p95": 2520.0,
+            "power_draw_w_p50": 117.1,
+            "power_draw_w_p95": 134.1,
+            "temp_c_max": 59.0
+          }
+        },
+        {
+          "status": "ok",
+          "ok": true,
+          "integrity_errors": [],
+          "execution_record_source": "missing",
+          "execution_record": null,
+          "provenance": {
+            "git_sha": "b972681f4910fd4e343f06b70d6b86cde0b22896",
+            "git_tree": "4068c80a11ad47e38d35cb16b89c169b8fe2bc85",
+            "device_kind": "NVIDIA L40S",
+            "chip_count": 1,
+            "python": "3.12.3",
+            "jax": "0.11.2",
+            "jaxlib": "0.11.2",
+            "libtpu": null,
+            "checkpoint_fingerprint": {
+              "fingerprint": "f2dd00ed94d5e314",
+              "file_count": 15,
+              "total_bytes": 5587937914
+            },
+            "LIBTPU_INIT_ARGS": "",
+            "XLA_FLAGS": "--xla_gpu_enable_triton_gemm=false",
+            "BC2_ENV": {}
+          },
+          "total_len": 457,
+          "real_len": 457,
+          "grad_padded_len": 483,
+          "cold_total_s": 88.7368,
+          "warm_grad_ms": 7328.191,
+          "warm_samples_ms": [
+            7328.042,
+            7328.34
+          ],
+          "jax_peak_vram_gib": 9.7616,
+          "jax_memory_stats": {
+            "bytes_in_use": 402636800,
+            "peak_bytes_in_use": 10481425152,
+            "bytes_reserved": 0,
+            "peak_bytes_reserved": 0
+          },
+          "memory_analysis": {},
+          "hlo_routing": {},
+          "fallback_history": [],
+          "fallback_occurred": false,
+          "tpu_routing": {
+            "is_tpu": false,
+            "requested_attention_backend": "auto",
+            "executed_attention_backend": "cudnn",
+            "executed_subbatch_size": null,
+            "fallback_occurred": false,
+            "tpu_mosaic_expected": false,
+            "tpu_mosaic_verified": null,
+            "tpu_bchunk_expected": false,
+            "tpu_bchunk_verified": null,
+            "has_tc2_tri_attn_call": false,
+            "tc2_tri_attn_count": 0,
+            "other_mosaic_count": 0,
+            "has_bchunk": false,
+            "has_query_chunk": false,
+            "has_mosaic_custom_call": false,
+            "tpu_custom_call_count": 0,
+            "hlo_has_tpu_custom_call": false,
+            "hlo_has_mosaic": false,
+            "hlo_custom_call_targets": [],
+            "mosaic_call_names": [],
+            "native_tpu_routing": null,
+            "tpu_runtime_summary": {}
+          },
+          "device_memory_stats_before": {
+            "num_allocs": 4,
+            "bytes_in_use": 512,
+            "peak_bytes_in_use": 768,
+            "largest_alloc_size": 256,
+            "bytes_limit": 35752247296,
+            "bytes_reserved": 0,
+            "peak_bytes_reserved": 0,
+            "largest_free_block_bytes": 2096384,
+            "pool_bytes": 2097152,
+            "peak_pool_bytes": 2097152
+          },
+          "device_memory_stats_after": {
+            "num_allocs": 7491,
+            "bytes_in_use": 402636800,
+            "peak_bytes_in_use": 10481425152,
+            "largest_alloc_size": 10017790464,
+            "bytes_limit": 35752247296,
+            "bytes_reserved": 0,
+            "peak_bytes_reserved": 0,
+            "largest_free_block_bytes": 17179869184,
+            "pool_bytes": 35435577344,
+            "peak_pool_bytes": 35435577344
+          },
+          "output_summary": {
+            "loss": 14.175184,
+            "loss_finite": true,
+            "grad_l2_norms": {
+              "binder": 0.74487,
+              "target_hIL2R": 4.718889
+            }
+          },
+          "requested_attention_backend": "auto",
+          "policy_attention_backend": "cudnn",
+          "executed_attention_backend": "cudnn",
+          "executed_subbatch_size": null,
+          "tri_mul_mode": "stock",
+          "metal_kernels_active": null,
+          "metal_plugin_sha256": null,
+          "metal_plugin_caps": null,
+          "metal_env_overrides": {},
+          "auto_unchunked_eligible": true,
+          "fast_kernels": false,
+          "backend": "gpu",
+          "effective_env": {
+            "BINDCRAFT_AF2_PARAMS": "<AF2_PARAMS>",
+            "JAX_COMPILATION_CACHE_DIR": "<BENCH_WORK_DIR>",
+            "JAX_PERSISTENT_CACHE_ENABLE_XLA_CACHES": "none",
+            "JAX_PERSISTENT_CACHE_MIN_COMPILE_TIME_SECS": "0",
+            "JAX_PERSISTENT_CACHE_MIN_ENTRY_SIZE_BYTES": "-1",
+            "TPU_SKIP_MDS_QUERY": "1",
+            "XLA_FLAGS": "--xla_gpu_enable_triton_gemm=false"
+          },
+          "effective_allocator": "default",
+          "nvml_peak_vram_gib": 34.145,
+          "nvml_peak_source": "pid",
+          "metal_peak_phys_footprint_gib": null,
+          "macos_pageouts_delta": null,
+          "gpu_telemetry": {
+            "instrument": "pynvml_50ms",
+            "sample_count": 2135,
+            "pid_samples_seen": 2111,
+            "peak_source": "pid",
+            "baseline_board_gib": 0.594,
+            "peak_board_gib": 34.747,
+            "peak_pid_gib": 34.145,
+            "effective_peak_gib": 34.145,
+            "peak_host_rss_gib": null,
+            "peak_phys_footprint_gib": null,
+            "peak_phys_footprint_sampled_gib": null,
+            "peak_phys_footprint_lifetime_gib": null,
+            "macos_pageouts_before": null,
+            "macos_pageouts_after": null,
+            "macos_pageouts_delta": null,
+            "sm_clock_mhz_p50": 2520.0,
+            "sm_clock_mhz_p95": 2520.0,
+            "power_draw_w_p50": 116.9,
+            "power_draw_w_p95": 341.1,
+            "temp_c_max": 67.0
+          }
+        },
+        {
+          "status": "ok",
+          "ok": true,
+          "integrity_errors": [],
+          "execution_record_source": "missing",
+          "execution_record": null,
+          "provenance": {
+            "git_sha": "b972681f4910fd4e343f06b70d6b86cde0b22896",
+            "git_tree": "4068c80a11ad47e38d35cb16b89c169b8fe2bc85",
+            "device_kind": "NVIDIA L40S",
+            "chip_count": 1,
+            "python": "3.12.3",
+            "jax": "0.11.2",
+            "jaxlib": "0.11.2",
+            "libtpu": null,
+            "checkpoint_fingerprint": {
+              "fingerprint": "f2dd00ed94d5e314",
+              "file_count": 15,
+              "total_bytes": 5587937914
+            },
+            "LIBTPU_INIT_ARGS": "",
+            "XLA_FLAGS": "--xla_gpu_enable_triton_gemm=false",
+            "BC2_ENV": {}
+          },
+          "total_len": 617,
+          "real_len": 617,
+          "grad_padded_len": 643,
+          "cold_total_s": 102.251,
+          "warm_grad_ms": 14111.645,
+          "warm_samples_ms": [
+            14110.619,
+            14112.67
+          ],
+          "jax_peak_vram_gib": 18.79,
+          "jax_memory_stats": {
+            "bytes_in_use": 402688512,
+            "peak_bytes_in_use": 20175622656,
+            "bytes_reserved": 0,
+            "peak_bytes_reserved": 0
+          },
+          "memory_analysis": {},
+          "hlo_routing": {},
+          "fallback_history": [],
+          "fallback_occurred": false,
+          "tpu_routing": {
+            "is_tpu": false,
+            "requested_attention_backend": "auto",
+            "executed_attention_backend": "cudnn",
+            "executed_subbatch_size": null,
+            "fallback_occurred": false,
+            "tpu_mosaic_expected": false,
+            "tpu_mosaic_verified": null,
+            "tpu_bchunk_expected": false,
+            "tpu_bchunk_verified": null,
+            "has_tc2_tri_attn_call": false,
+            "tc2_tri_attn_count": 0,
+            "other_mosaic_count": 0,
+            "has_bchunk": false,
+            "has_query_chunk": false,
+            "has_mosaic_custom_call": false,
+            "tpu_custom_call_count": 0,
+            "hlo_has_tpu_custom_call": false,
+            "hlo_has_mosaic": false,
+            "hlo_custom_call_targets": [],
+            "mosaic_call_names": [],
+            "native_tpu_routing": null,
+            "tpu_runtime_summary": {}
+          },
+          "device_memory_stats_before": {
+            "num_allocs": 4,
+            "bytes_in_use": 512,
+            "peak_bytes_in_use": 768,
+            "largest_alloc_size": 256,
+            "bytes_limit": 35752247296,
+            "bytes_reserved": 0,
+            "peak_bytes_reserved": 0,
+            "largest_free_block_bytes": 2096384,
+            "pool_bytes": 2097152,
+            "peak_pool_bytes": 2097152
+          },
+          "device_memory_stats_after": {
+            "num_allocs": 7080,
+            "bytes_in_use": 402688512,
+            "peak_bytes_in_use": 20175622656,
+            "largest_alloc_size": 19635133440,
+            "bytes_limit": 35752247296,
+            "bytes_reserved": 0,
+            "peak_bytes_reserved": 0,
+            "largest_free_block_bytes": 30918311936,
+            "pool_bytes": 35752247296,
+            "peak_pool_bytes": 35752247296
+          },
+          "output_summary": {
+            "loss": 20.342323,
+            "loss_finite": true,
+            "grad_l2_norms": {
+              "binder": 3.883612,
+              "target_hIL2R": 19.728025
+            }
+          },
+          "requested_attention_backend": "auto",
+          "policy_attention_backend": "cudnn",
+          "executed_attention_backend": "cudnn",
+          "executed_subbatch_size": null,
+          "tri_mul_mode": "stock",
+          "metal_kernels_active": null,
+          "metal_plugin_sha256": null,
+          "metal_plugin_caps": null,
+          "metal_env_overrides": {},
+          "auto_unchunked_eligible": true,
+          "fast_kernels": false,
+          "backend": "gpu",
+          "effective_env": {
+            "BINDCRAFT_AF2_PARAMS": "<AF2_PARAMS>",
+            "JAX_COMPILATION_CACHE_DIR": "<BENCH_WORK_DIR>",
+            "JAX_PERSISTENT_CACHE_ENABLE_XLA_CACHES": "none",
+            "JAX_PERSISTENT_CACHE_MIN_COMPILE_TIME_SECS": "0",
+            "JAX_PERSISTENT_CACHE_MIN_ENTRY_SIZE_BYTES": "-1",
+            "TPU_SKIP_MDS_QUERY": "1",
+            "XLA_FLAGS": "--xla_gpu_enable_triton_gemm=false"
+          },
+          "effective_allocator": "default",
+          "nvml_peak_vram_gib": 34.459,
+          "nvml_peak_source": "pid",
+          "metal_peak_phys_footprint_gib": null,
+          "macos_pageouts_delta": null,
+          "gpu_telemetry": {
+            "instrument": "pynvml_50ms",
+            "sample_count": 2668,
+            "pid_samples_seen": 2633,
+            "peak_source": "pid",
+            "baseline_board_gib": 0.594,
+            "peak_board_gib": 35.061,
+            "peak_pid_gib": 34.459,
+            "effective_peak_gib": 34.459,
+            "peak_host_rss_gib": null,
+            "peak_phys_footprint_gib": null,
+            "peak_phys_footprint_sampled_gib": null,
+            "peak_phys_footprint_lifetime_gib": null,
+            "macos_pageouts_before": null,
+            "macos_pageouts_after": null,
+            "macos_pageouts_delta": null,
+            "sm_clock_mhz_p50": 2520.0,
+            "sm_clock_mhz_p95": 2520.0,
+            "power_draw_w_p50": 119.2,
+            "power_draw_w_p95": 343.0,
+            "temp_c_max": 71.0
+          }
+        },
+        {
+          "status": "device_oom",
+          "ok": false,
+          "total_len": 768,
+          "returncode": 1,
+          "timed_out": false,
+          "failed_alloc_gib": 30.74,
+          "nvml_peak_vram_gib": 8.947,
+          "metal_peak_phys_footprint_gib": null,
+          "macos_pageouts_delta": null,
+          "error_tail": "771 padded residues need more than this worker may allocate at subbatch size None; trying a narrower shard\ncudnn attention needs more than this worker may allocate at every subbatch size at 771 padded residues; using the chunked route for this shape instead\nTraceback (most recent call last):\n  File \"<string>\", line 524, in <module>\n  File \"<BENCH_WORK_DIR>\", line 553, in sequence_gradients\n    jax.block_until_ready(((design_loss, prediction_arrays), shared_chain_gradients))\n  File \"<BENCH_WORK_DIR>\", line 2790, in block_until_ready\n    xc.batched_block_until_ready(arrays)\njax.errors.JaxRuntimeError: RESOURCE_EXHAUSTED: Out of memory while trying to allocate 30.74GiB with allocator GPU_0_bfc on device 0. [executable_name='jit_sequence_design_loss'] [tf-allocator-allocation-error='']\n"
+        }
+      ]
+    }
+  },
+  "pairing_verification": {},
+  "replicate_files": [
+    "l40s_48gb_350w_20261222T191804Z_4390_03534d00.json"
+  ],
+  "case_provenance": {
+    "micro": {
+      "small_179": {
+        "timestamp_utc": "2026-12-22T18:13:43.045410+00:00",
+        "git_sha": "b972681f4910fd4e343f06b70d6b86cde0b22896",
+        "hardware_sku": "l40s_48gb_350w",
+        "replicate_file": "l40s_48gb_350w_20261222T191804Z_4390_03534d00.json",
+        "canary_status": null
+      },
+      "medium_457": {
+        "timestamp_utc": "2026-12-22T18:13:43.045410+00:00",
+        "git_sha": "b972681f4910fd4e343f06b70d6b86cde0b22896",
+        "hardware_sku": "l40s_48gb_350w",
+        "replicate_file": "l40s_48gb_350w_20261222T191804Z_4390_03534d00.json",
+        "canary_status": null
+      },
+      "large_617": {
+        "timestamp_utc": "2026-12-22T18:13:43.045410+00:00",
+        "git_sha": "b972681f4910fd4e343f06b70d6b86cde0b22896",
+        "hardware_sku": "l40s_48gb_350w",
+        "replicate_file": "l40s_48gb_350w_20261222T191804Z_4390_03534d00.json",
+        "canary_status": null
+      }
+    },
+    "campaign": {
+      "pdl1_fixed": {
+        "timestamp_utc": "2026-12-22T18:13:43.045410+00:00",
+        "git_sha": "b972681f4910fd4e343f06b70d6b86cde0b22896",
+        "hardware_sku": "l40s_48gb_350w",
+        "replicate_file": "l40s_48gb_350w_20261222T191804Z_4390_03534d00.json",
+        "canary_status": null
+      },
+      "pdl1_varlen": {
+        "timestamp_utc": "2026-12-22T18:13:43.045410+00:00",
+        "git_sha": "b972681f4910fd4e343f06b70d6b86cde0b22896",
+        "hardware_sku": "l40s_48gb_350w",
+        "replicate_file": "l40s_48gb_350w_20261222T191804Z_4390_03534d00.json",
+        "canary_status": null
+      },
+      "il2r_medium": {
+        "timestamp_utc": "2026-12-22T18:13:43.045410+00:00",
+        "git_sha": "b972681f4910fd4e343f06b70d6b86cde0b22896",
+        "hardware_sku": "l40s_48gb_350w",
+        "replicate_file": "l40s_48gb_350w_20261222T191804Z_4390_03534d00.json",
+        "canary_status": null
+      },
+      "pdl1_vhh": {
+        "timestamp_utc": "2026-12-22T18:13:43.045410+00:00",
+        "git_sha": "b972681f4910fd4e343f06b70d6b86cde0b22896",
+        "hardware_sku": "l40s_48gb_350w",
+        "replicate_file": "l40s_48gb_350w_20261222T191804Z_4390_03534d00.json",
+        "canary_status": null
+      }
+    },
+    "capacity": {
+      "max_unchunked_tested_ok": {
+        "timestamp_utc": "2026-12-22T18:13:43.045410+00:00",
+        "git_sha": "b972681f4910fd4e343f06b70d6b86cde0b22896",
+        "hardware_sku": "l40s_48gb_350w",
+        "replicate_file": "l40s_48gb_350w_20261222T191804Z_4390_03534d00.json",
+        "canary_status": null
+      },
+      "first_non_unchunked_len": {
+        "timestamp_utc": "2026-12-22T18:13:43.045410+00:00",
+        "git_sha": "b972681f4910fd4e343f06b70d6b86cde0b22896",
+        "hardware_sku": "l40s_48gb_350w",
+        "replicate_file": "l40s_48gb_350w_20261222T191804Z_4390_03534d00.json",
+        "canary_status": null
+      },
+      "first_confirmed_oom_len": {
+        "timestamp_utc": "2026-12-22T18:13:43.045410+00:00",
+        "git_sha": "b972681f4910fd4e343f06b70d6b86cde0b22896",
+        "hardware_sku": "l40s_48gb_350w",
+        "replicate_file": "l40s_48gb_350w_20261222T191804Z_4390_03534d00.json",
+        "canary_status": null
+      },
+      "rungs": {
+        "timestamp_utc": "2026-12-22T18:13:43.045410+00:00",
+        "git_sha": "b972681f4910fd4e343f06b70d6b86cde0b22896",
+        "hardware_sku": "l40s_48gb_350w",
+        "replicate_file": "l40s_48gb_350w_20261222T191804Z_4390_03534d00.json",
+        "canary_status": null
+      }
+    }
+  }
+}

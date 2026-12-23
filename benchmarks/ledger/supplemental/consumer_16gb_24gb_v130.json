@@ -1,0 +1,1851 @@
+{
+  "schema": "tc2_v130_cuda_consumer_summary_v1",
+  "generated_utc": "2026-12-22T19:50:30.504754+00:00",
+  "target_commit_sha": "835a5a0377ef0daae4ef338a0741cfea15c9c89d",
+  "baseline_commit_sha": "b972681f4910fd4e343f06b70d6b86cde0b22896",
+  "stack_epoch": "cuda13-jax0.11.2-cueq0.14.0-e1",
+  "locked_packages": {
+    "jax": "0.11.2",
+    "jaxlib": "0.11.2",
+    "jax-cuda13-plugin": "0.11.2",
+    "jax-cuda13-pjrt": "0.11.2",
+    "cuequivariance": "0.14.0",
+    "cuequivariance-jax": "0.14.0",
+    "cuequivariance-ops-cu13": "0.14.0",
+    "cuequivariance-ops-jax-cu13": "0.14.0"
+  },
+  "harness_note": "Paired b972681 and v1.3.0 runs executed via benchmarks.suite in clean worktrees (git_dirty=False) on physical 16 GB RTX 5080 and 24 GB RTX 4090 hosts.",
+  "gpus": {
+    "16gb": {
+      "hardware_sku": "nvidia_geforce_rtx_5080_16gb_350w",
+      "gpu_name": "NVIDIA GeForce RTX 5080",
+      "gpu_memory_total_mib": 16303.0,
+      "driver_version": "595.91.07",
+      "power_limit_w": 360.0,
+      "power_default_limit_w": 360.0,
+      "compute_cap": null,
+      "git_dirty": false,
+      "allocator_policy": {
+        "b972681": "default",
+        "v1.3.0": "cuda_async"
+      },
+      "qualification": {
+        "selfcheck_full_rc": 0,
+        "selfcheck_shipped_rc": 0,
+        "pytest_rc": 0,
+        "cuda_qualification_probe": {
+          "ok": true,
+          "selfcheck_rc": 0,
+          "selfcheck_tail": "",
+          "probe": {
+            "backend": "gpu",
+            "is_cuda": true,
+            "kdtree_cuda_boundary_parity": true,
+            "threefry_thread_local_and_bg": true,
+            "direct_api_threefry_context": true,
+            "cli_live_cache_idempotent_and_switch": true,
+            "cueq_tri_attn_available": true,
+            "tri_mul_mode_default": "pg4",
+            "effective_allocator": "cuda_async",
+            "ok": true
+          }
+        }
+      },
+      "micro": {
+        "small_179": {
+          "grad": {
+            "b972681": {
+              "ok": true,
+              "padded_len": 179,
+              "cold_total_s": 63.688,
+              "warm_median_ms": 601.401,
+              "jax_peak_vram_gib": 1.6242,
+              "nvml_peak_vram_gib": 4.477,
+              "executed_attention_backend": "cudnn",
+              "executed_subbatch_size": null,
+              "tri_mul_mode": "stock",
+              "effective_allocator": "default"
+            },
+            "v1.3.0": {
+              "ok": true,
+              "padded_len": 192,
+              "cold_total_s": 41.9242,
+              "warm_median_ms": 297.028,
+              "jax_peak_vram_gib": 1.1068,
+              "nvml_peak_vram_gib": 1.6,
+              "executed_attention_backend": "cudnn",
+              "executed_subbatch_size": null,
+              "tri_mul_mode": "pg4",
+              "effective_allocator": "cuda_async"
+            },
+            "speedup_warm": 2.025,
+            "nvml_delta_gib": -2.877,
+            "oom_to_pass": false
+          },
+          "val": {
+            "b972681": {
+              "ok": true,
+              "padded_len": 192,
+              "cold_total_s": 59.401,
+              "warm_median_ms": 519.742,
+              "jax_peak_vram_gib": 0.6342,
+              "nvml_peak_vram_gib": 1.463,
+              "executed_attention_backend": "cudnn",
+              "executed_subbatch_size": null,
+              "tri_mul_mode": "stock",
+              "effective_allocator": "default"
+            },
+            "v1.3.0": {
+              "ok": true,
+              "padded_len": 192,
+              "cold_total_s": 22.0236,
+              "warm_median_ms": 231.297,
+              "jax_peak_vram_gib": 0.3697,
+              "nvml_peak_vram_gib": 0.83,
+              "executed_attention_backend": "cudnn",
+              "executed_subbatch_size": null,
+              "tri_mul_mode": "pg4",
+              "effective_allocator": "cuda_async"
+            },
+            "speedup_warm": 2.247,
+            "nvml_delta_gib": -0.633,
+            "oom_to_pass": false
+          }
+        },
+        "medium_457": {
+          "grad": {
+            "b972681": {
+              "ok": false,
+              "padded_len": null,
+              "cold_total_s": null,
+              "warm_median_ms": null,
+              "jax_peak_vram_gib": null,
+              "nvml_peak_vram_gib": null,
+              "executed_attention_backend": null,
+              "executed_subbatch_size": null,
+              "tri_mul_mode": null,
+              "effective_allocator": null
+            },
+            "v1.3.0": {
+              "ok": true,
+              "padded_len": 480,
+              "cold_total_s": 50.601,
+              "warm_median_ms": 2729.563,
+              "jax_peak_vram_gib": 5.7829,
+              "nvml_peak_vram_gib": 6.826,
+              "executed_attention_backend": "cudnn",
+              "executed_subbatch_size": null,
+              "tri_mul_mode": "pg4",
+              "effective_allocator": "cuda_async"
+            },
+            "speedup_warm": null,
+            "nvml_delta_gib": null,
+            "oom_to_pass": true
+          },
+          "val": {
+            "b972681": {
+              "ok": true,
+              "padded_len": 480,
+              "cold_total_s": 66.9116,
+              "warm_median_ms": 4020.486,
+              "jax_peak_vram_gib": 1.2158,
+              "nvml_peak_vram_gib": 2.469,
+              "executed_attention_backend": "cudnn",
+              "executed_subbatch_size": 256,
+              "tri_mul_mode": "stock",
+              "effective_allocator": "default"
+            },
+            "v1.3.0": {
+              "ok": true,
+              "padded_len": 480,
+              "cold_total_s": 23.4034,
+              "warm_median_ms": 2200.826,
+              "jax_peak_vram_gib": 0.8774,
+              "nvml_peak_vram_gib": 1.363,
+              "executed_attention_backend": "cudnn",
+              "executed_subbatch_size": null,
+              "tri_mul_mode": "pg4",
+              "effective_allocator": "cuda_async"
+            },
+            "speedup_warm": 1.827,
+            "nvml_delta_gib": -1.106,
+            "oom_to_pass": false
+          }
+        },
+        "large_617": {
+          "grad": {
+            "b972681": {
+              "ok": false,
+              "padded_len": null,
+              "cold_total_s": null,
+              "warm_median_ms": null,
+              "jax_peak_vram_gib": null,
+              "nvml_peak_vram_gib": null,
+              "executed_attention_backend": null,
+              "executed_subbatch_size": null,
+              "tri_mul_mode": null,
+              "effective_allocator": null
+            },
+            "v1.3.0": {
+              "ok": true,
+              "padded_len": 640,
+              "cold_total_s": 96.4059,
+              "warm_median_ms": 6169.654,
+              "jax_peak_vram_gib": 14.2731,
+              "nvml_peak_vram_gib": 14.639,
+              "executed_attention_backend": "cudnn",
+              "executed_subbatch_size": 128,
+              "tri_mul_mode": "pg4",
+              "effective_allocator": "cuda_async"
+            },
+            "speedup_warm": null,
+            "nvml_delta_gib": null,
+            "oom_to_pass": true
+          },
+          "val": {
+            "b972681": {
+              "ok": true,
+              "padded_len": 640,
+              "cold_total_s": 76.2081,
+              "warm_median_ms": 8768.743,
+              "jax_peak_vram_gib": 2.0774,
+              "nvml_peak_vram_gib": 4.484,
+              "executed_attention_backend": "cudnn",
+              "executed_subbatch_size": 256,
+              "tri_mul_mode": "stock",
+              "effective_allocator": "default"
+            },
+            "v1.3.0": {
+              "ok": true,
+              "padded_len": 640,
+              "cold_total_s": 26.1339,
+              "warm_median_ms": 4018.876,
+              "jax_peak_vram_gib": 1.1521,
+              "nvml_peak_vram_gib": 1.613,
+              "executed_attention_backend": "cudnn",
+              "executed_subbatch_size": null,
+              "tri_mul_mode": "pg4",
+              "effective_allocator": "cuda_async"
+            },
+            "speedup_warm": 2.182,
+            "nvml_delta_gib": -2.871,
+            "oom_to_pass": false
+          }
+        }
+      },
+      "campaign": {
+        "pdl1_fixed": {
+          "b972681": {
+            "ok": true,
+            "process_wall_s": 535.6553,
+            "campaign_done_s": 533.074,
+            "ttfd_s": 344.693,
+            "t_warm_s": 94.191,
+            "warm_throughput_traj_hr": 38.22,
+            "net_cold_overhead_s": 250.502,
+            "nvml_peak_vram_gib": 8.518,
+            "effective_allocator": "default",
+            "completed_trajs": 3,
+            "refolded_count": 30,
+            "refold_accepted_count": 0,
+            "design_hashes": [
+              "ee1761a8d2b02b76",
+              "c1cf18c158a4c726",
+              "6dd213556fd06977"
+            ],
+            "realized_lengths": [
+              64,
+              64,
+              64
+            ],
+            "integrity_errors": [],
+            "returncode": 0,
+            "timed_out": false,
+            "error_tail": null
+          },
+          "v1.3.0": {
+            "ok": false,
+            "process_wall_s": 119.0998,
+            "campaign_done_s": null,
+            "ttfd_s": null,
+            "t_warm_s": null,
+            "warm_throughput_traj_hr": null,
+            "net_cold_overhead_s": null,
+            "nvml_peak_vram_gib": 4.67,
+            "effective_allocator": "cuda_async",
+            "completed_trajs": 0,
+            "refolded_count": 0,
+            "refold_accepted_count": 0,
+            "design_hashes": [],
+            "realized_lengths": [],
+            "integrity_errors": [
+              "non-zero returncode=1",
+              "missing trajectory table: !_Trajectories.csv",
+              "missing refolded table: !_Refolded.csv",
+              "completed_trajs=0 != expected 3",
+              "trajectory IDs [] != expected [1, 2, 3]",
+              "refolded_count=0 != expected 30",
+              "realized_lengths=[] != expected [64, 64, 64]"
+            ],
+            "returncode": 1,
+            "timed_out": false,
+            "error_tail": "RESOURCE_EXHAUSTED: Out of memory while trying to allocate 949.81MiB with allocator gpu_async_0 on device 0. [executable_name='jit_sequence_design_loss'] [tf-allocator-allocation-error='']\nTC2_JAX_CACHE_EVENTS:{\"/jax/compilation_cache/cache_hits\": 8, \"/jax/compilation_cache/cache_misses\": 307, \"/jax/compilation_cache/compile_requests_use_cache\": 315, \"/jax/compilation_cache/tasks_using_cache\": 1}\n"
+          },
+          "paired": false,
+          "pairing_issues": [
+            "non-ok arm: parent_ok=True candidate_ok=False",
+            "empty campaign trajectories: parent=3 candidate=0",
+            "empty refolded candidates: parent=30 candidate=0",
+            "trajectory_ids mismatch: parent=[1, 2, 3] vs candidate=[]",
+            "design_hashes mismatch: parent=['ee1761a8d2b02b76', 'c1cf18c158a4c726', '6dd213556fd06977'] vs candidate=[]",
+            "realized_lengths mismatch: parent=[64, 64, 64] vs candidate=[]",
+            "per_traj_refolds missing/mismatch: parent=[10, 10, 10] vs candidate=[]"
+          ],
+          "wall_speedup": null,
+          "ttfd_speedup": null,
+          "warm_thr_speedup": null,
+          "nvml_delta_gib": null,
+          "oom_to_pass": false
+        },
+        "pdl1_varlen": {
+          "b972681": {
+            "ok": true,
+            "process_wall_s": 889.7026,
+            "campaign_done_s": 885.077,
+            "ttfd_s": 357.536,
+            "t_warm_s": 175.847,
+            "warm_throughput_traj_hr": 20.472,
+            "net_cold_overhead_s": 181.689,
+            "nvml_peak_vram_gib": 8.564,
+            "effective_allocator": "default",
+            "completed_trajs": 4,
+            "refolded_count": 8,
+            "refold_accepted_count": 0,
+            "design_hashes": [
+              "1c41f4ee9c1b333d",
+              "280641eb4b07df0e",
+              "cdedc1de8e8cbb51",
+              "81141f8875921d04"
+            ],
+            "realized_lengths": [
+              74,
+              63,
+              70,
+              94
+            ],
+            "integrity_errors": [],
+            "returncode": 0,
+            "timed_out": false,
+            "error_tail": null
+          },
+          "v1.3.0": {
+            "ok": true,
+            "process_wall_s": 335.9633,
+            "campaign_done_s": 333.146,
+            "ttfd_s": 125.969,
+            "t_warm_s": 69.059,
+            "warm_throughput_traj_hr": 52.129,
+            "net_cold_overhead_s": 56.91,
+            "nvml_peak_vram_gib": 4.904,
+            "effective_allocator": "cuda_async",
+            "completed_trajs": 4,
+            "refolded_count": 8,
+            "refold_accepted_count": 0,
+            "design_hashes": [
+              "1c41f4ee9c1b333d",
+              "280641eb4b07df0e",
+              "cdedc1de8e8cbb51",
+              "81141f8875921d04"
+            ],
+            "realized_lengths": [
+              74,
+              63,
+              70,
+              94
+            ],
+            "integrity_errors": [],
+            "returncode": 0,
+            "timed_out": false,
+            "error_tail": null
+          },
+          "paired": true,
+          "pairing_issues": [],
+          "wall_speedup": 2.648,
+          "ttfd_speedup": 2.838,
+          "warm_thr_speedup": 2.546,
+          "nvml_delta_gib": -3.66,
+          "oom_to_pass": false
+        },
+        "il2r_medium": {
+          "b972681": {
+            "ok": false,
+            "process_wall_s": 452.2368,
+            "campaign_done_s": null,
+            "ttfd_s": null,
+            "t_warm_s": null,
+            "warm_throughput_traj_hr": null,
+            "net_cold_overhead_s": null,
+            "nvml_peak_vram_gib": 11.988,
+            "effective_allocator": "default",
+            "completed_trajs": 0,
+            "refolded_count": 0,
+            "refold_accepted_count": 0,
+            "design_hashes": [],
+            "realized_lengths": [],
+            "integrity_errors": [
+              "non-zero returncode=1",
+              "missing trajectory table: !_Trajectories.csv",
+              "missing refolded table: !_Refolded.csv",
+              "completed_trajs=0 != expected 2",
+              "trajectory IDs [] != expected [1, 2]",
+              "refolded_count=0 != expected 4",
+              "realized_lengths=[] != expected [70, 70]"
+            ],
+            "returncode": 1,
+            "timed_out": false,
+            "error_tail": "l_ready(arrays)\njax.errors.JaxRuntimeError: RESOURCE_EXHAUSTED: Out of memory while trying to allocate 6.29GiB with allocator GPU_0_bfc on device 0. [executable_name='jit_sequence_design_loss'] [tf-allocator-allocation-error='']\nTC2_JAX_CACHE_EVENTS:{\"/jax/compilation_cache/cache_misses\": 205, \"/jax/compilation_cache/compile_requests_use_cache\": 205, \"/jax/compilation_cache/tasks_using_cache\": 1}\n"
+          },
+          "v1.3.0": {
+            "ok": true,
+            "process_wall_s": 865.4175,
+            "campaign_done_s": 863.414,
+            "ttfd_s": 493.299,
+            "t_warm_s": 370.115,
+            "warm_throughput_traj_hr": 9.727,
+            "net_cold_overhead_s": 123.184,
+            "nvml_peak_vram_gib": 13.725,
+            "effective_allocator": "cuda_async",
+            "completed_trajs": 2,
+            "refolded_count": 4,
+            "refold_accepted_count": 4,
+            "design_hashes": [
+              "d760cdc95704abae",
+              "b066de5a2a8fd8e6"
+            ],
+            "realized_lengths": [
+              70,
+              70
+            ],
+            "integrity_errors": [],
+            "returncode": 0,
+            "timed_out": false,
+            "error_tail": null
+          },
+          "paired": false,
+          "pairing_issues": [
+            "non-ok arm: parent_ok=False candidate_ok=True",
+            "empty campaign trajectories: parent=0 candidate=2",
+            "empty refolded candidates: parent=0 candidate=4",
+            "trajectory_ids mismatch: parent=[] vs candidate=[1, 2]",
+            "design_hashes mismatch: parent=[] vs candidate=['d760cdc95704abae', 'b066de5a2a8fd8e6']",
+            "realized_lengths mismatch: parent=[] vs candidate=[70, 70]",
+            "per_traj_refolds missing/mismatch: parent=[] vs candidate=[2, 2]"
+          ],
+          "wall_speedup": null,
+          "ttfd_speedup": null,
+          "warm_thr_speedup": null,
+          "nvml_delta_gib": null,
+          "oom_to_pass": true
+        },
+        "pdl1_vhh": {
+          "b972681": {
+            "ok": true,
+            "process_wall_s": 731.0822,
+            "campaign_done_s": 727.504,
+            "ttfd_s": 408.296,
+            "t_warm_s": 319.208,
+            "warm_throughput_traj_hr": 11.278,
+            "net_cold_overhead_s": 89.088,
+            "nvml_peak_vram_gib": 8.541,
+            "effective_allocator": "default",
+            "completed_trajs": 2,
+            "refolded_count": 8,
+            "refold_accepted_count": 0,
+            "design_hashes": [
+              "35e02d68adc3e760",
+              "dafac699c7d8411d"
+            ],
+            "realized_lengths": [
+              127,
+              129
+            ],
+            "integrity_errors": [],
+            "returncode": 0,
+            "timed_out": false,
+            "error_tail": null
+          },
+          "v1.3.0": {
+            "ok": true,
+            "process_wall_s": 257.953,
+            "campaign_done_s": 255.888,
+            "ttfd_s": 164.902,
+            "t_warm_s": 90.986,
+            "warm_throughput_traj_hr": 39.567,
+            "net_cold_overhead_s": 73.916,
+            "nvml_peak_vram_gib": 5.602,
+            "effective_allocator": "cuda_async",
+            "completed_trajs": 2,
+            "refolded_count": 8,
+            "refold_accepted_count": 0,
+            "design_hashes": [
+              "35e02d68adc3e760",
+              "dafac699c7d8411d"
+            ],
+            "realized_lengths": [
+              127,
+              129
+            ],
+            "integrity_errors": [],
+            "returncode": 0,
+            "timed_out": false,
+            "error_tail": null
+          },
+          "paired": true,
+          "pairing_issues": [],
+          "wall_speedup": 2.834,
+          "ttfd_speedup": 2.476,
+          "warm_thr_speedup": 3.508,
+          "nvml_delta_gib": -2.939,
+          "oom_to_pass": false
+        }
+      },
+      "capacity_tier3_unchunked_suite": {
+        "b972681": {
+          "max_unchunked_tested_ok": 179,
+          "first_non_unchunked_len": 457,
+          "first_confirmed_oom_len": 457,
+          "rungs": [
+            {
+              "total_len": 179,
+              "grad_padded_len": 179,
+              "status": "ok",
+              "warm_grad_ms": 590.68,
+              "jax_peak_vram_gib": 1.6242,
+              "nvml_peak_vram_gib": 4.477,
+              "failed_alloc_gib": null,
+              "tri_mul_mode": "stock",
+              "executed_attention_backend": "cudnn",
+              "executed_subbatch_size": null
+            },
+            {
+              "total_len": 457,
+              "grad_padded_len": null,
+              "status": "device_oom",
+              "warm_grad_ms": null,
+              "jax_peak_vram_gib": null,
+              "nvml_peak_vram_gib": 10.371,
+              "failed_alloc_gib": 9.74,
+              "tri_mul_mode": null,
+              "executed_attention_backend": null,
+              "executed_subbatch_size": null
+            }
+          ]
+        },
+        "v1.3.0": {
+          "max_unchunked_tested_ok": 768,
+          "first_non_unchunked_len": 896,
+          "first_confirmed_oom_len": null,
+          "rungs": [
+            {
+              "total_len": 179,
+              "grad_padded_len": 192,
+              "status": "ok",
+              "warm_grad_ms": 289.282,
+              "jax_peak_vram_gib": 1.1069,
+              "nvml_peak_vram_gib": 1.6,
+              "failed_alloc_gib": null,
+              "tri_mul_mode": "pg4",
+              "executed_attention_backend": "cudnn",
+              "executed_subbatch_size": null
+            },
+            {
+              "total_len": 457,
+              "grad_padded_len": 480,
+              "status": "ok",
+              "warm_grad_ms": 2720.079,
+              "jax_peak_vram_gib": 5.783,
+              "nvml_peak_vram_gib": 6.826,
+              "failed_alloc_gib": null,
+              "tri_mul_mode": "pg4",
+              "executed_attention_backend": "cudnn",
+              "executed_subbatch_size": null
+            },
+            {
+              "total_len": 617,
+              "grad_padded_len": 640,
+              "status": "ok",
+              "warm_grad_ms": 5106.606,
+              "jax_peak_vram_gib": 10.1058,
+              "nvml_peak_vram_gib": 11.135,
+              "failed_alloc_gib": null,
+              "tri_mul_mode": "pg4",
+              "executed_attention_backend": "cudnn",
+              "executed_subbatch_size": null
+            },
+            {
+              "total_len": 768,
+              "grad_padded_len": 768,
+              "status": "ok",
+              "warm_grad_ms": 8028.89,
+              "jax_peak_vram_gib": 14.4235,
+              "nvml_peak_vram_gib": 15.445,
+              "failed_alloc_gib": null,
+              "tri_mul_mode": "pg4",
+              "executed_attention_backend": "cudnn",
+              "executed_subbatch_size": null
+            },
+            {
+              "total_len": 896,
+              "grad_padded_len": null,
+              "status": "guard_refusal",
+              "warm_grad_ms": null,
+              "jax_peak_vram_gib": null,
+              "nvml_peak_vram_gib": 13.111,
+              "failed_alloc_gib": null,
+              "tri_mul_mode": null,
+              "executed_attention_backend": null,
+              "executed_subbatch_size": null
+            }
+          ]
+        }
+      },
+      "capacity_probes_fine_and_auto": {
+        "v130_unchunked_fine": {
+          "requested_subbatch_size": null,
+          "max_tested_ok_len": 768,
+          "max_unchunked_ok_len": 768,
+          "first_chunked_len": null,
+          "first_oom_len": null,
+          "rungs": [
+            {
+              "total_len": 480,
+              "grad_padded_len": 480,
+              "status": "ok",
+              "auto_probe_pass": true,
+              "executed_subbatch_size": null,
+              "executed_attention_backend": "cudnn",
+              "tri_mul_mode": "pg4",
+              "cold_total_s": 47.468,
+              "warm_grad_ms": 2723.262,
+              "jax_peak_vram_gib": 5.7829,
+              "nvml_peak_vram_gib": 6.826,
+              "failed_alloc_gib": null
+            },
+            {
+              "total_len": 512,
+              "grad_padded_len": 512,
+              "status": "ok",
+              "auto_probe_pass": true,
+              "executed_subbatch_size": null,
+              "executed_attention_backend": "cudnn",
+              "tri_mul_mode": "pg4",
+              "cold_total_s": 48.576,
+              "warm_grad_ms": 3049.751,
+              "jax_peak_vram_gib": 6.5438,
+              "nvml_peak_vram_gib": 7.547,
+              "failed_alloc_gib": null
+            },
+            {
+              "total_len": 544,
+              "grad_padded_len": 544,
+              "status": "ok",
+              "auto_probe_pass": true,
+              "executed_subbatch_size": null,
+              "executed_attention_backend": "cudnn",
+              "tri_mul_mode": "pg4",
+              "cold_total_s": 49.3261,
+              "warm_grad_ms": 3588.265,
+              "jax_peak_vram_gib": 7.363,
+              "nvml_peak_vram_gib": 8.391,
+              "failed_alloc_gib": null
+            },
+            {
+              "total_len": 608,
+              "grad_padded_len": 608,
+              "status": "ok",
+              "auto_probe_pass": true,
+              "executed_subbatch_size": null,
+              "executed_attention_backend": "cudnn",
+              "tri_mul_mode": "pg4",
+              "cold_total_s": 49.7129,
+              "warm_grad_ms": 4627.533,
+              "jax_peak_vram_gib": 9.1384,
+              "nvml_peak_vram_gib": 10.172,
+              "failed_alloc_gib": null
+            },
+            {
+              "total_len": 640,
+              "grad_padded_len": 640,
+              "status": "ok",
+              "auto_probe_pass": true,
+              "executed_subbatch_size": null,
+              "executed_attention_backend": "cudnn",
+              "tri_mul_mode": "pg4",
+              "cold_total_s": 51.0902,
+              "warm_grad_ms": 5113.172,
+              "jax_peak_vram_gib": 10.1057,
+              "nvml_peak_vram_gib": 11.135,
+              "failed_alloc_gib": null
+            },
+            {
+              "total_len": 768,
+              "grad_padded_len": 768,
+              "status": "ok",
+              "auto_probe_pass": true,
+              "executed_subbatch_size": null,
+              "executed_attention_backend": "cudnn",
+              "tri_mul_mode": "pg4",
+              "cold_total_s": 54.7557,
+              "warm_grad_ms": 8033.529,
+              "jax_peak_vram_gib": 14.4235,
+              "nvml_peak_vram_gib": 15.445,
+              "failed_alloc_gib": null
+            }
+          ]
+        },
+        "b972681_unchunked_fine": {
+          "requested_subbatch_size": null,
+          "max_tested_ok_len": 0,
+          "max_unchunked_ok_len": 0,
+          "first_chunked_len": null,
+          "first_oom_len": 480,
+          "rungs": [
+            {
+              "total_len": 480,
+              "grad_padded_len": null,
+              "status": "device_oom",
+              "auto_probe_pass": false,
+              "executed_subbatch_size": null,
+              "executed_attention_backend": null,
+              "tri_mul_mode": null,
+              "cold_total_s": null,
+              "warm_grad_ms": null,
+              "jax_peak_vram_gib": null,
+              "nvml_peak_vram_gib": 10.371,
+              "failed_alloc_gib": 9.74
+            }
+          ]
+        },
+        "v130_auto_chunked": {
+          "requested_subbatch_size": "auto",
+          "max_tested_ok_len": 640,
+          "max_unchunked_ok_len": 480,
+          "first_chunked_len": 512,
+          "first_oom_len": null,
+          "rungs": [
+            {
+              "total_len": 480,
+              "grad_padded_len": 480,
+              "status": "ok",
+              "auto_probe_pass": true,
+              "executed_subbatch_size": null,
+              "executed_attention_backend": "cudnn",
+              "tri_mul_mode": "pg4",
+              "cold_total_s": 47.8079,
+              "warm_grad_ms": 2721.243,
+              "jax_peak_vram_gib": 5.7829,
+              "nvml_peak_vram_gib": 6.826,
+              "failed_alloc_gib": null
+            },
+            {
+              "total_len": 512,
+              "grad_padded_len": 512,
+              "status": "chunked_fallback",
+              "auto_probe_pass": true,
+              "executed_subbatch_size": 256,
+              "executed_attention_backend": "cudnn",
+              "tri_mul_mode": "pg4",
+              "cold_total_s": 50.9296,
+              "warm_grad_ms": 3756.684,
+              "jax_peak_vram_gib": 9.2105,
+              "nvml_peak_vram_gib": 10.211,
+              "failed_alloc_gib": null
+            },
+            {
+              "total_len": 544,
+              "grad_padded_len": 544,
+              "status": "chunked_fallback",
+              "auto_probe_pass": true,
+              "executed_subbatch_size": 256,
+              "executed_attention_backend": "cudnn",
+              "tri_mul_mode": "pg4",
+              "cold_total_s": 53.598,
+              "warm_grad_ms": 4407.531,
+              "jax_peak_vram_gib": 10.3707,
+              "nvml_peak_vram_gib": 11.432,
+              "failed_alloc_gib": null
+            },
+            {
+              "total_len": 608,
+              "grad_padded_len": 608,
+              "status": "chunked_fallback",
+              "auto_probe_pass": true,
+              "executed_subbatch_size": 256,
+              "executed_attention_backend": "cudnn",
+              "tri_mul_mode": "pg4",
+              "cold_total_s": 55.9063,
+              "warm_grad_ms": 5617.035,
+              "jax_peak_vram_gib": 12.9019,
+              "nvml_peak_vram_gib": 13.268,
+              "failed_alloc_gib": null
+            },
+            {
+              "total_len": 640,
+              "grad_padded_len": 640,
+              "status": "chunked_fallback",
+              "auto_probe_pass": true,
+              "executed_subbatch_size": 128,
+              "executed_attention_backend": "cudnn",
+              "tri_mul_mode": "pg4",
+              "cold_total_s": 93.8298,
+              "warm_grad_ms": 6154.985,
+              "jax_peak_vram_gib": 14.2731,
+              "nvml_peak_vram_gib": 14.639,
+              "failed_alloc_gib": null
+            },
+            {
+              "total_len": 768,
+              "grad_padded_len": null,
+              "status": "guard_refusal",
+              "auto_probe_pass": false,
+              "executed_subbatch_size": null,
+              "executed_attention_backend": null,
+              "tri_mul_mode": null,
+              "cold_total_s": null,
+              "warm_grad_ms": null,
+              "jax_peak_vram_gib": null,
+              "nvml_peak_vram_gib": 14.113,
+              "failed_alloc_gib": null
+            }
+          ]
+        },
+        "b972681_auto_chunked": {
+          "requested_subbatch_size": "auto",
+          "max_tested_ok_len": 0,
+          "max_unchunked_ok_len": 0,
+          "first_chunked_len": null,
+          "first_oom_len": 480,
+          "rungs": [
+            {
+              "total_len": 480,
+              "grad_padded_len": null,
+              "status": "device_oom",
+              "auto_probe_pass": false,
+              "executed_subbatch_size": null,
+              "executed_attention_backend": null,
+              "tri_mul_mode": null,
+              "cold_total_s": null,
+              "warm_grad_ms": null,
+              "jax_peak_vram_gib": null,
+              "nvml_peak_vram_gib": 10.373,
+              "failed_alloc_gib": 8.16
+            }
+          ]
+        }
+      },
+      "max_complex_summary_aa": {
+        "b972681_unchunked_max_aa": 179,
+        "b972681_auto_max_aa": 179,
+        "v130_unchunked_max_aa": 768,
+        "v130_auto_chunked_max_aa": 640
+      },
+      "pdl1_fixed_cold_oom_diagnostic": {
+        "suite_failure_log": "rtx5080_pdl1_fixed_cold_oom.log",
+        "suite_error": "jax.errors.JaxRuntimeError: RESOURCE_EXHAUSTED: Out of memory while trying to allocate 949.81MiB with allocator gpu_async_0 on device 0. [executable_name='jit_sequence_design_loss']",
+        "suite_stage": "trajectory 1 anneal (immediately after screen and refine passed), trajectory.py:280 _consume_pending -> jax.device_get",
+        "repro_cases": [
+          {
+            "name": "default_1t",
+            "n_trajs": 1,
+            "extra_env": {},
+            "ok": true,
+            "oom": false,
+            "returncode": 0,
+            "wall_s": 126.07,
+            "nvml_peak_gib": 4.758,
+            "nvml_peak_mib": 4872.0
+          },
+          {
+            "name": "default_3t",
+            "n_trajs": 3,
+            "extra_env": {},
+            "ok": true,
+            "oom": false,
+            "returncode": 0,
+            "wall_s": 218.53,
+            "nvml_peak_gib": 4.582,
+            "nvml_peak_mib": 4692.0
+          },
+          {
+            "name": "val_batch_0_1t",
+            "n_trajs": 1,
+            "extra_env": {
+              "BC2_CUDA_VAL_BATCH_SIZE": "0"
+            },
+            "ok": true,
+            "oom": false,
+            "returncode": 0,
+            "wall_s": 115.07,
+            "nvml_peak_gib": 4.506,
+            "nvml_peak_mib": 4614.0
+          },
+          {
+            "name": "bg_compile_0_1t",
+            "n_trajs": 1,
+            "extra_env": {
+              "BC2_BG_COMPILE": "0"
+            },
+            "ok": true,
+            "oom": false,
+            "returncode": 0,
+            "wall_s": 160.11,
+            "nvml_peak_gib": 4.592,
+            "nvml_peak_mib": 4702.0
+          }
+        ]
+      },
+      "pdl1_fixed_repro_3t_derived": {
+        "wall_s": 218.53,
+        "nvml_peak_gib": 4.582,
+        "t2_cycle_s": 46.54,
+        "t2_warm_throughput_traj_hr": 77.36,
+        "note": "Derived from monotonic [tc2-compile] timestamps in default_3t.log (t2_end - t2_start); all 4 targeted repros passed 4/4 at 4.51-4.76 GiB."
+      }
+    },
+    "24gb": {
+      "hardware_sku": "nvidia_geforce_rtx_4090_24gb_450w",
+      "gpu_name": "NVIDIA GeForce RTX 4090",
+      "gpu_memory_total_mib": 24564.0,
+      "driver_version": "595.91.07",
+      "power_limit_w": 450.0,
+      "power_default_limit_w": 450.0,
+      "compute_cap": null,
+      "git_dirty": false,
+      "allocator_policy": {
+        "b972681": "default",
+        "v1.3.0": "cuda_async"
+      },
+      "qualification": {
+        "selfcheck_full_rc": 0,
+        "selfcheck_shipped_rc": 0,
+        "pytest_rc": 0,
+        "cuda_qualification_probe": {
+          "ok": true,
+          "selfcheck_rc": 0,
+          "selfcheck_tail": "",
+          "probe": {
+            "backend": "gpu",
+            "is_cuda": true,
+            "kdtree_cuda_boundary_parity": true,
+            "threefry_thread_local_and_bg": true,
+            "direct_api_threefry_context": true,
+            "cli_live_cache_idempotent_and_switch": true,
+            "cueq_tri_attn_available": true,
+            "tri_mul_mode_default": "pg4",
+            "effective_allocator": "cuda_async",
+            "ok": true
+          }
+        }
+      },
+      "micro": {
+        "small_179": {
+          "grad": {
+            "b972681": {
+              "ok": true,
+              "padded_len": 179,
+              "cold_total_s": 57.305,
+              "warm_median_ms": 516.43,
+              "jax_peak_vram_gib": 1.6242,
+              "nvml_peak_vram_gib": 4.451,
+              "executed_attention_backend": "cudnn",
+              "executed_subbatch_size": null,
+              "tri_mul_mode": "stock",
+              "effective_allocator": "default"
+            },
+            "v1.3.0": {
+              "ok": true,
+              "padded_len": 192,
+              "cold_total_s": 39.5284,
+              "warm_median_ms": 311.352,
+              "jax_peak_vram_gib": 1.1,
+              "nvml_peak_vram_gib": 1.57,
+              "executed_attention_backend": "cudnn",
+              "executed_subbatch_size": null,
+              "tri_mul_mode": "pg4",
+              "effective_allocator": "cuda_async"
+            },
+            "speedup_warm": 1.659,
+            "nvml_delta_gib": -2.881,
+            "oom_to_pass": false
+          },
+          "val": {
+            "b972681": {
+              "ok": true,
+              "padded_len": 192,
+              "cold_total_s": 49.6199,
+              "warm_median_ms": 471.605,
+              "jax_peak_vram_gib": 0.6108,
+              "nvml_peak_vram_gib": 1.438,
+              "executed_attention_backend": "cudnn",
+              "executed_subbatch_size": null,
+              "tri_mul_mode": "stock",
+              "effective_allocator": "default"
+            },
+            "v1.3.0": {
+              "ok": true,
+              "padded_len": 192,
+              "cold_total_s": 17.9103,
+              "warm_median_ms": 235.597,
+              "jax_peak_vram_gib": 0.4008,
+              "nvml_peak_vram_gib": 0.865,
+              "executed_attention_backend": "cudnn",
+              "executed_subbatch_size": null,
+              "tri_mul_mode": "pg4",
+              "effective_allocator": "cuda_async"
+            },
+            "speedup_warm": 2.002,
+            "nvml_delta_gib": -0.573,
+            "oom_to_pass": false
+          }
+        },
+        "medium_457": {
+          "grad": {
+            "b972681": {
+              "ok": false,
+              "padded_len": null,
+              "cold_total_s": null,
+              "warm_median_ms": null,
+              "jax_peak_vram_gib": null,
+              "nvml_peak_vram_gib": null,
+              "executed_attention_backend": null,
+              "executed_subbatch_size": null,
+              "tri_mul_mode": null,
+              "effective_allocator": null
+            },
+            "v1.3.0": {
+              "ok": true,
+              "padded_len": 480,
+              "cold_total_s": 72.0486,
+              "warm_median_ms": 2732.167,
+              "jax_peak_vram_gib": 5.93,
+              "nvml_peak_vram_gib": 7.279,
+              "executed_attention_backend": "cudnn",
+              "executed_subbatch_size": null,
+              "tri_mul_mode": "pg4",
+              "effective_allocator": "cuda_async"
+            },
+            "speedup_warm": null,
+            "nvml_delta_gib": null,
+            "oom_to_pass": true
+          },
+          "val": {
+            "b972681": {
+              "ok": true,
+              "padded_len": 480,
+              "cold_total_s": 59.7343,
+              "warm_median_ms": 4068.792,
+              "jax_peak_vram_gib": 1.2969,
+              "nvml_peak_vram_gib": 2.441,
+              "executed_attention_backend": "cudnn",
+              "executed_subbatch_size": 256,
+              "tri_mul_mode": "stock",
+              "effective_allocator": "default"
+            },
+            "v1.3.0": {
+              "ok": true,
+              "padded_len": 480,
+              "cold_total_s": 20.4893,
+              "warm_median_ms": 2057.553,
+              "jax_peak_vram_gib": 0.9089,
+              "nvml_peak_vram_gib": 1.365,
+              "executed_attention_backend": "cudnn",
+              "executed_subbatch_size": null,
+              "tri_mul_mode": "pg4",
+              "effective_allocator": "cuda_async"
+            },
+            "speedup_warm": 1.977,
+            "nvml_delta_gib": -1.076,
+            "oom_to_pass": false
+          }
+        },
+        "large_617": {
+          "grad": {
+            "b972681": {
+              "ok": false,
+              "padded_len": null,
+              "cold_total_s": null,
+              "warm_median_ms": null,
+              "jax_peak_vram_gib": null,
+              "nvml_peak_vram_gib": null,
+              "executed_attention_backend": null,
+              "executed_subbatch_size": null,
+              "tri_mul_mode": null,
+              "effective_allocator": null
+            },
+            "v1.3.0": {
+              "ok": true,
+              "padded_len": 640,
+              "cold_total_s": 73.7934,
+              "warm_median_ms": 5185.466,
+              "jax_peak_vram_gib": 10.3003,
+              "nvml_peak_vram_gib": 11.566,
+              "executed_attention_backend": "cudnn",
+              "executed_subbatch_size": null,
+              "tri_mul_mode": "pg4",
+              "effective_allocator": "cuda_async"
+            },
+            "speedup_warm": null,
+            "nvml_delta_gib": null,
+            "oom_to_pass": true
+          },
+          "val": {
+            "b972681": {
+              "ok": true,
+              "padded_len": 640,
+              "cold_total_s": 70.9717,
+              "warm_median_ms": 8422.939,
+              "jax_peak_vram_gib": 2.5035,
+              "nvml_peak_vram_gib": 4.457,
+              "executed_attention_backend": "cudnn",
+              "executed_subbatch_size": 256,
+              "tri_mul_mode": "stock",
+              "effective_allocator": "default"
+            },
+            "v1.3.0": {
+              "ok": true,
+              "padded_len": 640,
+              "cold_total_s": 21.9878,
+              "warm_median_ms": 3890.949,
+              "jax_peak_vram_gib": 1.2686,
+              "nvml_peak_vram_gib": 1.709,
+              "executed_attention_backend": "cudnn",
+              "executed_subbatch_size": null,
+              "tri_mul_mode": "pg4",
+              "effective_allocator": "cuda_async"
+            },
+            "speedup_warm": 2.165,
+            "nvml_delta_gib": -2.748,
+            "oom_to_pass": false
+          }
+        }
+      },
+      "campaign": {
+        "pdl1_fixed": {
+          "b972681": {
+            "ok": true,
+            "process_wall_s": 459.5898,
+            "campaign_done_s": 457.346,
+            "ttfd_s": 298.162,
+            "t_warm_s": 79.592,
+            "warm_throughput_traj_hr": 45.231,
+            "net_cold_overhead_s": 218.57,
+            "nvml_peak_vram_gib": 8.51,
+            "effective_allocator": "default",
+            "completed_trajs": 3,
+            "refolded_count": 30,
+            "refold_accepted_count": 0,
+            "design_hashes": [
+              "ee1761a8d2b02b76",
+              "c1cf18c158a4c726",
+              "6dd213556fd06977"
+            ],
+            "realized_lengths": [
+              64,
+              64,
+              64
+            ],
+            "integrity_errors": [],
+            "returncode": 0,
+            "timed_out": false,
+            "error_tail": null
+          },
+          "v1.3.0": {
+            "ok": true,
+            "process_wall_s": 215.6396,
+            "campaign_done_s": 214.099,
+            "ttfd_s": 118.619,
+            "t_warm_s": 47.74,
+            "warm_throughput_traj_hr": 75.408,
+            "net_cold_overhead_s": 70.879,
+            "nvml_peak_vram_gib": 5.422,
+            "effective_allocator": "cuda_async",
+            "completed_trajs": 3,
+            "refolded_count": 30,
+            "refold_accepted_count": 0,
+            "design_hashes": [
+              "ee1761a8d2b02b76",
+              "c1cf18c158a4c726",
+              "6dd213556fd06977"
+            ],
+            "realized_lengths": [
+              64,
+              64,
+              64
+            ],
+            "integrity_errors": [],
+            "returncode": 0,
+            "timed_out": false,
+            "error_tail": null
+          },
+          "paired": true,
+          "pairing_issues": [],
+          "wall_speedup": 2.131,
+          "ttfd_speedup": 2.514,
+          "warm_thr_speedup": 1.667,
+          "nvml_delta_gib": -3.088,
+          "oom_to_pass": false
+        },
+        "pdl1_varlen": {
+          "b972681": {
+            "ok": true,
+            "process_wall_s": 765.6184,
+            "campaign_done_s": 761.487,
+            "ttfd_s": 311.184,
+            "t_warm_s": 150.101,
+            "warm_throughput_traj_hr": 23.984,
+            "net_cold_overhead_s": 161.083,
+            "nvml_peak_vram_gib": 8.555,
+            "effective_allocator": "default",
+            "completed_trajs": 4,
+            "refolded_count": 8,
+            "refold_accepted_count": 0,
+            "design_hashes": [
+              "1c41f4ee9c1b333d",
+              "280641eb4b07df0e",
+              "cdedc1de8e8cbb51",
+              "81141f8875921d04"
+            ],
+            "realized_lengths": [
+              74,
+              63,
+              70,
+              94
+            ],
+            "integrity_errors": [],
+            "returncode": 0,
+            "timed_out": false,
+            "error_tail": null
+          },
+          "v1.3.0": {
+            "ok": true,
+            "process_wall_s": 311.1382,
+            "campaign_done_s": 308.921,
+            "ttfd_s": 114.676,
+            "t_warm_s": 64.748,
+            "warm_throughput_traj_hr": 55.6,
+            "net_cold_overhead_s": 49.928,
+            "nvml_peak_vram_gib": 5.334,
+            "effective_allocator": "cuda_async",
+            "completed_trajs": 4,
+            "refolded_count": 8,
+            "refold_accepted_count": 0,
+            "design_hashes": [
+              "1c41f4ee9c1b333d",
+              "280641eb4b07df0e",
+              "cdedc1de8e8cbb51",
+              "81141f8875921d04"
+            ],
+            "realized_lengths": [
+              74,
+              63,
+              70,
+              94
+            ],
+            "integrity_errors": [],
+            "returncode": 0,
+            "timed_out": false,
+            "error_tail": null
+          },
+          "paired": true,
+          "pairing_issues": [],
+          "wall_speedup": 2.461,
+          "ttfd_speedup": 2.714,
+          "warm_thr_speedup": 2.318,
+          "nvml_delta_gib": -3.221,
+          "oom_to_pass": false
+        },
+        "il2r_medium": {
+          "b972681": {
+            "ok": false,
+            "process_wall_s": 183.4681,
+            "campaign_done_s": null,
+            "ttfd_s": null,
+            "t_warm_s": null,
+            "warm_throughput_traj_hr": null,
+            "net_cold_overhead_s": null,
+            "nvml_peak_vram_gib": 17.0,
+            "effective_allocator": "default",
+            "completed_trajs": 0,
+            "refolded_count": 0,
+            "refold_accepted_count": 0,
+            "design_hashes": [],
+            "realized_lengths": [],
+            "integrity_errors": [
+              "non-zero returncode=1",
+              "missing trajectory table: !_Trajectories.csv",
+              "missing refolded table: !_Refolded.csv",
+              "completed_trajs=0 != expected 2",
+              "trajectory IDs [] != expected [1, 2]",
+              "refolded_count=0 != expected 4",
+              "realized_lengths=[] != expected [70, 70]"
+            ],
+            "returncode": 1,
+            "timed_out": false,
+            "error_tail": "_ready(arrays)\njax.errors.JaxRuntimeError: RESOURCE_EXHAUSTED: Out of memory while trying to allocate 11.42GiB with allocator GPU_0_bfc on device 0. [tf-allocator-allocation-error=''] [executable_name='jit_sequence_design_loss']\nTC2_JAX_CACHE_EVENTS:{\"/jax/compilation_cache/cache_misses\": 202, \"/jax/compilation_cache/compile_requests_use_cache\": 202, \"/jax/compilation_cache/tasks_using_cache\": 1}\n"
+          },
+          "v1.3.0": {
+            "ok": true,
+            "process_wall_s": 827.9576,
+            "campaign_done_s": 826.385,
+            "ttfd_s": 456.988,
+            "t_warm_s": 369.397,
+            "warm_throughput_traj_hr": 9.746,
+            "net_cold_overhead_s": 87.591,
+            "nvml_peak_vram_gib": 15.254,
+            "effective_allocator": "cuda_async",
+            "completed_trajs": 2,
+            "refolded_count": 4,
+            "refold_accepted_count": 4,
+            "design_hashes": [
+              "d760cdc95704abae",
+              "b066de5a2a8fd8e6"
+            ],
+            "realized_lengths": [
+              70,
+              70
+            ],
+            "integrity_errors": [],
+            "returncode": 0,
+            "timed_out": false,
+            "error_tail": null
+          },
+          "paired": false,
+          "pairing_issues": [
+            "non-ok arm: parent_ok=False candidate_ok=True",
+            "empty campaign trajectories: parent=0 candidate=2",
+            "empty refolded candidates: parent=0 candidate=4",
+            "trajectory_ids mismatch: parent=[] vs candidate=[1, 2]",
+            "design_hashes mismatch: parent=[] vs candidate=['d760cdc95704abae', 'b066de5a2a8fd8e6']",
+            "realized_lengths mismatch: parent=[] vs candidate=[70, 70]",
+            "per_traj_refolds missing/mismatch: parent=[] vs candidate=[2, 2]"
+          ],
+          "wall_speedup": null,
+          "ttfd_speedup": null,
+          "warm_thr_speedup": null,
+          "nvml_delta_gib": null,
+          "oom_to_pass": true
+        },
+        "pdl1_vhh": {
+          "b972681": {
+            "ok": true,
+            "process_wall_s": 627.1615,
+            "campaign_done_s": 624.001,
+            "ttfd_s": 360.282,
+            "t_warm_s": 263.718,
+            "warm_throughput_traj_hr": 13.651,
+            "net_cold_overhead_s": 96.564,
+            "nvml_peak_vram_gib": 8.533,
+            "effective_allocator": "default",
+            "completed_trajs": 2,
+            "refolded_count": 8,
+            "refold_accepted_count": 0,
+            "design_hashes": [
+              "35e02d68adc3e760",
+              "dafac699c7d8411d"
+            ],
+            "realized_lengths": [
+              127,
+              129
+            ],
+            "integrity_errors": [],
+            "returncode": 0,
+            "timed_out": false,
+            "error_tail": null
+          },
+          "v1.3.0": {
+            "ok": true,
+            "process_wall_s": 248.4561,
+            "campaign_done_s": 246.753,
+            "ttfd_s": 156.285,
+            "t_warm_s": 90.468,
+            "warm_throughput_traj_hr": 39.793,
+            "net_cold_overhead_s": 65.817,
+            "nvml_peak_vram_gib": 6.018,
+            "effective_allocator": "cuda_async",
+            "completed_trajs": 2,
+            "refolded_count": 8,
+            "refold_accepted_count": 0,
+            "design_hashes": [
+              "35e02d68adc3e760",
+              "dafac699c7d8411d"
+            ],
+            "realized_lengths": [
+              127,
+              129
+            ],
+            "integrity_errors": [],
+            "returncode": 0,
+            "timed_out": false,
+            "error_tail": null
+          },
+          "paired": true,
+          "pairing_issues": [],
+          "wall_speedup": 2.524,
+          "ttfd_speedup": 2.305,
+          "warm_thr_speedup": 2.915,
+          "nvml_delta_gib": -2.515,
+          "oom_to_pass": false
+        }
+      },
+      "capacity_tier3_unchunked_suite": {
+        "b972681": {
+          "max_unchunked_tested_ok": 179,
+          "first_non_unchunked_len": 457,
+          "first_confirmed_oom_len": 457,
+          "rungs": [
+            {
+              "total_len": 179,
+              "grad_padded_len": 179,
+              "status": "ok",
+              "warm_grad_ms": 515.371,
+              "jax_peak_vram_gib": 1.6242,
+              "nvml_peak_vram_gib": 4.451,
+              "failed_alloc_gib": null,
+              "tri_mul_mode": "stock",
+              "executed_attention_backend": "cudnn",
+              "executed_subbatch_size": null
+            },
+            {
+              "total_len": 457,
+              "grad_padded_len": null,
+              "status": "device_oom",
+              "warm_grad_ms": null,
+              "jax_peak_vram_gib": null,
+              "nvml_peak_vram_gib": 17.996,
+              "failed_alloc_gib": 9.33,
+              "tri_mul_mode": null,
+              "executed_attention_backend": null,
+              "executed_subbatch_size": null
+            }
+          ]
+        },
+        "v1.3.0": {
+          "max_unchunked_tested_ok": 896,
+          "first_non_unchunked_len": 1024,
+          "first_confirmed_oom_len": null,
+          "rungs": [
+            {
+              "total_len": 179,
+              "grad_padded_len": 192,
+              "status": "ok",
+              "warm_grad_ms": 311.537,
+              "jax_peak_vram_gib": 1.1,
+              "nvml_peak_vram_gib": 1.57,
+              "failed_alloc_gib": null,
+              "tri_mul_mode": "pg4",
+              "executed_attention_backend": "cudnn",
+              "executed_subbatch_size": null
+            },
+            {
+              "total_len": 457,
+              "grad_padded_len": 480,
+              "status": "ok",
+              "warm_grad_ms": 2730.144,
+              "jax_peak_vram_gib": 5.93,
+              "nvml_peak_vram_gib": 7.311,
+              "failed_alloc_gib": null,
+              "tri_mul_mode": "pg4",
+              "executed_attention_backend": "cudnn",
+              "executed_subbatch_size": null
+            },
+            {
+              "total_len": 617,
+              "grad_padded_len": 640,
+              "status": "ok",
+              "warm_grad_ms": 5179.484,
+              "jax_peak_vram_gib": 10.3004,
+              "nvml_peak_vram_gib": 11.566,
+              "failed_alloc_gib": null,
+              "tri_mul_mode": "pg4",
+              "executed_attention_backend": "cudnn",
+              "executed_subbatch_size": null
+            },
+            {
+              "total_len": 768,
+              "grad_padded_len": 768,
+              "status": "ok",
+              "warm_grad_ms": 8125.8,
+              "jax_peak_vram_gib": 14.7413,
+              "nvml_peak_vram_gib": 16.33,
+              "failed_alloc_gib": null,
+              "tri_mul_mode": "pg4",
+              "executed_attention_backend": "cudnn",
+              "executed_subbatch_size": null
+            },
+            {
+              "total_len": 896,
+              "grad_padded_len": 896,
+              "status": "ok",
+              "warm_grad_ms": 11856.359,
+              "jax_peak_vram_gib": 18.6009,
+              "nvml_peak_vram_gib": 20.303,
+              "failed_alloc_gib": null,
+              "tri_mul_mode": "pg4",
+              "executed_attention_backend": "cudnn",
+              "executed_subbatch_size": null
+            },
+            {
+              "total_len": 1024,
+              "grad_padded_len": null,
+              "status": "guard_refusal",
+              "warm_grad_ms": null,
+              "jax_peak_vram_gib": null,
+              "nvml_peak_vram_gib": 23.49,
+              "failed_alloc_gib": null,
+              "tri_mul_mode": null,
+              "executed_attention_backend": null,
+              "executed_subbatch_size": null
+            }
+          ]
+        }
+      },
+      "capacity_probes_fine_and_auto": {
+        "v130_unchunked_fine": {
+          "requested_subbatch_size": null,
+          "max_tested_ok_len": 768,
+          "max_unchunked_ok_len": 768,
+          "first_chunked_len": null,
+          "first_oom_len": null,
+          "rungs": [
+            {
+              "total_len": 480,
+              "grad_padded_len": 480,
+              "status": "ok",
+              "auto_probe_pass": true,
+              "executed_subbatch_size": null,
+              "executed_attention_backend": "cudnn",
+              "tri_mul_mode": "pg4",
+              "cold_total_s": 68.6928,
+              "warm_grad_ms": 2727.664,
+              "jax_peak_vram_gib": 5.9299,
+              "nvml_peak_vram_gib": 7.279,
+              "failed_alloc_gib": null
+            },
+            {
+              "total_len": 512,
+              "grad_padded_len": 512,
+              "status": "ok",
+              "auto_probe_pass": true,
+              "executed_subbatch_size": null,
+              "executed_attention_backend": "cudnn",
+              "tri_mul_mode": "pg4",
+              "cold_total_s": 70.3844,
+              "warm_grad_ms": 3059.02,
+              "jax_peak_vram_gib": 6.7228,
+              "nvml_peak_vram_gib": 7.975,
+              "failed_alloc_gib": null
+            },
+            {
+              "total_len": 544,
+              "grad_padded_len": 544,
+              "status": "ok",
+              "auto_probe_pass": true,
+              "executed_subbatch_size": null,
+              "executed_attention_backend": "cudnn",
+              "tri_mul_mode": "pg4",
+              "cold_total_s": 68.7547,
+              "warm_grad_ms": 3583.711,
+              "jax_peak_vram_gib": 7.5635,
+              "nvml_peak_vram_gib": 8.932,
+              "failed_alloc_gib": null
+            },
+            {
+              "total_len": 608,
+              "grad_padded_len": 608,
+              "status": "ok",
+              "auto_probe_pass": true,
+              "executed_subbatch_size": null,
+              "executed_attention_backend": "cudnn",
+              "tri_mul_mode": "pg4",
+              "cold_total_s": 68.9452,
+              "warm_grad_ms": 4673.555,
+              "jax_peak_vram_gib": 9.3971,
+              "nvml_peak_vram_gib": 10.639,
+              "failed_alloc_gib": null
+            },
+            {
+              "total_len": 640,
+              "grad_padded_len": 640,
+              "status": "ok",
+              "auto_probe_pass": true,
+              "executed_subbatch_size": null,
+              "executed_attention_backend": "cudnn",
+              "tri_mul_mode": "pg4",
+              "cold_total_s": 71.2391,
+              "warm_grad_ms": 5178.768,
+              "jax_peak_vram_gib": 10.3003,
+              "nvml_peak_vram_gib": 11.564,
+              "failed_alloc_gib": null
+            },
+            {
+              "total_len": 768,
+              "grad_padded_len": 768,
+              "status": "ok",
+              "auto_probe_pass": true,
+              "executed_subbatch_size": null,
+              "executed_attention_backend": "cudnn",
+              "tri_mul_mode": "pg4",
+              "cold_total_s": 106.9859,
+              "warm_grad_ms": 8104.711,
+              "jax_peak_vram_gib": 14.7413,
+              "nvml_peak_vram_gib": 16.33,
+              "failed_alloc_gib": null
+            }
+          ]
+        },
+        "b972681_unchunked_fine": {
+          "requested_subbatch_size": null,
+          "max_tested_ok_len": 0,
+          "max_unchunked_ok_len": 0,
+          "first_chunked_len": null,
+          "first_oom_len": 480,
+          "rungs": [
+            {
+              "total_len": 480,
+              "grad_padded_len": null,
+              "status": "device_oom",
+              "auto_probe_pass": false,
+              "executed_subbatch_size": null,
+              "executed_attention_backend": null,
+              "tri_mul_mode": null,
+              "cold_total_s": null,
+              "warm_grad_ms": null,
+              "jax_peak_vram_gib": null,
+              "nvml_peak_vram_gib": 17.996,
+              "failed_alloc_gib": 9.33
+            }
+          ]
+        },
+        "v130_auto_chunked": {
+          "requested_subbatch_size": "auto",
+          "max_tested_ok_len": 896,
+          "max_unchunked_ok_len": 640,
+          "first_chunked_len": 768,
+          "first_oom_len": null,
+          "rungs": [
+            {
+              "total_len": 480,
+              "grad_padded_len": 480,
+              "status": "ok",
+              "auto_probe_pass": true,
+              "executed_subbatch_size": null,
+              "executed_attention_backend": "cudnn",
+              "tri_mul_mode": "pg4",
+              "cold_total_s": 68.3201,
+              "warm_grad_ms": 2729.939,
+              "jax_peak_vram_gib": 5.9299,
+              "nvml_peak_vram_gib": 7.279,
+              "failed_alloc_gib": null
+            },
+            {
+              "total_len": 512,
+              "grad_padded_len": 512,
+              "status": "ok",
+              "auto_probe_pass": true,
+              "executed_subbatch_size": null,
+              "executed_attention_backend": "cudnn",
+              "tri_mul_mode": "pg4",
+              "cold_total_s": 70.9418,
+              "warm_grad_ms": 3064.184,
+              "jax_peak_vram_gib": 6.7228,
+              "nvml_peak_vram_gib": 7.975,
+              "failed_alloc_gib": null
+            },
+            {
+              "total_len": 544,
+              "grad_padded_len": 544,
+              "status": "ok",
+              "auto_probe_pass": true,
+              "executed_subbatch_size": null,
+              "executed_attention_backend": "cudnn",
+              "tri_mul_mode": "pg4",
+              "cold_total_s": 67.9059,
+              "warm_grad_ms": 3587.009,
+              "jax_peak_vram_gib": 7.5635,
+              "nvml_peak_vram_gib": 8.932,
+              "failed_alloc_gib": null
+            },
+            {
+              "total_len": 608,
+              "grad_padded_len": 608,
+              "status": "ok",
+              "auto_probe_pass": true,
+              "executed_subbatch_size": null,
+              "executed_attention_backend": "cudnn",
+              "tri_mul_mode": "pg4",
+              "cold_total_s": 70.7702,
+              "warm_grad_ms": 4677.157,
+              "jax_peak_vram_gib": 9.3971,
+              "nvml_peak_vram_gib": 10.639,
+              "failed_alloc_gib": null
+            },
+            {
+              "total_len": 640,
+              "grad_padded_len": 640,
+              "status": "ok",
+              "auto_probe_pass": true,
+              "executed_subbatch_size": null,
+              "executed_attention_backend": "cudnn",
+              "tri_mul_mode": "pg4",
+              "cold_total_s": 70.9119,
+              "warm_grad_ms": 5182.538,
+              "jax_peak_vram_gib": 10.3003,
+              "nvml_peak_vram_gib": 11.564,
+              "failed_alloc_gib": null
+            },
+            {
+              "total_len": 768,
+              "grad_padded_len": 768,
+              "status": "chunked_fallback",
+              "auto_probe_pass": true,
+              "executed_subbatch_size": 256,
+              "executed_attention_backend": "cudnn",
+              "tri_mul_mode": "pg4",
+              "cold_total_s": 144.1036,
+              "warm_grad_ms": 9966.295,
+              "jax_peak_vram_gib": 20.4606,
+              "nvml_peak_vram_gib": 20.875,
+              "failed_alloc_gib": null
+            },
+            {
+              "total_len": 896,
+              "grad_padded_len": 896,
+              "status": "chunked_fallback",
+              "auto_probe_pass": true,
+              "executed_subbatch_size": 128,
+              "executed_attention_backend": "cudnn",
+              "tri_mul_mode": "pg4",
+              "cold_total_s": 153.0728,
+              "warm_grad_ms": 14554.29,
+              "jax_peak_vram_gib": 20.1492,
+              "nvml_peak_vram_gib": 23.125,
+              "failed_alloc_gib": null
+            },
+            {
+              "total_len": 1024,
+              "grad_padded_len": null,
+              "status": "guard_refusal",
+              "auto_probe_pass": false,
+              "executed_subbatch_size": null,
+              "executed_attention_backend": null,
+              "tri_mul_mode": null,
+              "cold_total_s": null,
+              "warm_grad_ms": null,
+              "jax_peak_vram_gib": null,
+              "nvml_peak_vram_gib": 23.428,
+              "failed_alloc_gib": null
+            }
+          ]
+        },
+        "b972681_auto_chunked": {
+          "requested_subbatch_size": "auto",
+          "max_tested_ok_len": 0,
+          "max_unchunked_ok_len": 0,
+          "first_chunked_len": null,
+          "first_oom_len": 480,
+          "rungs": [
+            {
+              "total_len": 480,
+              "grad_padded_len": null,
+              "status": "device_oom",
+              "auto_probe_pass": false,
+              "executed_subbatch_size": null,
+              "executed_attention_backend": null,
+              "tri_mul_mode": null,
+              "cold_total_s": null,
+              "warm_grad_ms": null,
+              "jax_peak_vram_gib": null,
+              "nvml_peak_vram_gib": 17.996,
+              "failed_alloc_gib": 9.33
+            }
+          ]
+        }
+      },
+      "max_complex_summary_aa": {
+        "b972681_unchunked_max_aa": 179,
+        "b972681_auto_max_aa": 179,
+        "v130_unchunked_max_aa": 896,
+        "v130_auto_chunked_max_aa": 896
+      },
+      "hil2r_large_544aa": {
+        "b972681": {
+          "ok": false,
+          "process_wall_s": 2400.7662,
+          "campaign_done_s": null,
+          "ttfd_s": null,
+          "t_warm_s": null,
+          "warm_throughput_traj_hr": null,
+          "net_cold_overhead_s": null,
+          "nvml_peak_vram_gib": 18.771,
+          "effective_allocator": "default",
+          "completed_trajs": 1,
+          "refolded_count": 2,
+          "refold_accepted_count": 2,
+          "design_hashes": [
+            "6335c3f2a4fc2cbb"
+          ],
+          "realized_lengths": [
+            157
+          ],
+          "integrity_errors": [
+            "non-zero returncode=-9",
+            "process timed out",
+            "completed_trajs=1 != expected 2",
+            "trajectory IDs [1] != expected [1, 2]",
+            "refolded_count=2 != expected 4",
+            "realized_lengths=[157] != expected [157, 157]",
+            "missing stdout 'campaign done:' timing marker",
+            "missing monotonic full_cycle_s for trajectories [1]",
+            "missing monotonic ttfd_s timing",
+            "missing monotonic t_warm_s timing"
+          ],
+          "returncode": -9,
+          "timed_out": true,
+          "error_tail": "Off_Epitope_Contact_Fraction=0.0     Receptor_Chains_Contacted=1    Target_pLDDT=0.96    i_pAE=0.9     i_pTM=0.16    pLDDT=0.63    pTM=0.67  \n  2 of 2 redesigns passed, keeping the best 1 by i_pDAE: candidate 2 (0.0)\n\n=== trajectory 2 | design_l157_4ba1b71f43f43dee | accepted 1/14 ===\n  passed screen design stage  i_pTM=0.33    pLDDT=0.47  \n  passed refine design stage  i_pTM=0.23    pLDDT=0.62  \n"
+        },
+        "v1.3.0": {
+          "ok": true,
+          "process_wall_s": 1060.8338,
+          "campaign_done_s": 1059.332,
+          "ttfd_s": 572.96,
+          "t_warm_s": 486.372,
+          "warm_throughput_traj_hr": 7.402,
+          "net_cold_overhead_s": 86.588,
+          "nvml_peak_vram_gib": 17.975,
+          "effective_allocator": "cuda_async",
+          "completed_trajs": 2,
+          "refolded_count": 4,
+          "refold_accepted_count": 4,
+          "design_hashes": [
+            "6335c3f2a4fc2cbb",
+            "4ba1b71f43f43dee"
+          ],
+          "realized_lengths": [
+            157,
+            157
+          ],
+          "integrity_errors": [],
+          "returncode": 0,
+          "timed_out": false,
+          "error_tail": null
+        },
+        "pairing": {
+          "paired": false,
+          "reason": "base_or_cand_not_ok",
+          "base_ok": false,
+          "cand_ok": true
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,319 @@
+{
+  "schema_version": 1,
+  "turbocraft2_version": "v1.3.0",
+  "git_sha": "835a5a0377ef0daae4ef338a0741cfea15c9c89d",
+  "corpus": "wt1_campaign (8 designs, 4-chain HLA-A*02:01 + beta2m + WT1 9-mer + binder, --no-msa, 19 recycles x 5 samples x 200 steps)",
+  "pose_gate_schema": "interface_v1 (epitope <10A N/CA/C/O align, iB_RMSD <= 2.5A, Fnat >= 0.50, Epitope_RMSD <= 2.5A)",
+  "backends": {
+    "cuda_rtx_pro_6000": {
+      "engine": "colabfold-cuda cf-af3 @ 0fa78b37 (int8 weights)",
+      "wall_s": 97.73,
+      "s_per_design": 12.22,
+      "designs_per_hr": 294.69,
+      "ok_count": 7,
+      "pose_mismatch_count": 1,
+      "clash_count": 0
+    },
+    "tpu_v6e_1": {
+      "engine": "bindcraft._mol1_tpu + colabfold-cpp @ 5a877db af3-featurise (mol1.int8.bin.zst)",
+      "cold_wall_s": 305.664,
+      "warm_batch_wall_s": 184.918,
+      "warm_s_per_design": 23.11,
+      "warm_designs_per_hr": 155.74,
+      "v6e_4_batch_wall_s": 377.829,
+      "ok_count": 8,
+      "pose_mismatch_count": 0,
+      "clash_count": 0,
+      "csv_byte_identical_cold_warm_4chip": true,
+      "vfio_handoff_pdl1_smoke": {
+        "ok": true,
+        "status": "ok",
+        "i_ptm": 0.892,
+        "ib_rmsd": 1.66,
+        "epitope_rmsd": 1.4,
+        "fnat": 0.82,
+        "pose_rmsd": 1.42
+      }
+    },
+    "metal_apple_m5_max": {
+      "engine": "colabfold-metal cf-af3 @ f44d58d1 (half storage, fp32 accum; identical on upstream 6891dfd)",
+      "wall_s": 393.7,
+      "s_per_design": 49.21,
+      "designs_per_hr": 73.15,
+      "offline_regate_max_rmsd_1_5_s": 2.33,
+      "offline_regate_no_pose_gate_s": 0.91,
+      "ok_count": 0,
+      "pose_mismatch_count": 8,
+      "spearman_iptm_vs_bc2": 0.9222,
+      "caveat": "Upstream colabfold-metal uses IEEE FP16 (half) storage in af3.metal, which suffers diffusion coordinate drift on this 4-chain pMHC complex (Epitope_RMSD 11.9-13.5 A, CA-CA 0.27-7.96 A) despite strong confidence ranking (Mol1_i_pTM 0.908 top-2). TurboCraft2's interface_v1 pose gate correctly detects and flags all 8 distorted poses."
+    }
+  },
+  "cuda_vs_tpu_parity_passing_7": {
+    "exact_rank_order_agreement": true,
+    "max_abs_delta_iptm": 0.016,
+    "median_abs_delta_iptm": 0.002,
+    "max_abs_delta_ib_rmsd_a": 0.2,
+    "median_abs_delta_ib_rmsd_a": 0.16,
+    "max_abs_delta_fnat": 0.038,
+    "max_abs_delta_epitope_rmsd_a": 0.057,
+    "interface_v1_rescue_highlight": "WT-VLD-A02-rht_l115_s49740_mpnn3 had global Pose_RMSD=3.24 A (CUDA) / 3.25 A (TPU), which would have been falsely rejected by v1.1.0's 2.5 A global gate, but passes cleanly under v1.3.0 interface_v1 (iB_RMSD=0.67 / 0.81 A, Fnat=0.827 / 0.846, R_E=0.48 / 0.51 A)."
+  },
+  "per_design": [
+    {
+      "design": "WT-VLD-A02-rht_l147_s285339_mpnn3",
+      "bc2_rank": 2,
+      "bc2_i_pdae": 0.91,
+      "cuda": {
+        "rank": 1,
+        "status": "ok",
+        "i_ptm": 0.959,
+        "ib_rmsd": 1.03,
+        "fnat": 0.886,
+        "epitope_rmsd": 0.343,
+        "pose_rmsd": 1.73
+      },
+      "tpu_v6e": {
+        "rank": 1,
+        "status": "ok",
+        "i_ptm": 0.957,
+        "ib_rmsd": 1.23,
+        "fnat": 0.899,
+        "epitope_rmsd": 0.364,
+        "pose_rmsd": 1.77
+      },
+      "metal_m5_max": {
+        "rank": 2,
+        "status": "pose_mismatch",
+        "i_ptm": 0.908,
+        "ib_rmsd": 14.03,
+        "fnat": 0.316,
+        "epitope_rmsd": 12.16,
+        "pose_rmsd": 15.84
+      }
+    },
+    {
+      "design": "WT-VLD-A02-rht_l147_s285339_mpnn4",
+      "bc2_rank": 3,
+      "bc2_i_pdae": 0.9,
+      "cuda": {
+        "rank": 2,
+        "status": "ok",
+        "i_ptm": 0.949,
+        "ib_rmsd": 0.941,
+        "fnat": 0.864,
+        "epitope_rmsd": 0.478,
+        "pose_rmsd": 1.38
+      },
+      "tpu_v6e": {
+        "rank": 2,
+        "status": "ok",
+        "i_ptm": 0.949,
+        "ib_rmsd": 0.982,
+        "fnat": 0.852,
+        "epitope_rmsd": 0.462,
+        "pose_rmsd": 1.39
+      },
+      "metal_m5_max": {
+        "rank": 3,
+        "status": "pose_mismatch",
+        "i_ptm": 0.888,
+        "ib_rmsd": 15.47,
+        "fnat": 0.346,
+        "epitope_rmsd": 11.93,
+        "pose_rmsd": 16.8
+      }
+    },
+    {
+      "design": "WT-VLD-A02-rht_l134_s663135_mpnn2",
+      "bc2_rank": 1,
+      "bc2_i_pdae": 0.92,
+      "cuda": {
+        "rank": 3,
+        "status": "ok",
+        "i_ptm": 0.948,
+        "ib_rmsd": 0.775,
+        "fnat": 0.744,
+        "epitope_rmsd": 0.619,
+        "pose_rmsd": 1.33
+      },
+      "tpu_v6e": {
+        "rank": 3,
+        "status": "ok",
+        "i_ptm": 0.947,
+        "ib_rmsd": 0.769,
+        "fnat": 0.782,
+        "epitope_rmsd": 0.671,
+        "pose_rmsd": 1.22
+      },
+      "metal_m5_max": {
+        "rank": 1,
+        "status": "pose_mismatch",
+        "i_ptm": 0.908,
+        "ib_rmsd": 14.11,
+        "fnat": 0.333,
+        "epitope_rmsd": 12.41,
+        "pose_rmsd": 15.65
+      }
+    },
+    {
+      "design": "WT-VLD-A02-rht_l145_s413716_mpnn3",
+      "bc2_rank": 5,
+      "bc2_i_pdae": 0.83,
+      "cuda": {
+        "rank": 4,
+        "status": "ok",
+        "i_ptm": 0.899,
+        "ib_rmsd": 1.89,
+        "fnat": 0.8,
+        "epitope_rmsd": 0.794,
+        "pose_rmsd": 2.54
+      },
+      "tpu_v6e": {
+        "rank": 4,
+        "status": "ok",
+        "i_ptm": 0.915,
+        "ib_rmsd": 2.05,
+        "fnat": 0.8,
+        "epitope_rmsd": 0.793,
+        "pose_rmsd": 2.58
+      },
+      "metal_m5_max": {
+        "rank": 4,
+        "status": "pose_mismatch",
+        "i_ptm": 0.802,
+        "ib_rmsd": 17.7,
+        "fnat": 0.36,
+        "epitope_rmsd": 13.47,
+        "pose_rmsd": 23.46
+      }
+    },
+    {
+      "design": "WT-VLD-A02-rht_l120_s844221_mpnn4",
+      "bc2_rank": 6,
+      "bc2_i_pdae": 0.8,
+      "cuda": {
+        "rank": 5,
+        "status": "ok",
+        "i_ptm": 0.872,
+        "ib_rmsd": 1.84,
+        "fnat": 0.632,
+        "epitope_rmsd": 0.539,
+        "pose_rmsd": 2.2
+      },
+      "tpu_v6e": {
+        "rank": 5,
+        "status": "ok",
+        "i_ptm": 0.874,
+        "ib_rmsd": 2.0,
+        "fnat": 0.632,
+        "epitope_rmsd": 0.541,
+        "pose_rmsd": 2.27
+      },
+      "metal_m5_max": {
+        "rank": 5,
+        "status": "pose_mismatch",
+        "i_ptm": 0.723,
+        "ib_rmsd": 18.25,
+        "fnat": 0.14,
+        "epitope_rmsd": 13.25,
+        "pose_rmsd": 17.49
+      }
+    },
+    {
+      "design": "WT-VLD-A02-rht_l126_s920099_mpnn2",
+      "bc2_rank": 4,
+      "bc2_i_pdae": 0.86,
+      "cuda": {
+        "rank": 6,
+        "status": "ok",
+        "i_ptm": 0.862,
+        "ib_rmsd": 1.01,
+        "fnat": 0.779,
+        "epitope_rmsd": 0.53,
+        "pose_rmsd": 0.976
+      },
+      "tpu_v6e": {
+        "rank": 6,
+        "status": "ok",
+        "i_ptm": 0.86,
+        "ib_rmsd": 1.19,
+        "fnat": 0.809,
+        "epitope_rmsd": 0.587,
+        "pose_rmsd": 1.19
+      },
+      "metal_m5_max": {
+        "rank": 6,
+        "status": "pose_mismatch",
+        "i_ptm": 0.708,
+        "ib_rmsd": 17.5,
+        "fnat": 0.235,
+        "epitope_rmsd": 13.4,
+        "pose_rmsd": 20.15
+      }
+    },
+    {
+      "design": "WT-VLD-A02-rht_l115_s49740_mpnn3",
+      "bc2_rank": 7,
+      "bc2_i_pdae": 0.72,
+      "cuda": {
+        "rank": 7,
+        "status": "ok",
+        "i_ptm": 0.734,
+        "ib_rmsd": 0.67,
+        "fnat": 0.827,
+        "epitope_rmsd": 0.479,
+        "pose_rmsd": 3.24
+      },
+      "tpu_v6e": {
+        "rank": 7,
+        "status": "ok",
+        "i_ptm": 0.736,
+        "ib_rmsd": 0.81,
+        "fnat": 0.846,
+        "epitope_rmsd": 0.512,
+        "pose_rmsd": 3.25
+      },
+      "metal_m5_max": {
+        "rank": 7,
+        "status": "pose_mismatch",
+        "i_ptm": 0.317,
+        "ib_rmsd": 27.03,
+        "fnat": 0.0,
+        "epitope_rmsd": 12.89,
+        "pose_rmsd": 37.46
+      }
+    },
+    {
+      "design": "WT-VLD-A02-rht_l84_s198574_mpnn6",
+      "bc2_rank": 8,
+      "bc2_i_pdae": 0.62,
+      "cuda": {
+        "rank": 8,
+        "status": "pose_mismatch",
+        "i_ptm": 0.253,
+        "ib_rmsd": 23.27,
+        "fnat": 0.085,
+        "epitope_rmsd": 0.58,
+        "pose_rmsd": 27.06
+      },
+      "tpu_v6e": {
+        "rank": 8,
+        "status": "ok",
+        "i_ptm": 0.465,
+        "ib_rmsd": 2.35,
+        "fnat": 0.787,
+        "epitope_rmsd": 0.665,
+        "pose_rmsd": 2.71
+      },
+      "metal_m5_max": {
+        "rank": 8,
+        "status": "pose_mismatch",
+        "i_ptm": 0.124,
+        "ib_rmsd": 34.0,
+        "fnat": 0.021,
+        "epitope_rmsd": 12.2,
+        "pose_rmsd": 37.44
+      }
+    }
+  ]
+}

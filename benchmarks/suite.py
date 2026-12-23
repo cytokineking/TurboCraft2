@@ -257,12 +257,23 @@ _EXECUTABLE_INSPECT_SNIPPET = r"""
 import importlib.util as _ilu
 import math as _math
 import os as _os
+import sys as _sys
 _harness_dir = _os.environ.get("TC2_BENCH_HARNESS_DIR") or globals().get("_repo") or ""
 _telem_path = _os.path.join(_harness_dir, "benchmarks", "telemetry.py") if _harness_dir else ""
 if _telem_path and _os.path.isfile(_telem_path):
-    _tspec = _ilu.spec_from_file_location("_tc2_harness_telemetry", _telem_path)
-    _telemetry = _ilu.module_from_spec(_tspec)
-    _tspec.loader.exec_module(_telemetry)
+    _added_hdir = _harness_dir not in _sys.path
+    if _added_hdir:
+        _sys.path.insert(0, _harness_dir)
+    try:
+        _tspec = _ilu.spec_from_file_location("_tc2_harness_telemetry", _telem_path)
+        _telemetry = _ilu.module_from_spec(_tspec)
+        _tspec.loader.exec_module(_telemetry)
+    finally:
+        if _added_hdir:
+            try:
+                _sys.path.remove(_harness_dir)
+            except ValueError:
+                pass
 else:
     from benchmarks import telemetry as _telemetry
 
@@ -2356,17 +2367,18 @@ def run_tier2_campaigns(
             continue
 
         eff_fk = case.fast_kernels_override if case.fast_kernels_override is not None else fast_kernels_default
-        # On Metal T>1 batched design (fast_kernels=True), scale short fixed-length campaigns
-        # to at least 4 trajectories (2 full T=2 batches) so warm throughput measures a full warm batch.
+        # On Metal T>1 batched design (fast_kernels=True), scale fixed-length N<=256 campaigns
+        # (T=4) to 8 trajectories (2 full T=4 batches) so warm throughput measures a full warm batch;
+        # N>384 (il2r_medium, T=1) and variable-length campaigns (pdl1_vhh) stay at their canonical count.
         eff_n_trajs = case.n_trajs
         eff_expected_lengths = case.expected_lengths
         if (
             backend == "metal"
             and eff_fk is not False
-            and case.name in ("pdl1_fixed", "il2r_medium", "pdl1_vhh")
-            and eff_n_trajs < 4
+            and case.name == "pdl1_fixed"
+            and eff_n_trajs < 8
         ):
-            eff_n_trajs = 4
+            eff_n_trajs = 8
             if case.expected_lengths and len(set(case.expected_lengths)) == 1:
                 eff_expected_lengths = (case.expected_lengths[0],) * eff_n_trajs
 
