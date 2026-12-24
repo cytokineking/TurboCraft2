@@ -154,6 +154,17 @@ def _sku_color(sku: str, theme: str) -> str:
     return col
 
 
+def _has_paired_baselines(paired_baselines: dict[str, Any] | None, latest: str) -> bool:
+    if not isinstance(paired_baselines, dict):
+        return False
+    cand = str(paired_baselines.get("candidate_version") or "")
+    if not cand:
+        return False
+    if cand == latest:
+        return True
+    return cand == "v1.3.0" and _version_sort_key(latest) >= _version_sort_key("v1.3.0")
+
+
 def _paired_parent_for(
     data: dict[str, dict[str, Any]],
     latest: str,
@@ -161,10 +172,49 @@ def _paired_parent_for(
 ) -> dict[str, Any]:
     """Return SKU->record parent map, preferring same-host paired baselines when matching `latest`."""
     merged = dict(data.get(UPSTREAM_PARENT_VERSION, {}))
-    if isinstance(paired_baselines, dict) and paired_baselines.get("candidate_version") == latest:
+    if _has_paired_baselines(paired_baselines, latest):
         for sku, rec in (paired_baselines.get("skus") or {}).items():
             if isinstance(rec, dict):
                 merged[sku] = rec
+    return merged
+
+
+def _effective_latest_by_sku(
+    data: dict[str, dict[str, Any]],
+    latest: str,
+) -> dict[str, dict[str, Any]]:
+    """Return effective SKU->record map for `latest`, carrying forward prior-version SKUs and missing tiers (e.g. capacity)."""
+    versions = _sorted_versions(data)
+    if latest not in data:
+        return {}
+    prior_vers = [v for v in versions if v != UPSTREAM_PARENT_VERSION and _version_sort_key(v) < _version_sort_key(latest)]
+    # Start from the latest prior release that has full-fleet coverage (e.g. v1.3.0) when latest is a targeted refresh.
+    carry_vers = [prior_vers[-1]] if prior_vers else []
+    merged: dict[str, dict[str, Any]] = {}
+    for pver in carry_vers:
+        for sku, rec in (data.get(pver) or {}).items():
+            if isinstance(rec, dict):
+                copy_rec = dict(rec)
+                copy_rec["tiers"] = dict(rec.get("tiers") or {})
+                copy_rec["_source_version"] = pver
+                merged[sku] = copy_rec
+    for sku, rec in (data.get(latest) or {}).items():
+        if not isinstance(rec, dict):
+            continue
+        base = merged.get(sku)
+        if isinstance(base, dict):
+            comb = dict(base)
+            comb.update(rec)
+            comb_tiers = dict(base.get("tiers") or {})
+            comb_tiers.update(rec.get("tiers") or {})
+            comb["tiers"] = comb_tiers
+            comb["_source_version"] = latest
+            merged[sku] = comb
+        else:
+            copy_rec = dict(rec)
+            copy_rec["tiers"] = dict(rec.get("tiers") or {})
+            copy_rec["_source_version"] = latest
+            merged[sku] = copy_rec
     return merged
 
 
@@ -417,7 +467,7 @@ def render_hero_svg(
     skus = _sorted_skus(data)
     parent_by_sku = _paired_parent_for(data, latest, paired_baselines)
     prev_by_sku = data.get(prev_ver, {}) if prev_ver else {}
-    latest_by_sku = data.get(latest, {})
+    latest_by_sku = _effective_latest_by_sku(data, latest)
 
     hero_sku = next((s for s in skus if "rtx_pro_6000" in s.lower()), skus[0] if skus else "")
     hero_label = _sku_info(hero_sku)["short"] if hero_sku else "Reference GPU"
@@ -429,9 +479,10 @@ def render_hero_svg(
 
     ab_cases = (ab_data.get("cases") or {}) if isinstance(ab_data, dict) else {}
     vhh_entry = ab_cases.get("pdl1_vhh") or {}
-    # Prefer same-host paired b972681 baseline for v1.3.0 when available
+    use_v130_paired_ab = _version_sort_key(latest) >= _version_sort_key("v1.3.0")
+    # Prefer same-host paired b972681 baseline for v1.3.0+ when available
     vhh_p = (
-        (vhh_entry.get("b972681_v130_paired") if latest == "v1.3.0" else None)
+        (vhh_entry.get("b972681_v130_paired") if use_v130_paired_ab else None)
         or (p_camp.get("pdl1_vhh") if (p_camp.get("pdl1_vhh") or {}).get("ok") else None)
         or vhh_entry.get(UPSTREAM_PARENT_VERSION)
         or {}
@@ -444,7 +495,7 @@ def render_hero_svg(
     )
     scfv_entry = ab_cases.get("pdl1_scfv") or {}
     scfv_p = (
-        (scfv_entry.get("b972681_v130_paired") if latest == "v1.3.0" else None)
+        (scfv_entry.get("b972681_v130_paired") if use_v130_paired_ab else None)
         or scfv_entry.get(UPSTREAM_PARENT_VERSION)
         or {}
     )
@@ -499,19 +550,18 @@ def render_hero_svg(
     il2_p_hr = _finite_pos((p_camp.get("il2r_medium") or {}).get("warm_throughput_traj_hr"))
     il2_v2_hr = _finite_pos((v2_camp.get("il2r_medium") or {}).get("warm_throughput_traj_hr"))
     fix_p_hr = _finite_pos((p_camp.get("pdl1_fixed") or {}).get("warm_throughput_traj_hr"))
-    vhh_wc = (vhh_entry.get("v1.3.0_warm_cache_run_b") if latest == "v1.3.0" else None) or {}
+    vhh_wc = vhh_entry.get(f"{latest}_warm_cache_run_b") or {}
     vhh_wc_hr = _finite_pos(vhh_wc.get("warm_throughput_traj_hr")) if vhh_wc.get("ok") else None
     vhh_lead_hr = vhh_wc_hr or vhh_v2_hr
 
     if ee_data:
         if vhh_p_hr and vhh_lead_hr and "rtx_pro_6000" in hero_sku.lower():
             g0 = vhh_lead_hr / vhh_p_hr
-            vhh_wc_wall = _finite_pos(vhh_wc.get("process_wall_s")) if vhh_wc.get("ok") else None
             vhh_p_wall = _finite_pos(vhh_p.get("process_wall_s")) if vhh_p.get("ok") else None
-            vhh_wall_bal = (vhh_p_wall / vhh_wc_wall) * vhh_b_mult if (vhh_p_wall and vhh_wc_wall) else None
+            vhh_cold_x = (vhh_p_wall / vhh_v2_wall) if (vhh_p_wall and vhh_v2_wall) else None
             vhh_sub = (
-                f"242–244 aa · {g0:.2f}× pure kernels · {vhh_wall_bal:.2f}× cached wall"
-                if vhh_wall_bal
+                f"242–244 aa · {g0:.2f}× pure kernels · {vhh_cold_x:.2f}× cold 2t wall"
+                if vhh_cold_x
                 else f"242–244 aa · {g0:.2f}× pure kernels"
             )
             matrix_rows.append({
@@ -713,6 +763,7 @@ def render_hero_svg(
     hero_cap_l = int((latest_by_sku.get(hero_sku, {}).get("tiers", {}).get("capacity") or {}).get("max_unchunked_tested_ok") or 0)
     max_cap_str = f"{max_cap_n:,} aa" if max_cap_n > 0 else "1,280 aa"
 
+    pair_lbl = "same-SKU paired" if _version_sort_key(latest) > _version_sort_key("v1.3.0") else "same-host"
     # Dynamic result-first title (leads with warm steady-state throughput)
     if ee_data and var_p_hr and var_v2_hr and vhh_p_hr and vhh_lead_hr and "rtx_pro_6000" in hero_sku.lower():
         vhh_bal_x = (vhh_lead_hr / vhh_p_hr) * vhh_b_mult
@@ -722,8 +773,8 @@ def render_hero_svg(
         else:
             headline = f"{vhh_bal_x:.2f}× VHH throughput · {var_v2_hr / var_p_hr:.2f}×–{var_bal_x:.2f}× PD-L1 campaigns"
         sub_hdr = (
-            f"TurboCraft2 {display_ver} vs. same-host BindCraft2 ({UPSTREAM_PARENT_VERSION}) · "
-            f"Warm steady-state throughput + early exit (safe default / balanced) · up to {max_cap_str}"
+            f"TurboCraft2 {display_ver} vs. {pair_lbl} BindCraft2 ({UPSTREAM_PARENT_VERSION}) · "
+            f"Modeled warm throughput + early exit (safe default / balanced) · up to {max_cap_str}"
         )
     elif var_p and var_v2 and vhh_p_hr and vhh_v2_hr and "rtx_pro_6000" in hero_sku.lower():
         headline = f"{var_p / var_v2:.2f}× faster PD-L1 campaigns · {vhh_v2_hr / vhh_p_hr:.2f}× warm VHH throughput"
@@ -1028,7 +1079,16 @@ def render_hero_svg(
     # === BOTTOM FULL-WIDTH PANEL C: Memory & Step Speed Small Multiples ===
     cx_p, cy_p, cw_p, ch_p = 20, 372, 1160, 344
     parts.append(f'<rect x="{cx_p}" y="{cy_p}" width="{cw_p}" height="{ch_p}" rx="10" fill="{th["panel"]}" stroke="{th["border"]}"/>')
-    ver_cmp = f"{UPSTREAM_PARENT_VERSION} vs. {prev_ver} vs. {display_ver}" if prev_ver else f"{UPSTREAM_PARENT_VERSION} vs. {display_ver}"
+    cap_vers_hero = [
+        v for v in versions
+        if v != UPSTREAM_PARENT_VERSION
+        and any(((rec.get("tiers") or {}).get("capacity") or {}).get("rungs") for rec in (data.get(v) or {}).values())
+    ]
+    hero_cap_ver = cap_vers_hero[-1] if cap_vers_hero else display_ver
+    if hero_cap_ver != latest:
+        ver_cmp = f"{UPSTREAM_PARENT_VERSION} vs. {hero_cap_ver} carried forward"
+    else:
+        ver_cmp = f"{UPSTREAM_PARENT_VERSION} vs. {prev_ver} vs. {display_ver}" if prev_ver else f"{UPSTREAM_PARENT_VERSION} vs. {display_ver}"
     parts.append(_text(cx_p + 16, cy_p + 23, f"C. Memory and step speed as complex size grows ({ver_cmp} · unchunked up to {max_cap_str})", size=13.5, weight="700", fill=th["title"]))
     parts.append(_text(cx_p + cw_p - 16, cy_p + 23, f"Shaded = tested rungs beyond {UPSTREAM_PARENT_VERSION} OOM", size=10.0, fill=th["muted"], anchor="end"))
 
@@ -1128,7 +1188,7 @@ def render_hero_svg(
             fail_tags: list[tuple[float, str, str]] = []
             for ver_lbl, short_v, rmap, tcol in (
                 (UPSTREAM_PARENT_VERSION, "BC2", p_rungs, th["oom_text"]),
-                (latest, latest, v2_rungs, th["teal_text"]),
+                (hero_cap_ver, hero_cap_ver, v2_rungs, th["teal_text"]),
                 (prev_ver, prev_ver or "", v1_rungs, th["prev_text"]),
             ):
                 if not ver_lbl:
@@ -1301,7 +1361,7 @@ def render_hero_svg(
             _text(
                 24,
                 H - 24,
-                "* Warm steady-state throughput combines same-host paired RTX PRO 6000 kernel benchmarks with frozen v1 early-exit replay (36,313 trajectories).",
+                f"* Modeled warm steady-state throughput combines {pair_lbl} RTX PRO 6000 kernel benchmarks with frozen v1 early-exit replay (36,313 trajectories).",
                 size=9.1,
                 fill=th["muted"],
             )
@@ -1310,12 +1370,12 @@ def render_hero_svg(
             _text(
                 24,
                 H - 9,
-                f"† binder row shows 17,524-traj historical non-FT cross-check (0 elite losses); unchunked capacity probed to 2,048 aa (max passing: {max_cap_str}).",
+                f"† binder row shows 17,524-traj historical non-FT cross-check (0 elite losses); unchunked capacity carried forward to 2,048 aa probe (max passing: {max_cap_str}).",
                 size=9.1,
                 fill=th["muted"],
             )
         )
-        vhh_aria_x = ((vhh_v2_hr / vhh_p_hr) * vhh_b_mult) if (vhh_p_hr and vhh_v2_hr) else 3.86
+        vhh_aria_x = ((vhh_lead_hr / vhh_p_hr) * vhh_b_mult) if (vhh_p_hr and vhh_lead_hr) else 3.86
         aria_lbl = (
             f"TurboCraft2 {display_ver} vs upstream BindCraft2: {vhh_aria_x:.2f}x warm VHH throughput, "
             f"early-exit accepted and elite i_pTM >= 0.80 gains across 7 modalities, and unchunked memory/step scaling to {max_cap_str}"
@@ -1370,7 +1430,8 @@ def render_cold_warm_pareto_svg(
     skus = _sorted_skus(data)
     parent_by_sku = data.get(UPSTREAM_PARENT_VERSION, {})
     paired_parent_by_sku = _paired_parent_for(data, latest, paired_baselines)
-    latest_by_sku = data.get(latest, {})
+    latest_by_sku = _effective_latest_by_sku(data, latest)
+    has_paired_latest = _has_paired_baselines(paired_baselines, latest)
 
     vram_info = _il2r_vram_summary(paired_parent_by_sku, latest_by_sku, skus)
     il2r_sub = (
@@ -1398,9 +1459,12 @@ def render_cold_warm_pareto_svg(
         marker_legend.append("▽ v1.0.3")
     if "v1.1.1" in versions and latest != "v1.1.1":
         marker_legend.append("◇ v1.1.1")
+    if "v1.3.0" in versions and latest != "v1.3.0":
+        marker_legend.append("⬠ v1.3.0")
     if latest != UPSTREAM_PARENT_VERSION:
         marker_legend.append(f"● {latest}")
-    parts.append(_text(24, 52, f"Markers: {', '.join(marker_legend)} · {latest} uses same-host paired {UPSTREAM_PARENT_VERSION}", size=10.2, fill=th["muted"]))
+    pair_lbl_p = "same-SKU paired" if _version_sort_key(latest) > _version_sort_key("v1.3.0") else "same-host paired"
+    parts.append(_text(24, 52, f"Markers: {', '.join(marker_legend)} · {latest} uses {pair_lbl_p} {UPSTREAM_PARENT_VERSION}", size=10.2, fill=th["muted"]))
 
     pw, ph = 352, 336
     for s_idx, (scen_key, scen_title, scen_sub, cold_metric, x_axis_lbl) in enumerate(scenarios):
@@ -1423,7 +1487,7 @@ def render_cold_warm_pareto_svg(
                 v_row = (data.get(ver, {}).get(sku, {}).get("tiers", {}).get("campaign") or {}).get(scen_key) or {}
                 if not v_row.get("ok"):
                     continue
-                ref_row = p_pair if ver == latest else p_hist
+                ref_row = p_pair if (has_paired_latest and _version_sort_key(ver) >= _version_sort_key("v1.3.0")) else p_hist
                 if not ref_row.get("ok"):
                     continue
                 p_cold = _finite_pos(ref_row.get(cold_metric))
@@ -1462,27 +1526,29 @@ def render_cold_warm_pareto_svg(
                 parts.append(_text(gx0 - 6, _sy(tick) + 3.5, f"{tick:.1f}×", size=9.5, fill=th["muted"], anchor="end"))
         parts.append(_text((gx0 + gx1) / 2, gy_bot + 32, x_axis_lbl, size=9.6, fill=th["muted"], anchor="middle"))
         if s_idx == 0:
-            parts.append(_text(px + 10, (gy_top + gy_bot) / 2, "Warm", size=9.8, weight="600", fill=th["muted"]))
+            parts.append(_text(px + 20, gy_top - 4, "Warm ↑", size=9.2, weight="600", fill=th["muted"], anchor="start"))
 
         end_labels: list[tuple[float, float, str, str]] = []
-        has_paired_latest = bool(isinstance(paired_baselines, dict) and paired_baselines.get("candidate_version") == latest)
         for sku, pts in pts_by_sku.items():
             col = _sku_color(sku, theme)
             short_sku = _sku_info(sku)["short"].replace(" PCIe", "").replace(" PRO ", " ")
             for i in range(len(pts) - 1):
                 vi1, v1_nm, x1v, y1v = pts[i]
                 vi2, v2_nm, x2v, y2v = pts[i + 1]
-                # Break directed arrows before v1.3.0 when v1.3.0 switched to fresh same-host paired baselines
-                if has_paired_latest and v2_nm == latest and v1_nm != UPSTREAM_PARENT_VERSION:
+                # Break directed arrows entering v1.3.0 when v1.3.0 switched to fresh same-host paired baselines
+                if has_paired_latest and v2_nm == "v1.3.0" and v1_nm != UPSTREAM_PARENT_VERSION:
                     continue
                 if vi2 == vi1 + 1:
                     parts.append(f'<line x1="{_sx(x1v):.1f}" y1="{_sy(y1v):.1f}" x2="{_sx(x2v):.1f}" y2="{_sy(y2v):.1f}" stroke="{col}" stroke-width="2" marker-end="url(#arrowHead)"/>')
-                elif has_paired_latest and v1_nm == UPSTREAM_PARENT_VERSION and v2_nm == latest:
+                elif has_paired_latest and v1_nm == UPSTREAM_PARENT_VERSION and v2_nm in ("v1.3.0", latest):
                     parts.append(f'<line x1="{_sx(x1v):.1f}" y1="{_sy(y1v):.1f}" x2="{_sx(x2v):.1f}" y2="{_sy(y2v):.1f}" stroke="{col}" stroke-width="1.6" stroke-dasharray="4,3" marker-end="url(#arrowHead)"/>')
             for idx_p, (vi, ver, xv, yv) in enumerate(pts):
                 px_dot, py_dot = _sx(xv), _sy(yv)
                 if idx_p == len(pts) - 1 and ver == latest:
                     parts.append(f'<circle cx="{px_dot:.1f}" cy="{py_dot:.1f}" r="4.8" fill="{col}" stroke="{th["panel"]}" stroke-width="1.3"/>')
+                elif ver == "v1.3.0" and latest != "v1.3.0":
+                    pts_s = f"{px_dot:.1f},{py_dot - 4.5:.1f} {px_dot + 3.9:.1f},{py_dot - 1.4:.1f} {px_dot + 2.4:.1f},{py_dot + 3.8:.1f} {px_dot - 2.4:.1f},{py_dot + 3.8:.1f} {px_dot - 3.9:.1f},{py_dot - 1.4:.1f}"
+                    parts.append(f'<polygon points="{pts_s}" fill="{th["panel"]}" stroke="{col}" stroke-width="1.8"/>')
                 elif ver == "v1.1.1":
                     pts_d = f"{px_dot:.1f},{py_dot - 4.2:.1f} {px_dot + 4.2:.1f},{py_dot:.1f} {px_dot:.1f},{py_dot + 4.2:.1f} {px_dot - 4.2:.1f},{py_dot:.1f}"
                     parts.append(f'<polygon points="{pts_d}" fill="{th["panel"]}" stroke="{col}" stroke-width="1.8"/>')
@@ -1517,10 +1583,14 @@ def render_cold_warm_pareto_svg(
             placed_ys = [y - shift for y in placed_ys]
         for (py_dot, px_dot, lbl, col), ly in zip(end_labels, placed_ys):
             lbl_w = len(lbl) * 5.2
-            lx_text = min(gx1 - lbl_w, max(px_dot + 9.0, gx1 - 58.0))
-            if abs(ly - (py_dot + 3.0)) > 4.0 or (lx_text - px_dot) > 14.0:
-                parts.append(f'<line x1="{px_dot + 5.0:.1f}" y1="{py_dot:.1f}" x2="{lx_text - 3.0:.1f}" y2="{ly - 3.0:.1f}" stroke="{col}" stroke-width="0.8" stroke-opacity="0.55"/>')
-            parts.append(_text(lx_text, ly, lbl, size=8.4, weight="700", fill=col))
+            if px_dot + 9.0 + lbl_w > gx1 + 4.0:
+                lx_text = px_dot - 8.5
+                parts.append(_text(lx_text, ly, lbl, size=8.4, weight="700", fill=col, anchor="end"))
+            else:
+                lx_text = min(gx1 - lbl_w, max(px_dot + 9.0, gx1 - 58.0))
+                if abs(ly - (py_dot + 3.0)) > 4.0 or (lx_text - px_dot) > 14.0:
+                    parts.append(f'<line x1="{px_dot + 5.0:.1f}" y1="{py_dot:.1f}" x2="{lx_text - 3.0:.1f}" y2="{ly - 3.0:.1f}" stroke="{col}" stroke-width="0.8" stroke-opacity="0.55"/>')
+                parts.append(_text(lx_text, ly, lbl, size=8.4, weight="700", fill=col))
 
     # Surface AMBER cross-host canary footnote with exact log-ratio band & observed max GPU drift
     amber_skus: list[str] = []
@@ -1558,21 +1628,19 @@ def render_cold_warm_pareto_svg(
             _text(
                 24,
                 H - 12,
-                f"Note: {', '.join(amber_skus)} historical progression spans fresh hosts within the AMBER Split-Canary band (≤0.08 GPU / ≤0.15 compile{gpu_note}); {latest} uses fresh same-host paired {UPSTREAM_PARENT_VERSION}.",
+                f"Note: {', '.join(amber_skus)} historical progression spans fresh hosts within the AMBER Split-Canary band (≤0.08 GPU / ≤0.15 compile{gpu_note}); {latest} uses {pair_lbl_p} {UPSTREAM_PARENT_VERSION}.",
                 size=9.1,
                 fill=th["muted"],
             )
         )
-    elif paired_baselines and paired_baselines.get("candidate_version") == latest:
-        parts.append(
-            _text(
-                24,
-                H - 12,
-                f"Note: {latest} points on all 5 server GPUs are computed directly against same-host paired {UPSTREAM_PARENT_VERSION} baselines (4/4 design_hash matches per GPU); L40 48 GB stopped at v1.1.1.",
-                size=9.1,
-                fill=th["muted"],
-            )
-        )
+    elif has_paired_latest:
+        v_skus = [_sku_info(s)["short"] for s in skus if s in (data.get(latest) or {})]
+        carry_skus = [_sku_info(s)["short"] for s in skus if s not in (data.get(latest) or {}) and s in (data.get("v1.3.0") or {})]
+        if carry_skus:
+            note_txt = f"Note: {latest} measured on {', '.join(v_skus)} against same-SKU paired {UPSTREAM_PARENT_VERSION}; {', '.join(carry_skus)} show verified v1.3.0 baselines."
+        else:
+            note_txt = f"Note: {latest} points on all 5 server GPUs are computed directly against same-host paired {UPSTREAM_PARENT_VERSION} baselines (4/4 design_hash matches per GPU); L40 48 GB stopped at v1.1.1."
+        parts.append(_text(24, H - 12, note_txt, size=9.1, fill=th["muted"]))
 
     return _svg_wrap(W, H, "First-launch vs later-trajectory speedup trajectory across versions and GPUs", "\n".join(parts), th)
 
@@ -1592,7 +1660,7 @@ def render_cold_breakdown_svg(
 
     paired_for_ref = (
         (paired_baselines.get("skus") or {}).get(ref_sku)
-        if isinstance(paired_baselines, dict) and paired_baselines.get("candidate_version") == latest
+        if _has_paired_baselines(paired_baselines, latest)
         else None
     )
 
@@ -1628,12 +1696,14 @@ def render_cold_breakdown_svg(
             "warmup_s": warmup_s,
         }
 
-    # When a same-host paired baseline exists for `latest` (e.g. v1.3.0), show exact apples-to-apples same-host bars
+    # When a same-host paired baseline exists for `latest` (e.g. v1.3.0/v1.4.0), show exact apples-to-apples bars
     if isinstance(paired_for_ref, dict):
         render_pairs: list[tuple[str, dict[str, Any]]] = [
             (UPSTREAM_PARENT_VERSION, paired_for_ref),
-            (latest, data.get(latest, {}).get(ref_sku, {})),
         ]
+        if latest != "v1.3.0" and isinstance((data.get("v1.3.0") or {}).get(ref_sku), dict):
+            render_pairs.append(("v1.3.0", data["v1.3.0"][ref_sku]))
+        render_pairs.append((latest, data.get(latest, {}).get(ref_sku, {})))
     else:
         render_pairs = [(ver, data.get(ver, {}).get(ref_sku, {})) for ver in versions]
 
@@ -1695,7 +1765,13 @@ def render_cold_breakdown_svg(
 
     parts: list[str] = []
     sku_lbl = _sku_info(ref_sku)["short"] if ref_sku else "Reference GPU"
-    parts.append(_text(24, 34, f"Launch-to-Exit Wall-Clock: 2.55× Faster Cold Start & 47 s Warm Launch ({sku_lbl})", size=16.5, weight="700", fill=th["title"]))
+    latest_cold_row = next((r for r in reversed(cold_rows) if r["ver"] == latest), None)
+    latest_cached_row = next((r for r in cached_rows if r["ver"] == latest and "warm cache" in r["label"]), None) or next((r for r in reversed(cached_rows) if r["ver"] == latest), None)
+    if base_wall and latest_cold_row and latest_cached_row:
+        cold_hdr = f"Launch-to-Exit Wall-Clock: {base_wall / latest_cold_row['wall']:.2f}× Faster Cold 3t & {latest_cached_row['wall']:.0f} s Warm Launch ({sku_lbl})"
+    else:
+        cold_hdr = f"Launch-to-Exit Wall-Clock: Cold Start & Warm-Cache Launch ({sku_lbl})"
+    parts.append(_text(24, 34, cold_hdr, size=16.5, weight="700", fill=th["title"]))
     parts.append(_text(24, 52, "Mutually exclusive foreground intervals reconciled to total process wall time (cold 3t and cached 1t launches)", size=11.3, fill=th["muted"]))
 
     seg_colors = [
@@ -1795,18 +1871,36 @@ def render_cuda_scaling_svg(
     latest = versions[-1] if versions else UPSTREAM_PARENT_VERSION
     skus = _sorted_skus(data)
     parent_by_sku = _paired_parent_for(data, latest, paired_baselines)
-    latest_by_sku = data.get(latest, {})
-
-    parts: list[str] = []
-    parts.append(_text(24, 34, f"AlphaFold 2 Per-Step (2.56×) & Validation Compile (3.98×) Speedups ({latest} vs. {UPSTREAM_PARENT_VERSION})", size=17.5, weight="700", fill=th["title"]))
-    parts.append(_text(24, 52, "Isolated subprocess timings across Small (179 aa), Medium (457 aa), and Large (617 aa) complexes on CUDA 13 (same-host paired)", size=11.4, fill=th["muted"]))
+    latest_by_sku = _effective_latest_by_sku(data, latest)
 
     panels = [
         ("grad", "warm_median_ms", "A. One Warm Design Step", "model_1_multimer_v3 · 1 recycle · speedup vs. b972681"),
         ("val", "warm_median_ms", "B. One Warm Candidate Refold", "model_4_multimer_v3 · 3 recycles · speedup vs. b972681"),
-        ("val", "net_compile_s", "C. First-Use Validation Compile Overhead", "cold − warm estimate · model_4_multimer_v3 (3 recycles)"),
+        ("val", "net_compile_s", "C. First-Use Validation Compile Overhead", "cold − warm · incl. one-time FoldJet nvcc on v1.4.0"),
     ]
     sizes = [("small_179", "Small 179 aa"), ("medium_457", "Medium 457 aa"), ("large_617", "Large 617 aa")]
+
+    # Pre-scan max ratios for dynamic header
+    max_step_sp, max_comp_sp = 0.0, 0.0
+    for sku in skus:
+        pm = (parent_by_sku.get(sku, {}).get("tiers", {}).get("micro") or {})
+        lm = (latest_by_sku.get(sku, {}).get("tiers", {}).get("micro") or {})
+        for skey, _ in sizes:
+            for mode_k, metric_k in (("grad", "warm_median_ms"), ("val", "warm_median_ms"), ("val", "net_compile_s")):
+                pv = _finite_pos((pm.get(skey, {}).get(mode_k) or {}).get(metric_k))
+                lv = _finite_pos((lm.get(skey, {}).get(mode_k) or {}).get(metric_k))
+                if pv and lv:
+                    if metric_k == "warm_median_ms":
+                        max_step_sp = max(max_step_sp, pv / lv)
+                    else:
+                        max_comp_sp = max(max_comp_sp, pv / lv)
+
+    parts: list[str] = []
+    hdr_step = f"{max_step_sp:.2f}×" if max_step_sp > 0 else "2.56×"
+    has_carry = any((latest_by_sku.get(s) or {}).get("_source_version") not in (None, latest) for s in skus)
+    ver_span = f"{latest} / v1.3.0" if has_carry else latest
+    parts.append(_text(24, 34, f"AlphaFold 2 Per-Step (up to {hdr_step}) & First-Use Compile Scaling ({ver_span} vs. {UPSTREAM_PARENT_VERSION})", size=17.0, weight="700", fill=th["title"]))
+    parts.append(_text(24, 52, "Isolated subprocess timings across Small (179 aa), Medium (457 aa), and Large (617 aa) complexes on CUDA 13", size=11.4, fill=th["muted"]))
 
     legend_skus: list[str] = []
     pw, ph, gap = 394, 336, 19
@@ -1870,9 +1964,11 @@ def render_cuda_scaling_svg(
     leg_step = (W - 48.0) / max(1, len(leg_list))
     for li, sku in enumerate(leg_list):
         meta = _sku_info(sku)
+        src_ver = (latest_by_sku.get(sku) or {}).get("_source_version")
+        ver_tag = f" · {src_ver}" if (src_ver and src_ver != latest) else ""
         lx = 24.0 + li * leg_step
         parts.append(f'<rect x="{lx:.1f}" y="{H - 22}" width="10" height="10" rx="2" fill="{_sku_color(sku, theme)}"/>')
-        parts.append(_text(lx + 15, H - 13, f"{meta['short']} ({meta['sub']})", size=10.0 if len(leg_list) >= 5 else 10.5, weight="600", fill=th["text"]))
+        parts.append(_text(lx + 15, H - 13, f"{meta['short']} ({meta['sub']}{ver_tag})", size=9.6 if len(leg_list) >= 5 else 10.5, weight="600", fill=th["text"]))
 
     return _svg_wrap(W, H, "Per-step AlphaFold 2 design step, candidate refold, and first-use validation compile speedups across NVIDIA GPUs", "\n".join(parts), th)
 
@@ -1890,11 +1986,18 @@ def render_capacity_svg(
     th = THEMES[theme]
     versions = _sorted_versions(data)
     latest = versions[-1] if versions else UPSTREAM_PARENT_VERSION
-    prev_ver = versions[-2] if (len(versions) >= 3 and versions[-2] != UPSTREAM_PARENT_VERSION) else None
+    # If latest carried capacity forward from v1.3.0, compare against the last version before v1.3.0 (e.g. v1.1.1)
+    cap_versions = [
+        v for v in versions
+        if v != UPSTREAM_PARENT_VERSION
+        and any(((rec.get("tiers") or {}).get("capacity") or {}).get("rungs") for rec in (data.get(v) or {}).values())
+    ]
+    cap_ver = cap_versions[-1] if cap_versions else latest
+    prev_ver = cap_versions[-2] if len(cap_versions) >= 2 else None
     skus = _sorted_skus(data)
     parent_by_sku = _paired_parent_for(data, latest, paired_baselines)
     prev_by_sku = data.get(prev_ver, {}) if prev_ver else {}
-    latest_by_sku = data.get(latest, {})
+    latest_by_sku = _effective_latest_by_sku(data, latest)
 
     def _has_both_cap(s: str) -> bool:
         return bool((parent_by_sku.get(s, {}).get("tiers", {}).get("capacity") or {}).get("rungs")) and bool(
@@ -1909,7 +2012,8 @@ def render_capacity_svg(
     H = 74 + rows_n * ph + (rows_n - 1) * 16 + 24
 
     parts: list[str] = []
-    parts.append(_text(24, 34, f"2×–5× Larger Complexes: 1,920 aa Unchunked ({latest} vs. {UPSTREAM_PARENT_VERSION})", size=17.5, weight="700", fill=th["title"]))
+    cap_hdr_tag = f"{cap_ver} carried forward in {latest}" if cap_ver != latest else f"{latest} vs. {UPSTREAM_PARENT_VERSION}"
+    parts.append(_text(24, 34, f"2×–5× Larger Complexes: 1,920 aa Unchunked ({cap_hdr_tag})", size=17.5, weight="700", fill=th["title"]))
     parts.append(_text(24, 52, "Forced unchunked single design step (subbatch_size=None, model_1_multimer_v3) · JAX allocator peak (GiB)", size=11.3, fill=th["muted"]))
 
     if prev_ver:
@@ -1918,14 +2022,14 @@ def render_capacity_svg(
         parts.append(f'<rect x="798" y="22" width="11" height="11" rx="2" fill="none" stroke="{th["prev"]}" stroke-width="2.0"/>')
         parts.append(_text(815, 31.5, prev_ver, size=11.0, weight="600", fill=th["prev_text"]))
         parts.append(f'<circle cx="876" cy="27.5" r="5.2" fill="{th["teal_1"]}"/>')
-        parts.append(_text(888, 31.5, latest, size=11.0, weight="700", fill=th["teal_text"]))
+        parts.append(_text(888, 31.5, cap_ver, size=11.0, weight="700", fill=th["teal_text"]))
         parts.append(f'<rect x="952" y="22" width="11" height="11" rx="2.5" fill="{th["oom_bg"]}" stroke="{th["oom_stroke"]}" stroke-width="1"/>')
         parts.append(_text(969, 31.5, "OOM / error / guard", size=10.8, weight="600", fill=th["oom_text"]))
     else:
         parts.append(f'<rect x="816" y="22" width="11" height="11" rx="2.5" fill="{th["parent"]}"/>')
         parts.append(_text(833, 31.5, UPSTREAM_PARENT_VERSION, size=11.0, weight="600", fill=th["parent_text"]))
         parts.append(f'<circle cx="914" cy="27.5" r="5.2" fill="{th["teal_1"]}"/>')
-        parts.append(_text(926, 31.5, latest, size=11.0, weight="700", fill=th["teal_text"]))
+        parts.append(_text(926, 31.5, cap_ver, size=11.0, weight="700", fill=th["teal_text"]))
         parts.append(f'<rect x="990" y="22" width="11" height="11" rx="2.5" fill="{th["oom_bg"]}" stroke="{th["oom_stroke"]}" stroke-width="1"/>')
         parts.append(_text(1007, 31.5, "OOM / guard", size=10.8, weight="600", fill=th["oom_text"]))
 
@@ -2024,7 +2128,7 @@ def render_capacity_svg(
         placed_band: list[tuple[float, float]] = []
         for arm_lbl, short_arm, rmap, tcol in (
             (UPSTREAM_PARENT_VERSION, "BC2", p_rungs, th["oom_text"]),
-            (latest, latest, l_rungs, th["teal_text"]),
+            (cap_ver, cap_ver, l_rungs, th["teal_text"]),
             (prev_ver, prev_ver or "", v1_rungs, th["prev_text"]),
         ):
             if not arm_lbl:
@@ -2088,7 +2192,7 @@ def render_capacity_svg(
         cx = 20.0 + (pw + 18.0)
         py = 68.0 + 2 * (ph + 16.0)
         parts.append(f'<rect x="{cx:.1f}" y="{py:.1f}" width="{pw:.1f}" height="{ph:.1f}" rx="10" fill="{th["panel"]}" stroke="{th["border"]}"/>')
-        parts.append(_text(cx + 16, py + 23, f"F. Consumer GPU, Cloud TPU & Apple Silicon Frontier ({latest})", size=13.0, weight="700", fill=th["title"]))
+        parts.append(_text(cx + 16, py + 23, f"F. Consumer GPU, Cloud TPU & Apple Silicon Frontier ({cap_ver})", size=13.0, weight="700", fill=th["title"]))
         parts.append(_text(cx + 16, py + 39, "Max passing single design step (unchunked; auto/spill noted)", size=9.6, fill=th["muted"]))
 
         f_rows: list[tuple[str, int, int | None, str, str]] = []
@@ -2131,7 +2235,12 @@ def render_capacity_svg(
                     parts.append(f'<line x1="{xb_f:.1f}" y1="{cy_f - 8.5:.1f}" x2="{xb_f:.1f}" y2="{cy_f + 8.5:.1f}" stroke="{th["title"]}" stroke-width="1.6"/>')
                 parts.append(_text(bx1_f + 8.0, cy_f + 3.5, fnote, size=9.0, weight="700", fill=th["text"]))
 
-    parts.append(_text(24, H - 8, f"JAX allocator peak shown above (probed up to 2,048 aa); {latest} BF16 weight residency + cuda_async cuts NVML peak VRAM by 50%–58% on IL-2R and doubles max unchunked size.", size=9.2, fill=th["muted"]))
+    cap_foot = (
+        f"JAX allocator peak shown above (probed up to 2,048 aa); {cap_ver} Tier 3 capacity frontier carried forward into {latest} (BF16 weight residency + cuda_async doubles max unchunked size)."
+        if cap_ver != latest
+        else f"JAX allocator peak shown above (probed up to 2,048 aa); {latest} BF16 weight residency + cuda_async cuts NVML peak VRAM by 50%–58% on IL-2R and doubles max unchunked size."
+    )
+    parts.append(_text(24, H - 8, cap_foot, size=9.2, fill=th["muted"]))
     return _svg_wrap(W, H, "Forced-unchunked memory scaling and tested size frontier across NVIDIA GPUs", "\n".join(parts), th)
 
 
@@ -2285,20 +2394,23 @@ def render_antibody_svg(
         key=_version_sort_key,
     )
     ab_ver = cand_vers[-1] if cand_vers else "v1.0.1"
+    use_v130_paired = _version_sort_key(ab_ver) >= _version_sort_key("v1.3.0")
     rows: list[dict[str, Any]] = []
     for key, title, sub, ee_mult in ordered_specs:
         entry = cases_map.get(key) or {}
         b = (
             entry.get("b972681_v130_paired")
-            if (ab_ver == "v1.3.0" and isinstance(entry.get("b972681_v130_paired"), dict) and entry["b972681_v130_paired"].get("ok"))
+            if (use_v130_paired and isinstance(entry.get("b972681_v130_paired"), dict) and entry["b972681_v130_paired"].get("ok"))
             else (entry.get(UPSTREAM_PARENT_VERSION) or {})
         )
         v = entry.get(ab_ver) or {}
-        if key == "pdl1_vhh" and ab_ver == "v1.3.0":
-            v_wc = entry.get("v1.3.0_warm_cache_run_b")
+        is_warm_cache = False
+        if key == "pdl1_vhh":
+            v_wc = entry.get(f"{ab_ver}_warm_cache_run_b")
             if isinstance(v_wc, dict) and v_wc.get("ok"):
                 v = v_wc
                 sub = "242/244 aa · nanobody (warm)"
+                is_warm_cache = True
         if not (b.get("ok") and v.get("ok")):
             continue
         b_hr = _finite_pos(b.get("warm_throughput_traj_hr"))
@@ -2328,10 +2440,16 @@ def render_antibody_svg(
                 "v_vram": v_vram,
                 "b_t1p": b_t1p,
                 "v_t1p": v_t1p,
+                "is_warm_cache": is_warm_cache,
             })
 
     parts: list[str] = []
-    parts.append(_text(24, 34, "Antibody Benchmarks: 5.22× VHH · 2.89× scFv · −60% Peak VRAM", size=17.5, weight="700", fill=th["title"]))
+    vhh_row = next((r for r in rows if r["key"] == "pdl1_vhh"), None)
+    scfv_row = next((r for r in rows if r["key"] == "pdl1_scfv"), None)
+    vhh_sp_hdr = ((vhh_row["v_hr_bal"] or vhh_row["v_hr"]) / vhh_row["b_hr"]) if vhh_row else 5.22
+    scfv_sp_hdr = ((scfv_row["v_hr_bal"] or scfv_row["v_hr"]) / scfv_row["b_hr"]) if scfv_row else 2.89
+    max_vram_drop = max(((1.0 - r["v_vram"] / r["b_vram"]) * 100.0 for r in rows if r["b_vram"] > 0), default=60.0)
+    parts.append(_text(24, 34, f"Antibody Benchmarks ({ab_ver}): {vhh_sp_hdr:.2f}× VHH · {scfv_sp_hdr:.2f}× scFv · −{max_vram_drop:.0f}% Peak VRAM", size=17.2, weight="700", fill=th["title"]))
     parts.append(_text(24, 52, f"{sku_lbl} · 1:1 design_hash paired 140-round campaigns (2 trajs, 4 refolds/traj, target-bound + binder-alone validation)", size=11.1, fill=th["muted"]))
 
     if ee_data:
@@ -2351,7 +2469,7 @@ def render_antibody_svg(
     px, py, pw, ph = 20, 68, 578, 312
     parts.append(f'<rect x="{px}" y="{py}" width="{pw}" height="{ph}" rx="10" fill="{th["panel"]}" stroke="{th["border"]}"/>')
     parts.append(_text(px + 16, py + 24, "A. Warm Steady-State Throughput & Speedup", size=13.5, weight="700", fill=th["title"]))
-    parts.append(_text(px + 16, py + 40, "Bars: warm rate (traj/hr ↑; amber = +balanced early exit) · Badges: pure kernel & early-exit speedup", size=9.8, fill=th["muted"]))
+    parts.append(_text(px + 16, py + 40, "Bars: warm rate (traj/hr ↑; amber = +balanced EE replay) · Badges: pure kernel & modeled EE speedup", size=9.5, fill=th["muted"]))
 
     if rows:
         max_hr = max(max(r["b_hr"], r["v_hr_bal"] or r["v_hr"]) for r in rows)
@@ -2389,7 +2507,8 @@ def render_antibody_svg(
             if r["ee_mult"]:
                 bal_sp = hr_sp * r["ee_mult"]
                 parts.append(_pill(pill_x, cy - 17, 112, 21, f"{hr_sp:.2f}× → {bal_sp:.2f}×", th, size=10.1))
-                parts.append(_text(pill_x + 56, cy + 16.5, f"{w_sp:.2f}× 2t wall ({r['v_wall']/60:.1f}m)", size=8.6, weight="600", fill=th["muted"], anchor="middle"))
+                w_lbl = f"{w_sp:.2f}× vs cold ({r['v_wall']/60:.1f}m)" if r.get("is_warm_cache") else f"{w_sp:.2f}× 2t wall ({r['v_wall']/60:.1f}m)"
+                parts.append(_text(pill_x + 56, cy + 16.5, w_lbl, size=8.6, weight="600", fill=th["muted"], anchor="middle"))
             else:
                 parts.append(_pill(pill_x, cy - 17, 112, 21, f"{w_sp:.2f}× wall", th, size=10.6))
                 parts.append(_text(pill_x + 56, cy + 16.5, f"{hr_sp:.2f}× 2nd-traj rate", size=8.7, weight="700", fill=th["teal_text"], anchor="middle"))
@@ -2427,7 +2546,10 @@ def render_antibody_svg(
             parts.append(_text(bx2 + bar_w / 2.0, yb2 - 4.5, f"{r['v_vram']:.1f}", size=9.5, weight="700", fill=th["teal_text"], anchor="middle"))
             drop = (1.0 - r["v_vram"] / r["b_vram"]) * 100.0
             parts.append(_text(gc, fy_bot + 14.5, r["title"], size=10.2, weight="700", fill=th["title"], anchor="middle"))
-            parts.append(_text(gc, fy_bot + 27.5, f"-{drop:.0f}% peak memory", size=9.4, weight="700", fill=th["teal_text"], anchor="middle"))
+            if drop >= 0.5:
+                parts.append(_text(gc, fy_bot + 27.5, f"-{drop:.0f}% peak memory", size=9.4, weight="700", fill=th["teal_text"], anchor="middle"))
+            else:
+                parts.append(_text(gc, fy_bot + 27.5, f"+{abs(drop):.0f}% (incl. cf-af2)", size=9.0, weight="600", fill=th["muted"], anchor="middle"))
             if r["b_t1p"] and r["v_t1p"]:
                 parts.append(_text(gc, fy_bot + 40.0, f"T1 post: {r['b_t1p']:.0f}→{r['v_t1p']:.0f}s ({r['b_t1p']/r['v_t1p']:.1f}×)", size=8.5, fill=th["muted"], anchor="middle"))
             else:
@@ -2435,14 +2557,15 @@ def render_antibody_svg(
 
     t1p_ratios = [r["b_t1p"] / r["v_t1p"] for r in rows if r.get("b_t1p") and r.get("v_t1p")]
     t1p_rng = f"{min(t1p_ratios):.1f}×–{max(t1p_ratios):.1f}×" if len(t1p_ratios) >= 2 else (f"{t1p_ratios[0]:.1f}×" if t1p_ratios else "substantially")
-    vhh_cold = ((cases_map.get("pdl1_vhh") or {}).get("v1.3.0") if ab_ver == "v1.3.0" else None) or {}
+    vhh_cold = ((cases_map.get("pdl1_vhh") or {}).get(ab_ver) if use_v130_paired else None) or {}
     vhh_cold_hr = _finite_pos(vhh_cold.get("warm_throughput_traj_hr")) if vhh_cold.get("ok") else None
-    vhh_b_rec = ((cases_map.get("pdl1_vhh") or {}).get("b972681_v130_paired") if ab_ver == "v1.3.0" else None) or {}
+    vhh_b_rec = ((cases_map.get("pdl1_vhh") or {}).get("b972681_v130_paired") if use_v130_paired else None) or {}
     vhh_b_hr = _finite_pos(vhh_b_rec.get("warm_throughput_traj_hr"))
     cold_note = ""
     if vhh_cold_hr and vhh_b_hr:
         cold_note = f" PD-L1+VHH leads with warm steady-state (1st-run cold 2nd traj: {vhh_cold_hr:.1f}/hr, {vhh_cold_hr/vhh_b_hr:.2f}×)."
-    parts.append(_text(24, H - 12, f"All 3 antibody campaigns 1:1 same-host paired on {sku_lbl} (CUDA 13, EPYC 9575F); T1 post-design dropped {t1p_rng}.{cold_note}", size=9.2, fill=th["muted"]))
+    ab_pair_lbl = "same-SKU paired" if _version_sort_key(ab_ver) > _version_sort_key("v1.3.0") else "same-host paired"
+    parts.append(_text(24, H - 12, f"All 3 antibody campaigns 1:1 {ab_pair_lbl} on {sku_lbl} (CUDA 13, EPYC 9575F); T1 post-design dropped {t1p_rng}.{cold_note}", size=9.2, fill=th["muted"]))
     return _svg_wrap(W, H, "Antibody VHH and scFv paired campaign speedups and real peak GPU memory reductions", "\n".join(parts), th)
 
 
@@ -3385,14 +3508,16 @@ def render_hardware_overview_svg(
     metal_extras: dict[str, Any] | None = None,
     ee_data: dict[str, Any] | None = None,
     ab_data: dict[str, Any] | None = None,
+    v140_extras: dict[str, Any] | None = None,
 ) -> str:
     """Flagship 2-panel Cross-Hardware Overview: PD-L1 & VHH traj/hr (Panel A) + Max Complex Size (Panel B)."""
     th = THEMES[theme]
-    W, H = 1220, 650
     versions = _sorted_versions(cuda_data)
     latest = versions[-1] if versions else UPSTREAM_PARENT_VERSION
     parent_by_sku = _paired_parent_for(cuda_data, latest, paired_baselines)
-    latest_by_sku = cuda_data.get(latest, {})
+    latest_by_sku = _effective_latest_by_sku(cuda_data, latest)
+    use_v140_extras = isinstance(v140_extras, dict) and latest == "v1.4.0"
+    v140_proj = (v140_extras.get("same_arch_projections") or {}) if use_v140_extras else {}
 
     ee_mods = (ee_data.get("by_modality") or {}) if isinstance(ee_data, dict) else {}
     ee_hist = (ee_data.get("historical_boundary_crosscheck") or {}) if isinstance(ee_data, dict) else {}
@@ -3427,23 +3552,41 @@ def render_hardware_overview_svg(
             })
 
     # Tier 2: NVIDIA Server GPUs (CUDA 13)
-    ab_vhh_wc = (((ab_data or {}).get("cases") or {}).get("pdl1_vhh") or {}).get("v1.3.0_warm_cache_run_b") or {}
-    ab_vhh_wc_hr = _finite_pos(ab_vhh_wc.get("warm_throughput_traj_hr")) if (latest == "v1.3.0" and ab_vhh_wc.get("ok")) else None
+    ab_vhh_wc = (((ab_data or {}).get("cases") or {}).get("pdl1_vhh") or {}).get(f"{latest}_warm_cache_run_b") or {}
+    ab_vhh_wc_hr = _finite_pos(ab_vhh_wc.get("warm_throughput_traj_hr")) if ab_vhh_wc.get("ok") else None
+    h100_vhh_wc = ((v140_extras or {}).get("h100_sxm5_warm_vhh") or {}).get("v1.4.0_warm_cache_run_b") or {} if use_v140_extras else {}
+    h100_vhh_wc_hr = _finite_pos(h100_vhh_wc.get("warm_throughput_traj_hr")) if h100_vhh_wc.get("ok") else None
+    pro6k_vhh_bal_x: float | None = None
     for sku in _sorted_skus({latest: latest_by_sku}):
         lc = (latest_by_sku.get(sku, {}).get("tiers", {}).get("campaign") or {})
         pc = (parent_by_sku.get(sku, {}).get("tiers", {}).get("campaign") or {})
         pf_hr = _finite_pos((lc.get("pdl1_fixed") or {}).get("warm_throughput_traj_hr"))
         vhh_hr = _finite_pos((lc.get("pdl1_vhh") or {}).get("warm_throughput_traj_hr"))
+        meta = _sku_info(sku)
+        row_lbl = meta["short"]
+        row_sub = f"{meta['vram_gb']} · CUDA"
         if "rtx_pro_6000" in sku.lower() and ab_vhh_wc_hr:
             vhh_hr = ab_vhh_wc_hr
+        elif "h100_sxm5" in sku.lower() and h100_vhh_wc_hr:
+            vhh_hr = h100_vhh_wc_hr
+        elif sku in v140_proj:
+            pr = (v140_proj[sku].get("projected_warm_throughput_traj_hr") or {})
+            pf_hr = _finite_pos(pr.get("pdl1_fixed")) or pf_hr
+            vhh_hr = _finite_pos(pr.get("pdl1_vhh_warm")) or _finite_pos(pr.get("pdl1_vhh_cold")) or vhh_hr
+            row_lbl = f"{meta['short']}*"
+            row_sub = f"{meta['vram_gb']} · CUDA (proj)"
+        elif (latest_by_sku.get(sku) or {}).get("_source_version") not in (None, latest):
+            src_v = latest_by_sku[sku]["_source_version"]
+            row_sub = f"{meta['vram_gb']} · CUDA ({src_v})"
         b_pf = _finite_pos((pc.get("pdl1_fixed") or {}).get("warm_throughput_traj_hr"))
         b_vhh = _finite_pos((pc.get("pdl1_vhh") or {}).get("warm_throughput_traj_hr"))
+        if "rtx_pro_6000" in sku.lower() and vhh_hr and b_vhh:
+            pro6k_vhh_bal_x = (vhh_hr / b_vhh) * (vhh_b_mult if has_ee else 1.0)
         if pf_hr and vhh_hr:
-            meta = _sku_info(sku)
             thr_rows.append({
                 "tier": "cuda_srv",
-                "label": meta["short"],
-                "sub": f"{meta['vram_gb']} · CUDA",
+                "label": row_lbl,
+                "sub": row_sub,
                 "pdl1": pf_hr,
                 "vhh": vhh_hr,
                 "b_pdl1": b_pf,
@@ -3476,6 +3619,21 @@ def render_hardware_overview_svg(
                 "is_cuda": False,
                 "note": f"{fk_sp:.2f}× vs fk=off" if fk_sp else "1-chip TPU",
             })
+    if use_v140_extras and isinstance(v140_extras.get("rtx_5090_measured"), dict):
+        r5090 = v140_extras["rtx_5090_measured"]
+        c5090 = r5090.get("campaigns") or {}
+        pf_5090 = _finite_pos((c5090.get("pdl1_fixed") or {}).get("warm_throughput_traj_hr"))
+        vhh_5090 = _finite_pos((c5090.get("pdl1_vhh_cold") or {}).get("warm_throughput_traj_hr"))
+        if pf_5090 and vhh_5090:
+            mid_rows.append({
+                "tier": "mid",
+                "label": "RTX 5090",
+                "sub": "32G · Consumer",
+                "pdl1": pf_5090,
+                "vhh": vhh_5090,
+                "is_cuda": False,
+                "note": "Measured v1.4.0",
+            })
     for slot, lbl, sub in (("16gb", "RTX 5080†", "16G · Consumer"), ("24gb", "RTX 4090", "24G · Consumer")):
         g = cons_gpus.get(slot) or {}
         gc = g.get("campaign") or {}
@@ -3487,11 +3645,20 @@ def render_hardware_overview_svg(
         if not pf_hr and slot == "16gb":
             pf_hr = _finite_pos((g.get("pdl1_fixed_repro_3t_derived") or {}).get("t2_warm_throughput_traj_hr"))
         vhh_hr = _finite_pos(vhh_v.get("warm_throughput_traj_hr"))
+        row_lbl, row_sub = lbl, sub
+        if slot == "16gb" and "rtx_5080_16gb" in v140_proj:
+            pr5080 = v140_proj["rtx_5080_16gb"].get("projected_warm_throughput_traj_hr") or {}
+            pf_hr = _finite_pos(pr5080.get("pdl1_fixed")) or pf_hr
+            vhh_hr = _finite_pos(pr5080.get("pdl1_vhh")) or vhh_hr
+            row_lbl = "RTX 5080*"
+            row_sub = "16G · Consumer (proj)"
+        elif slot == "24gb" and latest != "v1.3.0":
+            row_sub = "24G · Consumer (v1.3.0)"
         if pf_hr and vhh_hr:
             mid_rows.append({
                 "tier": "mid",
-                "label": lbl,
-                "sub": sub,
+                "label": row_lbl,
+                "sub": row_sub,
                 "pdl1": pf_hr,
                 "vhh": vhh_hr,
                 "b_pdl1": _finite_pos(pf_b.get("warm_throughput_traj_hr")),
@@ -3567,8 +3734,12 @@ def render_hardware_overview_svg(
         cap_rows.append({"label": "Apple M5 Max", "sub": "128G Unif.", "max_aa": m_max, "ext_aa": m_auto if m_auto > m_max else None, "ext_tag": f"{m_auto:,} auto", "b_aa": None, "color": "#e11d48", "is_cuda": False, "badge": "Unified"})
     cap_rows.sort(key=lambda r: (r["max_aa"], 1 if r["is_cuda"] else 0), reverse=True)
 
+    W = 1220
+    H = 686 if len(thr_rows) >= 14 else 650
+    panel_h = H - 110
     parts: list[str] = []
-    parts.append(_text(24, 33, f"TurboCraft2 {latest}: 292/hr TPU · 5.22× VHH · 1,920 aa Unchunked", size=19.0, weight="700", fill=th["title"]))
+    vhh_hdr_x = pro6k_vhh_bal_x if pro6k_vhh_bal_x else 5.22
+    parts.append(_text(24, 33, f"TurboCraft2 {latest}: 292/hr TPU · {vhh_hdr_x:.2f}× VHH · 1,920 aa Unchunked", size=19.0, weight="700", fill=th["title"]))
     parts.append(_text(24, 52, f"Common PD-L1 & VHH trajectories/hr across Cloud TPU, NVIDIA Server & Consumer GPUs, and Apple Silicon · Upstream {UPSTREAM_PARENT_VERSION} ratios on CUDA only", size=11.0, fill=th["muted"]))
 
     # Top-right compact legend
@@ -3582,7 +3753,7 @@ def render_hardware_overview_svg(
     parts.append(_text(1100, 30.5, f"{UPSTREAM_PARENT_VERSION} (CUDA)", size=10.2, weight="600", fill=th["parent_text"]))
 
     # === PANEL A: Cross-Hardware Throughput (PD-L1 Fixed + PD-L1 VHH) ===
-    ax, ay, aw, ah = 20, 68, 692, 540
+    ax, ay, aw, ah = 20, 68, 692, panel_h
     parts.append(f'<rect x="{ax}" y="{ay}" width="{aw}" height="{ah}" rx="10" fill="{th["panel"]}" stroke="{th["border"]}"/>')
     parts.append(_text(ax + 16, ay + 24, "A. Warm Throughput Across All Hardware (PD-L1 Fixed & PD-L1 + VHH, traj/hr ↑)", size=13.0, weight="700", fill=th["title"]))
     parts.append(_text(ax + 16, ay + 40, "Top = PD-L1 Fixed (179 aa) · Bottom = PD-L1 + VHH (244 aa) · Amber = +bal EE · Pills = VHH vs. b972681 (CUDA) · PD-L1 scaling/fk=off (TPU)", size=8.6, fill=th["muted"]))
@@ -3658,7 +3829,7 @@ def render_hardware_overview_svg(
                 parts.append(_text(pill_x + 49.0, cy + 3.2, r.get("note", ""), size=8.3, weight="600", fill=th["muted"], anchor="middle"))
 
     # === PANEL B: Max Complex Size Supported by Hardware ===
-    px_b, py_b, pw_b, ph_b = 728, 68, 472, 540
+    px_b, py_b, pw_b, ph_b = 728, 68, 472, panel_h
     parts.append(f'<rect x="{px_b}" y="{py_b}" width="{pw_b}" height="{ph_b}" rx="10" fill="{th["panel"]}" stroke="{th["border"]}"/>')
     parts.append(_text(px_b + 16, py_b + 24, "B. Max Complex Size Supported by Hardware (aa)", size=13.0, weight="700", fill=th["title"]))
     parts.append(_text(px_b + 16, py_b + 40, f"Forced unchunked single design step · {UPSTREAM_PARENT_VERSION} bars & gain pills on CUDA only", size=9.3, fill=th["muted"]))
@@ -3712,7 +3883,14 @@ def render_hardware_overview_svg(
                 parts.append(_text(px_b + pw_b - 12.0, cy + 3.0, r.get("badge", ""), size=8.1, weight="600", fill=th["muted"], anchor="end"))
 
     parts.append(_text(24, H - 22, f"Panel A vertical ticks mark paired {UPSTREAM_PARENT_VERSION} CUDA baselines; amber caps apply frozen v1 balanced early-exit multipliers (+12.6% binder, +23.3% VHH). TPU 4-chip rows show full-host VFIO end-to-end throughput.", size=9.0, fill=th["muted"]))
-    parts.append(_text(24, H - 8, "† RTX 5080 PD-L1 uses 4/4 passing repro (77.4/hr); RTX PRO 6000 VHH shows warm steady-state (80.2/hr); TPU v5p-1 stays HBM-resident to 1,280 aa (1,664 spill).", size=8.9, fill=th["muted"]))
+    if use_v140_extras:
+        foot_b = (
+            "* Projected from measured same-arch v1.4.0 ratios (H100 PCIe ← H100 SXM5; RTX 5080 ← RTX PRO 6000). "
+            "PRO 6000 (115.1/hr) & H100 SXM5 (87.0/hr) VHH show warm-cache steady-state; A100/L40S/4090/TPU/M5 carry v1.3.0 baselines."
+        )
+    else:
+        foot_b = "† RTX 5080 PD-L1 uses 4/4 passing repro (77.4/hr); RTX PRO 6000 VHH shows warm steady-state (80.2/hr); TPU v5p-1 stays HBM-resident to 1,280 aa (1,664 spill)."
+    parts.append(_text(24, H - 8, foot_b, size=8.6 if use_v140_extras else 8.9, fill=th["muted"]))
     return _svg_wrap(W, H, f"TurboCraft2 {latest} cross-hardware PD-L1 and VHH trajectories per hour and maximum complex size across Cloud TPU, NVIDIA GPUs, and Apple Silicon", "\n".join(parts), th)
 
 
@@ -3942,13 +4120,13 @@ def emit_markdown_summary(
     """Emit verifiable Markdown tables directly from Epoch-Ledger JSONs."""
     versions = _sorted_versions(cuda_data)
     latest = versions[-1] if versions else UPSTREAM_PARENT_VERSION
+    cand = _effective_latest_by_sku(cuda_data, latest)
     skus = (
-        _sorted_skus({latest: cuda_data.get(latest, {})})
-        if (isinstance(paired_baselines, dict) and paired_baselines.get("candidate_version") == latest)
+        _sorted_skus({latest: cand})
+        if _has_paired_baselines(paired_baselines, latest)
         else _sorted_skus(cuda_data)
     )
     parent = _paired_parent_for(cuda_data, latest, paired_baselines)
-    cand = cuda_data.get(latest, {})
 
     lines = [
         f"### Auto-Generated Ledger Summary (`{latest}` vs. `{UPSTREAM_PARENT_VERSION}`)",
@@ -4019,6 +4197,7 @@ def generate_all_plots(
     tpu_extras = _load_supp("tpu_v130_extras.json")
     metal_extras = _load_supp("metal_fbc7_v130_extras.json")
     mol1_data = _load_supp("mol1_cross_backend_v130.json")
+    v140_extras = _load_supp("cuda_v140_extras.json")
 
     out_path = Path(out_dir)
     out_path.mkdir(parents=True, exist_ok=True)
@@ -4060,6 +4239,7 @@ def generate_all_plots(
                 metal_extras=metal_extras,
                 ee_data=ee_data,
                 ab_data=ab_data,
+                v140_extras=v140_extras,
             )
             files[f"turbocraft2_tpu_{theme}.svg"] = render_tpu_svg(tpu_extras, theme, ee_data=ee_data, mol1_data=mol1_data)
         for fname, content in files.items():

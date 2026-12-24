@@ -3,242 +3,254 @@
 <defs><linearGradient id="tc2GradH" x1="0" y1="0" x2="1" y2="0"><stop offset="0%" stop-color="#0d9488"/><stop offset="100%" stop-color="#14b8a6"/></linearGradient><marker id="arrowHead" viewBox="0 0 8 8" refX="6.5" refY="4" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M 0 1 L 7 4 L 0 7 z" fill="context-stroke"/></marker></defs>
 <rect x="0" y="0" width="1140" height="466" rx="12" fill="#ffffff"/>
 <text x="24.0" y="34.0" text-anchor="start" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="18" font-weight="700" fill="#0f172a">First-Launch vs. Later-Trajectory Speedup Across Releases</text>
-<text x="24.0" y="52.0" text-anchor="start" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="10.2" font-weight="400" fill="#64748b">Markers: ● b972681, ◆ v1.0.0, □ v1.0.1, △ v1.0.2, ▽ v1.0.3, ◇ v1.1.1, ● v1.3.0 · v1.3.0 uses same-host paired b972681</text>
+<text x="24.0" y="52.0" text-anchor="start" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="10.2" font-weight="400" fill="#64748b">Markers: ● b972681, ◆ v1.0.0, □ v1.0.1, △ v1.0.2, ▽ v1.0.3, ◇ v1.1.1, ⬠ v1.3.0, ● v1.4.0 · v1.4.0 uses same-SKU paired b972681</text>
 <rect x="20" y="68" width="352" height="336" rx="10" fill="#f8fafc" stroke="#e2e8f0"/>
 <text x="34.0" y="91.0" text-anchor="start" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="12.5" font-weight="700" fill="#0f172a">PD-L1 Varlen ([60–100 aa], 4 trajs)</text>
 <text x="34.0" y="106.0" text-anchor="start" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="9.9" font-weight="400" fill="#64748b">4-traj end-to-end wall vs. warm throughput</text>
 <line x1="82.7" y1="120" x2="82.7" y2="360" stroke="#cbd5e1" stroke-dasharray="4,3"/>
-<line x1="68" y1="345.0" x2="352" y2="345.0" stroke="#cbd5e1" stroke-dasharray="4,3"/>
+<line x1="68" y1="349.4" x2="352" y2="349.4" stroke="#cbd5e1" stroke-dasharray="4,3"/>
 <text x="131.7" y="375.0" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="9.5" font-weight="400" fill="#64748b">1.5×</text>
-<text x="62.0" y="298.5" text-anchor="end" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="9.5" font-weight="400" fill="#64748b">1.5×</text>
+<text x="62.0" y="317.6" text-anchor="end" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="9.5" font-weight="400" fill="#64748b">1.5×</text>
 <text x="229.6" y="375.0" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="9.5" font-weight="400" fill="#64748b">2.5×</text>
-<text x="62.0" y="198.5" text-anchor="end" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="9.5" font-weight="400" fill="#64748b">2.5×</text>
+<text x="62.0" y="247.0" text-anchor="end" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="9.5" font-weight="400" fill="#64748b">2.5×</text>
 <text x="327.5" y="375.0" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="9.5" font-weight="400" fill="#64748b">3.5×</text>
+<text x="62.0" y="176.4" text-anchor="end" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="9.5" font-weight="400" fill="#64748b">3.5×</text>
 <text x="210.0" y="392.0" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="9.6" font-weight="400" fill="#64748b">4-Traj Wall Speedup (vs. b972681)</text>
-<text x="30.0" y="240.0" text-anchor="start" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="9.8" font-weight="600" fill="#64748b">Warm</text>
-<line x1="82.7" y1="345.0" x2="96.4" y2="315.7" stroke="#0d9488" stroke-width="2" marker-end="url(#arrowHead)"/>
-<line x1="96.4" y1="315.7" x2="201.9" y2="232.4" stroke="#0d9488" stroke-width="2" marker-end="url(#arrowHead)"/>
-<line x1="201.9" y1="232.4" x2="254.3" y2="186.1" stroke="#0d9488" stroke-width="2" marker-end="url(#arrowHead)"/>
-<line x1="254.3" y1="186.1" x2="262.7" y2="176.4" stroke="#0d9488" stroke-width="2" marker-end="url(#arrowHead)"/>
-<line x1="262.7" y1="176.4" x2="283.0" y2="153.8" stroke="#0d9488" stroke-width="2" marker-end="url(#arrowHead)"/>
-<circle cx="82.7" cy="345.0" r="3.2" fill="#0d9488" stroke="#f8fafc" stroke-width="1.0"/>
-<polygon points="96.4,311.7 100.4,315.7 96.4,319.7 92.4,315.7" fill="#0d9488" stroke="#f8fafc" stroke-width="1.0"/>
-<rect x="198.5" y="229.0" width="6.8" height="6.8" fill="#f8fafc" stroke="#0d9488" stroke-width="1.8"/>
-<polygon points="254.3,181.9 258.2,189.3 250.4,189.3" fill="#f8fafc" stroke="#0d9488" stroke-width="1.7"/>
-<polygon points="262.7,180.6 266.6,173.2 258.8,173.2" fill="#f8fafc" stroke="#0d9488" stroke-width="1.7"/>
-<polygon points="283.0,149.6 287.2,153.8 283.0,158.0 278.8,153.8" fill="#f8fafc" stroke="#0d9488" stroke-width="1.8"/>
-<circle cx="263.8" cy="157.5" r="4.8" fill="#0d9488" stroke="#f8fafc" stroke-width="1.3"/>
-<line x1="82.7" y1="345.0" x2="219.8" y2="218.5" stroke="#0ea5e9" stroke-width="1.6" stroke-dasharray="4,3" marker-end="url(#arrowHead)"/>
-<circle cx="82.7" cy="345.0" r="3.2" fill="#0ea5e9" stroke="#f8fafc" stroke-width="1.0"/>
-<circle cx="219.8" cy="218.5" r="4.8" fill="#0ea5e9" stroke="#f8fafc" stroke-width="1.3"/>
-<line x1="82.7" y1="345.0" x2="99.4" y2="324.3" stroke="#2563eb" stroke-width="2" marker-end="url(#arrowHead)"/>
-<line x1="99.4" y1="324.3" x2="167.0" y2="263.2" stroke="#2563eb" stroke-width="2" marker-end="url(#arrowHead)"/>
-<line x1="167.0" y1="263.2" x2="206.8" y2="231.5" stroke="#2563eb" stroke-width="2" marker-end="url(#arrowHead)"/>
-<line x1="206.8" y1="231.5" x2="207.3" y2="232.2" stroke="#2563eb" stroke-width="2" marker-end="url(#arrowHead)"/>
-<line x1="207.3" y1="232.2" x2="232.8" y2="208.0" stroke="#2563eb" stroke-width="2" marker-end="url(#arrowHead)"/>
-<circle cx="82.7" cy="345.0" r="3.2" fill="#2563eb" stroke="#f8fafc" stroke-width="1.0"/>
-<polygon points="99.4,320.3 103.4,324.3 99.4,328.3 95.4,324.3" fill="#2563eb" stroke="#f8fafc" stroke-width="1.0"/>
-<rect x="163.6" y="259.8" width="6.8" height="6.8" fill="#f8fafc" stroke="#2563eb" stroke-width="1.8"/>
-<polygon points="206.8,227.3 210.7,234.7 202.9,234.7" fill="#f8fafc" stroke="#2563eb" stroke-width="1.7"/>
-<polygon points="207.3,236.4 211.2,229.0 203.4,229.0" fill="#f8fafc" stroke="#2563eb" stroke-width="1.7"/>
-<polygon points="232.8,203.8 237.0,208.0 232.8,212.2 228.6,208.0" fill="#f8fafc" stroke="#2563eb" stroke-width="1.8"/>
-<circle cx="241.1" cy="176.4" r="4.8" fill="#2563eb" stroke="#f8fafc" stroke-width="1.3"/>
-<line x1="82.7" y1="345.0" x2="105.9" y2="315.6" stroke="#7c3aed" stroke-width="2" marker-end="url(#arrowHead)"/>
-<line x1="105.9" y1="315.6" x2="166.5" y2="264.1" stroke="#7c3aed" stroke-width="2" marker-end="url(#arrowHead)"/>
-<line x1="166.5" y1="264.1" x2="206.2" y2="235.7" stroke="#7c3aed" stroke-width="2" marker-end="url(#arrowHead)"/>
-<line x1="206.2" y1="235.7" x2="208.9" y2="232.0" stroke="#7c3aed" stroke-width="2" marker-end="url(#arrowHead)"/>
-<line x1="208.9" y1="232.0" x2="222.8" y2="218.4" stroke="#7c3aed" stroke-width="2" marker-end="url(#arrowHead)"/>
-<circle cx="82.7" cy="345.0" r="3.2" fill="#7c3aed" stroke="#f8fafc" stroke-width="1.0"/>
-<polygon points="105.9,311.6 109.9,315.6 105.9,319.6 101.9,315.6" fill="#7c3aed" stroke="#f8fafc" stroke-width="1.0"/>
-<rect x="163.1" y="260.7" width="6.8" height="6.8" fill="#f8fafc" stroke="#7c3aed" stroke-width="1.8"/>
-<polygon points="206.2,231.5 210.1,238.9 202.3,238.9" fill="#f8fafc" stroke="#7c3aed" stroke-width="1.7"/>
-<polygon points="208.9,236.2 212.8,228.8 205.0,228.8" fill="#f8fafc" stroke="#7c3aed" stroke-width="1.7"/>
-<polygon points="222.8,214.2 227.0,218.4 222.8,222.6 218.6,218.4" fill="#f8fafc" stroke="#7c3aed" stroke-width="1.8"/>
-<circle cx="236.8" cy="203.4" r="4.8" fill="#7c3aed" stroke="#f8fafc" stroke-width="1.3"/>
-<line x1="82.7" y1="345.0" x2="240.3" y2="186.8" stroke="#d97706" stroke-width="1.6" stroke-dasharray="4,3" marker-end="url(#arrowHead)"/>
-<circle cx="82.7" cy="345.0" r="3.2" fill="#d97706" stroke="#f8fafc" stroke-width="1.0"/>
-<circle cx="240.3" cy="186.8" r="4.8" fill="#d97706" stroke="#f8fafc" stroke-width="1.3"/>
-<line x1="82.7" y1="345.0" x2="104.8" y2="316.4" stroke="#ea580c" stroke-width="2" marker-end="url(#arrowHead)"/>
-<line x1="104.8" y1="316.4" x2="182.5" y2="246.8" stroke="#ea580c" stroke-width="2" marker-end="url(#arrowHead)"/>
-<line x1="182.5" y1="246.8" x2="234.9" y2="202.2" stroke="#ea580c" stroke-width="2" marker-end="url(#arrowHead)"/>
-<line x1="234.9" y1="202.2" x2="232.8" y2="203.8" stroke="#ea580c" stroke-width="2" marker-end="url(#arrowHead)"/>
-<line x1="232.8" y1="203.8" x2="249.4" y2="190.1" stroke="#ea580c" stroke-width="2" marker-end="url(#arrowHead)"/>
-<circle cx="82.7" cy="345.0" r="3.2" fill="#ea580c" stroke="#f8fafc" stroke-width="1.0"/>
-<polygon points="104.8,312.4 108.8,316.4 104.8,320.4 100.8,316.4" fill="#ea580c" stroke="#f8fafc" stroke-width="1.0"/>
-<rect x="179.1" y="243.4" width="6.8" height="6.8" fill="#f8fafc" stroke="#ea580c" stroke-width="1.8"/>
-<polygon points="234.9,198.0 238.8,205.4 231.0,205.4" fill="#f8fafc" stroke="#ea580c" stroke-width="1.7"/>
-<polygon points="232.8,208.0 236.7,200.6 228.9,200.6" fill="#f8fafc" stroke="#ea580c" stroke-width="1.7"/>
-<polygon points="249.4,185.9 253.6,190.1 249.4,194.3 245.2,190.1" fill="#f8fafc" stroke="#ea580c" stroke-width="1.8"/>
-<line x1="268.8" y1="157.5" x2="291.0" y2="157.5" stroke="#0d9488" stroke-width="0.8" stroke-opacity="0.55"/>
-<text x="294.0" y="160.5" text-anchor="start" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="8.4" font-weight="700" fill="#0d9488">RTX 6000</text>
-<line x1="246.1" y1="176.4" x2="291.0" y2="176.4" stroke="#2563eb" stroke-width="0.8" stroke-opacity="0.55"/>
-<text x="294.0" y="179.4" text-anchor="start" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="8.4" font-weight="700" fill="#2563eb">H100</text>
-<line x1="245.3" y1="186.8" x2="291.0" y2="189.4" stroke="#d97706" stroke-width="0.8" stroke-opacity="0.55"/>
-<text x="294.0" y="192.4" text-anchor="start" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="8.4" font-weight="700" fill="#d97706">L40S</text>
-<line x1="254.4" y1="190.1" x2="291.0" y2="202.4" stroke="#ea580c" stroke-width="0.8" stroke-opacity="0.55"/>
-<text x="294.0" y="205.4" text-anchor="start" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="8.4" font-weight="700" fill="#ea580c">L40</text>
-<line x1="241.8" y1="203.4" x2="291.0" y2="215.4" stroke="#7c3aed" stroke-width="0.8" stroke-opacity="0.55"/>
-<text x="294.0" y="218.4" text-anchor="start" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="8.4" font-weight="700" fill="#7c3aed">A100</text>
-<line x1="224.8" y1="218.5" x2="291.0" y2="228.4" stroke="#0ea5e9" stroke-width="0.8" stroke-opacity="0.55"/>
-<text x="294.0" y="231.4" text-anchor="start" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="8.4" font-weight="700" fill="#0ea5e9">H100 SXM5</text>
+<text x="40.0" y="116.0" text-anchor="start" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="9.2" font-weight="600" fill="#64748b">Warm ↑</text>
+<line x1="82.7" y1="349.4" x2="96.4" y2="328.7" stroke="#0d9488" stroke-width="2" marker-end="url(#arrowHead)"/>
+<line x1="96.4" y1="328.7" x2="201.9" y2="270.0" stroke="#0d9488" stroke-width="2" marker-end="url(#arrowHead)"/>
+<line x1="201.9" y1="270.0" x2="254.3" y2="237.3" stroke="#0d9488" stroke-width="2" marker-end="url(#arrowHead)"/>
+<line x1="254.3" y1="237.3" x2="262.7" y2="230.4" stroke="#0d9488" stroke-width="2" marker-end="url(#arrowHead)"/>
+<line x1="262.7" y1="230.4" x2="283.0" y2="214.4" stroke="#0d9488" stroke-width="2" marker-end="url(#arrowHead)"/>
+<line x1="263.8" y1="217.1" x2="267.8" y2="166.4" stroke="#0d9488" stroke-width="2" marker-end="url(#arrowHead)"/>
+<circle cx="82.7" cy="349.4" r="3.2" fill="#0d9488" stroke="#f8fafc" stroke-width="1.0"/>
+<polygon points="96.4,324.7 100.4,328.7 96.4,332.7 92.4,328.7" fill="#0d9488" stroke="#f8fafc" stroke-width="1.0"/>
+<rect x="198.5" y="266.6" width="6.8" height="6.8" fill="#f8fafc" stroke="#0d9488" stroke-width="1.8"/>
+<polygon points="254.3,233.1 258.2,240.5 250.4,240.5" fill="#f8fafc" stroke="#0d9488" stroke-width="1.7"/>
+<polygon points="262.7,234.6 266.6,227.2 258.8,227.2" fill="#f8fafc" stroke="#0d9488" stroke-width="1.7"/>
+<polygon points="283.0,210.2 287.2,214.4 283.0,218.6 278.8,214.4" fill="#f8fafc" stroke="#0d9488" stroke-width="1.8"/>
+<polygon points="263.8,212.6 267.7,215.7 266.2,220.9 261.4,220.9 259.9,215.7" fill="#f8fafc" stroke="#0d9488" stroke-width="1.8"/>
+<circle cx="267.8" cy="166.4" r="4.8" fill="#0d9488" stroke="#f8fafc" stroke-width="1.3"/>
+<line x1="82.7" y1="349.4" x2="219.8" y2="260.1" stroke="#0ea5e9" stroke-width="1.6" stroke-dasharray="4,3" marker-end="url(#arrowHead)"/>
+<line x1="219.8" y1="260.1" x2="163.3" y2="272.4" stroke="#0ea5e9" stroke-width="2" marker-end="url(#arrowHead)"/>
+<circle cx="82.7" cy="349.4" r="3.2" fill="#0ea5e9" stroke="#f8fafc" stroke-width="1.0"/>
+<polygon points="219.8,255.6 223.7,258.7 222.2,263.9 217.4,263.9 215.9,258.7" fill="#f8fafc" stroke="#0ea5e9" stroke-width="1.8"/>
+<circle cx="163.3" cy="272.4" r="4.8" fill="#0ea5e9" stroke="#f8fafc" stroke-width="1.3"/>
+<line x1="82.7" y1="349.4" x2="99.4" y2="334.8" stroke="#2563eb" stroke-width="2" marker-end="url(#arrowHead)"/>
+<line x1="99.4" y1="334.8" x2="167.0" y2="291.7" stroke="#2563eb" stroke-width="2" marker-end="url(#arrowHead)"/>
+<line x1="167.0" y1="291.7" x2="206.8" y2="269.3" stroke="#2563eb" stroke-width="2" marker-end="url(#arrowHead)"/>
+<line x1="206.8" y1="269.3" x2="207.3" y2="269.8" stroke="#2563eb" stroke-width="2" marker-end="url(#arrowHead)"/>
+<line x1="207.3" y1="269.8" x2="232.8" y2="252.7" stroke="#2563eb" stroke-width="2" marker-end="url(#arrowHead)"/>
+<circle cx="82.7" cy="349.4" r="3.2" fill="#2563eb" stroke="#f8fafc" stroke-width="1.0"/>
+<polygon points="99.4,330.8 103.4,334.8 99.4,338.8 95.4,334.8" fill="#2563eb" stroke="#f8fafc" stroke-width="1.0"/>
+<rect x="163.6" y="288.3" width="6.8" height="6.8" fill="#f8fafc" stroke="#2563eb" stroke-width="1.8"/>
+<polygon points="206.8,265.1 210.7,272.5 202.9,272.5" fill="#f8fafc" stroke="#2563eb" stroke-width="1.7"/>
+<polygon points="207.3,274.0 211.2,266.6 203.4,266.6" fill="#f8fafc" stroke="#2563eb" stroke-width="1.7"/>
+<polygon points="232.8,248.5 237.0,252.7 232.8,256.9 228.6,252.7" fill="#f8fafc" stroke="#2563eb" stroke-width="1.8"/>
+<polygon points="241.1,225.9 245.0,229.0 243.5,234.2 238.7,234.2 237.2,229.0" fill="#f8fafc" stroke="#2563eb" stroke-width="1.8"/>
+<line x1="82.7" y1="349.4" x2="105.9" y2="328.6" stroke="#7c3aed" stroke-width="2" marker-end="url(#arrowHead)"/>
+<line x1="105.9" y1="328.6" x2="166.5" y2="292.3" stroke="#7c3aed" stroke-width="2" marker-end="url(#arrowHead)"/>
+<line x1="166.5" y1="292.3" x2="206.2" y2="272.3" stroke="#7c3aed" stroke-width="2" marker-end="url(#arrowHead)"/>
+<line x1="206.2" y1="272.3" x2="208.9" y2="269.6" stroke="#7c3aed" stroke-width="2" marker-end="url(#arrowHead)"/>
+<line x1="208.9" y1="269.6" x2="222.8" y2="260.0" stroke="#7c3aed" stroke-width="2" marker-end="url(#arrowHead)"/>
+<circle cx="82.7" cy="349.4" r="3.2" fill="#7c3aed" stroke="#f8fafc" stroke-width="1.0"/>
+<polygon points="105.9,324.6 109.9,328.6 105.9,332.6 101.9,328.6" fill="#7c3aed" stroke="#f8fafc" stroke-width="1.0"/>
+<rect x="163.1" y="288.9" width="6.8" height="6.8" fill="#f8fafc" stroke="#7c3aed" stroke-width="1.8"/>
+<polygon points="206.2,268.1 210.1,275.5 202.3,275.5" fill="#f8fafc" stroke="#7c3aed" stroke-width="1.7"/>
+<polygon points="208.9,273.8 212.8,266.4 205.0,266.4" fill="#f8fafc" stroke="#7c3aed" stroke-width="1.7"/>
+<polygon points="222.8,255.8 227.0,260.0 222.8,264.2 218.6,260.0" fill="#f8fafc" stroke="#7c3aed" stroke-width="1.8"/>
+<polygon points="236.8,244.9 240.7,248.0 239.2,253.2 234.4,253.2 232.9,248.0" fill="#f8fafc" stroke="#7c3aed" stroke-width="1.8"/>
+<line x1="82.7" y1="349.4" x2="240.3" y2="237.8" stroke="#d97706" stroke-width="1.6" stroke-dasharray="4,3" marker-end="url(#arrowHead)"/>
+<circle cx="82.7" cy="349.4" r="3.2" fill="#d97706" stroke="#f8fafc" stroke-width="1.0"/>
+<polygon points="240.3,233.3 244.2,236.4 242.7,241.6 237.9,241.6 236.4,236.4" fill="#f8fafc" stroke="#d97706" stroke-width="1.8"/>
+<line x1="82.7" y1="349.4" x2="104.8" y2="329.3" stroke="#ea580c" stroke-width="2" marker-end="url(#arrowHead)"/>
+<line x1="104.8" y1="329.3" x2="182.5" y2="280.1" stroke="#ea580c" stroke-width="2" marker-end="url(#arrowHead)"/>
+<line x1="182.5" y1="280.1" x2="234.9" y2="248.6" stroke="#ea580c" stroke-width="2" marker-end="url(#arrowHead)"/>
+<line x1="234.9" y1="248.6" x2="232.8" y2="249.7" stroke="#ea580c" stroke-width="2" marker-end="url(#arrowHead)"/>
+<line x1="232.8" y1="249.7" x2="249.4" y2="240.1" stroke="#ea580c" stroke-width="2" marker-end="url(#arrowHead)"/>
+<circle cx="82.7" cy="349.4" r="3.2" fill="#ea580c" stroke="#f8fafc" stroke-width="1.0"/>
+<polygon points="104.8,325.3 108.8,329.3 104.8,333.3 100.8,329.3" fill="#ea580c" stroke="#f8fafc" stroke-width="1.0"/>
+<rect x="179.1" y="276.7" width="6.8" height="6.8" fill="#f8fafc" stroke="#ea580c" stroke-width="1.8"/>
+<polygon points="234.9,244.4 238.8,251.8 231.0,251.8" fill="#f8fafc" stroke="#ea580c" stroke-width="1.7"/>
+<polygon points="232.8,253.9 236.7,246.5 228.9,246.5" fill="#f8fafc" stroke="#ea580c" stroke-width="1.7"/>
+<polygon points="249.4,235.9 253.6,240.1 249.4,244.3 245.2,240.1" fill="#f8fafc" stroke="#ea580c" stroke-width="1.8"/>
+<line x1="272.8" y1="166.4" x2="291.0" y2="166.4" stroke="#0d9488" stroke-width="0.8" stroke-opacity="0.55"/>
+<text x="294.0" y="169.4" text-anchor="start" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="8.4" font-weight="700" fill="#0d9488">RTX 6000</text>
+<line x1="246.1" y1="230.4" x2="291.0" y2="230.4" stroke="#2563eb" stroke-width="0.8" stroke-opacity="0.55"/>
+<text x="294.0" y="233.4" text-anchor="start" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="8.4" font-weight="700" fill="#2563eb">H100</text>
+<line x1="245.3" y1="237.8" x2="291.0" y2="243.4" stroke="#d97706" stroke-width="0.8" stroke-opacity="0.55"/>
+<text x="294.0" y="246.4" text-anchor="start" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="8.4" font-weight="700" fill="#d97706">L40S</text>
+<line x1="254.4" y1="240.1" x2="291.0" y2="256.4" stroke="#ea580c" stroke-width="0.8" stroke-opacity="0.55"/>
+<text x="294.0" y="259.4" text-anchor="start" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="8.4" font-weight="700" fill="#ea580c">L40</text>
+<line x1="241.8" y1="249.4" x2="291.0" y2="269.4" stroke="#7c3aed" stroke-width="0.8" stroke-opacity="0.55"/>
+<text x="294.0" y="272.4" text-anchor="start" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="8.4" font-weight="700" fill="#7c3aed">A100</text>
+<line x1="168.3" y1="272.4" x2="291.0" y2="282.4" stroke="#0ea5e9" stroke-width="0.8" stroke-opacity="0.55"/>
+<text x="294.0" y="285.4" text-anchor="start" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="8.4" font-weight="700" fill="#0ea5e9">H100 SXM5</text>
 <rect x="394" y="68" width="352" height="336" rx="10" fill="#f8fafc" stroke="#e2e8f0"/>
 <text x="408.0" y="91.0" text-anchor="start" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="12.5" font-weight="700" fill="#0f172a">PD-L1 Fixed (179 aa, sc=10)</text>
 <text x="408.0" y="106.0" text-anchor="start" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="9.9" font-weight="400" fill="#64748b">First trajectory (empty cache) vs. later trajs</text>
 <line x1="459.8" y1="120" x2="459.8" y2="360" stroke="#cbd5e1" stroke-dasharray="4,3"/>
-<line x1="442" y1="334.3" x2="726" y2="334.3" stroke="#cbd5e1" stroke-dasharray="4,3"/>
+<line x1="442" y1="345.0" x2="726" y2="345.0" stroke="#cbd5e1" stroke-dasharray="4,3"/>
 <text x="459.8" y="375.0" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="9.5" font-weight="400" fill="#64748b">1.0×</text>
-<text x="436.0" y="337.8" text-anchor="end" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="9.5" font-weight="400" fill="#64748b">1.0×</text>
+<text x="436.0" y="348.5" text-anchor="end" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="9.5" font-weight="400" fill="#64748b">1.0×</text>
 <text x="518.9" y="375.0" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="9.5" font-weight="400" fill="#64748b">1.5×</text>
-<text x="436.0" y="252.1" text-anchor="end" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="9.5" font-weight="400" fill="#64748b">1.5×</text>
+<text x="436.0" y="298.5" text-anchor="end" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="9.5" font-weight="400" fill="#64748b">1.5×</text>
 <text x="578.1" y="375.0" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="9.5" font-weight="400" fill="#64748b">2.0×</text>
-<text x="436.0" y="166.4" text-anchor="end" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="9.5" font-weight="400" fill="#64748b">2.0×</text>
+<text x="436.0" y="248.5" text-anchor="end" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="9.5" font-weight="400" fill="#64748b">2.0×</text>
 <text x="637.2" y="375.0" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="9.5" font-weight="400" fill="#64748b">2.5×</text>
+<text x="436.0" y="198.5" text-anchor="end" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="9.5" font-weight="400" fill="#64748b">2.5×</text>
 <text x="696.4" y="375.0" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="9.5" font-weight="400" fill="#64748b">3.0×</text>
+<text x="436.0" y="148.5" text-anchor="end" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="9.5" font-weight="400" fill="#64748b">3.0×</text>
 <text x="584.0" y="392.0" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="9.6" font-weight="400" fill="#64748b">First-Traj Speedup (vs. b972681)</text>
-<line x1="459.8" y1="334.3" x2="476.9" y2="249.3" stroke="#0d9488" stroke-width="2" marker-end="url(#arrowHead)"/>
-<line x1="476.9" y1="249.3" x2="629.5" y2="221.4" stroke="#0d9488" stroke-width="2" marker-end="url(#arrowHead)"/>
-<line x1="629.5" y1="221.4" x2="660.8" y2="222.2" stroke="#0d9488" stroke-width="2" marker-end="url(#arrowHead)"/>
-<line x1="660.8" y1="222.2" x2="666.8" y2="216.5" stroke="#0d9488" stroke-width="2" marker-end="url(#arrowHead)"/>
-<line x1="666.8" y1="216.5" x2="674.0" y2="204.1" stroke="#0d9488" stroke-width="2" marker-end="url(#arrowHead)"/>
-<circle cx="459.8" cy="334.3" r="3.2" fill="#0d9488" stroke="#f8fafc" stroke-width="1.0"/>
-<polygon points="476.9,245.3 480.9,249.3 476.9,253.3 472.9,249.3" fill="#0d9488" stroke="#f8fafc" stroke-width="1.0"/>
-<rect x="626.1" y="218.0" width="6.8" height="6.8" fill="#f8fafc" stroke="#0d9488" stroke-width="1.8"/>
-<polygon points="660.8,218.0 664.7,225.4 656.9,225.4" fill="#f8fafc" stroke="#0d9488" stroke-width="1.7"/>
-<polygon points="666.8,220.7 670.7,213.3 662.9,213.3" fill="#f8fafc" stroke="#0d9488" stroke-width="1.7"/>
-<polygon points="674.0,199.9 678.2,204.1 674.0,208.3 669.8,204.1" fill="#f8fafc" stroke="#0d9488" stroke-width="1.8"/>
-<circle cx="643.4" cy="170.9" r="4.8" fill="#0d9488" stroke="#f8fafc" stroke-width="1.3"/>
-<line x1="459.8" y1="334.3" x2="633.2" y2="247.7" stroke="#0ea5e9" stroke-width="1.6" stroke-dasharray="4,3" marker-end="url(#arrowHead)"/>
-<circle cx="459.8" cy="334.3" r="3.2" fill="#0ea5e9" stroke="#f8fafc" stroke-width="1.0"/>
-<circle cx="633.2" cy="247.7" r="4.8" fill="#0ea5e9" stroke="#f8fafc" stroke-width="1.3"/>
-<line x1="459.8" y1="334.3" x2="475.6" y2="255.0" stroke="#2563eb" stroke-width="2" marker-end="url(#arrowHead)"/>
-<line x1="475.6" y1="255.0" x2="602.8" y2="254.9" stroke="#2563eb" stroke-width="2" marker-end="url(#arrowHead)"/>
-<line x1="602.8" y1="254.9" x2="622.0" y2="252.3" stroke="#2563eb" stroke-width="2" marker-end="url(#arrowHead)"/>
-<line x1="622.0" y1="252.3" x2="614.9" y2="261.1" stroke="#2563eb" stroke-width="2" marker-end="url(#arrowHead)"/>
-<line x1="614.9" y1="261.1" x2="650.2" y2="240.2" stroke="#2563eb" stroke-width="2" marker-end="url(#arrowHead)"/>
-<circle cx="459.8" cy="334.3" r="3.2" fill="#2563eb" stroke="#f8fafc" stroke-width="1.0"/>
-<polygon points="475.6,251.0 479.6,255.0 475.6,259.0 471.6,255.0" fill="#2563eb" stroke="#f8fafc" stroke-width="1.0"/>
-<rect x="599.4" y="251.5" width="6.8" height="6.8" fill="#f8fafc" stroke="#2563eb" stroke-width="1.8"/>
-<polygon points="622.0,248.1 625.9,255.5 618.1,255.5" fill="#f8fafc" stroke="#2563eb" stroke-width="1.7"/>
-<polygon points="614.9,265.3 618.8,257.9 611.0,257.9" fill="#f8fafc" stroke="#2563eb" stroke-width="1.7"/>
-<polygon points="650.2,236.0 654.4,240.2 650.2,244.4 646.0,240.2" fill="#f8fafc" stroke="#2563eb" stroke-width="1.8"/>
-<circle cx="637.1" cy="231.4" r="4.8" fill="#2563eb" stroke="#f8fafc" stroke-width="1.3"/>
-<line x1="459.8" y1="334.3" x2="475.4" y2="254.2" stroke="#7c3aed" stroke-width="2" marker-end="url(#arrowHead)"/>
-<line x1="475.4" y1="254.2" x2="602.3" y2="255.2" stroke="#7c3aed" stroke-width="2" marker-end="url(#arrowHead)"/>
-<line x1="602.3" y1="255.2" x2="613.1" y2="259.0" stroke="#7c3aed" stroke-width="2" marker-end="url(#arrowHead)"/>
-<line x1="613.1" y1="259.0" x2="613.0" y2="257.0" stroke="#7c3aed" stroke-width="2" marker-end="url(#arrowHead)"/>
-<line x1="613.0" y1="257.0" x2="627.2" y2="248.7" stroke="#7c3aed" stroke-width="2" marker-end="url(#arrowHead)"/>
-<circle cx="459.8" cy="334.3" r="3.2" fill="#7c3aed" stroke="#f8fafc" stroke-width="1.0"/>
-<polygon points="475.4,250.2 479.4,254.2 475.4,258.2 471.4,254.2" fill="#7c3aed" stroke="#f8fafc" stroke-width="1.0"/>
-<rect x="598.9" y="251.8" width="6.8" height="6.8" fill="#f8fafc" stroke="#7c3aed" stroke-width="1.8"/>
-<polygon points="613.1,254.8 617.0,262.2 609.2,262.2" fill="#f8fafc" stroke="#7c3aed" stroke-width="1.7"/>
-<polygon points="613.0,261.2 616.9,253.8 609.1,253.8" fill="#f8fafc" stroke="#7c3aed" stroke-width="1.7"/>
-<polygon points="627.2,244.5 631.4,248.7 627.2,252.9 623.0,248.7" fill="#f8fafc" stroke="#7c3aed" stroke-width="1.8"/>
-<circle cx="646.5" cy="234.3" r="4.8" fill="#7c3aed" stroke="#f8fafc" stroke-width="1.3"/>
-<line x1="459.8" y1="334.3" x2="641.7" y2="186.8" stroke="#d97706" stroke-width="1.6" stroke-dasharray="4,3" marker-end="url(#arrowHead)"/>
-<circle cx="459.8" cy="334.3" r="3.2" fill="#d97706" stroke="#f8fafc" stroke-width="1.0"/>
-<circle cx="641.7" cy="186.8" r="4.8" fill="#d97706" stroke="#f8fafc" stroke-width="1.3"/>
-<line x1="459.8" y1="334.3" x2="480.4" y2="225.0" stroke="#ea580c" stroke-width="2" marker-end="url(#arrowHead)"/>
-<line x1="480.4" y1="225.0" x2="629.5" y2="217.4" stroke="#ea580c" stroke-width="2" marker-end="url(#arrowHead)"/>
-<line x1="629.5" y1="217.4" x2="649.5" y2="220.0" stroke="#ea580c" stroke-width="2" marker-end="url(#arrowHead)"/>
-<line x1="649.5" y1="220.0" x2="645.2" y2="231.4" stroke="#ea580c" stroke-width="2" marker-end="url(#arrowHead)"/>
-<line x1="645.2" y1="231.4" x2="663.7" y2="214.3" stroke="#ea580c" stroke-width="2" marker-end="url(#arrowHead)"/>
-<circle cx="459.8" cy="334.3" r="3.2" fill="#ea580c" stroke="#f8fafc" stroke-width="1.0"/>
-<polygon points="480.4,221.0 484.4,225.0 480.4,229.0 476.4,225.0" fill="#ea580c" stroke="#f8fafc" stroke-width="1.0"/>
-<rect x="626.1" y="214.0" width="6.8" height="6.8" fill="#f8fafc" stroke="#ea580c" stroke-width="1.8"/>
-<polygon points="649.5,215.8 653.4,223.2 645.6,223.2" fill="#f8fafc" stroke="#ea580c" stroke-width="1.7"/>
-<polygon points="645.2,235.6 649.1,228.2 641.3,228.2" fill="#f8fafc" stroke="#ea580c" stroke-width="1.7"/>
-<polygon points="663.7,210.1 667.9,214.3 663.7,218.5 659.5,214.3" fill="#f8fafc" stroke="#ea580c" stroke-width="1.8"/>
-<line x1="648.4" y1="170.9" x2="665.0" y2="170.9" stroke="#0d9488" stroke-width="0.8" stroke-opacity="0.55"/>
-<text x="668.0" y="173.9" text-anchor="start" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="8.4" font-weight="700" fill="#0d9488">RTX 6000</text>
-<line x1="646.7" y1="186.8" x2="665.0" y2="186.8" stroke="#d97706" stroke-width="0.8" stroke-opacity="0.55"/>
-<text x="668.0" y="189.8" text-anchor="start" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="8.4" font-weight="700" fill="#d97706">L40S</text>
-<text x="672.7" y="217.3" text-anchor="start" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="8.4" font-weight="700" fill="#ea580c">L40</text>
-<line x1="642.1" y1="231.4" x2="665.0" y2="231.4" stroke="#2563eb" stroke-width="0.8" stroke-opacity="0.55"/>
-<text x="668.0" y="234.4" text-anchor="start" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="8.4" font-weight="700" fill="#2563eb">H100</text>
-<line x1="651.5" y1="234.3" x2="665.0" y2="244.4" stroke="#7c3aed" stroke-width="0.8" stroke-opacity="0.55"/>
-<text x="668.0" y="247.4" text-anchor="start" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="8.4" font-weight="700" fill="#7c3aed">A100</text>
-<line x1="638.2" y1="247.7" x2="665.0" y2="257.4" stroke="#0ea5e9" stroke-width="0.8" stroke-opacity="0.55"/>
-<text x="668.0" y="260.4" text-anchor="start" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="8.4" font-weight="700" fill="#0ea5e9">H100 SXM5</text>
+<line x1="459.8" y1="345.0" x2="476.9" y2="295.4" stroke="#0d9488" stroke-width="2" marker-end="url(#arrowHead)"/>
+<line x1="476.9" y1="295.4" x2="629.5" y2="279.1" stroke="#0d9488" stroke-width="2" marker-end="url(#arrowHead)"/>
+<line x1="629.5" y1="279.1" x2="660.8" y2="279.6" stroke="#0d9488" stroke-width="2" marker-end="url(#arrowHead)"/>
+<line x1="660.8" y1="279.6" x2="666.8" y2="276.3" stroke="#0d9488" stroke-width="2" marker-end="url(#arrowHead)"/>
+<line x1="666.8" y1="276.3" x2="674.0" y2="269.1" stroke="#0d9488" stroke-width="2" marker-end="url(#arrowHead)"/>
+<line x1="643.4" y1="249.7" x2="596.5" y2="181.0" stroke="#0d9488" stroke-width="2" marker-end="url(#arrowHead)"/>
+<circle cx="459.8" cy="345.0" r="3.2" fill="#0d9488" stroke="#f8fafc" stroke-width="1.0"/>
+<polygon points="476.9,291.4 480.9,295.4 476.9,299.4 472.9,295.4" fill="#0d9488" stroke="#f8fafc" stroke-width="1.0"/>
+<rect x="626.1" y="275.7" width="6.8" height="6.8" fill="#f8fafc" stroke="#0d9488" stroke-width="1.8"/>
+<polygon points="660.8,275.4 664.7,282.8 656.9,282.8" fill="#f8fafc" stroke="#0d9488" stroke-width="1.7"/>
+<polygon points="666.8,280.5 670.7,273.1 662.9,273.1" fill="#f8fafc" stroke="#0d9488" stroke-width="1.7"/>
+<polygon points="674.0,264.9 678.2,269.1 674.0,273.3 669.8,269.1" fill="#f8fafc" stroke="#0d9488" stroke-width="1.8"/>
+<polygon points="643.4,245.2 647.3,248.3 645.8,253.5 641.0,253.5 639.5,248.3" fill="#f8fafc" stroke="#0d9488" stroke-width="1.8"/>
+<circle cx="596.5" cy="181.0" r="4.8" fill="#0d9488" stroke="#f8fafc" stroke-width="1.3"/>
+<line x1="459.8" y1="345.0" x2="633.2" y2="294.5" stroke="#0ea5e9" stroke-width="1.6" stroke-dasharray="4,3" marker-end="url(#arrowHead)"/>
+<line x1="633.2" y1="294.5" x2="516.8" y2="246.2" stroke="#0ea5e9" stroke-width="2" marker-end="url(#arrowHead)"/>
+<circle cx="459.8" cy="345.0" r="3.2" fill="#0ea5e9" stroke="#f8fafc" stroke-width="1.0"/>
+<polygon points="633.2,290.0 637.1,293.1 635.6,298.3 630.8,298.3 629.3,293.1" fill="#f8fafc" stroke="#0ea5e9" stroke-width="1.8"/>
+<circle cx="516.8" cy="246.2" r="4.8" fill="#0ea5e9" stroke="#f8fafc" stroke-width="1.3"/>
+<line x1="459.8" y1="345.0" x2="475.6" y2="298.8" stroke="#2563eb" stroke-width="2" marker-end="url(#arrowHead)"/>
+<line x1="475.6" y1="298.8" x2="602.8" y2="298.7" stroke="#2563eb" stroke-width="2" marker-end="url(#arrowHead)"/>
+<line x1="602.8" y1="298.7" x2="622.0" y2="297.2" stroke="#2563eb" stroke-width="2" marker-end="url(#arrowHead)"/>
+<line x1="622.0" y1="297.2" x2="614.9" y2="302.3" stroke="#2563eb" stroke-width="2" marker-end="url(#arrowHead)"/>
+<line x1="614.9" y1="302.3" x2="650.2" y2="290.1" stroke="#2563eb" stroke-width="2" marker-end="url(#arrowHead)"/>
+<circle cx="459.8" cy="345.0" r="3.2" fill="#2563eb" stroke="#f8fafc" stroke-width="1.0"/>
+<polygon points="475.6,294.8 479.6,298.8 475.6,302.8 471.6,298.8" fill="#2563eb" stroke="#f8fafc" stroke-width="1.0"/>
+<rect x="599.4" y="295.3" width="6.8" height="6.8" fill="#f8fafc" stroke="#2563eb" stroke-width="1.8"/>
+<polygon points="622.0,293.0 625.9,300.4 618.1,300.4" fill="#f8fafc" stroke="#2563eb" stroke-width="1.7"/>
+<polygon points="614.9,306.5 618.8,299.1 611.0,299.1" fill="#f8fafc" stroke="#2563eb" stroke-width="1.7"/>
+<polygon points="650.2,285.9 654.4,290.1 650.2,294.3 646.0,290.1" fill="#f8fafc" stroke="#2563eb" stroke-width="1.8"/>
+<polygon points="637.1,280.5 641.0,283.6 639.5,288.8 634.7,288.8 633.2,283.6" fill="#f8fafc" stroke="#2563eb" stroke-width="1.8"/>
+<line x1="459.8" y1="345.0" x2="475.4" y2="298.3" stroke="#7c3aed" stroke-width="2" marker-end="url(#arrowHead)"/>
+<line x1="475.4" y1="298.3" x2="602.3" y2="298.9" stroke="#7c3aed" stroke-width="2" marker-end="url(#arrowHead)"/>
+<line x1="602.3" y1="298.9" x2="613.1" y2="301.1" stroke="#7c3aed" stroke-width="2" marker-end="url(#arrowHead)"/>
+<line x1="613.1" y1="301.1" x2="613.0" y2="299.9" stroke="#7c3aed" stroke-width="2" marker-end="url(#arrowHead)"/>
+<line x1="613.0" y1="299.9" x2="627.2" y2="295.0" stroke="#7c3aed" stroke-width="2" marker-end="url(#arrowHead)"/>
+<circle cx="459.8" cy="345.0" r="3.2" fill="#7c3aed" stroke="#f8fafc" stroke-width="1.0"/>
+<polygon points="475.4,294.3 479.4,298.3 475.4,302.3 471.4,298.3" fill="#7c3aed" stroke="#f8fafc" stroke-width="1.0"/>
+<rect x="598.9" y="295.5" width="6.8" height="6.8" fill="#f8fafc" stroke="#7c3aed" stroke-width="1.8"/>
+<polygon points="613.1,296.9 617.0,304.3 609.2,304.3" fill="#f8fafc" stroke="#7c3aed" stroke-width="1.7"/>
+<polygon points="613.0,304.1 616.9,296.7 609.1,296.7" fill="#f8fafc" stroke="#7c3aed" stroke-width="1.7"/>
+<polygon points="627.2,290.8 631.4,295.0 627.2,299.2 623.0,295.0" fill="#f8fafc" stroke="#7c3aed" stroke-width="1.8"/>
+<polygon points="646.5,282.2 650.4,285.3 648.9,290.5 644.1,290.5 642.6,285.3" fill="#f8fafc" stroke="#7c3aed" stroke-width="1.8"/>
+<line x1="459.8" y1="345.0" x2="641.7" y2="259.0" stroke="#d97706" stroke-width="1.6" stroke-dasharray="4,3" marker-end="url(#arrowHead)"/>
+<circle cx="459.8" cy="345.0" r="3.2" fill="#d97706" stroke="#f8fafc" stroke-width="1.0"/>
+<polygon points="641.7,254.5 645.6,257.6 644.1,262.8 639.3,262.8 637.8,257.6" fill="#f8fafc" stroke="#d97706" stroke-width="1.8"/>
+<line x1="459.8" y1="345.0" x2="480.4" y2="281.3" stroke="#ea580c" stroke-width="2" marker-end="url(#arrowHead)"/>
+<line x1="480.4" y1="281.3" x2="629.5" y2="276.8" stroke="#ea580c" stroke-width="2" marker-end="url(#arrowHead)"/>
+<line x1="629.5" y1="276.8" x2="649.5" y2="278.3" stroke="#ea580c" stroke-width="2" marker-end="url(#arrowHead)"/>
+<line x1="649.5" y1="278.3" x2="645.2" y2="285.0" stroke="#ea580c" stroke-width="2" marker-end="url(#arrowHead)"/>
+<line x1="645.2" y1="285.0" x2="663.7" y2="275.0" stroke="#ea580c" stroke-width="2" marker-end="url(#arrowHead)"/>
+<circle cx="459.8" cy="345.0" r="3.2" fill="#ea580c" stroke="#f8fafc" stroke-width="1.0"/>
+<polygon points="480.4,277.3 484.4,281.3 480.4,285.3 476.4,281.3" fill="#ea580c" stroke="#f8fafc" stroke-width="1.0"/>
+<rect x="626.1" y="273.4" width="6.8" height="6.8" fill="#f8fafc" stroke="#ea580c" stroke-width="1.8"/>
+<polygon points="649.5,274.1 653.4,281.5 645.6,281.5" fill="#f8fafc" stroke="#ea580c" stroke-width="1.7"/>
+<polygon points="645.2,289.2 649.1,281.8 641.3,281.8" fill="#f8fafc" stroke="#ea580c" stroke-width="1.7"/>
+<polygon points="663.7,270.8 667.9,275.0 663.7,279.2 659.5,275.0" fill="#f8fafc" stroke="#ea580c" stroke-width="1.8"/>
+<line x1="601.5" y1="181.0" x2="665.0" y2="181.0" stroke="#0d9488" stroke-width="0.8" stroke-opacity="0.55"/>
+<text x="668.0" y="184.0" text-anchor="start" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="8.4" font-weight="700" fill="#0d9488">RTX 6000</text>
+<line x1="521.8" y1="246.2" x2="665.0" y2="246.2" stroke="#0ea5e9" stroke-width="0.8" stroke-opacity="0.55"/>
+<text x="668.0" y="249.2" text-anchor="start" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="8.4" font-weight="700" fill="#0ea5e9">H100 SXM5</text>
+<line x1="646.7" y1="259.0" x2="665.0" y2="259.2" stroke="#d97706" stroke-width="0.8" stroke-opacity="0.55"/>
+<text x="668.0" y="262.2" text-anchor="start" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="8.4" font-weight="700" fill="#d97706">L40S</text>
+<text x="672.7" y="278.0" text-anchor="start" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="8.4" font-weight="700" fill="#ea580c">L40</text>
+<line x1="642.1" y1="285.0" x2="665.0" y2="288.0" stroke="#2563eb" stroke-width="0.8" stroke-opacity="0.55"/>
+<text x="668.0" y="291.0" text-anchor="start" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="8.4" font-weight="700" fill="#2563eb">H100</text>
+<line x1="651.5" y1="286.7" x2="665.0" y2="301.0" stroke="#7c3aed" stroke-width="0.8" stroke-opacity="0.55"/>
+<text x="668.0" y="304.0" text-anchor="start" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="8.4" font-weight="700" fill="#7c3aed">A100</text>
 <rect x="768" y="68" width="352" height="336" rx="10" fill="#f8fafc" stroke="#e2e8f0"/>
 <text x="782.0" y="91.0" text-anchor="start" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="12.5" font-weight="700" fill="#0f172a">IL-2R Receptor (457 aa, 2 trajs)</text>
-<text x="782.0" y="106.0" text-anchor="start" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="9.9" font-weight="400" fill="#0f766e">-50% to -58% peak GPU memory (33 → 16 GiB)</text>
-<line x1="833.8" y1="120" x2="833.8" y2="360" stroke="#cbd5e1" stroke-dasharray="4,3"/>
-<line x1="816" y1="345.0" x2="1100" y2="345.0" stroke="#cbd5e1" stroke-dasharray="4,3"/>
-<text x="833.8" y="375.0" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="9.5" font-weight="400" fill="#64748b">1.0×</text>
-<text x="810.0" y="348.5" text-anchor="end" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="9.5" font-weight="400" fill="#64748b">1.0×</text>
-<text x="892.9" y="375.0" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="9.5" font-weight="400" fill="#64748b">1.5×</text>
-<text x="810.0" y="298.5" text-anchor="end" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="9.5" font-weight="400" fill="#64748b">1.5×</text>
-<text x="952.1" y="375.0" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="9.5" font-weight="400" fill="#64748b">2.0×</text>
-<text x="810.0" y="248.5" text-anchor="end" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="9.5" font-weight="400" fill="#64748b">2.0×</text>
-<text x="1011.2" y="375.0" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="9.5" font-weight="400" fill="#64748b">2.5×</text>
-<text x="810.0" y="198.5" text-anchor="end" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="9.5" font-weight="400" fill="#64748b">2.5×</text>
-<text x="1070.4" y="375.0" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="9.5" font-weight="400" fill="#64748b">3.0×</text>
-<text x="810.0" y="148.5" text-anchor="end" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="9.5" font-weight="400" fill="#64748b">3.0×</text>
+<text x="782.0" y="106.0" text-anchor="start" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="9.9" font-weight="400" fill="#0f766e">-39% to -58% peak GPU memory (33 → 16 GiB)</text>
+<line x1="830.7" y1="120" x2="830.7" y2="360" stroke="#cbd5e1" stroke-dasharray="4,3"/>
+<line x1="816" y1="350.8" x2="1100" y2="350.8" stroke="#cbd5e1" stroke-dasharray="4,3"/>
+<text x="879.7" y="375.0" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="9.5" font-weight="400" fill="#64748b">1.5×</text>
+<text x="810.0" y="323.5" text-anchor="end" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="9.5" font-weight="400" fill="#64748b">1.5×</text>
+<text x="977.6" y="375.0" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="9.5" font-weight="400" fill="#64748b">2.5×</text>
+<text x="810.0" y="262.0" text-anchor="end" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="9.5" font-weight="400" fill="#64748b">2.5×</text>
+<text x="1075.5" y="375.0" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="9.5" font-weight="400" fill="#64748b">3.5×</text>
+<text x="810.0" y="200.4" text-anchor="end" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="9.5" font-weight="400" fill="#64748b">3.5×</text>
+<text x="810.0" y="138.9" text-anchor="end" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="9.5" font-weight="400" fill="#64748b">4.5×</text>
 <text x="958.0" y="392.0" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="9.6" font-weight="400" fill="#64748b">First-Traj Speedup (vs. b972681)</text>
-<line x1="833.8" y1="345.0" x2="895.2" y2="262.6" stroke="#0d9488" stroke-width="2" marker-end="url(#arrowHead)"/>
-<line x1="895.2" y1="262.6" x2="965.1" y2="261.5" stroke="#0d9488" stroke-width="2" marker-end="url(#arrowHead)"/>
-<line x1="965.1" y1="261.5" x2="1032.0" y2="210.2" stroke="#0d9488" stroke-width="2" marker-end="url(#arrowHead)"/>
-<line x1="1032.0" y1="210.2" x2="1036.1" y2="208.0" stroke="#0d9488" stroke-width="2" marker-end="url(#arrowHead)"/>
-<line x1="1036.1" y1="208.0" x2="1039.9" y2="207.0" stroke="#0d9488" stroke-width="2" marker-end="url(#arrowHead)"/>
-<circle cx="833.8" cy="345.0" r="3.2" fill="#0d9488" stroke="#f8fafc" stroke-width="1.0"/>
-<polygon points="895.2,258.6 899.2,262.6 895.2,266.6 891.2,262.6" fill="#0d9488" stroke="#f8fafc" stroke-width="1.0"/>
-<rect x="961.7" y="258.1" width="6.8" height="6.8" fill="#f8fafc" stroke="#0d9488" stroke-width="1.8"/>
-<polygon points="1032.0,206.0 1035.9,213.4 1028.1,213.4" fill="#f8fafc" stroke="#0d9488" stroke-width="1.7"/>
-<polygon points="1036.1,212.2 1040.0,204.8 1032.2,204.8" fill="#f8fafc" stroke="#0d9488" stroke-width="1.7"/>
-<polygon points="1039.9,202.8 1044.1,207.0 1039.9,211.2 1035.7,207.0" fill="#f8fafc" stroke="#0d9488" stroke-width="1.8"/>
-<circle cx="1047.0" cy="191.1" r="4.8" fill="#0d9488" stroke="#f8fafc" stroke-width="1.3"/>
-<line x1="833.8" y1="345.0" x2="987.0" y2="256.8" stroke="#0ea5e9" stroke-width="1.6" stroke-dasharray="4,3" marker-end="url(#arrowHead)"/>
-<circle cx="833.8" cy="345.0" r="3.2" fill="#0ea5e9" stroke="#f8fafc" stroke-width="1.0"/>
-<circle cx="987.0" cy="256.8" r="4.8" fill="#0ea5e9" stroke="#f8fafc" stroke-width="1.3"/>
-<line x1="833.8" y1="345.0" x2="873.5" y2="300.2" stroke="#2563eb" stroke-width="2" marker-end="url(#arrowHead)"/>
-<line x1="873.5" y1="300.2" x2="912.8" y2="311.8" stroke="#2563eb" stroke-width="2" marker-end="url(#arrowHead)"/>
-<line x1="912.8" y1="311.8" x2="949.5" y2="284.5" stroke="#2563eb" stroke-width="2" marker-end="url(#arrowHead)"/>
-<line x1="949.5" y1="284.5" x2="947.0" y2="285.8" stroke="#2563eb" stroke-width="2" marker-end="url(#arrowHead)"/>
-<line x1="947.0" y1="285.8" x2="953.1" y2="286.1" stroke="#2563eb" stroke-width="2" marker-end="url(#arrowHead)"/>
-<circle cx="833.8" cy="345.0" r="3.2" fill="#2563eb" stroke="#f8fafc" stroke-width="1.0"/>
-<polygon points="873.5,296.2 877.5,300.2 873.5,304.2 869.5,300.2" fill="#2563eb" stroke="#f8fafc" stroke-width="1.0"/>
-<rect x="909.4" y="308.4" width="6.8" height="6.8" fill="#f8fafc" stroke="#2563eb" stroke-width="1.8"/>
-<polygon points="949.5,280.3 953.4,287.7 945.6,287.7" fill="#f8fafc" stroke="#2563eb" stroke-width="1.7"/>
-<polygon points="947.0,290.0 950.9,282.6 943.1,282.6" fill="#f8fafc" stroke="#2563eb" stroke-width="1.7"/>
-<polygon points="953.1,281.9 957.3,286.1 953.1,290.3 948.9,286.1" fill="#f8fafc" stroke="#2563eb" stroke-width="1.8"/>
-<circle cx="968.7" cy="263.0" r="4.8" fill="#2563eb" stroke="#f8fafc" stroke-width="1.3"/>
-<line x1="833.8" y1="345.0" x2="890.1" y2="278.4" stroke="#7c3aed" stroke-width="2" marker-end="url(#arrowHead)"/>
-<line x1="890.1" y1="278.4" x2="935.6" y2="277.6" stroke="#7c3aed" stroke-width="2" marker-end="url(#arrowHead)"/>
-<line x1="935.6" y1="277.6" x2="970.9" y2="251.3" stroke="#7c3aed" stroke-width="2" marker-end="url(#arrowHead)"/>
-<line x1="970.9" y1="251.3" x2="975.9" y2="243.2" stroke="#7c3aed" stroke-width="2" marker-end="url(#arrowHead)"/>
-<line x1="975.9" y1="243.2" x2="983.0" y2="243.3" stroke="#7c3aed" stroke-width="2" marker-end="url(#arrowHead)"/>
-<circle cx="833.8" cy="345.0" r="3.2" fill="#7c3aed" stroke="#f8fafc" stroke-width="1.0"/>
-<polygon points="890.1,274.4 894.1,278.4 890.1,282.4 886.1,278.4" fill="#7c3aed" stroke="#f8fafc" stroke-width="1.0"/>
-<rect x="932.2" y="274.2" width="6.8" height="6.8" fill="#f8fafc" stroke="#7c3aed" stroke-width="1.8"/>
-<polygon points="970.9,247.1 974.8,254.5 967.0,254.5" fill="#f8fafc" stroke="#7c3aed" stroke-width="1.7"/>
-<polygon points="975.9,247.4 979.8,240.0 972.0,240.0" fill="#f8fafc" stroke="#7c3aed" stroke-width="1.7"/>
-<polygon points="983.0,239.1 987.2,243.3 983.0,247.5 978.8,243.3" fill="#f8fafc" stroke="#7c3aed" stroke-width="1.8"/>
-<circle cx="1003.7" cy="240.1" r="4.8" fill="#7c3aed" stroke="#f8fafc" stroke-width="1.3"/>
-<line x1="833.8" y1="345.0" x2="1002.6" y2="221.8" stroke="#d97706" stroke-width="1.6" stroke-dasharray="4,3" marker-end="url(#arrowHead)"/>
-<circle cx="833.8" cy="345.0" r="3.2" fill="#d97706" stroke="#f8fafc" stroke-width="1.0"/>
-<circle cx="1002.6" cy="221.8" r="4.8" fill="#d97706" stroke="#f8fafc" stroke-width="1.3"/>
-<line x1="833.8" y1="345.0" x2="896.6" y2="273.2" stroke="#ea580c" stroke-width="2" marker-end="url(#arrowHead)"/>
-<line x1="896.6" y1="273.2" x2="942.3" y2="273.3" stroke="#ea580c" stroke-width="2" marker-end="url(#arrowHead)"/>
-<line x1="942.3" y1="273.3" x2="991.2" y2="234.3" stroke="#ea580c" stroke-width="2" marker-end="url(#arrowHead)"/>
-<line x1="991.2" y1="234.3" x2="989.2" y2="235.9" stroke="#ea580c" stroke-width="2" marker-end="url(#arrowHead)"/>
-<line x1="989.2" y1="235.9" x2="992.4" y2="237.2" stroke="#ea580c" stroke-width="2" marker-end="url(#arrowHead)"/>
-<circle cx="833.8" cy="345.0" r="3.2" fill="#ea580c" stroke="#f8fafc" stroke-width="1.0"/>
-<polygon points="896.6,269.2 900.6,273.2 896.6,277.2 892.6,273.2" fill="#ea580c" stroke="#f8fafc" stroke-width="1.0"/>
-<rect x="938.9" y="269.9" width="6.8" height="6.8" fill="#f8fafc" stroke="#ea580c" stroke-width="1.8"/>
-<polygon points="991.2,230.1 995.1,237.5 987.3,237.5" fill="#f8fafc" stroke="#ea580c" stroke-width="1.7"/>
-<polygon points="989.2,240.1 993.1,232.7 985.3,232.7" fill="#f8fafc" stroke="#ea580c" stroke-width="1.7"/>
-<polygon points="992.4,233.0 996.6,237.2 992.4,241.4 988.2,237.2" fill="#f8fafc" stroke="#ea580c" stroke-width="1.8"/>
-<text x="1056.0" y="194.1" text-anchor="start" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="8.4" font-weight="700" fill="#0d9488">RTX 6000</text>
-<line x1="1007.6" y1="221.8" x2="1039.0" y2="221.8" stroke="#d97706" stroke-width="0.8" stroke-opacity="0.55"/>
-<text x="1042.0" y="224.8" text-anchor="start" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="8.4" font-weight="700" fill="#d97706">L40S</text>
-<line x1="997.4" y1="237.2" x2="1039.0" y2="237.2" stroke="#ea580c" stroke-width="0.8" stroke-opacity="0.55"/>
-<text x="1042.0" y="240.2" text-anchor="start" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="8.4" font-weight="700" fill="#ea580c">L40</text>
-<line x1="1008.7" y1="240.1" x2="1039.0" y2="250.2" stroke="#7c3aed" stroke-width="0.8" stroke-opacity="0.55"/>
-<text x="1042.0" y="253.2" text-anchor="start" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="8.4" font-weight="700" fill="#7c3aed">A100</text>
-<line x1="992.0" y1="256.8" x2="1039.0" y2="263.2" stroke="#0ea5e9" stroke-width="0.8" stroke-opacity="0.55"/>
-<text x="1042.0" y="266.2" text-anchor="start" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="8.4" font-weight="700" fill="#0ea5e9">H100 SXM5</text>
-<line x1="973.7" y1="263.0" x2="1039.0" y2="276.2" stroke="#2563eb" stroke-width="0.8" stroke-opacity="0.55"/>
-<text x="1042.0" y="279.2" text-anchor="start" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="8.4" font-weight="700" fill="#2563eb">H100</text>
+<line x1="830.7" y1="350.8" x2="881.6" y2="300.1" stroke="#0d9488" stroke-width="2" marker-end="url(#arrowHead)"/>
+<line x1="881.6" y1="300.1" x2="939.4" y2="299.4" stroke="#0d9488" stroke-width="2" marker-end="url(#arrowHead)"/>
+<line x1="939.4" y1="299.4" x2="994.8" y2="267.8" stroke="#0d9488" stroke-width="2" marker-end="url(#arrowHead)"/>
+<line x1="994.8" y1="267.8" x2="998.1" y2="266.5" stroke="#0d9488" stroke-width="2" marker-end="url(#arrowHead)"/>
+<line x1="998.1" y1="266.5" x2="1001.3" y2="265.9" stroke="#0d9488" stroke-width="2" marker-end="url(#arrowHead)"/>
+<line x1="1007.1" y1="256.0" x2="1066.1" y2="150.9" stroke="#0d9488" stroke-width="2" marker-end="url(#arrowHead)"/>
+<circle cx="830.7" cy="350.8" r="3.2" fill="#0d9488" stroke="#f8fafc" stroke-width="1.0"/>
+<polygon points="881.6,296.1 885.6,300.1 881.6,304.1 877.6,300.1" fill="#0d9488" stroke="#f8fafc" stroke-width="1.0"/>
+<rect x="936.0" y="296.0" width="6.8" height="6.8" fill="#f8fafc" stroke="#0d9488" stroke-width="1.8"/>
+<polygon points="994.8,263.6 998.7,271.0 990.9,271.0" fill="#f8fafc" stroke="#0d9488" stroke-width="1.7"/>
+<polygon points="998.1,270.7 1002.0,263.3 994.2,263.3" fill="#f8fafc" stroke="#0d9488" stroke-width="1.7"/>
+<polygon points="1001.3,261.7 1005.5,265.9 1001.3,270.1 997.1,265.9" fill="#f8fafc" stroke="#0d9488" stroke-width="1.8"/>
+<polygon points="1007.1,251.5 1011.0,254.6 1009.5,259.8 1004.7,259.8 1003.2,254.6" fill="#f8fafc" stroke="#0d9488" stroke-width="1.8"/>
+<circle cx="1066.1" cy="150.9" r="4.8" fill="#0d9488" stroke="#f8fafc" stroke-width="1.3"/>
+<line x1="830.7" y1="350.8" x2="957.6" y2="296.5" stroke="#0ea5e9" stroke-width="1.6" stroke-dasharray="4,3" marker-end="url(#arrowHead)"/>
+<line x1="957.6" y1="296.5" x2="927.8" y2="225.4" stroke="#0ea5e9" stroke-width="2" marker-end="url(#arrowHead)"/>
+<circle cx="830.7" cy="350.8" r="3.2" fill="#0ea5e9" stroke="#f8fafc" stroke-width="1.0"/>
+<polygon points="957.6,292.0 961.5,295.1 960.0,300.3 955.2,300.3 953.7,295.1" fill="#f8fafc" stroke="#0ea5e9" stroke-width="1.8"/>
+<circle cx="927.8" cy="225.4" r="4.8" fill="#0ea5e9" stroke="#f8fafc" stroke-width="1.3"/>
+<line x1="830.7" y1="350.8" x2="863.6" y2="323.2" stroke="#2563eb" stroke-width="2" marker-end="url(#arrowHead)"/>
+<line x1="863.6" y1="323.2" x2="896.1" y2="330.3" stroke="#2563eb" stroke-width="2" marker-end="url(#arrowHead)"/>
+<line x1="896.1" y1="330.3" x2="926.5" y2="313.6" stroke="#2563eb" stroke-width="2" marker-end="url(#arrowHead)"/>
+<line x1="926.5" y1="313.6" x2="924.4" y2="314.4" stroke="#2563eb" stroke-width="2" marker-end="url(#arrowHead)"/>
+<line x1="924.4" y1="314.4" x2="929.4" y2="314.5" stroke="#2563eb" stroke-width="2" marker-end="url(#arrowHead)"/>
+<circle cx="830.7" cy="350.8" r="3.2" fill="#2563eb" stroke="#f8fafc" stroke-width="1.0"/>
+<polygon points="863.6,319.2 867.6,323.2 863.6,327.2 859.6,323.2" fill="#2563eb" stroke="#f8fafc" stroke-width="1.0"/>
+<rect x="892.7" y="326.9" width="6.8" height="6.8" fill="#f8fafc" stroke="#2563eb" stroke-width="1.8"/>
+<polygon points="926.5,309.4 930.4,316.8 922.6,316.8" fill="#f8fafc" stroke="#2563eb" stroke-width="1.7"/>
+<polygon points="924.4,318.6 928.3,311.2 920.5,311.2" fill="#f8fafc" stroke="#2563eb" stroke-width="1.7"/>
+<polygon points="929.4,310.3 933.6,314.5 929.4,318.7 925.2,314.5" fill="#f8fafc" stroke="#2563eb" stroke-width="1.8"/>
+<polygon points="942.4,295.8 946.3,298.9 944.8,304.1 940.0,304.1 938.5,298.9" fill="#f8fafc" stroke="#2563eb" stroke-width="1.8"/>
+<line x1="830.7" y1="350.8" x2="877.3" y2="309.8" stroke="#7c3aed" stroke-width="2" marker-end="url(#arrowHead)"/>
+<line x1="877.3" y1="309.8" x2="915.0" y2="309.3" stroke="#7c3aed" stroke-width="2" marker-end="url(#arrowHead)"/>
+<line x1="915.0" y1="309.3" x2="944.2" y2="293.1" stroke="#7c3aed" stroke-width="2" marker-end="url(#arrowHead)"/>
+<line x1="944.2" y1="293.1" x2="948.3" y2="288.2" stroke="#7c3aed" stroke-width="2" marker-end="url(#arrowHead)"/>
+<line x1="948.3" y1="288.2" x2="954.2" y2="288.2" stroke="#7c3aed" stroke-width="2" marker-end="url(#arrowHead)"/>
+<circle cx="830.7" cy="350.8" r="3.2" fill="#7c3aed" stroke="#f8fafc" stroke-width="1.0"/>
+<polygon points="877.3,305.8 881.3,309.8 877.3,313.8 873.3,309.8" fill="#7c3aed" stroke="#f8fafc" stroke-width="1.0"/>
+<rect x="911.6" y="305.9" width="6.8" height="6.8" fill="#f8fafc" stroke="#7c3aed" stroke-width="1.8"/>
+<polygon points="944.2,288.9 948.1,296.3 940.3,296.3" fill="#f8fafc" stroke="#7c3aed" stroke-width="1.7"/>
+<polygon points="948.3,292.4 952.2,285.0 944.4,285.0" fill="#f8fafc" stroke="#7c3aed" stroke-width="1.7"/>
+<polygon points="954.2,284.0 958.4,288.2 954.2,292.4 950.0,288.2" fill="#f8fafc" stroke="#7c3aed" stroke-width="1.8"/>
+<polygon points="971.4,281.7 975.3,284.8 973.8,290.0 969.0,290.0 967.5,284.8" fill="#f8fafc" stroke="#7c3aed" stroke-width="1.8"/>
+<line x1="830.7" y1="350.8" x2="970.4" y2="274.9" stroke="#d97706" stroke-width="1.6" stroke-dasharray="4,3" marker-end="url(#arrowHead)"/>
+<circle cx="830.7" cy="350.8" r="3.2" fill="#d97706" stroke="#f8fafc" stroke-width="1.0"/>
+<polygon points="970.4,270.4 974.3,273.5 972.8,278.7 968.0,278.7 966.5,273.5" fill="#f8fafc" stroke="#d97706" stroke-width="1.8"/>
+<line x1="830.7" y1="350.8" x2="882.7" y2="306.6" stroke="#ea580c" stroke-width="2" marker-end="url(#arrowHead)"/>
+<line x1="882.7" y1="306.6" x2="920.6" y2="306.7" stroke="#ea580c" stroke-width="2" marker-end="url(#arrowHead)"/>
+<line x1="920.6" y1="306.7" x2="961.0" y2="282.7" stroke="#ea580c" stroke-width="2" marker-end="url(#arrowHead)"/>
+<line x1="961.0" y1="282.7" x2="959.3" y2="283.6" stroke="#ea580c" stroke-width="2" marker-end="url(#arrowHead)"/>
+<line x1="959.3" y1="283.6" x2="962.0" y2="284.5" stroke="#ea580c" stroke-width="2" marker-end="url(#arrowHead)"/>
+<circle cx="830.7" cy="350.8" r="3.2" fill="#ea580c" stroke="#f8fafc" stroke-width="1.0"/>
+<polygon points="882.7,302.6 886.7,306.6 882.7,310.6 878.7,306.6" fill="#ea580c" stroke="#f8fafc" stroke-width="1.0"/>
+<rect x="917.2" y="303.3" width="6.8" height="6.8" fill="#f8fafc" stroke="#ea580c" stroke-width="1.8"/>
+<polygon points="961.0,278.5 964.9,285.9 957.1,285.9" fill="#f8fafc" stroke="#ea580c" stroke-width="1.7"/>
+<polygon points="959.3,287.8 963.2,280.4 955.4,280.4" fill="#f8fafc" stroke="#ea580c" stroke-width="1.7"/>
+<polygon points="962.0,280.3 966.2,284.5 962.0,288.7 957.8,284.5" fill="#f8fafc" stroke="#ea580c" stroke-width="1.8"/>
+<text x="1057.6" y="153.9" text-anchor="end" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="8.4" font-weight="700" fill="#0d9488">RTX 6000</text>
+<line x1="932.8" y1="225.4" x2="1039.0" y2="225.4" stroke="#0ea5e9" stroke-width="0.8" stroke-opacity="0.55"/>
+<text x="1042.0" y="228.4" text-anchor="start" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="8.4" font-weight="700" fill="#0ea5e9">H100 SXM5</text>
+<line x1="975.4" y1="274.9" x2="1039.0" y2="274.9" stroke="#d97706" stroke-width="0.8" stroke-opacity="0.55"/>
+<text x="1042.0" y="277.9" text-anchor="start" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="8.4" font-weight="700" fill="#d97706">L40S</text>
+<line x1="967.0" y1="284.5" x2="1039.0" y2="287.9" stroke="#ea580c" stroke-width="0.8" stroke-opacity="0.55"/>
+<text x="1042.0" y="290.9" text-anchor="start" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="8.4" font-weight="700" fill="#ea580c">L40</text>
+<line x1="976.4" y1="286.2" x2="1039.0" y2="300.9" stroke="#7c3aed" stroke-width="0.8" stroke-opacity="0.55"/>
+<text x="1042.0" y="303.9" text-anchor="start" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="8.4" font-weight="700" fill="#7c3aed">A100</text>
+<line x1="947.4" y1="300.3" x2="1039.0" y2="313.9" stroke="#2563eb" stroke-width="0.8" stroke-opacity="0.55"/>
+<text x="1042.0" y="316.9" text-anchor="start" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="8.4" font-weight="700" fill="#2563eb">H100</text>
 <circle cx="29.0" cy="430" r="4.3" fill="#0d9488"/>
 <text x="37.5" y="434.0" text-anchor="start" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="9.8" font-weight="600" fill="#334155">RTX PRO 6000 (96 GB)</text>
 <circle cx="211.0" cy="430" r="4.3" fill="#0ea5e9"/>
@@ -251,5 +263,5 @@
 <text x="765.5" y="434.0" text-anchor="start" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="9.8" font-weight="600" fill="#334155">L40S (48 GB)</text>
 <circle cx="939.0" cy="430" r="4.3" fill="#ea580c"/>
 <text x="947.5" y="434.0" text-anchor="start" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="9.8" font-weight="600" fill="#334155">L40 (48 GB)</text>
-<text x="24.0" y="454.0" text-anchor="start" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="9.1" font-weight="400" fill="#64748b">Note: v1.3.0 points on all 5 server GPUs are computed directly against same-host paired b972681 baselines (4/4 design_hash matches per GPU); L40 48 GB stopped at v1.1.1.</text>
+<text x="24.0" y="454.0" text-anchor="start" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="9.1" font-weight="400" fill="#64748b">Note: v1.4.0 measured on RTX PRO 6000, H100 SXM5 against same-SKU paired b972681; H100 PCIe, A100 PCIe, L40S show verified v1.3.0 baselines.</text>
 </svg>
