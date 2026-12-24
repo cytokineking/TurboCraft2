@@ -1,6 +1,6 @@
 [project]
 name = "turbocraft2"
-version = "1.3.0"
+version = "1.4.0"
 description = "TurboCraft2: independent CUDA + Cloud TPU + Apple Silicon accelerated fork derived from BindCraft2"
 license-files = ["LICENSE", "NOTICE", "LICENSES/*"]
 requires-python = ">=3.12"
@@ -66,7 +66,12 @@ include = ["bindcraft*"]
 # AlphaFold parameters are 5.3 GB and are downloaded on first use instead; weights/alphafold is
 # where a container bakes them.
 [tool.setuptools.package-data]
+"bindcraft.cuda_foldjet" = ["**/*.cu", "**/*.cuh", "**/*.inc", "**/*.txt", "**/*.md"]
 bindcraft = ["weights/proteinmpnn/*/*.npz", "weights/README.md"]
+
+[tool.setuptools.data-files]
+"share/turbocraft2/scripts" = ["scripts/install_cf_af2.sh"]
+"share/turbocraft2/scripts/patches" = ["scripts/patches/cf_af2_mask_template_interchain.patch"]
 
 [tool.pytest.ini_options]
 pythonpath = ["."]

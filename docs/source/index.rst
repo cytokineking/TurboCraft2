@@ -3,7 +3,7 @@
 TurboCraft2 documentation
 =========================
 
-TurboCraft2 is an independent hardware-accelerated fork of BindCraft2 delivering **5.2× faster VHH design (5.9× cached wall)**, **3.2× faster de novo binders**, **2×–5× larger complexes (up to 1,920 aa)**, and up to **292 traj/hr on 4-chip Cloud TPU** while preserving the exact BindCraft2 design algorithm, weights, and acceptance filters. It combines AlphaFold 2, ProteinMPNN, structural filtering, and native Mol-1 co-folding across **NVIDIA CUDA GPUs**, **Google Cloud TPUs (`v5e`, `v5p`, `v6e`)**, and **Apple Silicon (Metal)** for de novo miniproteins, scaffolded binders, cyclic peptides, antibody formats, and conformational design.
+TurboCraft2 is an independent hardware-accelerated fork of BindCraft2 delivering **7.5× faster VHH design (6.1× pure kernels)**, **4.9× faster scFv**, **4.8× faster receptors**, **4.05× faster de novo binders**, **2×–5× larger complexes (up to 1,920 aa)**, and up to **292 traj/hr on 4-chip Cloud TPU** while preserving the exact BindCraft2 design algorithm, weights, and acceptance filters. It combines AlphaFold 2, ProteinMPNN, structural filtering, and native Mol-1 co-folding across **NVIDIA CUDA GPUs**, **Google Cloud TPUs (`v5e`, `v5p`, `v6e`)**, and **Apple Silicon (Metal)** for de novo miniproteins, scaffolded binders, cyclic peptides, antibody formats, and conformational design.
 
 Explore the documentation below to learn how TurboCraft2 works, choose the right design approach for your project, and get started with your own designs.
 

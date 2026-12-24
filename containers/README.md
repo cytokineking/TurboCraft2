@@ -6,9 +6,9 @@ container toolkit. ProteinMPNN is inside the package and therefore inside the im
 parameters are not, unless the build is asked for them.
 
 ```bash
-bash containers/build.sh turbocraft2:1.3.0               # x86-64 and aarch64
-bash containers/build.sh turbocraft2:1.3.0 linux/arm64   # aarch64 alone, on an aarch64 build node
-docker run --gpus all -v "$PWD:/work" turbocraft2:1.3.0 design settings.json
+bash containers/build.sh turbocraft2:1.4.0               # x86-64 and aarch64
+bash containers/build.sh turbocraft2:1.4.0 linux/arm64   # aarch64 alone, on an aarch64 build node
+docker run --gpus all -v "$PWD:/work" turbocraft2:1.4.0 design settings.json
 ```
 
 ## Mol-1 (`--mol1` / `mol1-rank`) inside containers
@@ -20,7 +20,7 @@ The base image omits the CUDA compiler toolchain (`nvcc`) to stay small and arch
 The parameters have to be in the image, or on a filesystem the node mounts.
 
 ```bash
-bash containers/build.sh turbocraft2:1.3.0 --build-arg ALPHAFOLD_PARAMETERS=bake
+bash containers/build.sh turbocraft2:1.4.0 --build-arg ALPHAFOLD_PARAMETERS=bake
 ```
 
 The alternative is to run `bindcraft fetch-weights` once on a login node, which downloads them to
@@ -30,7 +30,7 @@ what a cluster that already holds a shared copy should set.
 ## Apptainer and enroot
 
 ```bash
-apptainer build turbocraft2.sif docker-daemon://turbocraft2:1.3.0
+apptainer build turbocraft2.sif docker-daemon://turbocraft2:1.4.0
 apptainer run --nv --bind "$PWD:/work" turbocraft2.sif design settings.json
 ```
 
@@ -38,8 +38,8 @@ A site that runs enroot imports the image to squashfs and launches it through an
 definition instead:
 
 ```bash
-podman build -t turbocraft2:1.3.0 -f containers/Dockerfile .
-enroot import -o /path/to/turbocraft2.sqsh podman://turbocraft2:1.3.0
+podman build -t turbocraft2:1.4.0 -f containers/Dockerfile .
+enroot import -o /path/to/turbocraft2.sqsh podman://turbocraft2:1.4.0
 srun --environment=/path/to/bindcraft.toml bindcraft design settings.json
 ```
 

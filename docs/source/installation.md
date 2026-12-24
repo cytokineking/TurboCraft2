@@ -40,8 +40,9 @@ source .venv/bin/activate
 | `cuda12` | CUDA 12 wheels; the choice for Volta, Pascal and Maxwell cards. |
 | `tpu` | Cloud TPU wheels (`jax[tpu]>=0.11,<0.12`). Qualified stack: CPython 3.12, `jax[tpu]==0.11.2`, `libtpu==0.0.48.1` (`v2-alpha-tpuv5` required on `v5p-8`; `v2-alpha-tpuv6e` on `v6e`; `v2-alpha-tpuv5-lite` on `v5e`). Avoid `jax 0.12.1` / `libtpu 0.0.53.3`. Installs native Cloud TPU Mol-1 (`colabfold-cpp` CPU featuriser + `bindcraft._mol1_tpu` + `mol1.int8.bin.zst`; standalone via `bash scripts/install_mol1.sh --tpu`). |
 | `rocm` | AMD accelerators, against a local ROCm 7 installation. |
-| `--no-weights` | Skip the one-time AlphaFold and Mol-1 weight downloads; run `turbocraft2 fetch-weights` (and `bash scripts/install_mol1.sh`) later. |
+| `--no-weights` | Skip the one-time AlphaFold, Mol-1, and `cf-af2` weight downloads; run `turbocraft2 fetch-weights`, `bash scripts/install_mol1.sh`, and `bash scripts/install_cf_af2.sh` later. |
 | `--no-mol1` | Skip building native `cf-af3` / TPU `colabfold-cpp` and fetching Mol-1 weights. |
+| `--no-cf-af2` | Skip building the interchain-masked CUDA `cf-af2` validator and fetching its weights (best-effort on CUDA; falls back cleanly to JAX if skipped or if CUDA build tools are absent). |
 | `--no-backend-check` | Skip the live Metal or Cloud TPU compute probe during `install.sh`. |
 
 Automatic selection reads the CUDA version `nvidia-smi` reports, then the oldest visible card's compute capability. A driver serving CUDA 13 or 14 selects `cuda13`, a driver serving 12 selects `cuda12`, and a card below compute capability 7.5 moves the choice back to `cuda12` however new the driver is. **A machine with no driver selects `cuda13` and says so**, which is the ordinary case on a login node where the card belongs to the job rather than to the machine doing the installing. It never falls back to CPU wheels. A driver older than CUDA 12 reads the same way and prints the same line, because only 12, 13 and 14 are matched, so name `cuda12` yourself on such a machine.
@@ -191,7 +192,8 @@ The first six carry an environment variable that takes precedence over the setti
 | `attention_backend` | — | `auto` | Choose the attention implementation; options: 'auto', 'cudnn', 'chunked', 'stock'. With `fast_kernels=true` on CUDA, `auto` selects `cuEquivariance` Flash attention and refuses silent fallback to CUDA BF16 query-chunked attention unless opted in via `BC2_ALLOW_CUDA_CHUNKED_ATTENTION=1`. |
 | `use_cueq` | `BC2_CUDA_TRI_MUL_IMPL` (`pg4` / `val_cueq` / `cueq`) | false | Enable optional cuEquivariance triangle multiplication kernels (`pg4` is default when `fast_kernels=true`; `val_cueq` enables cuEq TriMul on validation only). |
 | *(CUDA allocator)* | `XLA_PYTHON_CLIENT_ALLOCATOR` | `cuda_async` (native Linux CUDA) | Defaults native Linux NVIDIA CUDA hosts to `cuda_async` (with `XLA_PYTHON_CLIENT_PREALLOCATE=false`) to eliminate BFC pool fragmentation and cut NVML peak VRAM by 22%–58%. Must be set **before Python imports `bindcraft`/`jax`**; set **`XLA_PYTHON_CLIENT_ALLOCATOR=default`** before launch on restricted vGPU, MIG, or pre-R460 hosts where CUDA stream-ordered memory pools are unsupported. |
-| *(CUDA Wave 1–4 opt-out)* | `BC2_BF16_WEIGHT_RESIDENCY`, `BC2_CUDA_FUSED_TRANSITION`, `BC2_CUDA_SM90_CUDNN_TRI_ATTN`, `BC2_CUDA_VAL_BATCH_SIZE` | `1`, `auto`, `auto`, `auto` | All verified `v1.3.0` CUDA fast-kernel defaults are opt-out (`0` disables each kernel; `1` disables batched validation). |
+| *(CUDA `v1.3.0` kernel opt-out)* | `BC2_BF16_WEIGHT_RESIDENCY`, `BC2_CUDA_FUSED_TRANSITION`, `BC2_CUDA_SM90_CUDNN_TRI_ATTN`, `BC2_CUDA_VAL_BATCH_SIZE` | `1`, `auto`, `auto`, `auto` | All verified `v1.3.0` CUDA fast-kernel defaults are opt-out (`0` disables each kernel; `1` disables batched validation). |
+| *(CUDA `v1.4.0` FoldJet & `cf-af2` opt-out)* | `BC2_CUDA_FOLDJET_TRIMUL`, `BC2_CUDA_FOLDJET_TRIATTN`, `BC2_CUDA_FOLDJET_CMDBUF`, `BC2_CUDA_ASYNC_STEP`, `BC2_CUDA_CFAF2_VAL` | `1` (Blackwell/Hopper), `1`, `1`, `1`, `auto` | Lossless FoldJet FFI + CUDA Graphs default ON on `sm_120a`/`sm_90a` (`0` falls back to cuEquivariance); `cf-af2` uses upstream INT8-stored weights dequantized to `bf16` compute (`--no-fp8`) and reverts to JAX on `BC2_CUDA_CFAF2_VAL=0` or `fast_kernels=false` (`install.sh --no-cf-af2` skips building `cf-af2`). |
 | *(Cloud TPU opt-out)* | `BC2_TPU_REMAT_POLICY`, `BC2_TPU_LN_IMPL`, `BC2_TPU_LN_FAST_VARIANCE` | `auto` (`save_pallas`), `pallas`, `centered` | All verified `v1.3.0` Cloud TPU fast kernels are opt-out; set `block` / `stock` to revert to the portable baseline. |
 | *(Apple Metal batching)* | `TC2_METAL_DESIGN_BATCH_SIZE`, `TC2_METAL_VAL_BATCH_SIZE` | `auto` (`T=4` ≤ 256 aa) | Controls Metal batched design and validation throughput on Apple Silicon (`1` forces serial execution). |
 
@@ -199,7 +201,7 @@ The first six carry an environment variable that takes precedence over the setti
 
 ### How large a design your card will hold
 
-> **TurboCraft2 VRAM note (`v1.3.0`):** The multi-worker packing counts and conservative ceilings below reflect upstream BindCraft2's `fast_kernels=false` planner estimates. With TurboCraft2 `v1.3.0`'s default `fast_kernels=true`, BF16 weight residency, and `cuda_async` pooling, `workers_per_gpu="auto"` runs 1 worker per GPU, cuts peak GPU memory by **50%–58%** during `457 aa` `IL-2R` campaigns (`32.6–33.2 → 13.8–16.4 GiB`), runs unchunked single design steps up to **`768 aa`** on 16 GB (`RTX 5080`), **`896 aa`** on 24 GB (`RTX 4090`), **`1,280 aa`** on 48 GB (`L40S`), **`1,792 aa`** on 80 GB (`A100/H100`), and **`1,920 aa`** on 96 GB (`RTX PRO 6000`), and completes full `IL-2R` (`457 aa`) and `hIL2R_large` (`544 aa`) campaigns on 16–24 GB consumer cards (see [Benchmarks](benchmarks.md)). On Cloud TPU, single chips reach **`617/640 aa`** (`v5e-1` 16 GB), **`896 aa`** (`v6e-1` 32 GB), and **`1,280 aa`** HBM-resident (`1,664 aa` with host spill on `v5p-1` 95.7 GiB); Apple M5 Max (`128 GB`) reaches **`1,536 aa` unchunked (`1,664 aa` auto)**. Export `XLA_PYTHON_CLIENT_ALLOCATOR=default` before launch on hosts lacking CUDA stream-ordered memory pools.
+> **TurboCraft2 VRAM note (`v1.3.0`):** The multi-worker packing counts and conservative ceilings below reflect upstream BindCraft2's `fast_kernels=false` planner estimates. With TurboCraft2 `v1.3.0`'s default `fast_kernels=true`, BF16 weight residency, and `cuda_async` pooling, `workers_per_gpu="auto"` runs 1 worker per GPU, cuts peak GPU memory by **50%–58%** during `457 aa` `IL-2R` campaigns (`32.6–33.2 → 13.8–16.4 GiB`), runs unchunked single design steps up to **`768 aa`** on 16 GB (`RTX 5080`), **`896 aa`** on 24 GB (`RTX 4090`), **`1,280 aa`** on 48 GB (`L40S`), **`1,792 aa`** on 80 GB (`A100/H100`), and **`1,920 aa`** on 96 GB (`RTX PRO 6000`), and completes full `IL-2R` (`457 aa`) campaigns on 16–24 GB consumer cards and `hIL2R_large` (`544 aa`) on 24 GB (see [Benchmarks](benchmarks.md)). On Cloud TPU, single chips reach **`617/640 aa`** (`v5e-1` 16 GB), **`896 aa`** (`v6e-1` 32 GB), and **`1,280 aa`** HBM-resident (`1,664 aa` with host spill on `v5p-1` 95.7 GiB); Apple M5 Max (`128 GB`) reaches **`1,536 aa` unchunked (`1,664 aa` auto)**. Export `XLA_PYTHON_CLIENT_ALLOCATOR=default` before launch on hosts lacking CUDA stream-ordered memory pools.
 
 Memory is sized from the **padded complex**: the longest target chain plus the longest binder,
 rounded up to `length_bucket_size` (32 by default). A 350-residue target with binders of 60-120
@@ -307,23 +309,23 @@ A campaign resumes by default: run it again against the same folder, repeating i
 One `Dockerfile` builds both x86-64 and aarch64. The CUDA 13 wheels carry their own CUDA and cuDNN, so the image is Ubuntu plus wheels and the host need only provide an NVIDIA driver and the container toolkit. ProteinMPNN is inside the image; the AlphaFold parameters are not unless the build is asked for them.
 
 ```bash
-bash containers/build.sh turbocraft2:1.3.0                # both architectures
-bash containers/build.sh turbocraft2:1.3.0 linux/arm64    # aarch64 alone, on an aarch64 build node
-docker run --gpus all -v "$PWD:/work" turbocraft2:1.3.0 design settings.json
+bash containers/build.sh turbocraft2:1.4.0                # both architectures
+bash containers/build.sh turbocraft2:1.4.0 linux/arm64    # aarch64 alone, on an aarch64 build node
+docker run --gpus all -v "$PWD:/work" turbocraft2:1.4.0 design settings.json
 ```
 
 The entry point is `bindcraft` itself and the working directory is `/work`, so arguments start at the subcommand. Mount the trees holding your settings file and your output folder.
 
 ```bash
-apptainer build turbocraft2.sif docker-daemon://turbocraft2:1.3.0
+apptainer build turbocraft2.sif docker-daemon://turbocraft2:1.4.0
 apptainer run --nv --bind "$PWD:/work" turbocraft2.sif design settings.json
 ```
 
 A site running enroot imports the image to squashfs and launches it through an environment definition; `containers/bindcraft.toml` is that file, and needs the image path and your mounts.
 
 ```bash
-podman build -t turbocraft2:1.3.0 -f containers/Dockerfile .
-enroot import -o /path/to/turbocraft2.sqsh podman://turbocraft2:1.3.0
+podman build -t turbocraft2:1.4.0 -f containers/Dockerfile .
+enroot import -o /path/to/turbocraft2.sqsh podman://turbocraft2:1.4.0
 srun --environment=/path/to/bindcraft.toml bindcraft design settings.json
 ```
 
@@ -352,7 +354,7 @@ The AlphaFold parameters are the only thing BindCraft2 downloads. Choose one of 
 | --- | --- |
 | Fetch once, share the cache | Run `bindcraft fetch-weights` on a login node, then point every job at the result with `BINDCRAFT_WEIGHTS`, or mount `~/.cache/bindcraft`. |
 | Use a copy your site already holds | Set `BINDCRAFT_AF2_PARAMS` to the directory holding `params_<model>.npz`. |
-| Bake them into the image | `bash containers/build.sh turbocraft2:1.3.0 --build-arg ALPHAFOLD_PARAMETERS=bake` |
+| Bake them into the image | `bash containers/build.sh turbocraft2:1.4.0 --build-arg ALPHAFOLD_PARAMETERS=bake` |
 
 Install with `bash install.sh --no-weights` when the installing machine should not download them either. The closing check automatically passes `--shipped-only` so the install exits `0` once the package and bundled ProteinMPNN weights are verified. You can re-run that package check anytime:
 

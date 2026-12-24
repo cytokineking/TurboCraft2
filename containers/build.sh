@@ -3,7 +3,7 @@
 # machine is not; on an aarch64 build node, build that one natively and pass linux/arm64 alone.
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
-tag="${1:-turbocraft2:1.3.0}"; shift || true
+tag="${1:-turbocraft2:1.4.0}"; shift || true
 platforms="linux/amd64,linux/arm64"
 # A second argument is the platform list unless it is a flag, which leaves --build-arg reachable
 # without naming the platforms first.

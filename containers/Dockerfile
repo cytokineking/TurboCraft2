@@ -1,13 +1,18 @@
-# TurboCraft2 (v1.3.0) for any machine with an NVIDIA driver, x86-64 or aarch64. The jax cuda13 wheels
+# TurboCraft2 (v1.4.0) for any machine with an NVIDIA driver, x86-64 or aarch64. The jax cuda13 wheels
 # carry their own CUDA and cuDNN, so the base image is plain Ubuntu and one file builds both architectures.
 #
-#   docker buildx build --platform linux/amd64,linux/arm64 -t turbocraft2:1.3.0 -f containers/Dockerfile .
-#   docker run --gpus all -v "$PWD:/work" turbocraft2:1.3.0 design settings.json
+#   docker buildx build --platform linux/amd64,linux/arm64 -t turbocraft2:1.4.0 -f containers/Dockerfile .
+#   docker run --gpus all -v "$PWD:/work" turbocraft2:1.4.0 design settings.json
 #
 # Note: for native `--mol1` inside containers, either mount a pre-built `cf-af3` binary (`CF_AF3_BIN`)
 # and Mol-1 weight directory (`LOCALFOLD_WEIGHTS_DIR` / `~/.cache/localfold`), or build with
 # `--build-arg BASE_IMAGE=nvidia/cuda:13.0.0-devel-ubuntu24.04` and run
 # `bash /opt/bindcraft/scripts/install_mol1.sh --archs="80 89 90 120"` (building `cf-af3` requires `nvcc`).
+#
+# For the CUDA cf-af2 validator use the same devel image with libzstd1 and run
+# bash /opt/bindcraft/scripts/install_cf_af2.sh --archs="80 89 90 120"
+# Mount ~/.cache/localfold for persistent weights. Set BC2_CUDA_CFAF2_VAL=0
+# for JAX validation. The plain Ubuntu image uses JAX without this extra build.
 #
 # ProteinMPNN ships inside the package, so the image redesigns sequences as built. The AlphaFold
 # parameters are 5.3 GB and are downloaded into the user's cache on the first campaign instead; build
