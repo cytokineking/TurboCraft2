@@ -14,7 +14,7 @@ from unittest import mock
 
 import numpy as np
 
-from bindcraft import _mol1, _mol1_inputs, _tpu, cli as bc_cli, design_workers
+from bindcraft import _mol1, _mol1_inputs, _tpu, cli as bc_cli, design_workers, mol1_rank
 from bindcraft._mol1_tpu import cli as mol1_cli
 from bindcraft._mol1_tpu import scoring as mol1_scoring
 from bindcraft._mol1_tpu import weights as mol1_weights
@@ -184,6 +184,49 @@ class TestMol1TpuRuntimeWiring(unittest.TestCase):
         self.assertNotIn("CUDA_VISIBLE_DEVICES", env)
         self.assertEqual(env["JAX_PLATFORMS"], "tpu")
         self.assertEqual(env["TPU_VISIBLE_CHIPS"], "2")
+
+    def test_standalone_cpu_parent_discovers_vfio_chips_for_rank_workers(self) -> None:
+        parent = {"JAX_PLATFORMS": "cpu", "CUDA_VISIBLE_DEVICES": "0"}
+        with (
+            mock.patch.dict(os.environ, parent, clear=True),
+            mock.patch.object(_tpu, "_vfio_tpu_chip_indices", return_value=["4", "5", "6", "7"]),
+        ):
+            self.assertTrue(_mol1.is_tpu_mol1_target())
+            self.assertFalse(_mol1.is_tpu_mol1_target(parent))
+            self.assertEqual(_tpu.visible_tpu_chips(), [])
+            self.assertEqual(mol1_rank._parse_gpu_devices(), ["4", "5", "6", "7"])
+            self.assertEqual(mol1_rank._parse_gpu_devices("1,3"), ["5", "7"])
+            child = _mol1._prepare_mol1_subprocess_env("5")
+            self.assertEqual(child["JAX_PLATFORMS"], "tpu")
+            self.assertEqual(child["TPU_VISIBLE_CHIPS"], "5")
+            self.assertEqual(child["TPU_CHIPS_PER_HOST_BOUNDS"], "1,1,1")
+            self.assertNotIn("CUDA_VISIBLE_DEVICES", child)
+            self.assertEqual(dict(os.environ), parent)
+
+    def test_cpu_platform_name_and_tpu_metadata_without_parent_markers(self) -> None:
+        for key in ("JAX_PLATFORMS", "JAX_PLATFORM_NAME"):
+            parent = {key: "cpu", "TPU_ACCELERATOR_TYPE": "v6e-4"}
+            with (
+                self.subTest(key=key),
+                mock.patch.dict(os.environ, parent, clear=True),
+                mock.patch.object(_tpu, "_local_tpu_chip_indices", return_value=[]),
+            ):
+                self.assertTrue(_mol1.is_tpu_mol1_target(parent))
+                self.assertEqual(mol1_rank._parse_gpu_devices(), ["0", "1", "2", "3"])
+                child = _mol1._prepare_mol1_subprocess_env("2")
+                self.assertEqual(child["JAX_PLATFORMS"], "tpu")
+                self.assertNotIn("JAX_PLATFORM_NAME", child)
+                self.assertEqual(child["TPU_VISIBLE_CHIPS"], "2")
+                self.assertEqual(os.environ[key], "cpu")
+
+    def test_mol1_respects_explicit_backend_and_force_cpu(self) -> None:
+        markers = {"TPU_ACCELERATOR_TYPE": "v6e-4", "BINDCRAFT_TPU_PARENT_CHIPS": "0,1"}
+        for platform in ("cuda", "gpu", "metal", "rocm", "cuda,cpu"):
+            for key in ("JAX_PLATFORMS", "JAX_PLATFORM_NAME"):
+                self.assertFalse(_mol1.is_tpu_mol1_target({**markers, key: platform}))
+        self.assertFalse(_mol1.is_tpu_mol1_target({"JAX_PLATFORMS": "cpu"}))
+        self.assertFalse(_mol1.is_tpu_mol1_target({**markers, "TC2_MOL1_FORCE_CPU": "1"}))
+        self.assertTrue(_mol1.is_tpu_mol1_target({**markers, "JAX_PLATFORMS": "cpu"}))
 
     def test_single_chip_mol1_keeps_parent_cpu_only_and_spawns_worker(self) -> None:
         settings_no_auto = {"mol1": True, "auto_multi_gpu": False}

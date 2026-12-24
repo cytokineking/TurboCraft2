@@ -22,6 +22,7 @@ import hashlib
 import inspect
 import os
 import threading
+import time
 from typing import Any
 
 import jax
@@ -111,17 +112,23 @@ def parse_cuda_val_batch_size(raw: str | None = None) -> int | str:
 
 
 def _auto_batch_width(padded_len: int | None, *, vram_gib: float) -> int:
-    """Pick calibrated static ``B_val`` per ``(VRAM, padded_len)`` tier from 3-arch live sweeps.
+    """Pick calibrated static ``B_val`` per ``(VRAM, padded_len)`` tier from live sweeps.
 
     - ``N <= 128``: ``B=10`` on ``>= 48 GiB`` (2.94x speedup, +70 MiB), ``B=5`` on ``< 48 GiB`` (1.37x, +29 MiB).
-    - ``N > 128``: ``B=1`` on all cards (avoids compile penalty & 24 GB regression).
+    - ``128 < N <= 160``: ``B=2`` on ``>= 16 GiB`` (6.2% win on VHH ``l=129 -> pad 160`` monomer).
+    - ``N > 160``: ``B=1`` on all cards (avoids vmap transpose/LayerNorm regression & compile penalty).
     """
     if vram_gib <= 0.0:
         return 1
     width = 10 if vram_gib >= 48.0 else 5
     if padded_len is None:
         return width
-    return width if int(padded_len) <= 128 else 1
+    n = int(padded_len)
+    if n <= 128:
+        return width
+    if n <= 160 and vram_gib >= 16.0:
+        return 2
+    return 1
 
 
 def cuda_val_chunk_size(
@@ -1007,6 +1014,48 @@ def compile_batched_prediction(
         return True
 
 
+def _predict_serial_complexes(
+    model: Any,
+    protein_complexes: Sequence[dict[str, Protein]],
+    model_name: str,
+    softmax_weight: float,
+    one_hot_weight: float,
+    temperature: float,
+    logit_scale: float,
+    *,
+    keys: Sequence[jax.Array] | None = None,
+) -> list[StructurePrediction]:
+    """Evaluate complexes serially, pipelining resident ``cf-af2`` parsing when enabled."""
+    n_items = len(protein_complexes)
+    if n_items == 0:
+        return []
+    cf_preds: list[StructurePrediction | None] | None = None
+    if n_items >= 2 and bool(getattr(model, "is_validation", False)) and bool(getattr(model, "fast_kernels", True)):
+        from bindcraft import _cfaf2_validator
+
+        if _cfaf2_validator.cfaf2_enabled(model_name):
+            cf_preds = _cfaf2_validator.predict_complexes_cfaf2_pipelined(
+                model,
+                protein_complexes,
+                model_name,
+                softmax_weight=softmax_weight,
+                one_hot_weight=one_hot_weight,
+            )
+    # The validator has already retried later candidates on a fresh server.
+    # Keep each result and RNG key in its original slot, falling back only for misses.
+    out: list[StructurePrediction] = []
+    for i, comp in enumerate(protein_complexes):
+        pred = cf_preds[i] if cf_preds is not None else None
+        if pred is None:
+            pred = _predict_single_complex_fallback(
+                model, comp, model_name, softmax_weight, one_hot_weight, temperature, logit_scale,
+                key=keys[i] if keys is not None else None,
+                _skip_cfaf2=cf_preds is not None,
+            )
+        out.append(pred)
+    return out
+
+
 def _predict_single_complex_fallback(
     model: Any,
     protein_complex: dict[str, Protein],
@@ -1018,7 +1067,22 @@ def _predict_single_complex_fallback(
     *,
     dropout: bool | None = None,
     key: jax.Array | None = None,
+    _skip_cfaf2: bool = False,
 ) -> StructurePrediction:
+    if not _skip_cfaf2 and bool(getattr(model, "is_validation", False)) and bool(getattr(model, "fast_kernels", True)):
+        from bindcraft import _cfaf2_validator
+
+        if _cfaf2_validator.cfaf2_enabled(model_name):
+            cf_pred = _cfaf2_validator.try_predict_complex_cfaf2(
+                model,
+                protein_complex,
+                model_name,
+                softmax_weight=softmax_weight,
+                one_hot_weight=one_hot_weight,
+                dropout=dropout,
+            )
+            if cf_pred is not None:
+                return cf_pred
     if key is not None:
         predict_complex_fn = getattr(model, "_predict_complex", None)
         if _callable_accepts_kwarg(predict_complex_fn, "key"):
@@ -1181,19 +1245,39 @@ def _batched_predict_complexes(
         or (batch_size is not None and int(batch_size) <= 1)
         or (max_batch_cap is not None and int(max_batch_cap) <= 1)
     ):
-        return [
-            _predict_single_complex_fallback(
+        return _predict_serial_complexes(
+            model,
+            protein_complexes,
+            model_name,
+            softmax_weight,
+            one_hot_weight,
+            temperature,
+            logit_scale,
+            keys=keys,
+        )
+
+    # Easy win: avoid packing and SHA-256 hashing all candidates when auto batch width is guaranteed to be 1.
+    # Call cuda_val_batch_size() once on min(padded_len) since auto width is monotonically non-increasing in length.
+    cached_vram_gib: float | None = None
+    if batch_size is None:
+        cap_val = int(max_batch_cap) if (max_batch_cap is not None and int(max_batch_cap) >= 1) else _MAX_EXPLICIT_BATCH_SIZE
+        min_pad_n = min((resolved_state_padded_length(model, comp) for comp in protein_complexes), default=None)
+        if _accel_cuda.is_cuda_backend():
+            cached_vram_gib = _effective_vram_gib()
+            top_auto_bs = cuda_val_batch_size(n_items, padded_len=min_pad_n, is_cuda=True, vram_gib=cached_vram_gib)
+        else:
+            top_auto_bs = cuda_val_batch_size(n_items, padded_len=min_pad_n, is_cuda=False)
+        if min(top_auto_bs, cap_val) <= 1:
+            return _predict_serial_complexes(
                 model,
-                comp,
+                protein_complexes,
                 model_name,
                 softmax_weight,
                 one_hot_weight,
                 temperature,
                 logit_scale,
-                key=keys[i] if keys is not None else None,
+                keys=keys,
             )
-            for i, comp in enumerate(protein_complexes)
-        ]
 
     from bindcraft.af import accel
 
@@ -1222,18 +1306,21 @@ def _batched_predict_complexes(
         params = model.model_parameters[model_name]
 
         def _run_serial_items(indices: Sequence[int]) -> None:
-            for p_idx in indices:
-                orig_idx, comp, _meta = prepared[p_idx]
-                outputs[orig_idx] = _predict_single_complex_fallback(
-                    model,
-                    comp,
-                    model_name,
-                    softmax_weight,
-                    one_hot_weight,
-                    temperature,
-                    logit_scale,
-                    key=keys[orig_idx] if keys is not None else None,
-                )
+            comps = [prepared[p_idx][1] for p_idx in indices]
+            item_keys = [keys[prepared[p_idx][0]] for p_idx in indices] if keys is not None else None
+            preds = _predict_serial_complexes(
+                model,
+                comps,
+                model_name,
+                softmax_weight,
+                one_hot_weight,
+                temperature,
+                logit_scale,
+                keys=item_keys,
+            )
+            for p_idx, pred in zip(indices, preds):
+                orig_idx = prepared[p_idx][0]
+                outputs[orig_idx] = pred
 
         def _run_chunk_with_oom_fallback(
             chunk: list[int],
@@ -1389,7 +1476,10 @@ def _batched_predict_complexes(
             grp_tri_attn_kv_perm = kv_perms[grp[0]]
             grp_tri_attn_kv_perm_enabled = grp_tri_attn_kv_perm is not None
             if batch_size is None:
-                target_bs = cuda_val_batch_size(len(grp), padded_len=grp_pad_n)
+                if cached_vram_gib is not None:
+                    target_bs = cuda_val_batch_size(len(grp), padded_len=grp_pad_n, is_cuda=True, vram_gib=cached_vram_gib)
+                else:
+                    target_bs = cuda_val_batch_size(len(grp), padded_len=grp_pad_n)
             else:
                 target_bs = max(1, min(_MAX_EXPLICIT_BATCH_SIZE, int(batch_size)))
             if max_batch_cap is not None and int(max_batch_cap) >= 1:
@@ -1533,6 +1623,7 @@ def predict_validation_ensembles_batched(
     primary_state: str | None = None,
     batch_width: int | None = None,
     max_batch_cap: int | None = None,
+    out_timings: list[float] | None = None,
 ) -> tuple[list[Any], list[int]]:
     """Run CUDA batched validation across ``candidate_states`` preserving exact cascade semantics.
 
@@ -1557,10 +1648,14 @@ def predict_validation_ensembles_batched(
     if n == 1:
         sf0 = candidate_stage_filters[0] if candidate_stage_filters else None
         p_state0 = primary_state if (primary_state is not None and primary_state in candidate_states[0]) else None
+        t0 = time.perf_counter()
         ens0 = MPNN_stage.predict_validation_ensemble(
             structure_predictor, candidate_states[0], models, sf0, primary_state=p_state0
         )
+        dt0 = time.perf_counter() - t0
         calls0 = sum(len(mp) for mp in ens0.model_predictions.values())
+        if out_timings is not None:
+            out_timings[:] = [dt0]
         return [ens0], [calls0]
 
     fast_on = accel.fast_kernels_enabled()
@@ -1569,6 +1664,7 @@ def predict_validation_ensembles_batched(
     out_of_reach_res: list[tuple[str, ...]] = [() for _ in range(n)]
     active: list[bool] = [True] * n
     call_counts: list[int] = [0] * n
+    call_times: list[float] = [0.0] * n
 
     plans = [
         MPNN_stage._build_cascade_plan(
@@ -1586,6 +1682,7 @@ def predict_validation_ensembles_batched(
         if not idxs:
             return {}
         complexes = [candidate_states[idx][st_name] for idx in idxs]
+        t0 = time.perf_counter()
         preds = batched_predict_candidates(
             structure_predictor,
             complexes,
@@ -1594,8 +1691,10 @@ def predict_validation_ensembles_batched(
             batch_size=batch_width,
             max_batch_cap=max_batch_cap,
         )
+        per_item = (time.perf_counter() - t0) / len(idxs)
         for idx in idxs:
             call_counts[idx] += 1
+            call_times[idx] += per_item
         return dict(zip(idxs, preds))
 
     for model_number, model_name in enumerate(models, start=1):
@@ -1693,4 +1792,6 @@ def predict_validation_ensembles_batched(
         )
         for i in range(n)
     ]
+    if out_timings is not None:
+        out_timings[:] = call_times
     return ensembles, call_counts

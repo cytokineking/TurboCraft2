@@ -100,6 +100,12 @@ def tpu_requested(env: Mapping[str, str] | None = None) -> bool:
     tokens = _platform_selector_tokens(mapping)
     if tokens:
         return "tpu" in tokens
+    return tpu_present(env)
+
+
+def tpu_present(env: Mapping[str, str] | None = None) -> bool:
+    """Look for TPU markers independently of the parent process's JAX backend."""
+    mapping = os.environ if env is None else env
     if any(str(mapping.get(k, "") or "").strip() for k in _TPU_ENV_KEYS):
         return True
     if env is None:
@@ -187,7 +193,12 @@ def resolve_tpu_chip_selection(chips: list[str], selector: str | int | list | tu
 
 
 def visible_tpu_chips(env: Mapping[str, str] | None = None) -> list[str]:
-    """Return list of visible local TPU chip indices as strings (stdlib-only).
+    """Enumerate chips only when this process requests a TPU backend."""
+    return discover_tpu_chips(env) if tpu_requested(env) else []
+
+
+def discover_tpu_chips(env: Mapping[str, str] | None = None) -> list[str]:
+    """Enumerate visible chips for a confirmed TPU target, including a child process.
 
     Precedence:
       1. Explicit `TPU_VISIBLE_CHIPS` (comma-separated chip indices).
@@ -199,11 +210,9 @@ def visible_tpu_chips(env: Mapping[str, str] | None = None) -> list[str]:
       4. Local TPU device files (`/dev/accel*` or Google `0x1ae0` VFIO sysfs entries,
          only when `env is None`, because Cloud TPU VMs omit `TPU_ACCELERATOR_TYPE`
          and `TPU_CHIPS_PER_HOST_BOUNDS` by default).
-      5. `['0']` if TPU is requested/present, else `[]`.
+      5. ['0'] for a confirmed TPU target with unknown topology.
     """
     mapping = os.environ if env is None else env
-    if not tpu_requested(env):
-        return []
     raw_vis = str(mapping.get("TPU_VISIBLE_CHIPS", "") or "").strip()
     if raw_vis:
         chips: list[str] = []

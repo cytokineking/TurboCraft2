@@ -28,13 +28,16 @@ whose restriction that use triggers:
 - Covered newly authored files (`LicenseRef-AriaxBio-SAL-1.0`):
     - LICENSE (Ariax Bio Source-Available License 1.0)
     - NOTICE
-    - bindcraft/_accel_cuda.py, bindcraft/_cuda_batched_val.py,
-      bindcraft/_cuda_triattn_layout.py, bindcraft/_gpu_env.py,
-      bindcraft/_pallas_cuda.py, bindcraft/_pallas_transition_cuda.py,
-      bindcraft/_pallas_trimul.py, bindcraft/af/alphafold/model/remat_policy.py
+    - bindcraft/_accel_cuda.py, bindcraft/_cfaf2_validator.py,
+      bindcraft/_cuda_batched_val.py, bindcraft/_cuda_triattn_layout.py,
+      bindcraft/_gpu_env.py, bindcraft/_pallas_cuda.py,
+      bindcraft/_pallas_transition_cuda.py, bindcraft/_pallas_trimul.py,
+      bindcraft/af/alphafold/model/remat_policy.py, bindcraft/cuda_foldjet/*,
+      scripts/install_cf_af2.sh, scripts/patches/cf_af2_mask_template_interchain.patch
       (CUDA acceleration utilities derived in part from FreeBindCraft,
       https://github.com/cytokineking/FreeBindCraft, Ariax Bio, LLC,
-      LicenseRef-AriaxBio-SAL-1.0; earlier commits under Elastic License 2.0)
+      LicenseRef-AriaxBio-SAL-1.0; earlier commits under Elastic License 2.0;
+      see bindcraft/cuda_foldjet/THIRD_PARTY_NOTICES.md for vendored FoldJet/Anthropic kernels)
     - bindcraft/_accel_metal.py, bindcraft/_apple.py,
       bindcraft/_metal_batched_design.py, bindcraft/_metal_batched_val.py,
       bindcraft/_metal_dispatch_policy.py, bindcraft/_metal_memory_policy.py
@@ -161,11 +164,26 @@ whose restriction that use triggers:
   `colabfold-cpp` (https://github.com/sokrypton/colabfold-cpp) by Sergey
   Ovchinnikov: native `cf-af3` / `af3-featurise` executables built at install
   time by `install.sh` / `scripts/install_mol1.sh` (opt out with `--no-mol1`)
-  and distributed separately under THE BEER-WARE LICENSE (Revision 42).
+  and distributed separately under THE BEER-WARE LICENSE (Revision 42)
+  (verbatim `colabfold-cuda` license preserved in
+  `LICENSES/colabfold-cuda-BEERWARE.txt`).
   The Cloud TPU JAX/Pallas inference engine in `bindcraft/_mol1_tpu/`
   transcribes the Mol-1 computational graph, weight blob decoding, and
   confidence/mmCIF scoring algorithms from `sokrypton/colabfold-cuda` (Beerware
   License, Revision 42; Sergey Ovchinnikov) into JAX + Pallas Mosaic.
+- The CUDA installer builds the optional `cf-af2` executable from Sergey
+  Ovchinnikov's `sokrypton/colabfold-cuda` (pinned commit
+  `d872f8d3ad313fdace53d6fec3b1132754aaed62`) under THE BEER-WARE LICENSE
+  (Revision 42) (`LICENSES/colabfold-cuda-BEERWARE.txt`).
+  `scripts/patches/cf_af2_mask_template_interchain.patch` modifies its
+  `af2/src/templates.cuh` to mask interchain template features.
+  The executable and model weights are obtained separately. The upstream
+  fetcher distributes INT8 checkpoints. BF16 and F32 refer to computation.
+- bindcraft/cuda_foldjet/vendor contains modified FoldJet Engine kernels
+  (Sanggeun Park, MIT) and Hopper TriMul kernels derived from Anthropic's
+  uplifting-biomolecular-modeling and FoldJet Engine (Apache-2.0).
+  See bindcraft/cuda_foldjet/THIRD_PARTY_NOTICES.md and the accompanying
+  MIT and Apache-2.0 license texts and Anthropic NOTICE.
 - When invoked with `--model=mol1`, `cf-af3` / `bindcraft._mol1_tpu` loads
   quantized weights for Mol-1 (https://github.com/molence/Mol-1;
   https://arxiv.org/abs/2612.08103; Molence Bio, https://www.molence.com,

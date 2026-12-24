@@ -1,6 +1,10 @@
+import concurrent.futures
+import contextlib
 import math
 import os
+import threading
 import time
+from collections import deque
 from collections.abc import Collection
 import jax
 import jax.numpy as jnp
@@ -423,6 +427,26 @@ def checks_out_of_reach(stage_filters: dict, protein_states: ProteinStates, mode
         out_of_reach += [] if failed is True else list(failed)
     return out_of_reach
 
+def _predict_validation_states(structure_predictor: ProteinPredictor, protein_states: ProteinStates, model_name: str) -> StructurePredictions:
+    """Predict validation states, routing eligible ``N >= min_len`` complexes to ``cf-af2`` when available."""
+    if bool(getattr(structure_predictor, 'is_validation', False)) and bool(getattr(structure_predictor, 'fast_kernels', True)):
+        from bindcraft import _cfaf2_validator
+
+        if _cfaf2_validator.cfaf2_enabled(model_name):
+            preds: StructurePredictions = {}
+            jax_states: ProteinStates = {}
+            for st_name, comp in protein_states.items():
+                cf_pred = _cfaf2_validator.try_predict_complex_cfaf2(structure_predictor, comp, model_name)
+                if cf_pred is not None:
+                    preds[st_name] = cf_pred
+                else:
+                    jax_states[st_name] = comp
+            if jax_states:
+                preds.update(structure_predictor.predict(jax_states, model=model_name))
+            return {st_name: preds[st_name] for st_name in protein_states if st_name in preds}
+    return dict(structure_predictor.predict(protein_states, model=model_name))
+
+
 def predict_validation_ensemble(structure_predictor: ProteinPredictor, protein_states: ProteinStates, models: tuple[str, ...], stage_filters: dict | None=None, *, primary_state: str | None=None) -> ValidationEnsemble:
     from bindcraft.af import accel
     cascade_state, primary_conf_filters, primary_oor_filters, remaining_conf_filters, remaining_oor_filters, confidence_filters = _build_cascade_plan(
@@ -433,7 +457,7 @@ def predict_validation_ensemble(structure_predictor: ProteinPredictor, protein_s
     for model_number, model_name in enumerate(models, start=1):
         if cascade_state is not None:
             primary_protein_states = {cascade_state: protein_states[cascade_state]}
-            state_preds = dict(structure_predictor.predict(primary_protein_states, model=model_name))
+            state_preds = _predict_validation_states(structure_predictor, primary_protein_states, model_name)
             model_predictions[model_name] = state_preds
             if primary_conf_filters:
                 failed = evaluate_design_filters(primary_conf_filters, primary_protein_states, state_preds)[0]
@@ -446,11 +470,11 @@ def predict_validation_ensemble(structure_predictor: ProteinPredictor, protein_s
                     return ValidationEnsemble(ensemble_mean_predictions(protein_states, model_predictions), model_predictions, [], tuple(out_of_reach))
             remaining_states = {name: state for name, state in protein_states.items() if name not in state_preds}
             if remaining_states:
-                merged_preds = {**state_preds, **structure_predictor.predict(remaining_states, model=model_name)}
+                merged_preds = {**state_preds, **_predict_validation_states(structure_predictor, remaining_states, model_name)}
                 model_predictions[model_name] = {name: merged_preds[name] for name in protein_states if name in merged_preds}
             failed = evaluate_design_filters(remaining_conf_filters, protein_states, model_predictions[model_name])[0] if remaining_conf_filters else True
         else:
-            model_predictions[model_name] = structure_predictor.predict(protein_states, model=model_name)
+            model_predictions[model_name] = _predict_validation_states(structure_predictor, protein_states, model_name)
             failed = evaluate_design_filters(confidence_filters, protein_states, model_predictions[model_name])[0] if confidence_filters else True
         if failed is not True:
             return ValidationEnsemble(ensemble_mean_predictions(protein_states, model_predictions), model_predictions, list(failed))
@@ -778,6 +802,143 @@ def select_batched_validation_backend(candidate_count: int) -> tuple[str, int | 
     return 'none', 'auto', 1
 
 
+def _candidate_postprocess_workers() -> int:
+    raw = os.environ.get('TC2_CPU_POSTPROCESS_WORKERS', '').strip()
+    if raw:
+        return max(0, int(raw))
+    return 2 if (os.cpu_count() or 1) >= 4 else 1
+
+
+def _snapshot_immutable_numpy(value):
+    """Copy JAX/NumPy array leaves to immutable host NumPy arrays for thread-safe CPU post-processing."""
+    if isinstance(value, Protein):
+        return value.replace(
+            sequence=_snapshot_immutable_numpy(value.sequence),
+            atoms=_snapshot_immutable_numpy(value.atoms),
+            atom_mask=_snapshot_immutable_numpy(value.atom_mask),
+            flags=_snapshot_immutable_numpy(value.flags),
+            residue_index=_snapshot_immutable_numpy(value.residue_index),
+        )
+    if isinstance(value, StructurePrediction):
+        metrics = {
+            k: _snapshot_immutable_numpy(v)
+            for k, v in value.metrics.items()
+            if k != 'distogram'
+        }
+        return StructurePrediction(protein_complex=_snapshot_immutable_numpy(value.protein_complex), metrics=metrics)
+    if isinstance(value, ValidationEnsemble):
+        return ValidationEnsemble(
+            _snapshot_immutable_numpy(value.predictions),
+            _snapshot_immutable_numpy(value.model_predictions),
+            list(value.failed_confidence),
+            tuple(value.out_of_reach),
+        )
+    if isinstance(value, dict):
+        return {k: _snapshot_immutable_numpy(v) for k, v in value.items()}
+    if isinstance(value, tuple):
+        return tuple(_snapshot_immutable_numpy(v) for v in value)
+    if isinstance(value, list):
+        return [_snapshot_immutable_numpy(v) for v in value]
+    if hasattr(value, 'shape') and hasattr(value, 'dtype'):
+        arr = np.array(jax.device_get(value), copy=True)
+        arr.setflags(write=False)
+        return arr
+    return value
+
+
+def _compute_candidate_artifacts(
+    *,
+    cand_num: int,
+    rotation_state: str,
+    decoded_complex: dict[str, Protein],
+    designed_binder: dict[str, Protein],
+    protein_states: ProteinStates,
+    stage_filters: dict,
+    ensemble: ValidationEnsemble,
+    validation_models: tuple[str, ...],
+    design_settings: BinderDesignSettings,
+    binder: str,
+    target: str,
+    prediction_state: str,
+    refold_folder: str | None,
+    design: str,
+    decode_source: str,
+    validation_states_keys: tuple[str, ...],
+    receptor_chains,
+    candidates_csv: str | None,
+    cpu_device=None,
+) -> dict:
+    """Thread-safe pure-CPU candidate scoring, per-model scoring, and CIF serialization."""
+    from bindcraft.af import accel
+    settings = design_settings.settings
+    ctx = jax.default_device(cpu_device) if cpu_device is not None else contextlib.nullcontext()
+    with ctx, accel.fast_kernels_context(accel.fast_kernels_enabled()), _filter_pass_cache():
+        predictions = ensemble.predictions
+        expected_models = len(validation_models)
+        state_model_counts = {
+            name: sum(1 for model_preds in ensemble.model_predictions.values() if name in model_preds)
+            for name in protein_states
+        }
+        full_coverage_states = {name for name, count in state_model_counts.items() if count == expected_models}
+        all_states_complete = (expected_models > 0 and full_coverage_states == set(protein_states))
+        if not all_states_complete:
+            max_cov = max(state_model_counts.values(), default=0)
+            eval_state_names = full_coverage_states if full_coverage_states else {name for name, count in state_model_counts.items() if count == max_cov and count > 0}
+            eval_states = {name: state for name, state in protein_states.items() if name in eval_state_names}
+            eval_predictions = {name: predictions[name] for name in eval_state_names if name in predictions}
+            eval_filters = _evaluable_filters(stage_filters, set(eval_predictions), protein_states)
+        else:
+            eval_states = protein_states
+            eval_predictions = predictions
+            eval_filters = stage_filters
+        filter_result, metrics = evaluate_design_filters(eval_filters, eval_states, eval_predictions)
+        campaign_failures = [] if filter_result is True else list(filter_result)
+        failed_filters = list(ensemble.failed_confidence)
+        for name in (*ensemble.out_of_reach, *campaign_failures):
+            if name not in failed_filters:
+                failed_filters.append(name)
+        if not all_states_complete and not failed_filters:
+            failed_filters = ['incomplete_validation']
+        metrics.update(decoded_sequence_metrics(decoded_complex, binder))
+        interface_pdae_scores = {
+            name: interface_pdae(protein_states, predictions, prediction_state=prediction_state, binder=binder, target=target)
+            for name, interface_pdae in INTERFACE_PDAE_METRICS.items()
+        }
+        if refold_folder:
+            write_refolded_candidate(
+                refold_folder,
+                f'{design}_candidate{cand_num}',
+                predictions,
+                prediction_state,
+                failed_filters,
+                settings,
+                receptor_chains,
+                design_settings,
+                protein_states,
+            )
+        seq_report = design_sequence_report(
+            predictions,
+            prediction_state=prediction_state,
+            binder=binder,
+            target=target,
+            receptor_chains=receptor_chains,
+        ) if candidates_csv else None
+        model_metrics = None
+        if not failed_filters and all_states_complete:
+            model_metrics = per_model_design_scores(stage_filters, protein_states, ensemble.model_predictions, prediction_state, binder, target)
+        return {
+            'metrics': metrics,
+            'interface_pdae_scores': interface_pdae_scores,
+            'failed_filters': failed_filters,
+            'all_states_complete': all_states_complete,
+            'seq_report': seq_report,
+            'model_metrics': model_metrics,
+            'predictions': predictions,
+            'binder_len': len(binder_chain_sequences(designed_binder, binder).split('/')[0]),
+            'fallback_seq': binder_assembly_sequence(designed_binder, binder),
+        }
+
+
 def redesign_and_validate_binders(protein_complex: dict[str, Protein],
                                   structure_predictor: ProteinPredictor,
                                   mpnn_model: ProteinPredictor, design_settings: BinderDesignSettings,
@@ -902,114 +1063,103 @@ def redesign_and_validate_binders(protein_complex: dict[str, Protein],
     cand_iter = distinct_sequence_candidates(
         mpnn_model, redesign, protein_complex, binder, candidate_count, project_folder, _claimed_out=claimed_pending
     )
-    if use_batched_val:
-        processed = 0
-        exhausted = False
-        while processed < candidate_count and len(accepted_binders) < accepted_sequence_limit and not exhausted:
-            # Cap chunk so even if every candidate passes, we never evaluate past accepted_sequence_limit.
-            chunk_target = min(val_chunk_width, candidate_count - processed, accepted_sequence_limit - len(accepted_binders))
-            chunk: list[tuple[int, str, dict[str, Protein], dict[str, Protein], str]] = []
-            recorded_flags: list[bool] = []
-            chunk_states = None
-            chunk_filters = None
-            ensembles = None
-            try:
-                for _ in range(chunk_target):
-                    try:
-                        rotation_state, decoded_complex, designed_binder = next(cand_iter)
-                    except StopIteration:
-                        exhausted = True
-                        break
-                    candidate_number += 1
-                    cand_seq = claimed_pending.pop() if claimed_pending else (binder_assembly_sequence(designed_binder, binder) if project_folder else '')
-                    chunk.append((candidate_number, rotation_state, decoded_complex, designed_binder, cand_seq))
-                    recorded_flags.append(False)
-                if not chunk:
+    async_workers = _candidate_postprocess_workers() if not bool(getattr(structure_predictor, 'dropout', False)) else 0
+    receptor_chains_cached = receptor_chain_layouts(design_settings)
+    target_order_cached = weighted_target_order(design_settings.prepared_states)
+    validation_states_keys = tuple(redesign.validation_states)
+
+    def _commit_candidate_artifacts(
+        cand_num: int,
+        cand_seq: str,
+        rotation_state: str,
+        reprediction_started: float,
+        reprediction_elapsed: float,
+        art: dict,
+    ) -> tuple[bool, bool]:
+        failed_filters = art['failed_filters']
+        metrics = art['metrics']
+        interface_pdae_scores = art['interface_pdae_scores']
+        print(candidate_outcome(cand_num, candidate_count, redesign.decode_source or rotation_state, failed_filters, metrics, bool(settings.get('binder_scaffold')), validation_states_keys), flush=True)
+        if candidates_csv:
+            append_campaign_metrics(
+                candidates_csv,
+                target_ordered_row(
+                    {
+                        'design': f'{design}_candidate{cand_num}',
+                        'length': art['binder_len'],
+                        'hash': design_hash,
+                        'outcome': 'rejected' if failed_filters else 'passed',
+                        'failed_filters': ','.join(failed_filters),
+                        **(art['seq_report'] or {}),
+                        **metrics,
+                        **interface_pdae_scores,
+                        'Timing': timing_stamp(worker=os.environ.get('BINDCRAFT_WORKER_ID', '0'), start=reprediction_started, reprediction=reprediction_elapsed),
+                    },
+                    target_order_cached,
+                ),
+            )
+        recorded = False
+        if project_folder:
+            record_redesigned_sequence(project_folder, cand_seq or art['fallback_seq'])
+            recorded = True
+        limit_reached = False
+        if not failed_filters and art['all_states_complete'] and len(accepted_binders) < accepted_sequence_limit:
+            accepted_binders.append(ValidatedBinder(art['predictions'], {**metrics, **interface_pdae_scores}, cand_num, art['model_metrics'] or {}))
+            if len(accepted_binders) >= accepted_sequence_limit:
+                limit_reached = True
+        return recorded, limit_reached
+
+    cpu_device = None
+    if async_workers > 0:
+        try:
+            devs = jax.devices('cpu')
+            cpu_device = devs[0] if devs else None
+        except Exception:
+            cpu_device = None
+
+    with contextlib.ExitStack() as stack:
+        executor = stack.enter_context(concurrent.futures.ThreadPoolExecutor(max_workers=async_workers, thread_name_prefix='tc2_cand_post')) if async_workers > 0 else None
+        in_flight: deque[tuple[int, str, str, float, float, concurrent.futures.Future]] = deque()
+        recorded_seqs: set[str] = set()
+        submitted_seqs: list[str] = []
+
+        max_in_flight = max(async_workers, val_chunk_width if use_batched_val else async_workers)
+
+        def _drain_in_flight(*, wait_all: bool, only_completed: bool = False) -> bool:
+            limit_hit = False
+            while in_flight:
+                if only_completed and not in_flight[0][5].done():
                     break
-                processed += len(chunk)
-                chunk_states = [candidate_validation_states(redesign, item[3], binder, unbound_binder) for item in chunk]
-                chunk_filters = [
-                    design_stage_filters(design_settings, p_states, 'final', campaign_filters=design_settings.filters)
-                    for p_states in chunk_states
-                ]
-                call_timings: list[float] = []
-                reprediction_started = time.time()
-                if val_backend == 'metal':
-                    ensembles, call_counts = predict_validation_ensembles_batched(
-                        structure_predictor,
-                        chunk_states,
-                        validation_models,
-                        chunk_filters,
-                        primary_state=prediction_state if any(prediction_state in ps for ps in chunk_states) else None,
-                        batch_width=val_batch_width_override,
-                        max_batch_cap=effective_batch_cap,
-                        out_timings=call_timings,
-                    )
-                else:
-                    ensembles, call_counts = _cuda_batched_val.predict_validation_ensembles_batched(
-                        structure_predictor,
-                        chunk_states,
-                        validation_models,
-                        chunk_filters,
-                        primary_state=prediction_state if any(prediction_state in ps for ps in chunk_states) else None,
-                        batch_width=val_batch_width_override,
-                        max_batch_cap=effective_batch_cap,
-                    )
-                chunk_elapsed = time.time() - reprediction_started
-                total_timed = sum(call_timings)
-                total_calls = sum(call_counts)
-                for idx, (cand_num, rotation_state, decoded_complex, designed_binder, cand_seq) in enumerate(chunk):
-                    if total_timed > 0.0:
-                        share = chunk_elapsed * (call_timings[idx] / total_timed)
-                    elif total_calls > 0:
-                        share = chunk_elapsed * (call_counts[idx] / total_calls)
-                    else:
-                        share = chunk_elapsed / len(chunk)
-                    with _filter_pass_cache():
-                        recorded, limit_reached = _finalize_candidate(
-                            cand_num,
-                            rotation_state,
-                            decoded_complex,
-                            designed_binder,
-                            chunk_states[idx],
-                            chunk_filters[idx],
-                            ensembles[idx],
-                            reprediction_started,
-                            share,
-                            cand_seq,
-                        )
-                    recorded_flags[idx] = recorded
-                    if limit_reached:
+                if not wait_all and not only_completed and len(in_flight) < max_in_flight:
+                    break
+                c_num, c_seq, rot_st, rep_start, rep_el, fut = in_flight.popleft()
+                art = fut.result()
+                rec, hit = _commit_candidate_artifacts(c_num, c_seq, rot_st, rep_start, rep_el, art)
+                if rec and c_seq:
+                    recorded_seqs.add(c_seq)
+                if hit:
+                    limit_hit = True
+                    if not wait_all:
                         break
-            finally:
-                if project_folder:
-                    to_release: list[str] = []
-                    for idx, item in enumerate(chunk):
-                        if item[4] and not recorded_flags[idx] and item[4] not in to_release:
-                            to_release.append(item[4])
-                    for seq in claimed_pending:
-                        if seq and seq not in to_release:
-                            to_release.append(seq)
-                    claimed_pending.clear()
-                    for seq in to_release:
-                        try:
-                            release_redesigned_sequence(project_folder, seq)
-                        except Exception:
-                            pass
-                del ensembles, chunk_states, chunk_filters, chunk
-    else:
-        for candidate_number, (rotation_state, decoded_complex, designed_binder) in enumerate(cand_iter, start=1):
-            candidate_seq = ''
-            candidate_recorded = False
-            try:
-                candidate_seq = claimed_pending[-1] if claimed_pending else (binder_assembly_sequence(designed_binder, binder) if project_folder else '')
-                protein_states = candidate_validation_states(redesign, designed_binder, binder, unbound_binder)
-                stage_filters = design_stage_filters(design_settings, protein_states, 'final', campaign_filters=design_settings.filters)
-                reprediction_started = time.time()
+            return limit_hit
+
+        def _submit_or_finalize(
+            cand_num: int,
+            rotation_state: str,
+            decoded_complex: dict[str, Protein],
+            designed_binder: dict[str, Protein],
+            protein_states: ProteinStates,
+            stage_filters: dict,
+            ensemble: ValidationEnsemble,
+            reprediction_started: float,
+            reprediction_elapsed: float,
+            cand_seq: str,
+        ) -> tuple[bool, bool, bool]:
+            """Return ``(recorded, submitted_async, limit_reached)``."""
+            if executor is None:
                 with _filter_pass_cache():
-                    ensemble = predict_validation_ensemble(structure_predictor, protein_states, validation_models, stage_filters, primary_state=prediction_state if prediction_state in protein_states else None)
-                    candidate_recorded, limit_reached = _finalize_candidate(
-                        candidate_number,
+                    rec, hit = _finalize_candidate(
+                        cand_num,
                         rotation_state,
                         decoded_complex,
                         designed_binder,
@@ -1017,23 +1167,223 @@ def redesign_and_validate_binders(protein_complex: dict[str, Protein],
                         stage_filters,
                         ensemble,
                         reprediction_started,
-                        time.time() - reprediction_started,
-                        candidate_seq,
+                        reprediction_elapsed,
+                        cand_seq,
                     )
-                    if limit_reached:
-                        break
-            finally:
-                if project_folder:
-                    to_release = list(claimed_pending)
-                    if candidate_seq and candidate_seq not in to_release:
-                        to_release.append(candidate_seq)
-                    claimed_pending.clear()
-                    if not candidate_recorded:
-                        for seq in to_release:
+                    return rec, False, hit
+            if _drain_in_flight(wait_all=False, only_completed=True):
+                return False, False, True
+            if _drain_in_flight(wait_all=False, only_completed=False):
+                return False, False, True
+            dec_np = _snapshot_immutable_numpy(decoded_complex)
+            db_np = _snapshot_immutable_numpy(designed_binder)
+            ps_np = _snapshot_immutable_numpy(protein_states)
+            ens_np = _snapshot_immutable_numpy(ensemble)
+            if cand_seq:
+                submitted_seqs.append(cand_seq)
+            fut = executor.submit(
+                _compute_candidate_artifacts,
+                cand_num=cand_num,
+                rotation_state=rotation_state,
+                decoded_complex=dec_np,
+                designed_binder=db_np,
+                protein_states=ps_np,
+                stage_filters=stage_filters,
+                ensemble=ens_np,
+                validation_models=validation_models,
+                design_settings=design_settings,
+                binder=binder,
+                target=target,
+                prediction_state=prediction_state,
+                refold_folder=refold_folder,
+                design=design,
+                decode_source=redesign.decode_source,
+                validation_states_keys=validation_states_keys,
+                receptor_chains=receptor_chains_cached,
+                candidates_csv=candidates_csv,
+                cpu_device=cpu_device,
+            )
+            in_flight.append((cand_num, cand_seq, rotation_state, reprediction_started, reprediction_elapsed, fut))
+            return False, True, False
+
+        try:
+            if use_batched_val:
+                processed = 0
+                exhausted = False
+                while processed < candidate_count and len(accepted_binders) < accepted_sequence_limit and not exhausted:
+                    if executor is not None and len(accepted_binders) + len(in_flight) >= accepted_sequence_limit:
+                        if _drain_in_flight(wait_all=True):
+                            break
+                    # Cap chunk so even if every candidate passes, we never evaluate past accepted_sequence_limit.
+                    chunk_target = min(val_chunk_width, candidate_count - processed, accepted_sequence_limit - len(accepted_binders) - len(in_flight))
+                    chunk: list[tuple[int, str, dict[str, Protein], dict[str, Protein], str]] = []
+                    recorded_flags: list[bool] = []
+                    chunk_states = None
+                    chunk_filters = None
+                    ensembles = None
+                    try:
+                        for _ in range(chunk_target):
                             try:
-                                release_redesigned_sequence(project_folder, seq)
-                            except Exception:
-                                pass
+                                rotation_state, decoded_complex, designed_binder = next(cand_iter)
+                            except StopIteration:
+                                exhausted = True
+                                break
+                            candidate_number += 1
+                            cand_seq = claimed_pending.pop() if claimed_pending else (binder_assembly_sequence(designed_binder, binder) if project_folder else '')
+                            chunk.append((candidate_number, rotation_state, decoded_complex, designed_binder, cand_seq))
+                            recorded_flags.append(False)
+                        if not chunk:
+                            break
+                        processed += len(chunk)
+                        chunk_states = [candidate_validation_states(redesign, item[3], binder, unbound_binder) for item in chunk]
+                        chunk_filters = [
+                            design_stage_filters(design_settings, p_states, 'final', campaign_filters=design_settings.filters)
+                            for p_states in chunk_states
+                        ]
+                        call_timings: list[float] = []
+                        reprediction_started = time.time()
+                        if val_backend == 'metal':
+                            ensembles, call_counts = predict_validation_ensembles_batched(
+                                structure_predictor,
+                                chunk_states,
+                                validation_models,
+                                chunk_filters,
+                                primary_state=prediction_state if any(prediction_state in ps for ps in chunk_states) else None,
+                                batch_width=val_batch_width_override,
+                                max_batch_cap=effective_batch_cap,
+                                out_timings=call_timings,
+                            )
+                        else:
+                            ensembles, call_counts = _cuda_batched_val.predict_validation_ensembles_batched(
+                                structure_predictor,
+                                chunk_states,
+                                validation_models,
+                                chunk_filters,
+                                primary_state=prediction_state if any(prediction_state in ps for ps in chunk_states) else None,
+                                batch_width=val_batch_width_override,
+                                max_batch_cap=effective_batch_cap,
+                                out_timings=call_timings,
+                            )
+                        chunk_elapsed = time.time() - reprediction_started
+                        total_timed = sum(call_timings)
+                        total_calls = sum(call_counts)
+                        for idx, (cand_num, rotation_state, decoded_complex, designed_binder, cand_seq) in enumerate(chunk):
+                            if total_timed > 0.0:
+                                share = chunk_elapsed * (call_timings[idx] / total_timed)
+                            elif total_calls > 0:
+                                share = chunk_elapsed * (call_counts[idx] / total_calls)
+                            else:
+                                share = chunk_elapsed / len(chunk)
+                            recorded, _submitted, limit_reached = _submit_or_finalize(
+                                cand_num,
+                                rotation_state,
+                                decoded_complex,
+                                designed_binder,
+                                chunk_states[idx],
+                                chunk_filters[idx],
+                                ensembles[idx],
+                                reprediction_started,
+                                share,
+                                cand_seq,
+                            )
+                            recorded_flags[idx] = recorded
+                            if limit_reached:
+                                break
+                    finally:
+                        if project_folder:
+                            to_release: list[str] = []
+                            submitted_set = set(submitted_seqs)
+                            for idx, item in enumerate(chunk):
+                                if item[4] and not recorded_flags[idx] and item[4] not in submitted_set and item[4] not in to_release:
+                                    to_release.append(item[4])
+                            for seq in claimed_pending:
+                                if seq and seq not in to_release:
+                                    to_release.append(seq)
+                            claimed_pending.clear()
+                            for seq in to_release:
+                                try:
+                                    release_redesigned_sequence(project_folder, seq)
+                                except Exception:
+                                    pass
+                        del ensembles, chunk_states, chunk_filters, chunk
+            else:
+                while True:
+                    if executor is not None and len(accepted_binders) + len(in_flight) >= accepted_sequence_limit:
+                        if _drain_in_flight(wait_all=True):
+                            break
+                    try:
+                        rotation_state, decoded_complex, designed_binder = next(cand_iter)
+                    except StopIteration:
+                        break
+                    candidate_number += 1
+                    candidate_seq = ''
+                    candidate_recorded = False
+                    submitted_async = False
+                    try:
+                        candidate_seq = claimed_pending.pop() if claimed_pending else (binder_assembly_sequence(designed_binder, binder) if project_folder else '')
+                        protein_states = candidate_validation_states(redesign, designed_binder, binder, unbound_binder)
+                        stage_filters = design_stage_filters(design_settings, protein_states, 'final', campaign_filters=design_settings.filters)
+                        reprediction_started = time.time()
+                        with _filter_pass_cache():
+                            ensemble = predict_validation_ensemble(structure_predictor, protein_states, validation_models, stage_filters, primary_state=prediction_state if prediction_state in protein_states else None)
+                        rep_elapsed = time.time() - reprediction_started
+                        if executor is None:
+                            with _filter_pass_cache():
+                                candidate_recorded, limit_reached = _finalize_candidate(
+                                    candidate_number,
+                                    rotation_state,
+                                    decoded_complex,
+                                    designed_binder,
+                                    protein_states,
+                                    stage_filters,
+                                    ensemble,
+                                    reprediction_started,
+                                    rep_elapsed,
+                                    candidate_seq,
+                                )
+                        else:
+                            candidate_recorded, submitted_async, limit_reached = _submit_or_finalize(
+                                candidate_number,
+                                rotation_state,
+                                decoded_complex,
+                                designed_binder,
+                                protein_states,
+                                stage_filters,
+                                ensemble,
+                                reprediction_started,
+                                rep_elapsed,
+                                candidate_seq,
+                            )
+                        if limit_reached:
+                            break
+                    finally:
+                        if project_folder:
+                            to_release = list(claimed_pending)
+                            if candidate_seq and not candidate_recorded and not submitted_async and candidate_seq not in to_release:
+                                to_release.append(candidate_seq)
+                            claimed_pending.clear()
+                            for seq in to_release:
+                                try:
+                                    release_redesigned_sequence(project_folder, seq)
+                                except Exception:
+                                    pass
+            if in_flight:
+                _drain_in_flight(wait_all=True)
+        finally:
+            if in_flight:
+                while in_flight:
+                    _c_num, _c_seq, _rot, _rs, _re, fut = in_flight.popleft()
+                    try:
+                        fut.result()
+                    except Exception:
+                        pass
+            if project_folder and submitted_seqs:
+                for seq in submitted_seqs:
+                    if seq not in recorded_seqs:
+                        try:
+                            release_redesigned_sequence(project_folder, seq)
+                        except Exception:
+                            pass
     kept = sorted(accepted_binders, key=lambda candidate: -ranking_value(candidate.metrics, RANKING_METRIC))[:kept_sequence_count]
     if candidate_number < candidate_count and len(accepted_binders) < accepted_sequence_limit:
         print(exhausted_redesign_window(candidate_number, candidate_count), flush=True)

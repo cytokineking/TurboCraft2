@@ -1,0 +1,66 @@
+--- a/af2/src/templates.cuh
++++ b/af2/src/templates.cuh
+@@ -33,7 +33,7 @@
+                                    const float* __restrict__ w0, const float* __restrict__ w1, const float* __restrict__ w2,
+                                    const float* __restrict__ w3, const float* __restrict__ w4, const float* __restrict__ w5,
+                                    const float* __restrict__ w6, const float* __restrict__ w7, const float* __restrict__ bsum,
+-                                   const float* __restrict__ qterm, float* __restrict__ act, int L, int C) {
++                                   const float* __restrict__ qterm, const int* __restrict__ asym, float* __restrict__ act, int L, int C) {
+   __shared__ float sw[6][64];
+   if (threadIdx.x < 64) {
+     int c = threadIdx.x;
+@@ -47,7 +47,8 @@
+   int i = (int)(ij / L), j = (int)(ij % L);
+   int rawAi = tAatype[i], rawAj = tAatype[j];
+   int pi = rawAi == 7 ? 1 : 3, pj = rawAj == 7 ? 1 : 3;
+-  float pb2d = tMask[(size_t)i * 37 + pi] * tMask[(size_t)j * 37 + pj];
++  float sameChain = (asym == nullptr || asym[i] == asym[j]) ? 1.f : 0.f;
++  float pb2d = sameChain * tMask[(size_t)i * 37 + pi] * tMask[(size_t)j * 37 + pj];
+   float d2 = 0.f;
+   for (int k = 0; k < 3; ++k) { float d = tPos[((size_t)i * 37 + pi) * 3 + k] - tPos[((size_t)j * 37 + pj) * 3 + k]; d2 += d * d; }
+   int dbin = -1;
+@@ -64,7 +65,7 @@
+   float d[3] = {tj[0] - ti[0], tj[1] - ti[1], tj[2] - ti[2]}, v[3];
+   for (int a = 0; a < 3; ++a) v[a] = Ri[a] * d[0] + Ri[3 + a] * d[1] + Ri[6 + a] * d[2];     // R_i^T (CA_j - CA_i)
+   float nv = rsqrtf(fmaxf(v[0] * v[0] + v[1] * v[1] + v[2] * v[2], 1e-12f));
+-  float bb = sqrtf(bbMask[i] * bbMask[j]);
++  float bb = sameChain * sqrtf(bbMask[i] * bbMask[j]);
+   float f1 = v[0] * nv * bb, f2 = v[1] * nv * bb, f3 = v[2] * nv * bb;
+   int ai = min(max(rawAi, 0), 21), aj = min(max(rawAj, 0), 21);
+ #pragma unroll
+@@ -138,7 +139,7 @@
+   for (int k = 0; k < T; ++k) {
+     templateFramesK<<<blocks(L), 256, 0, STREAM>>>(tPos + (size_t)k * L * 37 * 3, tMask + (size_t)k * L * 37, frames, bbMask, L);
+     templatePairInputK<<<(unsigned)((pairs + 7) / 8), 256, 0, STREAM>>>(tAatype + (size_t)k * L, tPos + (size_t)k * L * 37 * 3,
+-      tMask + (size_t)k * L * 37, frames, bbMask, w(0), w(1), w(2), w(3), w(4), w(5), w(6), w(7), bsum, qterm, act, L, C);
++      tMask + (size_t)k * L * 37, frames, bbMask, w(0), w(1), w(2), w(3), w(4), w(5), w(6), w(7), bsum, qterm, Idev("asym_id"), act, L, C);
+     int nb = (int)dimW(IT + "pair_transition/transition1/weights", 0);
+     for (int b = 0; b < nb; ++b) {
+       triangleUpdates(act, pairMask, L, C, IT, b, pairOnes, false, nullptr);
+@@ -179,7 +180,7 @@
+ template <bool Fast>
+ __global__ void templatePairInputMonomerK(const int* __restrict__ tAatype, const float* __restrict__ tPos,
+                                           const float* __restrict__ tMask, const float* __restrict__ w,
+-                                          const float* __restrict__ b, float* __restrict__ act, int L, int C) {
++                                          const float* __restrict__ b, const int* __restrict__ asym, float* __restrict__ act, int L, int C) {
+   __shared__ float sb[64], sw39[64], sw87[64];
+   if (threadIdx.x < 64) {
+     int c = threadIdx.x;
+@@ -205,7 +206,7 @@
+   uint32_t m1 = __ballot_sync(~0u, b1 < 39 && d2 > lo1 * lo1 && d2 < (b1 + 1 < 39 ? hi1 * hi1 : 1e8f));
+   int dbin = m0 ? (__ffs(m0) - 1) : (m1 ? (31 + __ffs(m1)) : -1);
+   auto bbm = [&](int r) { return tMask[(size_t)r * 37] * tMask[(size_t)r * 37 + 1] * tMask[(size_t)r * 37 + 2]; };
+-  float bb = bbm(i) * bbm(j);
++  float bb = ((asym == nullptr || asym[i] == asym[j]) ? 1.f : 0.f) * bbm(i) * bbm(j);
+   int ai = min(max(rawAi, 0), 21), aj = min(max(rawAj, 0), 21);
+ #pragma unroll
+   for (int k = 0; k < 2; ++k) {
+@@ -309,7 +310,7 @@
+     float* act = reps + (size_t)k * pairs * C;
+     pairInput<<<(unsigned)((pairs + 7) / 8), 256, 0, STREAM>>>(Idev("t/aatype") + (size_t)k * L,
+       W("t/positions") + (size_t)k * L * 37 * 3, W("t/mask") + (size_t)k * L * 37,
+-      P(S + "embedding2d/weights"), P(S + "embedding2d/bias"), act, L, C);
++      P(S + "embedding2d/weights"), P(S + "embedding2d/bias"), Idev("asym_id"), act, L, C);
+     for (int b = 0; b < nb; ++b) {        // the MONOMER's order: both attentions, then both multiplications
+       triangleUpdates(act, pairMask, L, C, PS, b, pairOnes, true, masks.block(k * nb + b));
+       transition(act, pairs, C, PS + "pair_transition", b);

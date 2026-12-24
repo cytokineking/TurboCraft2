@@ -2379,10 +2379,15 @@ def is_tpu_mol1_target(env: dict[str, str] | None = None) -> bool:
     from bindcraft import _tpu
 
     mapping = os.environ if env is None else env
-    return bool(
-        str(mapping.get("BINDCRAFT_TPU_PARENT_CHIPS") or "").strip()
-        or _tpu.tpu_requested(None if env is None else env)
-    )
+    if str(mapping.get("TC2_MOL1_FORCE_CPU", "")).strip().lower() in {"1", "yes", "true", "on"}:
+        return False
+    platforms = _tpu._platform_selector_tokens(mapping)
+    if any(platform not in ("cpu", "tpu") for platform in platforms):
+        return False
+    if str(mapping.get("BINDCRAFT_TPU_PARENT_CHIPS") or "").strip() or _tpu.tpu_requested(env):
+        return True
+    # Standalone scripts can reserve the TPU for children without CLI parent markers.
+    return bool(platforms) and _tpu.tpu_present(env)
 
 
 def _prepare_mol1_subprocess_env(gpu_device: str | None) -> dict[str, str]:
@@ -2395,6 +2400,9 @@ def _prepare_mol1_subprocess_env(gpu_device: str | None) -> dict[str, str]:
             env.pop("JAX_PLATFORMS", None)
         elif orig_jp:
             env["JAX_PLATFORMS"] = orig_jp
+        if str(env.get("JAX_PLATFORM_NAME") or "").strip().lower() == "cpu":
+            env.pop("JAX_PLATFORM_NAME")
+            env.setdefault("JAX_PLATFORMS", "tpu")
         if str(env.get("JAX_PLATFORMS") or "").strip().lower() == "cpu":
             env["JAX_PLATFORMS"] = "tpu"
         for marker in (

@@ -3,9 +3,10 @@
 # Modifications and additions Copyright (c) 2026 Ariax Bio, LLC (see LICENSE).
 # SPDX-License-Identifier: LicenseRef-BindCraft2-SAL AND LicenseRef-AriaxBio-SAL-1.0
 # Install TurboCraft2 (an independent accelerated fork derived from BindCraft2):
-#   bash install.sh [metal|cuda13|cuda12|rocm|tpu] [--no-weights] [--no-mol1] [--no-backend-check]
+#   bash install.sh [metal|cuda13|cuda12|rocm|tpu] [--no-weights] [--no-mol1] [--no-cf-af2] [--no-backend-check]
 # Native Apple Silicon defaults to metal; elsewhere the accelerator is read off the driver.
 # Native cf-af3 + Mol-1 weights are installed by default on CUDA/Metal (opt out with --no-mol1).
+# CUDA also installs the interchain-masked cf-af2 validator. Use --no-cf-af2 to skip it.
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")"
 
@@ -15,15 +16,17 @@ UV_VERSION=0.12.13
 accelerator=""
 fetch_weights=1
 install_mol1=1
+install_cf_af2=1
 check_backend=1
 for argument in "$@"; do
   case "$argument" in
     --no-weights) fetch_weights=0 ;;
     --no-mol1) install_mol1=0 ;;
+    --no-cf-af2) install_cf_af2=0 ;;
     --no-backend-check) check_backend=0 ;;
     metal|cuda13|cuda12|rocm|tpu) accelerator="$argument" ;;
     cpu) echo "turbocraft2: there is no CPU installation. A trajectory folds an AlphaFold ensemble hundreds of times, which is days of processor for an hour of card, so install where there is a GPU." >&2; exit 2 ;;
-    *) echo "usage: bash install.sh [metal|cuda13|cuda12|rocm|tpu] [--no-weights] [--no-mol1] [--no-backend-check]" >&2; exit 2 ;;
+    *) echo "usage: bash install.sh [metal|cuda13|cuda12|rocm|tpu] [--no-weights] [--no-mol1] [--no-cf-af2] [--no-backend-check]" >&2; exit 2 ;;
   esac
 done
 
@@ -206,6 +209,16 @@ else
   echo "turbocraft2: jax did not start here, which is normal on a login node; check inside your allocation with"
   echo "  python -c 'import jax; print(jax.devices())'"
 fi
+if [[ $install_cf_af2 == 1 && ( $accelerator == cuda12 || $accelerator == cuda13 ) ]]; then
+  cf_af2_args=(scripts/install_cf_af2.sh)
+  if [[ $fetch_weights == 0 ]]; then cf_af2_args+=(--no-fetch-weights); fi
+  echo "turbocraft2: building cf-af2 for BF16 validation (opt out with --no-cf-af2)"
+  if ! bash "${cf_af2_args[@]}"; then
+    echo "turbocraft2: warning: cf-af2 installation did not complete. JAX validation remains available." >&2
+    echo '  Retry bash scripts/install_cf_af2.sh on a CUDA node or pass --archs="80 89 90 120" on a build node.' >&2
+  fi
+fi
+
 mol1_installed=0
 if [[ $install_mol1 == 1 ]]; then
   if [[ $accelerator == rocm ]]; then

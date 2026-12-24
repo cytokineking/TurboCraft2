@@ -97,7 +97,7 @@ def _parse_gpu_devices(gpus_arg: str = "") -> list[str | None]:
         from bindcraft import _tpu
 
         parent_chips = [tok.strip() for tok in os.environ.get("BINDCRAFT_TPU_PARENT_CHIPS", "").split(",") if tok.strip()]
-        chips = parent_chips or _tpu.visible_tpu_chips()
+        chips = parent_chips or _tpu.discover_tpu_chips()
         if not chips:
             return [None]
         selector = raw or os.environ.get("BINDCRAFT_TPU_IDS", os.environ.get("BINDCRAFT_GPU_IDS", ""))
