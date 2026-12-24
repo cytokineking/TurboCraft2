@@ -107,13 +107,13 @@ def fast_transition_forward(trans_module, act, mask):
     return None
 
 
-def fast_opm_forward(opm_module, act, mask):
+def fast_opm_forward(opm_module, act, mask, *, opm_inv_norm=None):
     if not fast_kernels_enabled():
         return None
     if not (_apple.is_metal_backend() or jax.default_backend().lower() in ('gpu', 'cuda', 'tpu')):
         return None
     from bindcraft import _accel_cuda
-    return _accel_cuda.bilinear_opm_forward(opm_module, act, mask)
+    return _accel_cuda.bilinear_opm_forward(opm_module, act, mask, opm_inv_norm=opm_inv_norm)
 
 
 def fast_layernorm_forward(ln_module, x):

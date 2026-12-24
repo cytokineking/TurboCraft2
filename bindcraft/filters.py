@@ -15,7 +15,7 @@ from typing import Callable, NamedTuple, TYPE_CHECKING
 from bindcraft.epitope_targeting import EPITOPE_CUTOFF, epitope_residues
 from bindcraft.developability import mhc_panels
 from bindcraft.loss import _masked_mean, align_binder_coordinates, aligned_binder_tm_score, bind_state_metric, binder_binding_mask, binder_copy_chains, binder_framework_mask, bound_and_unbound_binder_coordinates, chain_atom_coordinates, confident_binder_comparison, chain_pair_pae_loss, chain_residue_slices, complex_residue_weights, core_aligned_interface_rmsd, induced_fit_interface_masks, mhc_epitope_score, pairwise_atom_distances, pooled_protease_site_score, resolve_binder_role, resolve_prediction_state, resolve_target_chain, soft_maximum, terminus_target_direction_cosine
-from bindcraft.protein import AMINO_ACIDS, ATOM_INDEX, BINDER_ALONE, Protein, ProteinStates, ResidueFlags, StructurePredictions, build_atom_array, has_residue_flag, output_chain_letters, parse_scaffold_edits, real_residue_count, real_residue_mask, redesignable_residue_mask, structure_chain_names
+from bindcraft.protein import AMINO_ACIDS, ATOM_INDEX, BINDER_ALONE, Protein, ProteinStates, ResidueFlags, StructurePredictions, build_atom_array, cached_structure_chains, has_residue_flag, output_chain_letters, parse_scaffold_edits, real_residue_count, real_residue_mask, real_residue_weights, redesignable_residue_mask, structure_chain_names
 
 if TYPE_CHECKING:
     from bindcraft.settings import BinderDesignSettings
@@ -180,11 +180,63 @@ def ptm_metric(protein_states: ProteinStates, predictions: StructurePredictions,
 def iptm_metric(protein_states: ProteinStates, predictions: StructurePredictions, prediction_state: str='complex') -> float:
     return float(predictions[resolve_prediction_state(predictions, prediction_state)].metrics['iptm'])
 
+def _cached_host_array(cache: dict | None, key, owner, arr):
+    if cache is not None and key in cache:
+        return cache[key][0]
+    out = np.asarray(arr)
+    if cache is not None:
+        cache[key] = (_freeze_cached_value(out), owner)
+    return out
+
+
+def _cached_atom_array_nobonds(protein_complex: dict[str, Protein]):
+    cache = _FILTER_PASS_CACHE.get()
+    cache_key = ('atom_array_nobonds', _complex_cache_identity(protein_complex)) if cache is not None else None
+    if cache is not None and cache_key in cache:
+        return cache[cache_key][0]
+    atom_array = build_atom_array(protein_complex, include_bonds=False)
+    if cache is not None:
+        _cache_store(cache, cache_key, protein_complex, atom_array)
+    return atom_array
+
+
+def _numpy_kabsch_align(coordinates: np.ndarray, reference_coordinates: np.ndarray, weights: np.ndarray) -> np.ndarray:
+    coords = np.asarray(coordinates, dtype=np.float64)
+    ref = np.asarray(reference_coordinates, dtype=np.float64)
+    w = np.asarray(weights, dtype=np.float64)
+    w_sum = float(w.sum())
+    denom = w_sum + 1e-08
+    center = (coords * w[:, None]).sum(axis=0) / denom
+    ref_center = (ref * w[:, None]).sum(axis=0) / denom
+    if w_sum > 0.0:
+        cov = ((coords - center) * w[:, None]).T @ (ref - ref_center)
+    else:
+        cov = np.eye(3, dtype=np.float64)
+    u, _s, vt = np.linalg.svd(cov)
+    det = np.sign(np.linalg.det(vt.T @ u.T))
+    rot = (vt.T * np.array([1.0, 1.0, det], dtype=np.float64)) @ u.T
+    return (coords - center) @ rot.T + ref_center
+
+
 @filter_metric('i_pAE')
 @filter_metric('i_pAE_detarget')
 def ipae_metric(protein_states: ProteinStates, predictions: StructurePredictions, prediction_state: str='complex', binder: str='binder', target: str='target') -> float:
     prediction_state = resolve_prediction_state(predictions, prediction_state)
-    return float(chain_pair_pae_loss(protein_states, predictions, prediction_state, (binder,), (resolve_target_chain(predictions[prediction_state].protein_complex, target, prediction_state),)))
+    protein_complex = protein_states[prediction_state]
+    resolved_target = resolve_target_chain(predictions[prediction_state].protein_complex, target, prediction_state)
+    pae = predictions[prediction_state].metrics['pae']
+    if _use_fast_kdtree(pae):
+        cache = _FILTER_PASS_CACHE.get()
+        pae_np = _cached_host_array(cache, ('pae_np', id(pae)), pae, pae)
+        chain_slices = chain_residue_slices(protein_complex)
+        b_slice = chain_slices[binder]
+        t_slice = chain_slices[resolved_target]
+        sub_pae = np.asarray(pae_np[b_slice, t_slice], dtype=np.float32) / np.float32(31.0)
+        b_w = np.asarray(real_residue_weights(protein_complex[binder].flags), dtype=np.float32)
+        t_w = np.asarray(real_residue_weights(protein_complex[resolved_target].flags), dtype=np.float32)
+        w = b_w[:, None] * t_w[None, :]
+        return float(np.sum(np.where(w > 0.0, sub_pae * w, 0.0)) / (np.sum(w) + np.float32(1e-08)))
+    return float(chain_pair_pae_loss(protein_states, predictions, prediction_state, (binder,), (resolved_target,)))
 
 _KDTREE_BOUNDARY_CHUNK = 64
 
@@ -501,7 +553,7 @@ def residue_solvent_accessible_area(protein_complex: dict[str, Protein], chains:
     cache_key = ('sasa', _complex_cache_identity(protein_complex), tuple(chains) if chains is not None else None) if cache is not None else None
     if cache is not None and cache_key in cache:
         return cache[cache_key][0]
-    atom_array = build_atom_array(protein_complex)
+    atom_array = _cached_atom_array_nobonds(protein_complex)
     if atom_array is None:
         if cache is not None:
             _cache_store(cache, cache_key, protein_complex, None)
@@ -586,7 +638,7 @@ def binder_secondary_structure(protein_complex: dict[str, Protein], binder: str)
     cache_key = ('sse', _complex_cache_identity(protein_complex), binder) if cache is not None else None
     if cache is not None and cache_key in cache:
         return cache[cache_key][0]
-    atom_arrays = (build_atom_array({chain: protein_complex[chain]}) for chain in binder_copy_chains(protein_complex, binder))
+    atom_arrays = (_cached_atom_array_nobonds({chain: protein_complex[chain]}) for chain in binder_copy_chains(protein_complex, binder))
     annotations = [secondary_structure_symbols(struc.annotate_sse(atom_array)) for atom_array in atom_arrays if atom_array is not None]
     result = np.concatenate(annotations) if annotations else None
     if cache is not None:
@@ -642,6 +694,15 @@ filter_metric('Interface_BetaSheet_Fraction')(functools.partial(interface_second
 filter_metric('Interface_Loop_Fraction')(functools.partial(interface_secondary_structure_fraction, secondary_structure_code='c'))
 
 def weighted_binder_rmsd(coordinates: Array, reference_coordinates: Array, valid_mask: Array) -> float | None:
+    if _use_fast_kdtree(coordinates, reference_coordinates, valid_mask):
+        w = np.asarray(valid_mask, dtype=np.float64)
+        w_sum = float(w.sum())
+        if w_sum < 3.0:
+            return None
+        ref = np.asarray(reference_coordinates, dtype=np.float64)
+        aligned = _numpy_kabsch_align(np.asarray(coordinates, dtype=np.float64), ref, w)
+        sq_dev = np.square(aligned - ref).sum(axis=-1)
+        return float(np.sqrt((sq_dev * w).sum() / w_sum))
     if float(valid_mask.sum()) < 3:
         return None
     aligned_coordinates = align_binder_coordinates(coordinates, reference_coordinates, valid_mask)
@@ -671,11 +732,7 @@ def target_rmsd_metric(protein_states: ProteinStates, predictions: StructurePred
     reference_coordinates, reference_mask = chain_atom_coordinates(protein_states[prediction_state][target])
     coordinates, coordinate_mask = chain_atom_coordinates(predictions[prediction_state].protein_complex[target])
     valid_mask = reference_mask * coordinate_mask
-    if float(valid_mask.sum()) < 3:
-        return None
-    aligned_coordinates = align_binder_coordinates(coordinates, reference_coordinates, valid_mask)
-    squared_deviation = jnp.square(aligned_coordinates - reference_coordinates).sum(-1)
-    return float(jnp.sqrt((squared_deviation * valid_mask).sum() / valid_mask.sum()))
+    return weighted_binder_rmsd(coordinates, reference_coordinates, valid_mask)
 
 @filter_metric('Induced_Fit_Interface_RMSD')
 def induced_fit_interface_rmsd_metric(protein_states: ProteinStates, predictions: StructurePredictions, prediction_state: str='complex', reference_state: str=BINDER_ALONE, binder: str='binder', target: str='target', cutoff: float=8.0, interface_residues: tuple[int, ...]=(), confidence_floor: float=0.7) -> float | None:
@@ -702,10 +759,21 @@ def induced_fit_tm_metric(protein_states: ProteinStates, predictions: StructureP
 def epitope_contact_masks(protein_states: ProteinStates, predictions: StructurePredictions, prediction_state: str, binder: str, target: str, cutoff: float, epitope_cutoff: float):
     target = resolve_target_chain(predictions[prediction_state].protein_complex, target, prediction_state)
     target_protein = protein_states[prediction_state][target]
-    hotspot_residues = np.asarray(has_residue_flag(target_protein.flags, ResidueFlags.HOTSPOT))
-    if not hotspot_residues.any() or not np.asarray(target_protein.atom_mask)[hotspot_residues].any():
-        return None
-    epitope = epitope_residues(np.asarray(target_protein.atoms, dtype=np.float64), np.asarray(target_protein.atom_mask, dtype=bool), hotspot_residues, epitope_cutoff)
+    cache = _FILTER_PASS_CACHE.get()
+    epitope_key = ('epitope', id(target_protein), float(epitope_cutoff)) if cache is not None else None
+    if cache is not None and epitope_key in cache:
+        epitope = cache[epitope_key][0]
+        if epitope is None:
+            return None
+    else:
+        hotspot_residues = np.asarray(has_residue_flag(target_protein.flags, ResidueFlags.HOTSPOT))
+        if not hotspot_residues.any() or not np.asarray(target_protein.atom_mask)[hotspot_residues].any():
+            if cache is not None:
+                cache[epitope_key] = (None, target_protein)
+            return None
+        epitope = epitope_residues(np.asarray(target_protein.atoms, dtype=np.float64), np.asarray(target_protein.atom_mask, dtype=bool), hotspot_residues, epitope_cutoff)
+        if cache is not None:
+            cache[epitope_key] = (_freeze_cached_value(epitope), target_protein)
     return epitope, np.asarray(binder_assembly_contact_masks(predictions[prediction_state].protein_complex, binder, target, cutoff)[1])
 
 @filter_metric('Off_Epitope_Contact_Fraction')
@@ -747,11 +815,18 @@ def scaffold_framework_chains(protein_complex: dict[str, Protein], binder: str, 
 
 def scaffold_framework_correspondence(protein_states: ProteinStates, prediction_state: str, binder: str, scaffold: str, scaffold_edits: str, scaffold_chain: str) -> tuple[np.ndarray, Protein, np.ndarray] | None:
     design_framework = np.asarray(has_residue_flag(protein_states[prediction_state][binder].flags, ResidueFlags.TEMPLATE))
-    scaffold_protein = Protein.from_structure(scaffold, chains=scaffold_chain)[scaffold_chain]
-    residue_numbers = np.asarray(scaffold_protein.residue_index)
-    scaffold_framework = np.ones(len(scaffold_protein), dtype=bool)
-    for start, end, _, _ in (scaffold_edit for scaffold_edit in parse_scaffold_edits(scaffold_edits, scaffold_chain, jax.random.PRNGKey(0)) if scaffold_edit[3] & ResidueFlags.DESIGN):
-        scaffold_framework &= (residue_numbers < start) | (residue_numbers > end)
+    scaffold_protein = cached_structure_chains(scaffold, chains=scaffold_chain)[scaffold_chain]
+    cache = _FILTER_PASS_CACHE.get()
+    fw_key = ('scaffold_fw', id(scaffold_protein), scaffold_edits, scaffold_chain) if cache is not None else None
+    if cache is not None and fw_key in cache:
+        scaffold_framework = cache[fw_key][0]
+    else:
+        residue_numbers = np.asarray(scaffold_protein.residue_index)
+        scaffold_framework = np.ones(len(scaffold_protein), dtype=bool)
+        for start, end, _, _ in (scaffold_edit for scaffold_edit in parse_scaffold_edits(scaffold_edits, scaffold_chain, jax.random.PRNGKey(0)) if scaffold_edit[3] & ResidueFlags.DESIGN):
+            scaffold_framework &= (residue_numbers < start) | (residue_numbers > end)
+        if cache is not None:
+            cache[fw_key] = (_freeze_cached_value(scaffold_framework), scaffold_protein)
     return (design_framework, scaffold_protein, scaffold_framework) if design_framework.sum() == scaffold_framework.sum() else None
 
 @filter_metric('Scaffold_Sequence_Retained_Fraction')
@@ -779,10 +854,23 @@ def scaffold_framework_rmsd_metric(protein_states: ProteinStates, predictions: S
         reference_coordinates, reference_mask = chain_atom_coordinates(scaffold_protein)
         coordinates, reference_coordinates = coordinates[design_framework], reference_coordinates[scaffold_framework]
         valid_mask = coordinate_mask[design_framework] * reference_mask[scaffold_framework]
-        framework_deviations.append(jnp.square(align_binder_coordinates(coordinates, reference_coordinates, valid_mask) - reference_coordinates).sum(-1))
-        framework_valid.append(valid_mask)
+        if _use_fast_kdtree(coordinates, reference_coordinates, valid_mask):
+            ref_np = np.asarray(reference_coordinates, dtype=np.float64)
+            w_np = np.asarray(valid_mask, dtype=np.float64)
+            aligned_np = _numpy_kabsch_align(np.asarray(coordinates, dtype=np.float64), ref_np, w_np)
+            framework_deviations.append(np.square(aligned_np - ref_np).sum(axis=-1))
+            framework_valid.append(w_np)
+        else:
+            framework_deviations.append(jnp.square(align_binder_coordinates(coordinates, reference_coordinates, valid_mask) - reference_coordinates).sum(-1))
+            framework_valid.append(valid_mask)
     if not framework_valid:
         return None
+    if isinstance(framework_deviations[0], np.ndarray):
+        squared_deviation, valid_mask = np.concatenate(framework_deviations), np.concatenate(framework_valid)
+        w_sum = float(valid_mask.sum())
+        if w_sum < 3.0:
+            return None
+        return float(np.sqrt((squared_deviation * valid_mask).sum() / w_sum))
     squared_deviation, valid_mask = jnp.concatenate(framework_deviations), jnp.concatenate(framework_valid)
     if float(valid_mask.sum()) < 3:
         return None
@@ -800,6 +888,21 @@ def framework_packing_metric(protein_states: ProteinStates, predictions: Structu
         return None
     protein = predictions[prediction_state].protein_complex[binder]
     atom_count = protein.atoms.shape[1]
+    if _use_fast_kdtree(protein.atoms, protein.atom_mask, cutoff) and not _is_strong_fp64_scalar(cutoff) and np.isfinite(float(cutoff)):
+        fw_atoms = np.asarray(protein.atoms, dtype=np.float32)[framework_residues].reshape(-1, 3)
+        fw_mask = np.asarray(protein.atom_mask, dtype=bool)[framework_residues].reshape(-1)
+        pa_atoms = np.asarray(protein.atoms, dtype=np.float32)[paratope_residues].reshape(-1, 3)
+        pa_mask = np.asarray(protein.atom_mask, dtype=bool)[paratope_residues].reshape(-1)
+        fw_valid = fw_mask & np.all(np.isfinite(fw_atoms), axis=-1)
+        pa_valid = pa_mask & np.all(np.isfinite(pa_atoms), axis=-1)
+        packed = np.zeros((len(framework_residues), len(paratope_residues)), dtype=bool)
+        if fw_valid.any() and pa_valid.any():
+            fw_res_idx = np.repeat(np.arange(len(framework_residues), dtype=np.intp), atom_count)[fw_valid]
+            pa_res_idx = np.repeat(np.arange(len(paratope_residues), dtype=np.intp), atom_count)[pa_valid]
+            rows, cols = _kdtree_exact_pairs(fw_atoms[fw_valid], pa_atoms[pa_valid], float(cutoff))
+            if len(rows):
+                packed[fw_res_idx[rows], pa_res_idx[cols]] = True
+        return float((packed & (np.abs(framework_residues[:, None] - paratope_residues[None, :]) >= sequence_separation)).any(-1).mean())
     contact = (pairwise_atom_distances(protein.atoms[framework_residues].reshape(-1, 3), protein.atoms[paratope_residues].reshape(-1, 3)) <= cutoff) & protein.atom_mask[framework_residues].reshape(-1)[:, None] & protein.atom_mask[paratope_residues].reshape(-1)[None, :]
     packed = np.asarray(contact.reshape(len(framework_residues), atom_count, len(paratope_residues), atom_count).any((1, 3)))
     return float((packed & (np.abs(framework_residues[:, None] - paratope_residues[None, :]) >= sequence_separation)).any(-1).mean())

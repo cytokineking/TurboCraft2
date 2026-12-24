@@ -395,7 +395,7 @@ class EmbeddingsAndEvoformer(hk.Module):
                                                       name='extra_msa_activations')(extra_msa_feat).astype(dtype)
         extra_msa_mask = extra_msa_mask.astype(dtype)
       extra_evoformer_input = {'msa': extra_msa_activations, 'pair': pair_activations}
-      extra_masks = {'msa': extra_msa_mask, 'pair': mask_2d}
+      extra_masks = {'msa': extra_msa_mask, 'pair': mask_2d, 'pair_seq': batch['seq_mask']}
       extra_evoformer_iteration = modules.EvoformerIteration(c.evoformer, gc, is_extra_msa=True, name='extra_msa_stack')
 
       def extra_evoformer_fn(x):
@@ -426,13 +426,20 @@ class EmbeddingsAndEvoformer(hk.Module):
           'msa': msa_activations,
           'pair': pair_activations,
       }
-      evoformer_masks = {'msa': batch['msa_mask'].astype(dtype), 'pair': mask_2d}      
+      evoformer_masks = {'msa': batch['msa_mask'].astype(dtype), 'pair': mask_2d, 'pair_seq': batch['seq_mask']}
       if c.template.enabled:
         template_features, template_masks = (
             template_embedding_1d(batch=batch, num_channel=c.msa_channel, global_config=gc))
 
         evoformer_input['msa'] = jnp.concatenate([evoformer_input['msa'], template_features], axis=0)
         evoformer_masks['msa'] = jnp.concatenate([evoformer_masks['msa'], template_masks], axis=0)
+
+      if bool(gc.get('fast_kernels', True)) and accel.fast_kernels_enabled():
+        from bindcraft import _accel_cuda
+        if _accel_cuda.opm_fast_enabled():
+          mm_f = evoformer_masks['msa'].astype(jnp.float32)
+          opm_norm = jnp.einsum('si,sj->ij', mm_f, mm_f)[..., None]
+          evoformer_masks['opm_inv_norm'] = (jnp.float32(1.0) / (jnp.float32(1e-3) + opm_norm)).astype(dtype)
         
       evoformer_iteration = modules.EvoformerIteration(
           c.evoformer, gc, is_extra_msa=False, name='evoformer_iteration')

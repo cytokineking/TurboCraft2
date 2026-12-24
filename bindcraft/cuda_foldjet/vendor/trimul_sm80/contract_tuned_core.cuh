@@ -1,0 +1,252 @@
+#pragma once
+// A100 plane GEMM candidate. Separate from the established path until full-module measurements pass.
+// NT/TN/NN/TT layouts share a cp.async ring; operand pointers and fragment offsets are hoisted out of K.
+#include "sm80_common.cuh"
+
+namespace a100_contract {
+using namespace a100;
+
+template<int BM_, int BN_, int BK_, int ST_, int THREADS_=128>
+struct Config {
+  static constexpr int BM=BM_, BN=BN_, BK=BK_, ST=ST_, NT=BN/16, MT=BM/(THREADS_/4);
+  static constexpr int THREADS=THREADS_, AS=BM*BK*2, BS=BN*BK*2, STAGE=AS+BS, SMEM=ST*STAGE;
+  // Eight-warp tiles need more than 128 registers per thread. Requiring two CTAs
+  // would force the compiler to spill under the 64K-register SM budget.
+  static constexpr int MINB=THREADS==256 || SMEM>83000 ? 1 : 2;
+};
+template<int CPR>
+DEVI uint32_t offset(int row, int chunk) {
+  return row*(CPR*16u) + ((chunk ^ (CPR==4 ? ((row>>1)&3) : (row&7)))<<4);
+}
+struct Params { const __nv_bfloat16 *a,*b; __nv_bfloat16 *out; int n,ch,h,mode; };
+
+// EDGE: the length is a multiple of BK but not of BM / BN. The tiles past the plane's end load zeros (a cp.async of 0 source bytes fills
+// zeros, its source pointer stays inside the plane) and store only the granules inside the plane.
+template<class C,bool AM,bool BMN,bool EDGE>
+DEVI void tile(const Params &p,int channel,int ti,int tj,uint8_t *storage) {
+  constexpr int CA=AM ? C::BM/8 : C::BK/8, CB=BMN ? C::BN/8 : C::BK/8;
+  constexpr int NA=C::BM*C::BK/8/C::THREADS, NB=C::BN*C::BK/8/C::THREADS;
+  const int tid=threadIdx.x, warp=tid>>5, lane=tid&31, wm=warp>>1, wn=warp&1;
+  const int i0=ti*C::BM,j0=tj*C::BN,n=p.n,steps=n/C::BK;
+  const size_t plane=(size_t)channel*n*n;
+  const uint32_t s0=smem_u32(storage);
+  const __nv_bfloat16 *pa[NA],*pb[NB];
+  uint32_t sa[NA],sb[NB],za[NA],zb[NB];
+#pragma unroll
+  for(int q=0;q<NA;++q) {
+    const int idx=tid+q*C::THREADS,r=idx/CA,c=idx%CA;
+    const bool in=!EDGE || (AM ? i0+c*8 : i0+r)<n;
+    za[q]=in ? 16u : 0u;
+    pa[q]=p.a+plane+(AM ? (size_t)r*n+(in ? i0+c*8 : 0) : (size_t)(in ? i0+r : 0)*n+c*8);
+    sa[q]=offset<CA>(r,c);
+  }
+#pragma unroll
+  for(int q=0;q<NB;++q) {
+    const int idx=tid+q*C::THREADS,r=idx/CB,c=idx%CB;
+    const bool in=!EDGE || (BMN ? j0+c*8 : j0+r)<n;
+    zb[q]=in ? 16u : 0u;
+    pb[q]=p.b+plane+(BMN ? (size_t)r*n+(in ? j0+c*8 : 0) : (size_t)(in ? j0+r : 0)*n+c*8);
+    sb[q]=C::AS+offset<CB>(r,c);
+  }
+  auto issue=[&](int kt,int slot) {
+    const uint32_t base=s0+slot*C::STAGE;
+    const size_t ka=(size_t)kt*C::BK*(AM ? n : 1),kb=(size_t)kt*C::BK*(BMN ? n : 1);
+#pragma unroll
+    for(int q=0;q<NA;++q)cp_async16(base+sa[q],pa[q]+ka,EDGE ? za[q] : 16u);
+#pragma unroll
+    for(int q=0;q<NB;++q)cp_async16(base+sb[q],pb[q]+kb,EDGE ? zb[q] : 16u);
+  };
+  float acc[C::MT][C::NT][4];
+#pragma unroll
+  for(int mt=0;mt<C::MT;++mt)
+#pragma unroll
+    for(int nt=0;nt<C::NT;++nt)
+#pragma unroll
+      for(int e=0;e<4;++e)acc[mt][nt][e]=0.f;
+  constexpr int KS=C::BK/16;
+  uint32_t af[2][C::MT][4],bf[2][C::NT/2][4];
+  uint32_t ao[C::MT][KS],bo[C::NT/2][KS];
+#pragma unroll
+  for(int mt=0;mt<C::MT;++mt)
+#pragma unroll
+    for(int ks=0;ks<KS;++ks)
+      ao[mt][ks]=AM ? offset<CA>(ks*16+(lane&7)+8*(lane>>4),2*(wm*C::MT+mt)+((lane>>3)&1))
+                    : offset<CA>(wm*C::MT*16+mt*16+(lane&15),ks*2+(lane>>4));
+#pragma unroll
+  for(int np=0;np<C::NT/2;++np)
+#pragma unroll
+    for(int ks=0;ks<KS;++ks)
+      bo[np][ks]=C::AS+(BMN ? offset<CB>(ks*16+(lane&7)+8*((lane>>3)&1),wn*C::NT+np*2+(lane>>4))
+                          : offset<CB>(wn*C::NT*8+np*16+(lane&7)+8*(lane>>4),ks*2+((lane>>3)&1)));
+  auto fragments=[&](int buf,int slot,int ks) {
+    const uint32_t base=s0+slot*C::STAGE;
+#pragma unroll
+    for(int mt=0;mt<C::MT;++mt) {
+      if constexpr(AM)ldsm_x4_t(af[buf][mt],base+ao[mt][ks]);
+      else ldsm_x4(af[buf][mt],base+ao[mt][ks]);
+    }
+#pragma unroll
+    for(int np=0;np<C::NT/2;++np) {
+      if constexpr(BMN)ldsm_x4_t(bf[buf][np],base+bo[np][ks]);
+      else ldsm_x4(bf[buf][np],base+bo[np][ks]);
+    }
+  };
+#pragma unroll
+  for(int slot=0;slot<C::ST-1;++slot) {if(slot<steps)issue(slot,slot);cp_async_commit();}
+  cp_async_wait<C::ST-2>();__syncthreads();fragments(0,0,0);
+  int rd=0,wr=C::ST-1;
+#pragma unroll 1
+  for(int kt=0;kt<steps;++kt) {
+#pragma unroll
+    for(int ks=0;ks<KS;++ks) {
+      if(ks+1<KS)fragments((ks&1)^1,rd,ks+1);
+      else {
+        cp_async_wait<C::ST-3>();__syncthreads();
+        if(kt+C::ST-1<steps)issue(kt+C::ST-1,wr);
+        cp_async_commit();rd=rd+1==C::ST ? 0 : rd+1;wr=wr+1==C::ST ? 0 : wr+1;
+        if(kt+1<steps)fragments((ks&1)^1,rd,0);
+      }
+#pragma unroll
+      for(int mt=0;mt<C::MT;++mt)
+#pragma unroll
+        for(int np=0;np<C::NT/2;++np) {
+          mma16816(acc[mt][np*2],af[ks&1][mt],bf[ks&1][np][0],bf[ks&1][np][1]);
+          mma16816(acc[mt][np*2+1],af[ks&1][mt],bf[ks&1][np][2],bf[ks&1][np][3]);
+        }
+    }
+  }
+  cp_async_wait<0>();__syncthreads();
+  constexpr int CO=C::BN/8;
+#pragma unroll
+  for(int mt=0;mt<C::MT;++mt)
+#pragma unroll
+    for(int nt=0;nt<C::NT;++nt)
+#pragma unroll
+      for(int hh=0;hh<2;++hh) {
+        const int r=wm*C::MT*16+16*mt+8*hh+(lane>>2),c=wn*C::NT+nt;
+        sts32(s0+offset<CO>(r,c)+4*(lane&3),pack_bf16(acc[mt][nt][2*hh],acc[mt][nt][2*hh+1]));
+      }
+  __syncthreads();
+#pragma unroll
+  for(int q=0;q<C::BM*CO/C::THREADS;++q) {
+    const int idx=tid+q*C::THREADS,r=idx/CO,c=idx%CO;
+    if(!EDGE || (i0+r<n && j0+c*8<n))stg128(p.out+plane+(size_t)(i0+r)*n+j0+c*8,lds128(s0+offset<CO>(r,c)));
+  }
+  __syncthreads();
+}
+template<class C,int MODE,bool EDGE>
+__global__ void __launch_bounds__(C::THREADS,C::MINB) kernel(Params p) {
+  extern __shared__ __align__(128) uint8_t storage[];
+  const int cols=(p.n+C::BN-1)/C::BN,tpc=((p.n+C::BM-1)/C::BM)*cols;
+  for(int idx=blockIdx.x;idx<tpc*p.ch;idx+=gridDim.x) {
+    const int c=idx/tpc,rc=idx-c*tpc,ti=rc/cols,tj=rc-ti*cols;
+    if constexpr(MODE<0) {
+      if(c<p.h)tile<C,false,false,EDGE>(p,c,ti,tj,storage);
+      else tile<C,true,true,EDGE>(p,c,ti,tj,storage);
+    } else if constexpr(MODE==0)tile<C,false,false,EDGE>(p,c,ti,tj,storage);
+    else if constexpr(MODE==1)tile<C,true,true,EDGE>(p,c,ti,tj,storage);
+    else if constexpr(MODE==2)tile<C,false,true,EDGE>(p,c,ti,tj,storage);
+    else tile<C,true,false,EDGE>(p,c,ti,tj,storage);
+  }
+}
+template<class C,int MODE,bool EDGE>
+cudaError_t launch_edge(const Params&p,int grid,cudaStream_t stream) {
+  auto status = tc2_fj_runtime::set_smem(kernel<C,MODE,EDGE>, C::SMEM, stream);
+  if (status != cudaSuccess) return status;
+  const int blocks=grid>0 ? grid : ((p.n+C::BM-1)/C::BM)*((p.n+C::BN-1)/C::BN)*p.ch;
+  kernel<C,MODE,EDGE><<<blocks,C::THREADS,C::SMEM,stream>>>(p); return cudaGetLastError();
+}
+template<class C,int MODE>
+cudaError_t launch_mode(const Params&p,int grid,cudaStream_t stream) {
+  if (p.n % C::BK != 0) return cudaErrorInvalidValue;
+  if(p.n%C::BM==0 && p.n%C::BN==0)return launch_edge<C,MODE,false>(p,grid,stream);
+  else return launch_edge<C,MODE,true>(p,grid,stream);
+}
+template<class C>
+cudaError_t launch(const Params&p,int grid,cudaStream_t stream) {
+  switch(p.mode) {
+    case -1:return launch_mode<C,-1>(p,grid,stream);
+    case 0:return launch_mode<C,0>(p,grid,stream);
+    case 1:return launch_mode<C,1>(p,grid,stream);
+    case 2:return launch_mode<C,2>(p,grid,stream);
+    case 3:return launch_mode<C,3>(p,grid,stream);
+  }
+}
+
+inline cudaError_t run(const __nv_bfloat16* a, const __nv_bfloat16* b, __nv_bfloat16* out,
+                       int n, int ch, int h, int mode, int cfg, int grid, cudaStream_t stream) {
+  Params p{a, b, out, n, ch, h, mode};
+  switch(cfg) {
+    case 0: return launch<Config<128,128,32,4>>(p,grid,stream);
+    case 1: return launch<Config<128,128,32,3>>(p,grid,stream);
+    case 2: return launch<Config<64,128,32,4>>(p,grid,stream);
+    case 3: return launch<Config<128,64,32,4>>(p,grid,stream);
+    case 4: return launch<Config<64,64,32,4>>(p,grid,stream);
+    case 5: return launch<Config<128,128,64,3>>(p,grid,stream);
+    case 6: return launch<Config<128,128,64,4>>(p,grid,stream);
+    case 7: return launch<Config<64,64,64,4>>(p,grid,stream);
+    case 8: return launch<Config<64,128,64,4>>(p,grid,stream);
+    case 9: return launch<Config<128,64,64,4>>(p,grid,stream);
+    case 10: return launch<Config<128,128,32,4,256>>(p,grid,stream);
+    case 11: return launch<Config<128,128,64,3,256>>(p,grid,stream);
+    case 12: return launch<Config<128,128,64,4,256>>(p,grid,stream);
+    case 13: return launch<Config<64,128,32,4,256>>(p,grid,stream);
+    case 14: return launch<Config<128,64,32,4,256>>(p,grid,stream);
+    case 15: return launch<Config<256,128,32,3,256>>(p,grid,stream);
+    default: return cudaErrorInvalidValue;
+  }
+}
+inline int sm120_tile_for(int mode, int ch, int n) {
+  if (ch == 128) {
+    if (n == 128) return (mode == 2) ? 0 : 4;
+    if (n == 192) return (mode == 2) ? 2 : 4;
+    if (n == 256) return (mode == 2) ? 1 : 4;
+    if (n == 320) return (mode == 2) ? 2 : 4;
+    if (n == 384) return (mode == 0) ? 1 : 2;
+    if (n == 448) return (mode == 2) ? 2 : 4;
+    if (n == 512) return (mode == 2) ? 14 : 2;
+    if (n == 576) return (mode == 2) ? -1 : 4;
+    if (n == 640) return 1;
+    if (n == 768) return (mode == 0) ? 1 : (mode == 1 ? 3 : 2);
+    if (n == 480) return (mode == 2) ? 2 : 4; // partial edge tile probe (BK=32, 480%32==0)
+  }
+  return -1;
+}
+template<class C, int MODE>
+inline cudaError_t preconfigure_mode_for_n(int n) {
+  if (n % C::BK != 0) return cudaSuccess;
+  if (n % C::BM == 0 && n % C::BN == 0) return tc2_fj_runtime::set_smem(kernel<C, MODE, false>, C::SMEM);
+  return tc2_fj_runtime::set_smem(kernel<C, MODE, true>, C::SMEM);
+}
+template<class C>
+inline cudaError_t preconfigure_cfg(int mode, int n) {
+  switch (mode) {
+    case 0: return preconfigure_mode_for_n<C, 0>(n);
+    case 1: return preconfigure_mode_for_n<C, 1>(n);
+    case 2: return preconfigure_mode_for_n<C, 2>(n);
+    case 3: return preconfigure_mode_for_n<C, 3>(n);
+    default: return cudaSuccess;
+  }
+}
+inline cudaError_t preconfigure_sm120() {
+  const int lengths[] = {128, 192, 256, 320, 384, 448, 480, 512, 576, 640, 768};
+  for (int n : lengths) {
+    for (int mode = 0; mode < 3; ++mode) {
+      const int cfg = sm120_tile_for(mode, 128, n);
+      if (cfg < 0) continue;
+      cudaError_t e = cudaSuccess;
+      switch (cfg) {
+        case 0: e = preconfigure_cfg<Config<128,128,32,4>>(mode, n); break;
+        case 1: e = preconfigure_cfg<Config<128,128,32,3>>(mode, n); break;
+        case 2: e = preconfigure_cfg<Config<64,128,32,4>>(mode, n); break;
+        case 3: e = preconfigure_cfg<Config<128,64,32,4>>(mode, n); break;
+        case 4: e = preconfigure_cfg<Config<64,64,32,4>>(mode, n); break;
+        case 14: e = preconfigure_cfg<Config<128,64,32,4,256>>(mode, n); break;
+        default: return cudaErrorInvalidConfiguration;
+      }
+      if (e != cudaSuccess) return e;
+    }
+  }
+  return cudaSuccess;
+}
+} // namespace a100_contract

@@ -25,8 +25,17 @@ def surface_exposed_residues(alpha_carbons: np.ndarray) -> np.ndarray:
 def epitope_residues(atoms: np.ndarray, atom_mask: np.ndarray, hotspot_residues: np.ndarray, epitope_cutoff: float=EPITOPE_CUTOFF) -> np.ndarray:
     atom_coordinates, resolved_atom_mask = atoms.reshape(-1, 3), atom_mask.reshape(-1)
     hotspot_coordinates = atom_coordinates[np.repeat(hotspot_residues, atom_mask.shape[1]) & resolved_atom_mask]
-    hotspot_distances = np.linalg.norm(atom_coordinates[:, None, :] - hotspot_coordinates[None, :, :], axis=-1).min(-1)
-    return np.where(resolved_atom_mask, hotspot_distances, np.inf).reshape(atom_mask.shape).min(-1) <= epitope_cutoff
+    resolved_coordinates = atom_coordinates[resolved_atom_mask]
+    min_distances = np.full(len(resolved_atom_mask), np.inf, dtype=np.float64)
+    if len(resolved_coordinates) and len(hotspot_coordinates):
+        if len(resolved_coordinates) * len(hotspot_coordinates) > 100_000:
+            from scipy.spatial import cKDTree
+            dists, _ = cKDTree(hotspot_coordinates).query(resolved_coordinates, distance_upper_bound=float(epitope_cutoff) * (1.0 + 1e-6) + 1e-4)
+            min_distances[resolved_atom_mask] = dists
+        else:
+            diff = resolved_coordinates[:, None, :] - hotspot_coordinates[None, :, :]
+            min_distances[resolved_atom_mask] = np.sqrt(np.min(np.sum(diff * diff, axis=-1), axis=-1))
+    return min_distances.reshape(atom_mask.shape).min(-1) <= epitope_cutoff
 
 def place_sidechain_atom(first: np.ndarray, second: np.ndarray, third: np.ndarray, bond_length: float, bond_angle: float, torsion_angles: np.ndarray) -> np.ndarray:
     bond_angle, torsion_angles = np.radians(bond_angle), np.radians(torsion_angles)[..., None]

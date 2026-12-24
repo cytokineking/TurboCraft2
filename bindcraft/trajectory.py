@@ -2,6 +2,7 @@
 # Modifications and additions Copyright (c) 2026 Ariax Bio, LLC (see LICENSE).
 # SPDX-License-Identifier: LicenseRef-BindCraft2-SAL AND LicenseRef-AriaxBio-SAL-1.0
 import math
+import os
 import time
 import jax
 from typing import Callable, NamedTuple
@@ -128,6 +129,16 @@ def _first_iptm_scalar(predictions: StructurePredictions):
         if metrics is not None and 'iptm' in metrics:
             return metrics['iptm']
     return None
+
+
+def cuda_async_step_enabled() -> bool:
+    """Use the single-step async pipeline by default on CUDA."""
+    from bindcraft import _accel_cuda
+    raw = os.environ.get('BC2_CUDA_ASYNC_STEP', '').strip().lower()
+    if not raw:
+        return _accel_cuda.is_cuda_backend()
+    return raw in ('1', 'true', 't', 'yes', 'y', 'on')
+
 
 def run_gradient_design_stage(protein_states: ProteinStates, design_model: DifferentiableProteinPredictor, losses: dict[str, DesignLoss], sequence_optimizer: SequenceOptimizer, design_schedule: DesignSchedule, record_sequence_update: Callable[[int, StructurePredictions], None] | None=None, select_best_round: bool=True, select_filtered_round: Callable[[ProteinStates, StructurePredictions], bool] | None=None, reference_predictions: StructurePredictions | None=None, first_sequence_update: int=0, refresh_reference_predictions: Callable[[ProteinStates, int, SequenceOptimizer], StructurePredictions | None] | None=None, early_exit_checkpoints: tuple[tuple[int, float], ...]=(), early_exit_outcome: dict | None=None, shadow_checkpoint_steps: tuple[int, ...]=(), shadow_checkpoint_values: dict[int, float | None] | None=None) -> tuple[ProteinStates, StructurePredictions | None]:
     from bindcraft.af import accel
@@ -273,28 +284,50 @@ def run_gradient_design_stage(protein_states: ProteinStates, design_model: Diffe
             delattr(sequence_optimizer, 'last_update_valid')
         sequence_updates = rb_seq_updates
 
-    def _consume_pending(item) -> str:
+    def _is_oom(exc):
+        from bindcraft.af2 import is_out_of_memory
+        return isinstance(exc, MemoryError) or is_out_of_memory(exc)
+
+    def _consume_pending() -> str:
         nonlocal best_design_loss, best_protein_states, best_predictions, measured_predictions
-        p_states_before, p_active_states, p_active_losses, p_preds, p_graph_loss, p_update_num, _rb, p_update_valid = item
-        if p_update_valid is not None:
-            raw_loss, raw_valid = jax.device_get((p_graph_loss, p_update_valid))
-            loss_val = float(raw_loss)
-            update_ok = bool(raw_valid)
-        else:
-            loss_val = float(p_graph_loss)
-            update_ok = True
+        nonlocal pending, protein_states, predictions, fused_step
+        (p_states_before, p_active_states, p_active_losses, p_preds, p_graph_loss,
+         p_update_num, rollback, p_update_valid, p_pre_grad_key) = pending
+        pending = None
+        try:
+            if p_update_valid is not None:
+                raw_loss, raw_valid = jax.device_get((p_graph_loss, p_update_valid))
+                loss_val = float(raw_loss)
+                update_ok = bool(raw_valid)
+            else:
+                loss_val = float(p_graph_loss)
+                update_ok = True
+            if not math.isfinite(loss_val):
+                try:
+                    loss_val = float(weighted_design_loss(p_active_losses, p_active_states, {**p_preds, **(reference_predictions or {})}))
+                except KeyError as missing_metric:
+                    if missing_metric.args != ('distogram',):
+                        raise
+        except Exception as exc:
+            # A device failure can first surface at readback, even on the last
+            # iteration. No callback has run yet. Replay from before sampling.
+            if fused_step is None or not _is_oom(exc):
+                raise
+            _restore_rollback(rollback)
+            design_model.key = p_pre_grad_key
+            protein_states, predictions = p_states_before, measured_predictions
+            fused_step = None
+            return 'retry'
         if not math.isfinite(loss_val):
-            try:
-                loss_val = float(weighted_design_loss(p_active_losses, p_active_states, {**p_preds, **(reference_predictions or {})}))
-            except KeyError as missing_metric:
-                if missing_metric.args != ('distogram',):
-                    raise
-        if not math.isfinite(loss_val):
+            protein_states = p_states_before
+            _restore_rollback(rollback)
             return 'nan'
         measured_predictions = p_preds
         if select_best_round and (best_design_loss is None or loss_val < best_design_loss):
             best_design_loss, best_protein_states, best_predictions = (loss_val, p_states_before, p_preds)
         if not update_ok:
+            protein_states = p_states_before
+            _restore_rollback(rollback)
             return 'nan_grad'
         if p_update_num is not None and record_sequence_update is not None:
             record_sequence_update(p_update_num, p_preds)
@@ -302,53 +335,99 @@ def run_gradient_design_stage(protein_states: ProteinStates, design_model: Diffe
             return 'early_exit'
         return 'ok'
 
-    while not design_schedule.is_complete(predictions):
+    # Dispatch k+1 before reading k. The normal pending-result consumer owns
+    # loss retries, best-round snapshots, checkpoint decisions and telemetry.
+    prepare_step = getattr(design_model, 'prepare_gradient_step_session', None)
+    fused_step = None
+    if not (async_pipeline and cuda_async_step_enabled() and _schedule_is_pure_should_update(design_schedule)):
+        prepare_step = None
+
+    while True:
+        if design_schedule.is_complete(predictions):
+            if pending is not None and _consume_pending() == 'retry':
+                continue
+            break
         active_protein_states = design_schedule.select_protein_states(protein_states, predictions)
         softmax_weight, one_hot_weight, temperature, logit_scale = sequence_optimizer.sequence_parameters()
         active_losses = losses_for_active_states(losses, active_protein_states)
         step_protein_states = protein_states
         pre_grad_has_key = async_pipeline and hasattr(design_model, 'key')
         pre_grad_key = design_model.key if pre_grad_has_key else None
-        predictions, chain_gradients, graph_design_loss = design_model.sequence_gradients(active_protein_states, active_losses, softmax_weight=softmax_weight, one_hot_weight=one_hot_weight, temperature=temperature, logit_scale=logit_scale, reference_predictions=reference_predictions)
+        grad_kwargs = dict(softmax_weight=softmax_weight, one_hot_weight=one_hot_weight,
+                           temperature=temperature, logit_scale=logit_scale,
+                           reference_predictions=reference_predictions)
+        if prepare_step is not None:
+            try:
+                fused_step = prepare_step(active_protein_states, sequence_optimizer)
+            except Exception as exc:
+                if not _is_oom(exc):
+                    raise
+            prepare_step = None
+        if fused_step is not None:
+            try:
+                predictions, candidate, graph_design_loss, opt_state, valid = fused_step(
+                    active_protein_states, active_losses, **grad_kwargs
+                )
+            except Exception as exc:
+                # Only model sampling has advanced. No optimizer or schedule
+                # mutation occurs until dispatch (including T9 retries) succeeds.
+                design_model.key = pre_grad_key
+                if not _is_oom(exc):
+                    raise
+                if pending is not None and _consume_pending() not in ('ok', 'retry'):
+                    break
+                fused_step = None
+                # Replay exactly this step with the smaller unfused executable.
+                continue
+        else:
+            predictions, chain_gradients, graph_design_loss = design_model.sequence_gradients(
+                active_protein_states, active_losses, **grad_kwargs
+            )
         if async_pipeline:
-            # Snapshot post-grad key for pending[6] (matches sync break on NaN/nan_grad after step k-1 ran grad)
+            # Snapshot the post-grad key for NaN rollback (matches sync break on NaN/nan_grad after step k-1 ran grad)
             # and pre-grad key for rolling back speculative step k on early_exit / recorder exception.
             post_grad_has_key = hasattr(design_model, 'key')
             post_grad_key = design_model.key if post_grad_has_key else None
             step_rollback = _snapshot_rollback(post_grad_has_key, post_grad_key)
             spec_rollback = _snapshot_rollback(pre_grad_has_key, pre_grad_key)
-            for name, chain_gradient in chain_gradients.items():
-                accumulated_gradients.setdefault(name, []).append(chain_gradient)
             step_update_num = None
             step_update_valid = None
-            if design_schedule.should_update_sequence(active_protein_states, predictions, accumulated_gradients):
-                protein_states = transfer_binder_sequences(protein_states, sequence_optimizer.update_sequence(active_protein_states, accumulated_gradients))
-                step_update_valid = getattr(sequence_optimizer, 'last_update_valid', None)
-                accumulated_gradients = {}
+            if fused_step is not None:
+                protein_states = transfer_binder_sequences(protein_states, candidate)
+                sequence_optimizer.optimizer_state = opt_state
+                sequence_optimizer.last_update_valid = step_update_valid = valid
+                sequence_optimizer.sequence_update_count += 1
+                should_update = True
+            else:
+                for name, chain_gradient in chain_gradients.items():
+                    accumulated_gradients.setdefault(name, []).append(chain_gradient)
+                should_update = design_schedule.should_update_sequence(active_protein_states, predictions, accumulated_gradients)
+                if should_update:
+                    protein_states = transfer_binder_sequences(protein_states, sequence_optimizer.update_sequence(active_protein_states, accumulated_gradients))
+                    step_update_valid = getattr(sequence_optimizer, 'last_update_valid', None)
+                    accumulated_gradients = {}
+            if should_update:
                 design_schedule.record_sequence_update()
                 sequence_updates += 1
                 step_update_num = sequence_updates
             if pending is not None:
                 try:
-                    prev_status = _consume_pending(pending)
+                    prev_status = _consume_pending()
                 except Exception:
                     protein_states = step_protein_states
                     _restore_rollback(spec_rollback)
-                    pending = None
                     raise
+                if prev_status == 'retry':
+                    continue
                 if prev_status in ('nan', 'nan_grad'):
-                    # Step k-1 had non-finite loss or gradient: roll back speculative step k & step k-1's update identically to sync break.
-                    protein_states = pending[0]
-                    _restore_rollback(pending[6])
-                    pending = None
                     break
                 if prev_status == 'early_exit':
                     # Step k-1 was accepted and hit early exit: undo speculative step k completely so counters/schedule/RNG/last_update_valid match sync mode.
                     protein_states = step_protein_states
                     _restore_rollback(spec_rollback)
-                    pending = None
                     break
-            pending = (step_protein_states, active_protein_states, active_losses, predictions, graph_design_loss, step_update_num, step_rollback, step_update_valid)
+            pending = (step_protein_states, active_protein_states, active_losses, predictions,
+                       graph_design_loss, step_update_num, step_rollback, step_update_valid, pre_grad_key)
             continue
         for name, chain_gradient in chain_gradients.items():
             accumulated_gradients.setdefault(name, []).append(chain_gradient)
@@ -432,10 +511,6 @@ def run_gradient_design_stage(protein_states: ProteinStates, design_model: Diffe
                 break
             if refresh_reference_predictions is not None:
                 reference_predictions = refresh_reference_predictions(protein_states, sequence_updates, sequence_optimizer) or reference_predictions
-    if pending is not None:
-        if _consume_pending(pending) in ('nan', 'nan_grad'):
-            protein_states = pending[0]
-            _restore_rollback(pending[6])
     if shadow_checkpoint_steps and shadow_checkpoint_values is not None:
         # Single end-of-stage batched device transfer: zero per-step GPU synchronization.
         device_refs = [ref for _, ref in pending_shadow_scalars if ref is not None]
@@ -608,7 +683,7 @@ def run_mutation_polish(design_settings: BinderDesignSettings, design_model: Dif
     print(stage_outcome('mutate', filter_result is True, () if filter_result is True else tuple(filter_result), target_names, measured), flush=True)
     return protein_states, predictions, None if filter_result is True else 'mutate'
 
-def run_trajectory(design_settings: BinderDesignSettings, design_model: DifferentiableProteinPredictor, key: Array, trajectory_directory: str | None=None, targets: dict[str, Protein] | None=None, *, desperation_rung: int=0, active_autotune: bool=False, early_exit_info: dict | None=None) -> tuple[ProteinStates, StructurePredictions, str | None]:
+def run_trajectory(design_settings: BinderDesignSettings, design_model: DifferentiableProteinPredictor, key: Array, trajectory_directory: str | None=None, targets: dict[str, Protein] | None=None, *, desperation_rung: int=0, active_autotune: bool=False, early_exit_info: dict | None=None, binder_chains: dict[str, Protein] | None=None) -> tuple[ProteinStates, StructurePredictions, str | None]:
     from bindcraft.early_exit import evaluate_policy_shadow, extract_single_target_iptm, extract_single_target_plddt, resolve_early_exit_plan
     settings = design_settings.settings
     ee_plan = resolve_early_exit_plan(settings, tuple(design_settings.prepared_states), desperation_rung=desperation_rung, active_autotune=active_autotune)
@@ -623,7 +698,7 @@ def run_trajectory(design_settings: BinderDesignSettings, design_model: Differen
     ee_trigger: dict | None = None
     binder_initialization_key, mutation_random_key = jax.random.split(key)
     conformation_random_key = jax.random.split(binder_initialization_key)[1]
-    protein_states, multi_chain_binders, losses = initialize_design_trajectory(design_settings, binder_initialization_key, targets)
+    protein_states, multi_chain_binders, losses = initialize_design_trajectory(design_settings, binder_initialization_key, targets, binder_chains=binder_chains)
     keep_frames = bool(settings.get('save_design_frames') or settings.get('save_design_animations') or settings.get('save_loss_plots'))
     recorder = TrajectoryRecorder(trajectory_directory, keep_frames, receptor_chain_layouts(design_settings), keep_sequences=bool(settings.get('save_design_sequences'))) if trajectory_directory is not None else None
     target_names = tuple(state.name for state in design_settings.prepared_states)

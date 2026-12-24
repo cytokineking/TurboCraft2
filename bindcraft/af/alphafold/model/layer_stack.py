@@ -402,6 +402,174 @@ def split_layer_stack(
   return iterate
 
 
+class _AlternatingLayerStackNoState(_LayerStack):
+  """Paired even/odd no-state LayerStack sharing a single ``(count, ...)`` parameter stack.
+
+  During ``init``, delegates directly to ``_LayerStack.__call__`` so parameter keys,
+  ``(count, ...)`` stacked shapes, and per-layer initialization RNG match stock
+  ``_LayerStackNoState`` bit-for-bit.
+
+  During ``apply``, executes layer pairs ``(2k, 2k + 1)`` inside a single
+  ``hk.scan(length=count // 2)`` over the exact same stacked parameters while
+  preserving global block indices and sequential per-layer ``jax.random.split``
+  PRNG advancement. If ``count`` is odd, the final even-indexed layer runs after
+  the scan with ``even_wrapper`` / ``even_context``.
+  """
+
+  def __init__(
+      self,
+      f: WrappedFn,
+      count: int,
+      unroll: int = 1,
+      even_wrapper: Optional[Callable[[WrappedFn], WrappedFn]] = None,
+      odd_wrapper: Optional[Callable[[WrappedFn], WrappedFn]] = None,
+      even_context: Optional[Callable[[], contextlib.AbstractContextManager]] = None,
+      odd_context: Optional[Callable[[], contextlib.AbstractContextManager]] = None,
+      name: Optional[str] = None,
+      use_rng: bool = True,
+  ):
+    super().__init__(
+        count=count,
+        unroll=unroll,
+        name=name if name is not None else '__layer_stack_no_state',
+        use_rng=use_rng,
+    )
+    _check_no_varargs(f)
+    self._f = f
+    self._even_wrapper = even_wrapper
+    self._odd_wrapper = odd_wrapper
+    self._even_context = even_context
+    self._odd_context = odd_context
+
+  @hk.transparent
+  def _call_wrapped(self, args, y):
+    del y
+    ret = self._f(*args)
+    if len(args) == 1:
+      ret = (ret,)
+    return ret, None
+
+  def __call__(self, x, *args_ys):
+    if hk.running_init():
+      init_ctx = self._even_context() if self._even_context is not None else nullcontext()
+      with init_ctx:
+        return super().__call__(x, *args_ys)
+
+    count = self._count
+    if count <= 0:
+      return x, None
+
+    even_f = self._even_wrapper(self._f) if self._even_wrapper is not None else self._f
+    odd_f = self._odd_wrapper(self._f) if self._odd_wrapper is not None else self._f
+
+    def _run_one(wrapped_f, ctx_factory, carry_x, rng, layer_idx):
+      def getter(next_getter, value, context):
+        trailing_dims = len(context.original_shape) + 1
+        assert value.shape[value.ndim - trailing_dims] == count, (
+            f'Attempting to use a parameter stack of size '
+            f'{value.shape[value.ndim - trailing_dims]} for a LayerStack of '
+            f'size {count}.'
+        )
+        sliced_value = jax.lax.dynamic_index_in_dim(
+            value, layer_idx, axis=value.ndim - trailing_dims, keepdims=False
+        )
+        return next_getter(sliced_value)
+
+      ctx = ctx_factory() if ctx_factory is not None else nullcontext()
+      with hk.experimental.custom_getter(getter), ctx:
+        if rng is None:
+          ret = wrapped_f(*carry_x)
+        else:
+          rng, rng_ = jax.random.split(rng)
+          with hk.with_rng(rng_):
+            ret = wrapped_f(*carry_x)
+      if len(carry_x) == 1:
+        ret = (ret,)
+      return ret, rng
+
+    carry = LayerStackCarry(
+        x=x, rng=hk.maybe_next_rng_key() if self._use_rng else None)
+
+    num_pairs = count // 2
+    if num_pairs > 0:
+      def pair_layer(carry_in: LayerStackCarry, scanned: LayerStackScanned):
+        x_mid, rng_mid = _run_one(
+            even_f, self._even_context, carry_in.x, carry_in.rng, scanned.i
+        )
+        x_out, rng_out = _run_one(
+            odd_f, self._odd_context, x_mid, rng_mid, scanned.i + jnp.int32(1)
+        )
+        return LayerStackCarry(x=x_out, rng=rng_out), None
+
+      scanned_pairs = LayerStackScanned(
+          i=jnp.arange(0, 2 * num_pairs, 2, dtype=jnp.int32),
+          args_ys=None,
+      )
+      carry, _ = hk.scan(
+          pair_layer,
+          carry,
+          scanned_pairs,
+          length=num_pairs,
+          unroll=_effective_unroll(self._unroll, num_pairs),
+      )
+
+    if count % 2 == 1:
+      def last_layer(carry_in: LayerStackCarry, scanned: LayerStackScanned):
+        x_out, rng_out = _run_one(
+            even_f, self._even_context, carry_in.x, carry_in.rng, scanned.i
+        )
+        return LayerStackCarry(x=x_out, rng=rng_out), None
+
+      scanned_last = LayerStackScanned(
+          i=jnp.array([count - 1], dtype=jnp.int32),
+          args_ys=None,
+      )
+      carry, _ = hk.scan(last_layer, carry, scanned_last, length=1, unroll=1)
+
+    return carry.x, None
+
+
+def alternating_layer_stack(
+    num_layers: int,
+    *,
+    unroll: int = 1,
+    even_wrapper: Optional[Callable[[WrappedFn], WrappedFn]] = None,
+    odd_wrapper: Optional[Callable[[WrappedFn], WrappedFn]] = None,
+    even_context: Optional[Callable[[], contextlib.AbstractContextManager]] = None,
+    odd_context: Optional[Callable[[], contextlib.AbstractContextManager]] = None,
+    name: Optional[str] = None,
+    use_rng: bool = True,
+):
+  """No-state LayerStack alternating ``even_wrapper`` (2k) and ``odd_wrapper`` (2k+1).
+
+  Preserves the exact ``(num_layers, ...)`` Haiku parameter stack, global layer indices,
+  ``hk.running_init()`` behavior, and per-layer ``hk.scan`` RNG advancement.
+  """
+  def iterate(f):
+    _check_no_varargs(f)
+
+    @functools.wraps(f)
+    def wrapped(*args):
+      ret = _AlternatingLayerStackNoState(
+          f,
+          count=num_layers,
+          unroll=unroll,
+          even_wrapper=even_wrapper,
+          odd_wrapper=odd_wrapper,
+          even_context=even_context,
+          odd_context=odd_context,
+          name=name,
+          use_rng=use_rng,
+      )(args, None)[0]
+      if len(args) == 1:
+        ret = ret[0]
+      return ret
+
+    return wrapped
+
+  return iterate
+
+
 def layer_stack(num_layers: int,
                 with_state=False,
                 unroll: int = 1,

@@ -24,6 +24,7 @@
 The structure generation code is in 'folding.py'.
 """
 import functools
+import numbers
 import os
 from bindcraft.af.alphafold.common import residue_constants
 from bindcraft.af.alphafold.model import all_atom
@@ -153,6 +154,7 @@ def _run_evoformer_layer_stack(
         evoformer_input['pair'],
         safe_key,
         global_config=global_config,
+        use_rng=use_rng,
     )
     return {'msa': msa_act, 'pair': pair_act}, safe_key
   seq_len = None
@@ -773,12 +775,34 @@ class MSARowAttentionWithPairBias(hk.Module):
         axis=[-1], create_scale=True, create_offset=True, name='query_norm')(
             msa_act)
 
-    pair_act = common_modules.LayerNorm(
-        axis=[-1],
-        create_scale=True,
-        create_offset=True,
-        name='feat_2d_norm')(
-            pair_act)
+    use_fused_bias = False
+    if (
+        not hk.running_init()
+        and bool(self.global_config.get('fast_kernels', True))
+        and accel.fast_kernels_enabled()
+        and pair_act.dtype == jnp.bfloat16
+    ):
+      from bindcraft import _accel_cuda
+      if _accel_cuda.msarow_fused_bias_enabled() and _accel_cuda.is_cuda_backend():
+        from bindcraft import _pallas_pair_bias
+        use_fused_bias = _pallas_pair_bias.supports_pair_ln_proj_bhs(pair_act, c.num_head)
+
+    # Resolve the path first so Haiku allocates the feat_2d_norm name once.
+    if use_fused_bias:
+      with hk.experimental.name_scope('feat_2d_norm'):
+        p_scale = hk.get_parameter(
+            'scale', (int(pair_act.shape[-1]),), jnp.float32,
+            init=hk.initializers.Constant(1.0))
+        p_offset = hk.get_parameter(
+            'offset', (int(pair_act.shape[-1]),), jnp.float32,
+            init=hk.initializers.Constant(0.0))
+    else:
+      pair_act = common_modules.LayerNorm(
+          axis=[-1],
+          create_scale=True,
+          create_offset=True,
+          name='feat_2d_norm')(
+              pair_act)
 
     init_factor = 1. / jnp.sqrt(int(pair_act.shape[-1]))
     weights = hk.get_parameter(
@@ -786,7 +810,11 @@ class MSARowAttentionWithPairBias(hk.Module):
         shape=(pair_act.shape[-1], c.num_head),
         dtype=msa_act.dtype,
         init=hk.initializers.RandomNormal(stddev=init_factor))
-    nonbatched_bias = jnp.einsum('qkc,ch->hqk', pair_act, weights)
+    if use_fused_bias:
+      nonbatched_bias = _pallas_pair_bias.pallas_fused_pair_ln_proj_bhs(
+          pair_act, p_scale, p_offset, weights, eps=1e-5)
+    else:
+      nonbatched_bias = jnp.einsum('qkc,ch->hqk', pair_act, weights)
 
     attn_mod = Attention(
         c, self.global_config, msa_act.shape[-1], role='msa_row')
@@ -885,6 +913,115 @@ class MSAColumnAttention(hk.Module):
       from bindcraft._metal_dispatch_policy import record_kernel_dispatch
       record_kernel_dispatch('msacol_nseq1_collapse')
       return out.reshape((1, n_res, c_m))
+
+    if (
+        not hk.running_init()
+        and msa_act.shape[0] == 2
+        and bool(self.global_config.get('fast_kernels', True))
+        and accel.fast_kernels_enabled()
+    ):
+      from bindcraft import _accel_cuda
+      if _accel_cuda.msacol2_opt_enabled():
+        # Exact N_seq == 2 collapse: native [2, N_res, C_m] layout (zero swapaxes),
+        # fused QKVG flat-2D GEMM, and exact 2-key sigmoid(l0 - l1) lerp matching
+        # AF2 bias = 1e9 * (mask - 1) clipped to [-1e8, 1e8] with zero grad on
+        # masked keys.
+        key_dim = c.get('key_dim', int(msa_act.shape[-1]))
+        value_dim = c.get('value_dim', int(msa_act.shape[-1]))
+        num_head = c.num_head
+        assert key_dim % num_head == 0
+        assert value_dim % num_head == 0
+        kd = key_dim // num_head
+        vd = value_dim // num_head
+        n_res = int(msa_act.shape[1])
+        c_m = int(msa_act.shape[2])
+
+        # Preserve finite masked rows for the all-masked average. Nonfinite
+        # padding must never enter LayerNorm or its parameter gradients.
+        valid = msa_mask > 0.5
+        msa_act = jnp.where(valid[..., None] | jnp.isfinite(msa_act), msa_act, 0.)
+        norm_act = common_modules.LayerNorm(
+            axis=[-1], create_scale=True, create_offset=True, name='query_norm')(
+                msa_act)
+        x_2d = norm_act.reshape((2 * n_res, c_m))
+        init = (hk.initializers.Constant(0.0)
+                if self.global_config.zero_init else glorot_uniform())
+        with hk.experimental.name_scope('attention'):
+          q_weights = hk.get_parameter(
+              'query_w', shape=(c_m, num_head, kd),
+              dtype=norm_act.dtype, init=glorot_uniform())
+          k_weights = hk.get_parameter(
+              'key_w', shape=(c_m, num_head, kd),
+              dtype=norm_act.dtype, init=glorot_uniform())
+          v_weights = hk.get_parameter(
+              'value_w', shape=(c_m, num_head, vd),
+              dtype=norm_act.dtype, init=glorot_uniform())
+          if c.gating:
+            gating_weights = hk.get_parameter(
+                'gating_w', shape=(c_m, num_head, vd),
+                dtype=norm_act.dtype, init=hk.initializers.Constant(0.0))
+            gating_bias = hk.get_parameter(
+                'gating_b', shape=(num_head, vd),
+                dtype=norm_act.dtype, init=hk.initializers.Constant(1.0))
+            if kd == vd:
+              w_qkvg = jnp.concatenate(
+                  [q_weights, k_weights, v_weights, gating_weights], axis=1
+              ).reshape((c_m, 4 * num_head * kd))
+              qkvg = jnp.matmul(x_2d, w_qkvg).reshape((2, n_res, 4, num_head, kd))
+              q, k, v, g = jnp.unstack(qkvg, axis=2)
+            else:
+              w_qk = jnp.concatenate([q_weights, k_weights], axis=1).reshape(
+                  (c_m, 2 * num_head * kd))
+              w_vg = jnp.concatenate([v_weights, gating_weights], axis=1).reshape(
+                  (c_m, 2 * num_head * vd))
+              q, k = jnp.split(
+                  jnp.matmul(x_2d, w_qk).reshape((2, n_res, 2, num_head, kd)),
+                  2, axis=2)
+              v, g = jnp.split(
+                  jnp.matmul(x_2d, w_vg).reshape((2, n_res, 2, num_head, vd)),
+                  2, axis=2)
+              q, k, v, g = q[:, :, 0], k[:, :, 0], v[:, :, 0], g[:, :, 0]
+          else:
+            w_qk = jnp.concatenate([q_weights, k_weights], axis=1).reshape(
+                (c_m, 2 * num_head * kd))
+            q, k = jnp.split(
+                jnp.matmul(x_2d, w_qk).reshape((2, n_res, 2, num_head, kd)),
+                2, axis=2)
+            q, k = q[:, :, 0], k[:, :, 0]
+            v = jnp.matmul(x_2d, v_weights.reshape((c_m, num_head * vd))).reshape(
+                (2, n_res, num_head, vd))
+            g = None
+
+          scale = jnp.asarray(kd ** (-0.5), dtype=jnp.float32)
+          qf = q.astype(jnp.float32) * scale
+          k_diff = k[0].astype(jnp.float32) - k[1].astype(jnp.float32)  # [N, H, kd]
+          d_raw = jnp.sum(qf * k_diff[None, ...], axis=-1)  # [2, N, H]
+
+          m0, m1 = valid[:, :, None, None]  # each [N, 1, 1]
+          # Two clipped, masked logits give equal weights and zero Q/K gradients.
+          logits = jnp.clip(d_raw, -accel.LOGIT_CLIP, accel.LOGIT_CLIP)
+          p0 = jnp.where(m0 & m1, jax.nn.sigmoid(logits)[..., None], 0.5)
+          v0, v1 = v.astype(jnp.float32)
+          blend = (p0 * v0 + (1. - p0) * v1).astype(v.dtype)
+          # Select the sole live value directly to avoid BF16 cancellation.
+          singleton = jnp.where(m0, v[0], v[1])
+          weighted_avg = jnp.where(m0 ^ m1, singleton, blend)
+
+          if c.gating and g is not None:
+            weighted_avg = weighted_avg * jax.nn.sigmoid(g + gating_bias)
+
+          o_weights = hk.get_parameter(
+              'output_w', shape=(num_head, vd, c_m),
+              dtype=norm_act.dtype, init=init)
+          o_bias = hk.get_parameter(
+              'output_b', shape=(c_m,),
+              dtype=norm_act.dtype, init=hk.initializers.Constant(0.0))
+          out = jnp.matmul(
+              weighted_avg.reshape((2 * n_res, num_head * vd)),
+              o_weights.reshape((num_head * vd, c_m))) + o_bias
+        from bindcraft._metal_dispatch_policy import record_kernel_dispatch
+        record_kernel_dispatch('msacol_nseq2_collapse')
+        return out.reshape((2, n_res, c_m))
 
     msa_act = jnp.swapaxes(msa_act, -2, -3)
     msa_mask = jnp.swapaxes(msa_mask, -1, -2)
@@ -1564,7 +1701,7 @@ class OuterProductMean(hk.Module):
     self.config = config
     self.num_output_channel = num_output_channel
 
-  def __call__(self, act, mask):
+  def __call__(self, act, mask, opm_inv_norm=None):
     """Builds OuterProductMean module.
 
     Arguments:
@@ -1578,7 +1715,7 @@ class OuterProductMean(hk.Module):
     c = self.config
 
     if gc.get('fast_kernels', True):
-      fast = accel.fast_opm_forward(self, act, mask)
+      fast = accel.fast_opm_forward(self, act, mask, opm_inv_norm=opm_inv_norm)
       if fast is not None:
         return fast
     if getattr(mask, 'dtype', None) == jnp.bool_:
@@ -1748,7 +1885,9 @@ class EvoformerIteration(hk.Module):
         def _rematted(inp, msk, sk, out_act, kw):
           return dropout_wrapper_fn(
               module, inp, msk, safe_key=sk, output_act=out_act, **kw)
-        return hk.remat(_rematted)(input_act, mask, safe_key, output_act, kwargs)
+        return hk.remat(_rematted, prevent_cse=remat_policy.active_inner_prevent_cse(gc))(
+            input_act, mask, safe_key, output_act, kwargs
+        )
       return dropout_wrapper_fn(
           module, input_act, mask, safe_key=safe_key, output_act=output_act, **kwargs)
 
@@ -1813,7 +1952,7 @@ class EvoformerIteration(hk.Module):
       if c.outer_product_mean.first:
         if use_res_ln:
           next(sub_keys)
-          pending_pair_delta = outer_module(msa_act, msa_mask)
+          pending_pair_delta = outer_module(msa_act, msa_mask, opm_inv_norm=masks.get('opm_inv_norm'))
         else:
           pair_act = _submod_dropout_wrapper(
               'outer_product_mean',
@@ -1821,7 +1960,8 @@ class EvoformerIteration(hk.Module):
               msa_act,
               msa_mask,
               safe_key=next(sub_keys),
-              output_act=pair_act)
+              output_act=pair_act,
+              opm_inv_norm=masks.get('opm_inv_norm'))
 
       msa_act = dropout_wrapper_fn(
           MSARowAttentionWithPairBias(
@@ -1854,7 +1994,7 @@ class EvoformerIteration(hk.Module):
       if not c.outer_product_mean.first:
         if use_res_ln:
           next(sub_keys)
-          pending_pair_delta = outer_module(msa_act, msa_mask)
+          pending_pair_delta = outer_module(msa_act, msa_mask, opm_inv_norm=masks.get('opm_inv_norm'))
         else:
           pair_act = _submod_dropout_wrapper(
               'outer_product_mean',
@@ -1862,7 +2002,8 @@ class EvoformerIteration(hk.Module):
               msa_act,
               msa_mask,
               safe_key=next(sub_keys),
-              output_act=pair_act)
+              output_act=pair_act,
+              opm_inv_norm=masks.get('opm_inv_norm'))
 
     if use_res_ln:
       next(sub_keys)
@@ -1891,37 +2032,158 @@ class EvoformerIteration(hk.Module):
           pair_act, pair_mask, pre_delta=pending_pair_delta, return_updated_act=True)
       pair_act = pair_act + pt_delta
     else:
-      pair_act = _submod_dropout_wrapper(
-          'triangle_multiplication_outgoing',
-          TriangleMultiplication(c.triangle_multiplication_outgoing, gc,
-                                 name='triangle_multiplication_outgoing'),
-          pair_act,
-          pair_mask,
-          safe_key=next(sub_keys))
-      pair_act = _submod_dropout_wrapper(
-          'triangle_multiplication_incoming',
-          TriangleMultiplication(c.triangle_multiplication_incoming, gc,
-                                 name='triangle_multiplication_incoming'),
-          pair_act,
-          pair_mask,
-          safe_key=next(sub_keys))
+      def _submod_residual_or_foldjet(submod_name, submod_cfg, make_module, input_act, mask, safe_key, *, foldjet_fn=None, can_fn=None, **kwargs):
+        pair_seq = masks.get('pair_seq')
+        if (
+            foldjet_fn is not None
+            and pair_seq is not None
+            and bool(gc.get('fast_kernels', True))
+            and accel.fast_kernels_enabled()
+            and input_act.dtype == jnp.bfloat16
+            and not hk.running_init()
+            and (can_fn is None or can_fn(submod_cfg, input_act, mask, pair_seq))
+        ):
+          if skip_all_dropout:
+            def _run_fj(inp, msk, pseq):
+              with hk.experimental.name_scope(submod_name):
+                return foldjet_fn(submod_cfg, inp, msk, pseq, add_residual=True)
+            if remat_policy.should_remat_submodule(submod_name, inner_remat_mode):
+              return hk.remat(_run_fj, prevent_cse=remat_policy.active_inner_prevent_cse(gc))(
+                  input_act, mask, pair_seq
+              )
+            return _run_fj(input_act, mask, pair_seq)
 
-      pair_act = _submod_dropout_wrapper(
+          _fj_kind = 'trimul' if 'triangle_multiplication' in submod_name else 'triattn'
+          _drop_rate = getattr(submod_cfg, 'dropout_rate', 0.0)
+          _can_fuse_drop = (
+              _fj_ops.foldjet_fused_dropout_enabled()
+              # Other weakly typed JAX keep rates may round to BF16 before division.
+              and isinstance(_drop_rate, numbers.Real)
+              and _drop_rate in (0.0, 0.25, 0.5)
+              and not _fj_ops._is_sm90_target(_fj_kind)
+              and bool(getattr(submod_cfg, 'shared_dropout', False))
+              and not prng.should_skip_dropout(_drop_rate, gc, use_dropout)
+              and (
+                  str(getattr(submod_cfg, 'orientation', '')) == 'per_row'
+                  or (
+                      _fj_kind == 'triattn'
+                      and str(getattr(submod_cfg, 'orientation', '')) == 'per_column'
+                  )
+              )
+          )
+          if _can_fuse_drop:
+            _bcast_dim = 0 if str(submod_cfg.orientation) == 'per_row' else 1
+            def _run_fj_drop(inp, msk, pseq, sk):
+              with hk.experimental.name_scope(submod_name):
+                # Preserve exact JAX apply_dropout RNG draw, broadcast axis, and f32 keep_rate.
+                eff_rate = jnp.where(use_dropout, submod_cfg.dropout_rate, 0)
+                keep_rate = 1.0 - eff_rate
+                dshape = list(inp.shape)
+                dshape[_bcast_dim] = 1
+                keep = jax.random.bernoulli(sk.get(), keep_rate, shape=dshape)
+                keep_u8 = jnp.squeeze(keep, axis=_bcast_dim).astype(jnp.uint8)
+                kr_arr = jnp.asarray(keep_rate, dtype=jnp.float32).reshape((1,))
+                return foldjet_fn(
+                    submod_cfg, inp, msk, pseq,
+                    add_residual=True, drop_keep=keep_u8, drop_kr=kr_arr,
+                )
+            if remat_policy.should_remat_submodule(submod_name, inner_remat_mode):
+              return hk.remat(_run_fj_drop, prevent_cse=remat_policy.active_inner_prevent_cse(gc))(
+                  input_act, mask, pair_seq, safe_key
+              )
+            return _run_fj_drop(input_act, mask, pair_seq, safe_key)
+
+          class _FoldJetDeltaModule:
+            def __init__(self, cfg):
+              self.config = cfg
+
+            def __call__(self, inp, msk, pseq=None, **_kw):
+              with hk.experimental.name_scope(submod_name):
+                return foldjet_fn(submod_cfg, inp, msk, pseq, add_residual=False)
+
+          fj_mod = _FoldJetDeltaModule(submod_cfg)
+          if remat_policy.should_remat_submodule(submod_name, inner_remat_mode):
+            def _rematted_fj(inp, msk, pseq, sk):
+              return dropout_wrapper_fn(
+                  fj_mod, inp, msk, safe_key=sk, output_act=inp, pseq=pseq)
+            return hk.remat(_rematted_fj, prevent_cse=remat_policy.active_inner_prevent_cse(gc))(
+                input_act, mask, pair_seq, safe_key
+            )
+          return dropout_wrapper_fn(
+              fj_mod, input_act, mask, safe_key=safe_key, output_act=input_act, pseq=pair_seq)
+        return _submod_dropout_wrapper(submod_name, make_module(), input_act, mask, safe_key=safe_key, **kwargs)
+
+      from bindcraft import _accel_cuda
+      _fj_tm = (
+          (lambda cfg, inp, msk, pseq, add_residual=True, **drop_kw: _accel_cuda.maybe_foldjet_trimul_residual(
+              cfg, inp, msk, pseq, add_residual=add_residual, **drop_kw))
+          if _accel_cuda.foldjet_trimul_enabled() else None
+      )
+      _fj_ta = (
+          (lambda cfg, inp, msk, pseq, add_residual=True, **drop_kw: _accel_cuda.maybe_foldjet_triattn_residual(
+              cfg, inp, msk, pseq, global_config=gc, add_residual=add_residual, **drop_kw))
+          if _accel_cuda.foldjet_triattn_enabled() else None
+      )
+      _fj_tm_can = None
+      _fj_ta_can = None
+      from bindcraft.cuda_foldjet import foldjet_ops as _fj_ops
+      if _fj_tm is not None or _fj_ta is not None:
+        def _can_tm(cfg, inp, msk, pseq):
+          return _fj_ops._can_use_foldjet_trimul(cfg, inp, msk, pseq)
+        def _can_ta(cfg, inp, msk, pseq):
+          return _fj_ops._can_use_foldjet_triattn(
+              cfg, inp, msk, pseq, global_config=gc)
+        _fj_tm_can = _can_tm if _fj_tm is not None else None
+        _fj_ta_can = _can_ta if _fj_ta is not None else None
+
+      pair_act = remat_policy.maybe_tag_pair_boundary(pair_act, gc, 'pre_tm_out')
+      pair_act = _submod_residual_or_foldjet(
+          'triangle_multiplication_outgoing',
+          c.triangle_multiplication_outgoing,
+          lambda: TriangleMultiplication(c.triangle_multiplication_outgoing, gc,
+                                         name='triangle_multiplication_outgoing'),
+          pair_act,
+          pair_mask,
+          safe_key=next(sub_keys),
+          foldjet_fn=_fj_tm,
+          can_fn=_fj_tm_can)
+      pair_act = remat_policy.maybe_tag_pair_boundary(pair_act, gc, 'post_tm_out')
+      pair_act = _submod_residual_or_foldjet(
+          'triangle_multiplication_incoming',
+          c.triangle_multiplication_incoming,
+          lambda: TriangleMultiplication(c.triangle_multiplication_incoming, gc,
+                                         name='triangle_multiplication_incoming'),
+          pair_act,
+          pair_mask,
+          safe_key=next(sub_keys),
+          foldjet_fn=_fj_tm,
+          can_fn=_fj_tm_can)
+      pair_act = remat_policy.maybe_tag_pair_boundary(pair_act, gc, 'post_tm_in')
+
+      pair_act = _submod_residual_or_foldjet(
           'triangle_attention_starting_node',
-          TriangleAttention(c.triangle_attention_starting_node, gc,
-                            name='triangle_attention_starting_node'),
+          c.triangle_attention_starting_node,
+          lambda: TriangleAttention(c.triangle_attention_starting_node, gc,
+                                    name='triangle_attention_starting_node'),
           pair_act,
           pair_mask,
           safe_key=next(sub_keys),
-          kv_perm=kv_perm)
-      pair_act = _submod_dropout_wrapper(
+          kv_perm=kv_perm,
+          foldjet_fn=_fj_ta,
+          can_fn=_fj_ta_can)
+      pair_act = remat_policy.maybe_tag_pair_boundary(pair_act, gc, 'post_ta_start')
+      pair_act = _submod_residual_or_foldjet(
           'triangle_attention_ending_node',
-          TriangleAttention(c.triangle_attention_ending_node, gc,
-                            name='triangle_attention_ending_node'),
+          c.triangle_attention_ending_node,
+          lambda: TriangleAttention(c.triangle_attention_ending_node, gc,
+                                    name='triangle_attention_ending_node'),
           pair_act,
           pair_mask,
           safe_key=next(sub_keys),
-          kv_perm=kv_perm)
+          kv_perm=kv_perm,
+          foldjet_fn=_fj_ta,
+          can_fn=_fj_ta_can)
+      pair_act = remat_policy.maybe_tag_pair_boundary(pair_act, gc, 'post_ta_end')
 
       pair_act = _submod_dropout_wrapper(
           'pair_transition',

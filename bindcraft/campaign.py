@@ -30,7 +30,7 @@ from bindcraft.preflight import cleaned_campaign_settings, preflight_campaign
 from bindcraft.protein import BINDER_ALONE, Protein, ResidueFlags, StructurePrediction, has_residue_flag, relax_protein_complex, superposed_on_binder, write_structure
 from bindcraft.proteinmpnn import ProteinMPNNSequenceModel, compile_logging_enabled, expected_mpnn_sequence_dtype, expected_predicted_atoms_dtype, expected_validation_dtypes
 from bindcraft.settings import DEFAULT_SETTINGS, PRESET_TIERS, build_design_settings, design_seeds_from_given_coordinates, parse_setting_overrides, read_campaign_metadata, read_settings, requested_core_profiles, requested_preset_names, resolve_cyclic_offset_mode, resolve_fast_kernels, resolve_validation_crop_flank, resolve_validation_model, select_design_and_validation_models, target_state_names, validation_seeds_from_given_coordinates
-from bindcraft.protein_preparation import crops_a_disordered_target, receptor_chain_layouts, design_residue_count, frame_holding_target, initialize_design_trajectory, prepare_targets, states_holding_the_frame, target_frame_report, sampled_trajectory_values, validation_target_states
+from bindcraft.protein_preparation import crops_a_disordered_target, receptor_chain_layouts, design_residue_count, frame_holding_target, initialize_design_trajectory, prepare_targets, states_holding_the_frame, target_frame_report, sampled_trajectory_values, sampled_trajectory_values_with_binder, validation_target_states
 from bindcraft.target_schedule import losses_for_active_states
 from bindcraft.trajectory import primary_target_state, run_trajectory
 from bindcraft.trajectory_output import copy_trajectory_animation
@@ -626,11 +626,12 @@ class _CampaignBackgroundCompiler:
         self._executor.shutdown(wait=wait, cancel_futures=True)
 
 
-def _trajectory_binder_chain_specs(design_settings, trajectory_random_key: jax.Array, drawn_binder_length: int) -> tuple[tuple[int, ...], tuple[bool, ...]]:
+def _trajectory_binder_chain_specs(design_settings, trajectory_random_key: jax.Array, drawn_binder_length: int, *, binder_chains: dict[str, Protein] | None=None) -> tuple[tuple[int, ...], tuple[bool, ...]]:
     """Return (chain_lengths, chain_has_design_flags) matching initialize_design_trajectory."""
     if getattr(design_settings.binder, 'scaffold', None):
-        binder_init_key, _ = jax.random.split(jax.random.split(trajectory_random_key)[0])
-        binder_chains = _protein_preparation.prepare_binder_chains(design_settings, binder_init_key)
+        if binder_chains is None:
+            binder_init_key, _ = jax.random.split(jax.random.split(trajectory_random_key)[0])
+            binder_chains = _protein_preparation.prepare_binder_chains(design_settings, binder_init_key)
         lens = tuple(len(p) for p in binder_chains.values())
         designed = tuple(bool(has_residue_flag(p.flags, ResidueFlags.DESIGN).any()) for p in binder_chains.values())
         return lens, designed
@@ -1019,17 +1020,8 @@ def _prefetch_campaign_mol1_msas(project_folder: str, settings: dict) -> None:
 
 
 def _background_cpu_postprocess_workers() -> int:
-    raw = os.environ.get('TC2_CPU_POSTPROCESS_WORKERS', '').strip()
-    if raw:
-        return max(0, int(raw))
-    if not _apple.is_metal_backend():
-        return 0
-    cpus = os.cpu_count() or 1
-    if cpus >= 8:
-        return 2
-    if cpus >= 4:
-        return 1
-    return 0
+    from bindcraft.MPNN_stage import _candidate_postprocess_workers
+    return _candidate_postprocess_workers()
 
 
 def _background_cpu_device():
@@ -1465,7 +1457,7 @@ def _claim_metal_batched_slots(
                 break
             t_ds = first_slot['design_settings']
             t_key = jax.random.fold_in(key, t_num)
-            t_drawn, t_targets = sampled_trajectory_values(t_ds, t_key)
+            t_drawn, t_targets, t_binder_chains = sampled_trajectory_values_with_binder(t_ds, t_key)
             t_route = resolved_attention_route(t_ds, alphafold_model, t_key)
             t_id, _ = design_hash(t_tuned, {**t_drawn, 'design_models': list(alphafold_model.models), 'attention_backend': t_route}, t_targets)
             t_name = design_name(trajectory_design_label(settings, tuple(state.objective for state in t_ds.prepared_states)), t_drawn['binder_length'], t_id, settings.get('hash_design_names', True), t_num)
@@ -1478,7 +1470,7 @@ def _claim_metal_batched_slots(
             campaign_progress.register_claim_design(t_num, t_name)
             b_size = af2_length_bucket(settings)
             t_pad = getattr(alphafold_model, 'target_pad_length', 0)
-            b_lens, b_des = _trajectory_binder_chain_specs(t_ds, t_key, int(t_drawn['binder_length']))
+            b_lens, b_des = _trajectory_binder_chain_specs(t_ds, t_key, int(t_drawn['binder_length']), binder_chains=t_binder_chains)
             t_bucket = _grad_length_bucket_key(
                 int(t_drawn['binder_length']),
                 t_targets,
@@ -1494,12 +1486,12 @@ def _claim_metal_batched_slots(
                     'trajectory_number': t_num, 'accepted_design_count': t_acc, 'tuned_settings': t_tuned,
                     'desperation': t_desp, 'desperation_rung': t_rung, 'active_autotune': t_active_aut,
                     'design_settings': t_ds, 'trajectory_random_key': t_key, 'drawn': t_drawn,
-                    'trajectory_targets': t_targets, 'identity': t_id, 'name': t_name,
+                    'trajectory_targets': t_targets, 'binder_chains': t_binder_chains, 'identity': t_id, 'name': t_name,
                     'trajectory_directory': t_dir, 'grad_bucket_key': t_bucket,
                 }))
                 extra_claims.pop()
                 break
-            t_states, t_mcb, t_losses = initialize_design_trajectory(t_ds, jax.random.split(t_key)[0], t_targets)
+            t_states, t_mcb, t_losses = initialize_design_trajectory(t_ds, jax.random.split(t_key)[0], t_targets, binder_chains=t_binder_chains)
             t_keep_frames = bool(t_tuned.get('save_design_frames') or t_tuned.get('save_design_animations') or t_tuned.get('save_loss_plots'))
             from bindcraft.trajectory_output import TrajectoryRecorder
             t_rec = TrajectoryRecorder(t_dir, t_keep_frames, receptor_chain_layouts(t_ds), keep_sequences=bool(t_tuned.get('save_design_sequences')))
@@ -1522,7 +1514,7 @@ def _claim_metal_batched_slots(
                     'trajectory_number': t_num, 'accepted_design_count': t_acc, 'tuned_settings': t_tuned,
                     'desperation': t_desp, 'desperation_rung': t_rung, 'active_autotune': t_active_aut,
                     'design_settings': t_ds, 'trajectory_random_key': t_key, 'drawn': t_drawn,
-                    'trajectory_targets': t_targets, 'identity': t_id, 'name': t_name,
+                    'trajectory_targets': t_targets, 'binder_chains': t_binder_chains, 'identity': t_id, 'name': t_name,
                     'trajectory_directory': t_dir, 'grad_bucket_key': t_bucket, 'batch_item': t_item,
                 }))
                 extra_claims.pop()
@@ -1533,7 +1525,7 @@ def _claim_metal_batched_slots(
                 'trajectory_number': t_num, 'accepted_design_count': t_acc, 'tuned_settings': t_tuned,
                 'desperation': t_desp, 'desperation_rung': t_rung, 'active_autotune': t_active_aut,
                 'design_settings': t_ds, 'trajectory_random_key': t_key, 'drawn': t_drawn,
-                'trajectory_targets': t_targets, 'identity': t_id, 'name': t_name,
+                'trajectory_targets': t_targets, 'binder_chains': t_binder_chains, 'identity': t_id, 'name': t_name,
                 'trajectory_directory': t_dir, 'grad_bucket_key': t_bucket, 'compiled_fresh': False,
                 'batch_item': t_item,
             })
@@ -1607,6 +1599,7 @@ def run_campaign_arm(settings: dict, project_folder: str, alphafold_model, valid
                     trajectory_random_key = preprepared_slot['trajectory_random_key']
                     drawn = preprepared_slot['drawn']
                     trajectory_targets = preprepared_slot['trajectory_targets']
+                    drawn_binder_chains = preprepared_slot.get('binder_chains')
                     identity = preprepared_slot['identity']
                     name = preprepared_slot['name']
                     trajectory_directory = preprepared_slot['trajectory_directory']
@@ -1623,7 +1616,7 @@ def run_campaign_arm(settings: dict, project_folder: str, alphafold_model, valid
                     bucket_size = af2_length_bucket(settings)
                     target_pad_len = getattr(alphafold_model, 'target_pad_length', 0)
                     trajectory_length = padded_prediction_length(drawn['binder_length'], bucket_size)
-                    binder_chain_lengths, binder_chain_designed = _trajectory_binder_chain_specs(design_settings, trajectory_random_key, int(drawn['binder_length']))
+                    binder_chain_lengths, binder_chain_designed = _trajectory_binder_chain_specs(design_settings, trajectory_random_key, int(drawn['binder_length']), binder_chains=drawn_binder_chains)
                 else:
                     autotuned_only_settings = autotuned_settings(campaign_progress, settings, project_folder) if autotune else settings
                     active_autotune = bool(autotuned_stamp(settings, autotuned_only_settings))
@@ -1643,7 +1636,7 @@ def run_campaign_arm(settings: dict, project_folder: str, alphafold_model, valid
                             prediction_model.key = trajectory_random_key
                     apply_desperation_settings(alphafold_model, validation_model, tuned_settings)
                     autotuned = autotuned_stamp(settings, tuned_settings)
-                    drawn, trajectory_targets = sampled_trajectory_values(design_settings, trajectory_random_key)
+                    drawn, trajectory_targets, drawn_binder_chains = sampled_trajectory_values_with_binder(design_settings, trajectory_random_key)
                     attention_route = resolved_attention_route(design_settings, alphafold_model, trajectory_random_key)
                     identity, _hashed_values = design_hash(tuned_settings, {**drawn, 'design_models': list(alphafold_model.models), 'attention_backend': attention_route}, trajectory_targets)
                     name = design_name(trajectory_design_label(settings, tuple(state.objective for state in design_settings.prepared_states)), drawn['binder_length'], identity, settings.get('hash_design_names', True), trajectory_number)
@@ -1656,7 +1649,7 @@ def run_campaign_arm(settings: dict, project_folder: str, alphafold_model, valid
                     bucket_size = af2_length_bucket(settings)
                     target_pad_len = getattr(alphafold_model, 'target_pad_length', 0)
                     trajectory_length = padded_prediction_length(drawn['binder_length'], bucket_size)
-                    binder_chain_lengths, binder_chain_designed = _trajectory_binder_chain_specs(design_settings, trajectory_random_key, int(drawn['binder_length']))
+                    binder_chain_lengths, binder_chain_designed = _trajectory_binder_chain_specs(design_settings, trajectory_random_key, int(drawn['binder_length']), binder_chains=drawn_binder_chains)
                     grad_bucket_key = _grad_length_bucket_key(
                         int(drawn['binder_length']),
                         trajectory_targets,
@@ -1696,7 +1689,7 @@ def run_campaign_arm(settings: dict, project_folder: str, alphafold_model, valid
                     if preprepared_slot is not None and 'batch_item' in preprepared_slot:
                         first_item = preprepared_slot['batch_item']
                     else:
-                        f_states, f_mcb, f_losses = initialize_design_trajectory(design_settings, jax.random.split(trajectory_random_key)[0], trajectory_targets)
+                        f_states, f_mcb, f_losses = initialize_design_trajectory(design_settings, jax.random.split(trajectory_random_key)[0], trajectory_targets, binder_chains=drawn_binder_chains)
                         f_keep_frames = bool(tuned_settings.get('save_design_frames') or tuned_settings.get('save_design_animations') or tuned_settings.get('save_loss_plots'))
                         from bindcraft.trajectory_output import TrajectoryRecorder
                         f_rec = TrajectoryRecorder(trajectory_directory, f_keep_frames, receptor_chain_layouts(design_settings), keep_sequences=bool(tuned_settings.get('save_design_sequences')))
@@ -1822,7 +1815,7 @@ def run_campaign_arm(settings: dict, project_folder: str, alphafold_model, valid
                     design_started = time.time()
                     ee_info: dict = {}
                     try:
-                        protein_states, predictions, failed_stage = run_trajectory(design_settings, alphafold_model, trajectory_random_key, trajectory_directory=trajectory_directory, targets=trajectory_targets, desperation_rung=desperation_rung, active_autotune=active_autotune, early_exit_info=ee_info)
+                        protein_states, predictions, failed_stage = run_trajectory(design_settings, alphafold_model, trajectory_random_key, trajectory_directory=trajectory_directory, targets=trajectory_targets, desperation_rung=desperation_rung, active_autotune=active_autotune, early_exit_info=ee_info, binder_chains=drawn_binder_chains)
                     finally:
                         if hasattr(alphafold_model, 'set_post_first_gradient_hook'):
                             alphafold_model.set_post_first_gradient_hook(None)

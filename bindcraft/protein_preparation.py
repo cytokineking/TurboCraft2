@@ -5,7 +5,7 @@ import jax
 import jax.numpy as jnp
 from dataclasses import replace
 from jax import Array
-from bindcraft.protein import AMINO_ACIDS, Protein, ProteinStates, ResidueFlags, has_residue_flag, parse_residue_length_choices, selected_chain_names, structure_chain_labels, structure_chain_names, structure_source_description, superposed_on_reference_target, target_chain_name, target_fit_quality
+from bindcraft.protein import AMINO_ACIDS, Protein, ProteinStates, ResidueFlags, cached_structure_chains, has_residue_flag, parse_residue_length_choices, selected_chain_names, structure_chain_labels, structure_chain_names, structure_source_description, superposed_on_reference_target, target_chain_name, target_fit_quality
 from bindcraft.af2 import af2_length_bucket, campaign_length_bucket, padded_prediction_complex, padded_prediction_length
 from bindcraft.design_identity import target_conformation_fingerprint
 from bindcraft.loss import DesignLoss, build_design_losses, induced_fit_binder_alone_losses, induced_fit_hinge_names, sampled_loss_weights
@@ -134,7 +134,7 @@ def prepare_binder_chains(design_settings: BinderDesignSettings, key: Array) -> 
     binder_length = sampled_binder_length(binder_lengths, length_random_key)
     if design_settings.binder.scaffold:
         scaffold_chains = structure_chain_names(design_settings.binder.scaffold)
-        scaffold = Protein.from_structure(design_settings.binder.scaffold, chains=','.join(scaffold_chains))
+        scaffold = cached_structure_chains(design_settings.binder.scaffold, chains=','.join(scaffold_chains))
         seeded_scaffold_chains = [scaffold_chains[index % len(scaffold_chains)] for index in range(len(design_settings.binder_chains))]
         binder = {chain_name: scaffold[scaffold_chain].with_scaffold(scaffold_chain, design_settings.binder.scaffold_edits, binder_random_key) for chain_name, scaffold_chain in zip(design_settings.binder_chains, seeded_scaffold_chains)}
     else:
@@ -177,20 +177,24 @@ def design_residue_count(settings: dict) -> int:
     max_target_length = target_pad_length or max(target_lengths, default=0)
     return padded_prediction_length(max_target_length + binder_length, bucket_size)
 
-def sampled_trajectory_values(design_settings: BinderDesignSettings, key: Array) -> tuple[dict[str, int | float | str], dict[str, Protein]]:
+def sampled_trajectory_values_with_binder(design_settings: BinderDesignSettings, key: Array) -> tuple[dict[str, int | float | str], dict[str, Protein], dict[str, Protein]]:
     binder_initialization_key, conformation_random_key = jax.random.split(jax.random.split(key)[0])
     trajectory_seed = int(jax.random.randint(conformation_random_key, (), 0, 2 ** 30))
     binder_chains = prepare_binder_chains(design_settings, binder_initialization_key)
     drawn = {'binder_length': sum(len(protein) for protein in binder_chains.values()), 'trajectory_seed': trajectory_seed, **sampled_loss_weights(design_settings.settings, trajectory_seed)}
     if design_settings.binder.scaffold:
         drawn['conformation.binder_scaffold'] = ''.join(target_conformation_fingerprint(protein) for protein in binder_chains.values())
-    return (drawn, prepare_targets(design_settings, trajectory_seed))
+    return (drawn, prepare_targets(design_settings, trajectory_seed), binder_chains)
 
-def initialize_design_trajectory(design_settings: BinderDesignSettings, key: Array, targets: dict[str, Protein] | None=None) -> tuple[ProteinStates, tuple[tuple[str, ...], ...], dict[str, DesignLoss]]:
+def sampled_trajectory_values(design_settings: BinderDesignSettings, key: Array) -> tuple[dict[str, int | float | str], dict[str, Protein]]:
+    drawn, targets, _binder_chains = sampled_trajectory_values_with_binder(design_settings, key)
+    return (drawn, targets)
+
+def initialize_design_trajectory(design_settings: BinderDesignSettings, key: Array, targets: dict[str, Protein] | None=None, *, binder_chains: dict[str, Protein] | None=None) -> tuple[ProteinStates, tuple[tuple[str, ...], ...], dict[str, DesignLoss]]:
     binder_initialization_key, conformation_random_key = jax.random.split(key)
     trajectory_seed = int(jax.random.randint(conformation_random_key, (), 0, 2 ** 30))
     targets = prepare_targets(design_settings, trajectory_seed) if targets is None else targets
-    binder = prepare_binder_chains(design_settings, binder_initialization_key)
+    binder = prepare_binder_chains(design_settings, binder_initialization_key) if binder_chains is None else dict(binder_chains)
     multi_chain_binders = (design_settings.binder_chains,) if design_settings.binder.copies > 1 else ()  #for oligomers
     target_chain = design_settings.settings.get('target_chain', 'target')
     protein_states: ProteinStates = {name: {**binder, target_chain_name(target_chain, name): protein} for name, protein in targets.items()} or {'seed': dict(binder)}

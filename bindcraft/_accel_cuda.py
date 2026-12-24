@@ -264,6 +264,8 @@ def cuda_compute_capability() -> tuple[int, int]:
             return (0, 0)
         if isinstance(raw, tuple) and len(raw) >= 2:
             return (int(raw[0]), int(raw[1]))
+        if str(raw).strip().isdigit() and int(raw) >= 10:
+            return divmod(int(raw), 10)
         parts = str(raw).strip().split(".")
         if len(parts) >= 2:
             return (int(parts[0]), int(parts[1]))
@@ -1925,7 +1927,56 @@ def flat_transition_forward(trans_module, act, mask):
     return (jnp.matmul(h, w2) + b2).reshape((b, n, nc))
 
 
-def bilinear_opm_forward(opm_module, act, mask, max_nseq: int = 8):
+def _cuda_feature_enabled(name: str, *, fallback_env: str | None = None, default_on_cuda: bool = True) -> bool:
+    raw = os.environ.get(name, "").strip().lower()
+    if raw:
+        return raw in _TRUE_VALUES
+    if fallback_env is not None:
+        fb = os.environ.get(fallback_env, "").strip().lower()
+        if fb:
+            return fb in _TRUE_VALUES
+    return default_on_cuda and is_cuda_backend()
+
+
+def single_seq_opt_enabled() -> bool:
+    """Shared switch for MSACOL2 and fused MSARow bias only."""
+    return _cuda_feature_enabled("BC2_CUDA_SINGLE_SEQ_OPT")
+
+
+def msacol2_opt_enabled() -> bool:
+    """Exact N_seq==2 MSAColumnAttention algebraic collapse."""
+    return _cuda_feature_enabled("BC2_CUDA_MSACOL2_OPT", fallback_env="BC2_CUDA_SINGLE_SEQ_OPT")
+
+
+def msarow_fused_bias_enabled() -> bool:
+    """Fused Pallas Triton LayerNorm+projection+transpose for MSARow pair bias."""
+    return _cuda_feature_enabled("BC2_CUDA_MSAROW_FUSED_BIAS", fallback_env="BC2_CUDA_SINGLE_SEQ_OPT")
+
+
+def opm_fast_enabled() -> bool:
+    """Fused-LR + transpose-free + hoisted-norm shallow-MSA OuterProductMean."""
+    return _cuda_feature_enabled("BC2_CUDA_OPM_FAST", default_on_cuda=False)
+
+
+def rec0_bb_only_enabled() -> bool:
+    """Exact rigid-group-0 N/CA/C/CB output for intermediate recycles (rec0)."""
+    return _cuda_feature_enabled("BC2_CUDA_REC0_BB_ONLY")
+
+
+def fast_ipa_enabled() -> bool:
+    """Exact InvariantPointAttention algebraic collapse."""
+    return _cuda_feature_enabled("BC2_CUDA_FAST_IPA")
+
+
+def fast_ipa_ijh_mode() -> str:
+    """Contraction layout for IPA result_attention_over_2d ('einsum', 'matmul', 'bf16_matmul')."""
+    raw = os.environ.get("BC2_CUDA_FAST_IPA_IJH_MODE", "einsum").strip().lower()
+    if raw in ("einsum", "matmul", "bf16_matmul"):
+        return raw
+    return "einsum"
+
+
+def bilinear_opm_forward(opm_module, act, mask, max_nseq: int = 8, *, opm_inv_norm=None):
     """Exact two-GEMM bilinear factorization for shallow-MSA OuterProductMean (1 <= N_seq <= 8)."""
     if (
         act.ndim != 3
@@ -1941,15 +1992,27 @@ def bilinear_opm_forward(opm_module, act, mask, max_nseq: int = 8):
 
     gc = opm_module.global_config
     c = opm_module.config
-    s, n, _ = act.shape
+    s, n, c_in = int(act.shape[0]), int(act.shape[1]), int(act.shape[2])
     co = int(c.num_outer_channel)
     out_c = int(opm_module.num_output_channel)
 
     mask_f = mask.astype(jnp.float32) if mask.dtype == jnp.bool_ else mask
     mask3 = mask_f[..., None].astype(act.dtype)
     act = common_modules.LayerNorm([-1], True, True, name="layer_norm_input")(act)
-    left_act = mask3 * common_modules.Linear(co, initializer="linear", name="left_projection")(act)
-    right_act = mask3 * common_modules.Linear(co, initializer="linear", name="right_projection")(act)
+
+    use_fast_opm = opm_fast_enabled() and bool(gc.get("fast_kernels", True)) and not hk.running_init()
+    if use_fast_opm:
+        # Fuse left_projection + right_projection into a single flat-2D GEMM.
+        w_l, b_l = _linear_params("left_projection", c_in, co, act.dtype, "linear", 0.0)
+        w_r, b_r = _linear_params("right_projection", c_in, co, act.dtype, "linear", 0.0)
+        w_lr = jnp.concatenate([w_l, w_r], axis=1)
+        b_lr = jnp.concatenate([b_l, b_r], axis=0)
+        lr = jnp.matmul(act.reshape((s * n, c_in)), w_lr) + b_lr
+        lr = lr.reshape((s, n, 2 * co)) * mask3
+        left_act, right_act = jnp.split(lr, 2, axis=-1)
+    else:
+        left_act = mask3 * common_modules.Linear(co, initializer="linear", name="left_projection")(act)
+        right_act = mask3 * common_modules.Linear(co, initializer="linear", name="right_projection")(act)
 
     init_w = (
         hk.initializers.Constant(0.0)
@@ -1958,6 +2021,24 @@ def bilinear_opm_forward(opm_module, act, mask, max_nseq: int = 8):
     )
     output_w = hk.get_parameter("output_w", shape=(co, co, out_c), dtype=act.dtype, init=init_w)
     output_b = hk.get_parameter("output_b", shape=(out_c,), dtype=act.dtype, init=hk.initializers.Constant(0.0))
+
+    if use_fast_opm:
+        # Contract right_act directly into (s, co_l, n, out_c) / avoid intermediate transpose(tmp).
+        # W has shape (co_l, co_r, out_c); dot_general keeps layouts direct for cuBLASLt.
+        tmp = jax.lax.dot_general(
+            right_act,
+            output_w,
+            dimension_numbers=(((2,), (1,)), ((), ())),
+        )  # [s, n, co_l, out_c]
+        out = jax.lax.dot_general(
+            left_act,
+            tmp,
+            dimension_numbers=(((0, 2), (0, 2)), ((), ())),
+        ) + output_b  # [n, n, out_c]
+        if opm_inv_norm is not None:
+            return (out * opm_inv_norm.astype(out.dtype)).astype(act.dtype)
+        norm = jnp.einsum("abc,adc->bdc", mask_f[..., None], mask_f[..., None])
+        return (out / (1e-3 + norm)).astype(act.dtype)
 
     w_ecf = jnp.transpose(output_w, (1, 0, 2)).reshape((co, co * out_c))
     tmp = jnp.matmul(right_act.reshape((s * n, co)), w_ecf).reshape((s, n, co, out_c))
@@ -2064,33 +2145,115 @@ def cuda_layernorm_forward(ln_module, x: jnp.ndarray, *, interpret: bool | None 
     )
 
 
-def cuda_runtime_summary(fast_kernels: bool = True, attention_backend: str | None = None) -> dict:
-    """Return structured CUDA kernel/fallback/device metadata for campaign_metadata.json."""
+def cuda_runtime_summary(
+    fast_kernels: bool = True,
+    attention_backend: str | None = None,
+    *,
+    n_res: int | None = None,
+    use_remat: bool = True,
+    validation_mode: bool = False,
+) -> dict:
+    """Return structured CUDA kernel/fallback/device/remat metadata for telemetry."""
     info = cuda_device_info()
     if not info["is_cuda"]:
         return {"backend": "non_cuda"}
     fk = bool(fast_kernels) and not _env_disabled("BC2_FAST_KERNELS")
     explicit_fallback = attention_backend in ("stock", "chunked")
     cueq_ok = fk and (not explicit_fallback) and cueq_tri_attn_available()
+    sm90_mode = sm90_cudnn_tri_attn_mode()
+    cc = cuda_compute_capability()
+    sm90_eligible = (
+        fk
+        and (not explicit_fallback)
+        and (
+            (sm90_mode == "1" and (cc[0] == 0 or cc[0] >= 8))
+            or (sm90_mode == "auto" and cc == (9, 0))
+        )
+    )
     dev_key = _active_cuda_device_key()
     tri_mul_active = active_tri_mul_mode(fk)
-    if cueq_ok:
-        flash_attn_label = "cueq_tri_attn"
-    elif explicit_fallback:
+    if explicit_fallback:
         flash_attn_label = str(attention_backend)
+    elif sm90_eligible and cueq_ok:
+        flash_attn_label = "sm90_cudnn_tri_attn+cueq_tri_attn"
+    elif sm90_eligible:
+        flash_attn_label = "sm90_cudnn_tri_attn"
+    elif cueq_ok:
+        flash_attn_label = "cueq_tri_attn"
     else:
         flash_attn_label = "fallback"
+    from bindcraft.af.alphafold.model import remat_policy
+
+    remat_info = remat_policy.describe_remat_policy(
+        n_res=n_res,
+        use_remat=use_remat,
+        fast_kernels=fk,
+        validation_mode=validation_mode,
+    )
     return {
         **info,
         "fast_kernels": fk,
         "flash_triangle_attention": flash_attn_label,
-        "sm90_cudnn_tri_attn_mode": sm90_cudnn_tri_attn_mode(),
+        "executed_attention_backend": flash_attn_label,
+        "sm90_cudnn_tri_attn_mode": sm90_mode,
+        "sm90_cudnn_tri_attn_eligible": bool(sm90_eligible),
         "pad_kv8": bool(_CUEQ_ACTIVE_PAD_KV8.get(dev_key, False)) if cueq_ok else False,
         "qkvg_fused": fk,
         "tri_mul_impl": tri_mul_active,
         "fused_layernorm": active_cuda_layernorm_mode(fk),
         "flat_transition": fk,
         "bilinear_opm": fk,
-        "unchunked_max_len": recommended_cuda_unchunked_max_len() if cueq_ok else 384,
+        "remat_policy": remat_info,
+        "unchunked_max_len": recommended_cuda_unchunked_max_len() if (cueq_ok or sm90_eligible) else 384,
         "effective_vram_gib": round(effective_cuda_vram_gib(), 2),
+        "foldjet_trimul_enabled": foldjet_trimul_enabled(),
+        "foldjet_triattn_enabled": foldjet_triattn_enabled(),
+        "foldjet_cublaslt_mode": foldjet_cublaslt_mode(),
     }
+
+
+def foldjet_trimul_enabled() -> bool:
+    if not is_cuda_backend():
+        return False
+    from bindcraft.cuda_foldjet import foldjet_ops
+    return foldjet_ops.foldjet_trimul_enabled()
+
+
+def foldjet_triattn_enabled() -> bool:
+    if not is_cuda_backend():
+        return False
+    from bindcraft.cuda_foldjet import foldjet_ops
+    return foldjet_ops.foldjet_triattn_enabled()
+
+
+def foldjet_cublaslt_mode() -> int:
+    if not is_cuda_backend():
+        return 0
+    from bindcraft.cuda_foldjet import foldjet_ops
+    return foldjet_ops.foldjet_cublaslt_mode()
+
+
+def maybe_foldjet_trimul_residual(
+    tm_mod, left_act, left_mask, pair_seq_mask, *,
+    add_residual: bool = True,
+    drop_keep=None, drop_kr=None,
+):
+    from bindcraft.cuda_foldjet import foldjet_ops
+    return foldjet_ops.maybe_foldjet_trimul_residual(
+        tm_mod, left_act, left_mask, pair_seq_mask,
+        add_residual=add_residual,
+        drop_keep=drop_keep, drop_kr=drop_kr,
+    )
+
+
+def maybe_foldjet_triattn_residual(
+    ta_mod, pair_act, pair_mask, pair_seq_mask, global_config=None, *,
+    add_residual: bool = True,
+    drop_keep=None, drop_kr=None,
+):
+    from bindcraft.cuda_foldjet import foldjet_ops
+    return foldjet_ops.maybe_foldjet_triattn_residual(
+        ta_mod, pair_act, pair_mask, pair_seq_mask,
+        global_config=global_config, add_residual=add_residual,
+        drop_keep=drop_keep, drop_kr=drop_kr,
+    )

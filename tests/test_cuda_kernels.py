@@ -315,7 +315,12 @@ def test_selective_remat_forward_and_gradient_parity_all_modes(multimer):
                 s, sub = s.split()
                 return (it(activations=act, masks={"msa": mm, "pair": pm}, safe_key=sub, use_dropout=use_dropout), s)
 
-            mo, zo, _ = remat_policy.run_evoformer_stack(_step, ec.evoformer_num_block, msa, pair, sk, global_config=gc, mode_override=mode, tail_blocks_override=tail)
+            # CPU has no CUDA budget. Give this tiny parity fixture enough
+            # space so split/submod are exercised instead of falling back.
+            mo, zo, _ = remat_policy.run_evoformer_stack(
+                _step, ec.evoformer_num_block, msa, pair, sk, global_config=gc,
+                mode_override=mode, tail_blocks_override=tail, vram_gib=24.0,
+            )
             return mo, zo
         return hk.transform(_fwd)
 
@@ -340,6 +345,287 @@ def test_selective_remat_forward_and_gradient_parity_all_modes(multimer):
         for a, b in zip(jax.tree_util.tree_leaves(gp), jax.tree_util.tree_leaves(gpr)):
             assert float(jnp.max(jnp.abs(a - b))) < tol
 
+    # Verify FoldJet-aware selective remat modes + stride2 + save_pair_only + prevent_cse=False.
+    def _build_opts(mode, tail=None, prevent_cse=True):
+        def _fwd(msa, pair, mm, pm, use_dropout=False):
+            it = modules.EvoformerIteration(ec.evoformer, gc, is_extra_msa=False, name="evoformer_iteration")
+            sk = prng.SafeKey(jax.random.PRNGKey(123))
+
+            def _step(x):
+                act, s = x
+                s, sub = s.split()
+                return (it(activations=act, masks={"msa": mm, "pair": pm}, safe_key=sub, use_dropout=use_dropout), s)
+
+            mo, zo, _ = remat_policy.run_evoformer_stack(
+                _step, ec.evoformer_num_block, msa, pair, sk,
+                global_config=gc, mode_override=mode, tail_blocks_override=tail,
+                prevent_cse_override=prevent_cse, vram_safe_override=False,
+            )
+            return mo, zo
+        return hk.transform(_fwd)
+
+    new_modes = (
+        ("foldjet_triattn", None, True),
+        ("foldjet_trimul", None, True),
+        ("foldjet_all", None, True),
+        ("foldjet_all_pair", None, True),
+        ("foldjet_stride2", None, False),
+        ("foldjet_triattn_stride2", None, False),
+        ("layer_stride2", None, False),
+        ("save_pair_only", None, False),
+        ("full", None, False),
+        ("save_cueq_attn", 6, False),
+        ("submod", 3, False),
+        ("foldjet_all", 3, False),
+    )
+    for mode, tail, cse in new_modes:
+        (_, (mo, zo)), (gp, gm, gz) = jax.value_and_grad(functools.partial(_loss, _build_opts(mode, tail, cse)), argnums=(0, 1, 2), has_aux=True)(params, msa, pair)
+        assert float(jnp.max(jnp.abs(mo - mr))) < tol and float(jnp.max(jnp.abs(zo - zr))) < tol
+        assert float(jnp.max(jnp.abs(gm - gmr))) < tol and float(jnp.max(jnp.abs(gz - gzr))) < tol
+        for a, b in zip(jax.tree_util.tree_leaves(gp), jax.tree_util.tree_leaves(gpr)):
+            assert float(jnp.max(jnp.abs(a - b))) < tol
+
+
+def test_alternating_layer_stack_matches_stock_even_and_odd():
+    from bindcraft.af.alphafold.model import layer_stack
+
+    for count in (4, 5):
+        def _build(use_alt):
+            def _fwd(x):
+                def _step(z, sk):
+                    sk, sub = sk.split()
+                    w = hk.get_parameter("w", (8, 8), jnp.float32, init=hk.initializers.RandomNormal(0.2))
+                    b = hk.get_parameter("b", (8,), jnp.float32, init=hk.initializers.Constant(0.0))
+                    keep = jax.random.bernoulli(sub.get(), 0.7, z.shape).astype(z.dtype)
+                    return (jnp.tanh(z @ w + b) * keep, sk)
+                sk0 = prng.SafeKey(jax.random.PRNGKey(7))
+                if use_alt:
+                    fn = layer_stack.alternating_layer_stack(
+                        count,
+                        even_wrapper=functools.partial(hk.remat, prevent_cse=False),
+                        odd_wrapper=functools.partial(hk.remat, prevent_cse=True),
+                        name="alt_test",
+                    )(_step)
+                else:
+                    fn = layer_stack.layer_stack(count, name="alt_test")(_step)
+                out, _ = fn(x, sk0)
+                return out
+            return hk.transform(_fwd)
+
+        x0 = jnp.linspace(-0.5, 0.5, 8, dtype=jnp.float32)
+        stock = _build(False)
+        alt = _build(True)
+        params = stock.init(jax.random.PRNGKey(11), x0)
+        alt_params = alt.init(jax.random.PRNGKey(11), x0)
+        assert jax.tree_util.tree_structure(params) == jax.tree_util.tree_structure(alt_params)
+        for p1, p2 in zip(jax.tree_util.tree_leaves(params), jax.tree_util.tree_leaves(alt_params)):
+            assert p1.shape == p2.shape and np.allclose(np.asarray(p1), np.asarray(p2), atol=1e-6)
+
+        key = jax.random.PRNGKey(42)
+        def _loss(mod, p, x):
+            return jnp.sum(mod.apply(p, key, x) ** 2)
+
+        v_s, (gp_s, gx_s) = jax.value_and_grad(functools.partial(_loss, stock), argnums=(0, 1))(params, x0)
+        v_a, (gp_a, gx_a) = jax.value_and_grad(functools.partial(_loss, alt), argnums=(0, 1))(params, x0)
+        assert float(jnp.abs(v_s - v_a)) < 1e-6
+        assert float(jnp.max(jnp.abs(gx_s - gx_a))) < 1e-6
+        for g1, g2 in zip(jax.tree_util.tree_leaves(gp_s), jax.tree_util.tree_leaves(gp_a)):
+            assert float(jnp.max(jnp.abs(g1 - g2))) < 1e-6
+
+
+def test_foldjet_selective_remat_ffi_matching_and_no_replay():
+    import types
+    from jax.extend import core
+    from jax.interpreters import mlir
+
+    def _make_mock_ffi_prim(name):
+        p = core.Primitive(name)
+        p.multiple_results = True
+        p.def_impl(lambda x: (jnp.sin(x), jnp.cos(x), x * 9.0))  # (out, live_res, dead_scratch)
+        p.def_abstract_eval(lambda av: (av, av, av))
+        mlir.register_lowering(p, mlir.lower_fun(lambda x: (jnp.sin(x), jnp.cos(x), x * 9.0), multiple_results=True))
+        return p
+
+    tm_p = _make_mock_ffi_prim("tc2_fj_trimul_fwd")
+    ta_p = _make_mock_ffi_prim("tc2_fj_triattn_fwd")
+
+    def _wrap_custom_vjp(prim):
+        @jax.custom_vjp
+        def op(x):
+            return prim.bind(x)[0]
+        def fwd(x):
+            out, r1, _scratch = prim.bind(x)
+            return out, (x, r1)
+        def bwd(res, dy):
+            x, r1 = res
+            return (dy * (r1 + x),)
+        op.defvjp(fwd, bwd)
+        return op
+
+    tm_op = _wrap_custom_vjp(tm_p)
+    ta_op = _wrap_custom_vjp(ta_p)
+
+    def _ffi_prim(target):
+        return types.SimpleNamespace(name="ffi_call"), {"target_name": target}
+
+    # Direct ffi_call target matching check (must match fwd, never bwd/pack).
+    assert remat_policy.cuda_save_foldjet_triattn_policy(*(_ffi_prim("tc2_fj_triattn_fwd")[0],), **_ffi_prim("tc2_fj_triattn_fwd")[1])
+    assert not remat_policy.cuda_save_foldjet_triattn_policy(*(_ffi_prim("tc2_fj_triattn_bwd_dx")[0],), **_ffi_prim("tc2_fj_triattn_bwd_dx")[1])
+    assert not remat_policy.cuda_save_foldjet_triattn_policy(*(_ffi_prim("tc2_fj_trimul_fwd")[0],), **_ffi_prim("tc2_fj_trimul_fwd")[1])
+    assert remat_policy.cuda_save_foldjet_trimul_policy(*(_ffi_prim("tc2_fj_trimul_fwd")[0],), **_ffi_prim("tc2_fj_trimul_fwd")[1])
+    assert not remat_policy.cuda_save_foldjet_trimul_policy(*(_ffi_prim("tc2_fj_trimul_pack")[0],), **_ffi_prim("tc2_fj_trimul_pack")[1])
+    assert remat_policy.cuda_save_foldjet_all_policy(*(_ffi_prim("tc2_fj_triattn_fwd")[0],), **_ffi_prim("tc2_fj_triattn_fwd")[1])
+    assert remat_policy.cuda_save_foldjet_all_policy(*(_ffi_prim("tc2_fj_trimul_fwd")[0],), **_ffi_prim("tc2_fj_trimul_fwd")[1])
+
+    def _remat_replay_ops(pol):
+        def body(carry, _):
+            def layer(x):
+                h = tm_op(jnp.exp(x))
+                y = ta_op(h)
+                return jnp.sinh(y)
+            return jax.remat(layer, policy=pol, prevent_cse=False)(carry), None
+        def loss(x):
+            xf, _ = jax.lax.scan(body, x, None, length=4)
+            return jnp.sum(xf)
+        jp = jax.make_jaxpr(jax.grad(loss))(jnp.linspace(0.1, 0.5, 8, dtype=jnp.float32))
+        replay = []
+        scan_outs = None
+        for eq in jp.jaxpr.eqns:
+            if eq.primitive.name == "scan":
+                sub = eq.params["jaxpr"].jaxpr
+                if scan_outs is None:
+                    scan_outs = len(sub.outvars)
+                for se in sub.eqns:
+                    if se.primitive.name == "remat2":
+                        replay = [e.primitive.name for e in se.params["jaxpr"].eqns]
+        return replay, scan_outs
+
+    r_full, o_full = _remat_replay_ops(jax.checkpoint_policies.nothing_saveable)
+    assert "tc2_fj_trimul_fwd" in r_full and "tc2_fj_triattn_fwd" in r_full
+    r_ta, o_ta = _remat_replay_ops(remat_policy.cuda_save_foldjet_triattn_policy)
+    assert "tc2_fj_triattn_fwd" not in r_ta and "tc2_fj_trimul_fwd" in r_ta
+    r_tm, o_tm = _remat_replay_ops(remat_policy.cuda_save_foldjet_trimul_policy)
+    assert "tc2_fj_trimul_fwd" not in r_tm and "tc2_fj_triattn_fwd" in r_tm
+    r_all, o_all = _remat_replay_ops(remat_policy.cuda_save_foldjet_all_policy)
+    assert "tc2_fj_trimul_fwd" not in r_all and "tc2_fj_triattn_fwd" not in r_all
+    assert o_full < o_ta <= o_all and o_full < o_tm <= o_all
+    # Dead scratch outputs must never inflate saved scan outputs:
+    # 6 = carry_in + carry_out + 2 ops * (out + live_res); saving scratch would yield 8.
+    assert o_all == 6
+
+
+def test_foldjet_remat_vram_auto_gating():
+    # RTX 5090 effective worker budget (eff = 0.75 * 31.84 = 23.88 GiB, SM120) with both FoldJet ops active.
+    d179 = remat_policy.describe_remat_policy(
+        192, 48, mode_override="foldjet_all", vram_gib=23.88,
+        compute_capability=(12, 0), foldjet_trimul_active=True, foldjet_triattn_active=True,
+    )
+    assert d179["effective_mode"] == "foldjet_all" and not d179["vram_downgraded"]
+
+    d244_ta = remat_policy.describe_remat_policy(
+        256, 48, mode_override="foldjet_triattn", vram_gib=23.88,
+        compute_capability=(12, 0), foldjet_trimul_active=True, foldjet_triattn_active=True,
+    )
+    assert d244_ta["effective_mode"] == "foldjet_triattn" and not d244_ta["vram_downgraded"]
+
+    d244_all = remat_policy.describe_remat_policy(
+        256, 48, mode_override="foldjet_all", vram_gib=23.88,
+        compute_capability=(12, 0), foldjet_trimul_active=True, foldjet_triattn_active=True,
+    )
+    assert d244_all["effective_mode"] == "foldjet_stride2" and d244_all["vram_downgraded"]
+
+    d457 = remat_policy.describe_remat_policy(
+        464, 48, mode_override="foldjet_all", vram_gib=23.88,
+        compute_capability=(12, 0), foldjet_trimul_active=True, foldjet_triattn_active=True,
+    )
+    assert d457["effective_mode"] == "full" and d457["vram_downgraded"]
+
+    d617 = remat_policy.describe_remat_policy(
+        624, 48, mode_override="foldjet_all", vram_gib=23.88,
+        compute_capability=(12, 0), foldjet_trimul_active=True, foldjet_triattn_active=True,
+    )
+    assert d617["effective_mode"] == "full" and d617["vram_downgraded"]
+
+    # A full tail can exceed the worker budget even when a short split fits.
+    for mode in ("split", "submod", "save_pair_only"):
+        for budget in (0.0, 10.0):
+            desc = remat_policy.describe_remat_policy(
+                464, 48, mode_override=mode, tail_blocks_override=48, vram_gib=budget)
+            assert desc["effective_mode"] == "full" and desc["vram_downgraded"]
+    short = remat_policy.describe_remat_policy(
+        464, 48, mode_override="split", tail_blocks_override=2, vram_gib=10.0)
+    assert short["effective_mode"] == "split" and short["tail_blocks"] == 2
+
+    # Explicit vram_safe_override=False bypasses downgrade.
+    d617_raw = remat_policy.describe_remat_policy(
+        624, 48, mode_override="foldjet_all", vram_gib=23.88, vram_safe_override=False,
+        compute_capability=(12, 0), foldjet_trimul_active=True, foldjet_triattn_active=True,
+    )
+    assert d617_raw["effective_mode"] == "foldjet_all" and not d617_raw["vram_downgraded"]
+
+    # H100 (80 GiB, eff=60.0, SM90) has lower per-call bytes and larger budget.
+    d457_h100_ta = remat_policy.describe_remat_policy(
+        464, 48, mode_override="foldjet_triattn", vram_gib=60.0,
+        compute_capability=(9, 0), foldjet_trimul_active=True, foldjet_triattn_active=True,
+    )
+    assert d457_h100_ta["effective_mode"] == "foldjet_triattn" and not d457_h100_ta["vram_downgraded"]
+
+    # validation_mode=True strictly disables selective remat.
+    d_val = remat_policy.describe_remat_policy(
+        192, 48, mode_override="foldjet_all", vram_gib=60.0, validation_mode=True,
+        compute_capability=(9, 0), foldjet_trimul_active=True, foldjet_triattn_active=True,
+    )
+    assert d_val["effective_mode"] == "full" and not d_val["save_foldjet"]
+
+
+def test_remat_env_alias_conflict_and_cache_identity(monkeypatch):
+    from bindcraft import af2
+
+    for k in (
+        "BC2_CUDA_REMAT_MODE",
+        "BC2_CUDA_REMAT_POLICY",
+        "BC2_CUDA_REMAT_TAIL_BLOCKS",
+        "BC2_CUDA_REMAT_PREVENT_CSE",
+        "BC2_CUDA_REMAT_VRAM_SAFE",
+    ):
+        monkeypatch.delenv(k, raising=False)
+    monkeypatch.setattr(_accel_cuda, "is_cuda_backend", lambda: True)
+
+    assert remat_policy.read_remat_mode_env() == ("", None)
+    d0 = remat_policy.describe_remat_policy(n_res=256)
+    assert d0["mode"] == "full" and d0["env_source"] == "default" and d0["prevent_cse"] is False
+
+    monkeypatch.setenv("BC2_CUDA_REMAT_POLICY", "save_cueq_attn")
+    monkeypatch.setenv("BC2_CUDA_REMAT_TAIL_BLOCKS", "24")
+    assert remat_policy.read_remat_mode_env() == ("save_cueq_attn", "BC2_CUDA_REMAT_POLICY")
+    da = remat_policy.describe_remat_policy(n_res=256)
+    assert da["mode"] == "save_cueq_attn" and da["tail_blocks"] == 24 and da["rematted_blocks"] == 24 and da["env_source"] == "BC2_CUDA_REMAT_POLICY"
+
+    stub = object.__new__(af2.AlphaFoldDesignModel)
+    stub.use_remat = True
+    stub._cuda_kernel_env_identity = lambda: ()
+    id_alias = stub._grad_remat_identity()
+
+    monkeypatch.delenv("BC2_CUDA_REMAT_POLICY")
+    monkeypatch.setenv("BC2_CUDA_REMAT_MODE", "save_cueq_attn")
+    assert remat_policy.read_remat_mode_env() == ("save_cueq_attn", "BC2_CUDA_REMAT_MODE")
+    assert id_alias == stub._grad_remat_identity()
+
+    monkeypatch.setenv("BC2_CUDA_REMAT_POLICY", "submod")
+    with pytest.warns(RuntimeWarning, match="Conflicting BC2_CUDA_REMAT_MODE"):
+        assert remat_policy.read_remat_mode_env() == ("save_cueq_attn", "BC2_CUDA_REMAT_MODE")
+
+    monkeypatch.delenv("BC2_CUDA_REMAT_POLICY")
+    monkeypatch.setenv("BC2_CUDA_REMAT_TAIL_BLOCKS", "48")
+    id_t48 = stub._grad_remat_identity()
+    monkeypatch.setenv("BC2_CUDA_REMAT_PREVENT_CSE", "1")
+    id_cse = stub._grad_remat_identity()
+    monkeypatch.setenv("BC2_CUDA_REMAT_VRAM_SAFE", "0")
+    id_novs = stub._grad_remat_identity()
+    assert id_alias != id_t48 and id_t48 != id_cse and id_cse != id_novs
+    d_nc = remat_policy.describe_remat_policy(n_res=256)
+    assert d_nc["prevent_cse"] is True and d_nc["tail_blocks"] == 48 and d_nc["rematted_blocks"] == 0 and d_nc["vram_safe"] is False
+
 
 @pytest.mark.cuda
 @pytest.mark.skipif(not _accel_cuda.is_cuda_backend(), reason="requires live NVIDIA CUDA GPU")
@@ -351,3 +637,79 @@ def test_cuda_live_pt_and_trimul_selftest_and_vmap():
     yg = jax.jit(lambda *a: pt.pallas_transition_bf16(*a, interpret=False))(x, s, o, w1, b1, w2, b2)
     yr = jax.jit(lambda *a: pt.reference_pair_transition_bf16(*a)[0])(x, s, o, w1, b1, w2, b2)
     assert cos_sim(yg, yr) > 0.999
+
+
+@pytest.mark.parametrize("cc,bucket", [((8, 0), 32), ((8, 6), 32), ((8, 9), 32),
+                                        ((9, 0), 8), ((12, 0), 16), ((12, 1), 16)])
+def test_cuda_campaign_defaults_and_explicit_overrides(monkeypatch, cc, bucket):
+    from bindcraft import af2, trajectory
+    from bindcraft.cuda_foldjet import foldjet_ops as fj
+
+    _mock_cuda(monkeypatch, cc=cc)
+    for name in ("BC2_CUDA_AF2_LENGTH_BUCKET", "BC2_CUDA_ASYNC_STEP", "BC2_CUDA_REMAT_MODE",
+                 "BC2_CUDA_FOLDJET_TRIMUL", "BC2_CUDA_FOLDJET_TRIATTN", "BC2_CUDA_FOLDJET_CMDBUF",
+                 "BC2_CUDA_FOLDJET_FUSED_DROPOUT"):
+        monkeypatch.delenv(name, raising=False)
+    verified = bucket != 32
+    assert af2.af2_length_bucket({}) == bucket
+    expected_varlen = 32 if cc == (9, 0) else bucket
+    assert af2.af2_length_bucket({"binder_lengths": [60, 90]}) == expected_varlen
+    assert af2.af2_length_bucket({"mutate_positions": "A52-57(5-7),A100-114(3-25)"}) == expected_varlen
+    assert af2.af2_length_bucket({"length_bucket_size": 32}) == af2.campaign_length_bucket({}) == 32
+    assert _accel_cuda.foldjet_trimul_enabled() == _accel_cuda.foldjet_triattn_enabled() == verified
+    assert fj.foldjet_cmd_buffer_enabled() == verified
+    assert fj.trimul_min_l() == (240 if cc == (9, 0) else 0)
+    assert fj.foldjet_fused_dropout_enabled() == (cc[0] == 12)
+    assert trajectory.cuda_async_step_enabled()
+    assert remat_policy.resolve_remat_mode(use_remat=True, n_res=256) == "full"
+    assert remat_policy.resolve_remat_mode(use_remat=True, n_res=464) == ("layer_stride2" if cc == (9, 0) else "full")
+
+    monkeypatch.setenv("BC2_CUDA_AF2_LENGTH_BUCKET", "8")
+    assert af2.af2_length_bucket({}) == 8
+    assert af2.af2_length_bucket({"binder_lengths": [60, 90]}) == 8
+    for name in ("TRIMUL", "TRIATTN", "CMDBUF"):
+        monkeypatch.setenv("BC2_CUDA_FOLDJET_" + name, "0" if verified else "1")
+    assert _accel_cuda.foldjet_trimul_enabled() == _accel_cuda.foldjet_triattn_enabled() == (not verified)
+    assert fj.foldjet_cmd_buffer_enabled() != verified
+    monkeypatch.setenv("BC2_CUDA_ASYNC_STEP", "0")
+    assert not trajectory.cuda_async_step_enabled()
+
+
+def test_hopper_remat_boundaries_and_headroom(monkeypatch):
+    _mock_cuda(monkeypatch)
+    for n, expected in [(200, "full"), (208, "full"), (320, "full"), (321, "layer_stride2"),
+                        (599, "layer_stride2"), (600, "full")]:
+        policy = remat_policy.describe_remat_policy(n)
+        assert policy["effective_mode"] == expected
+        assert remat_policy.resolve_remat_mode(use_remat=True, n_res=n, vram_gib=5) == "full"
+    monkeypatch.setenv("BC2_CUDA_REMAT_MODE", "full")
+    assert remat_policy.resolve_remat_mode(use_remat=True, n_res=464) == "full"
+
+
+def test_blackwell_fusion_follows_effective_split_and_t12_switches(monkeypatch):
+    from bindcraft.cuda_foldjet import foldjet_ops as fj
+
+    _mock_cuda(monkeypatch, cc=(12, 0))
+    flags = fj.triattn_flags()
+    required = (fj.TA_FLAG_USE_F1 | fj.TA_FLAG_F1_MT1 | fj.TA_FLAG_USE_F3 | fj.TA_FLAG_USE_B1
+                | fj.TA_FLAG_USE_B3 | fj.TA_FLAG_NO_DY_COPY | fj.TA_FLAG_DB_ATOMIC)
+    assert flags & required == required
+    assert not flags & (fj.TA_FLAG_F3_NW4 | fj.TA_FLAG_USE_SPLIT | fj.TA_FLAG_USE_LT)
+    monkeypatch.setenv("BC2_CUDA_REMAT_MODE", "split")
+    assert not fj.foldjet_fused_dropout_enabled()
+    # A forced full-remat retry must restore the fast dropout path.
+    with remat_policy.inner_remat_context("none"):
+        assert fj.foldjet_fused_dropout_enabled()
+    with remat_policy.inner_remat_context("none", split=True):
+        assert not fj.foldjet_fused_dropout_enabled()
+        monkeypatch.setenv("BC2_CUDA_FOLDJET_FUSED_DROPOUT", "1")
+        assert fj.foldjet_fused_dropout_enabled()
+    assert not _accel_cuda.opm_fast_enabled()
+    assert _accel_cuda.fast_ipa_ijh_mode() == "einsum"
+    for key, enabled in [("MSACOL2_OPT", _accel_cuda.msacol2_opt_enabled),
+                         ("MSAROW_FUSED_BIAS", _accel_cuda.msarow_fused_bias_enabled),
+                         ("FAST_IPA", _accel_cuda.fast_ipa_enabled),
+                         ("REC0_BB_ONLY", _accel_cuda.rec0_bb_only_enabled)]:
+        assert enabled()
+        monkeypatch.setenv("BC2_CUDA_" + key, "0")
+        assert not enabled()

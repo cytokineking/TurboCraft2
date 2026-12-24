@@ -125,6 +125,24 @@ def recorded_row(row: dict) -> dict:
     return {name: recorded_number(value) if is_recorded_reading(value) else value for name, value in row.items()}
 
 def append_metric_row(csv_path: str, row: dict) -> None:
+    if os.path.exists(csv_path):
+        try:
+            file_size = os.path.getsize(csv_path)
+        except OSError:
+            file_size = 0
+        if file_size > 0:
+            with open(csv_path, 'rb') as raw_file:
+                header_line = raw_file.readline()
+                raw_file.seek(-1, os.SEEK_END)
+                last_byte = raw_file.read(1)
+            if header_line and last_byte == b'\n':
+                existing_columns = next(csv.reader([header_line.decode('utf-8')]), [])
+                if existing_columns and all(name in existing_columns for name in row) and ordered_csv_columns(existing_columns) == existing_columns:
+                    with open(csv_path, 'a', newline='') as metrics_file:
+                        writer = csv.DictWriter(metrics_file, fieldnames=existing_columns, restval='')
+                        writer.writerow(recorded_row(row))
+                        metrics_file.flush()
+                    return
     previous_rows, column_names = ([], [])
     if os.path.exists(csv_path):
         with open(csv_path, newline='') as metrics_file:

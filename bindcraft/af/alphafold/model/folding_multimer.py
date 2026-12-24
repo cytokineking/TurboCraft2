@@ -283,6 +283,16 @@ class InvariantPointAttention(hk.Module):
     inputs_2d = utils.ensure_fp32_head_input(inputs_2d, self.global_config)
     attn_logits = 0.
 
+    if (
+        not hk.running_init()
+        and bool(self.global_config.get('fast_kernels', True))
+    ):
+      from bindcraft import _accel_cuda
+      if _accel_cuda.fast_ipa_enabled():
+        return self._fast_ipa_call(
+            inputs_1d, inputs_2d, mask, rigid,
+            attention_2d_bias=attention_2d_bias)
+
     num_point_qk = self.config.num_point_qk
     # Each point pair (q, k) contributes Var [0.5 ||q||^2 - <q, k>] = 9 / 2
     point_variance = max(num_point_qk, 1) * 9. / 2
@@ -394,6 +404,174 @@ class InvariantPointAttention(hk.Module):
 
     final_act = jnp.concatenate(output_features, axis=-1)
 
+    return common_modules.Linear(
+        self.config.num_channel,
+        initializer=final_init,
+        name='output_projection')(final_act)
+
+  @hk.transparent
+  def _fast_ipa_call(
+      self,
+      inputs_1d: jnp.ndarray,
+      inputs_2d: jnp.ndarray,
+      mask: jnp.ndarray,
+      rigid: geometry.Rigid3Array,
+      *,
+      attention_2d_bias: Optional[jnp.ndarray] = None,
+  ) -> jnp.ndarray:
+    """Exact algebraic IPA avoiding [N, N, H, P, 3] dist2 and v_point broadcasts.
+
+    Uses:
+      - -0.5 * w_h * ||q_i - k_j||^2 = -0.5 * w_h * ||q_i||^2 - 0.5 * w_h * ||k_j||^2 + w_h * <q_i, k_j>
+        and drops -0.5 * w_h * ||q_i||^2 which is constant across keys j and cancels
+        identically in softmax(..., axis=-2).
+      - Fused q/k/v scalar projection (3 -> 1 GEMM) and fused q/k/v point projection
+        (3 -> 1 GEMM + single rigid.apply_to_point), preserving exact AF2 Haiku
+        parameter scopes and precision=HIGHEST for point projections.
+      - Single fused dot product for scalar + point QK logits.
+      - Matrix-multiply contraction for result_point_global (no [N, N, H, P_v, 3] tensor).
+    """
+    from bindcraft import _accel_cuda
+
+    num_head = self.config.num_head
+    num_point_qk = self.config.num_point_qk
+    num_point_v = self.config.num_point_v
+    num_scalar_qk = self.config.num_scalar_qk
+    num_scalar_v = self.config.num_scalar_v
+    num_query_residues, c_in = int(inputs_1d.shape[0]), int(inputs_1d.shape[1])
+
+    point_variance = max(num_point_qk, 1) * 9. / 2
+    point_weights = np.sqrt(1.0 / point_variance)
+    softplus = lambda x: jnp.logaddexp(x, jnp.zeros_like(x))
+    raw_point_weights = hk.get_parameter(
+        'trainable_point_weights',
+        shape=[num_head],
+        init=hk.initializers.Constant(np.log(np.exp(1.) - 1.)))
+    point_weights = point_weights * softplus(raw_point_weights)  # [H]
+
+    scalar_variance = max(num_scalar_qk, 1) * 1.
+    scalar_weights = np.sqrt(1.0 / scalar_variance)
+
+    def _get_lin_params(scope_name, out_shape, *, use_bias=True, init='linear'):
+      with hk.experimental.name_scope(scope_name):
+        w_init = common_modules.get_initializer_scale(init, (c_in,))
+        w = hk.get_parameter('weights', (c_in,) + tuple(out_shape), inputs_1d.dtype, init=w_init)
+        if not use_bias:
+          return w, None
+        b = hk.get_parameter('bias', tuple(out_shape), inputs_1d.dtype, init=hk.initializers.Constant(0.0))
+        return w, b
+
+    # Fused q/k/v point projection (precision=HIGHEST, single rigid transform).
+    wq_p, bq_p = _get_lin_params('q_point_projection/point_projection', (num_head, 3 * num_point_qk))
+    wk_p, bk_p = _get_lin_params('k_point_projection/point_projection', (num_head, 3 * num_point_qk))
+    wv_p, bv_p = _get_lin_params('v_point_projection/point_projection', (num_head, 3 * num_point_v))
+    p_qk_dim = 3 * num_point_qk
+    p_v_dim = 3 * num_point_v
+    w_p_all = jnp.concatenate([
+        wq_p.reshape((c_in, num_head * p_qk_dim)),
+        wk_p.reshape((c_in, num_head * p_qk_dim)),
+        wv_p.reshape((c_in, num_head * p_v_dim)),
+    ], axis=1)
+    b_p_all = jnp.concatenate([
+        bq_p.reshape((num_head * p_qk_dim,)),
+        bk_p.reshape((num_head * p_qk_dim,)),
+        bv_p.reshape((num_head * p_v_dim,)),
+    ], axis=0)
+    p_all = jnp.matmul(inputs_1d, w_p_all, precision=jax.lax.Precision.HIGHEST) + b_p_all
+    off_k = num_head * p_qk_dim
+    off_v = 2 * off_k
+    q_loc = p_all[:, :off_k].reshape((num_query_residues, num_head, 3, num_point_qk))
+    k_loc = p_all[:, off_k:off_v].reshape((num_query_residues, num_head, 3, num_point_qk))
+    v_loc = p_all[:, off_v:].reshape((num_query_residues, num_head, 3, num_point_v))
+    qkv_loc = jnp.concatenate([q_loc, k_loc, v_loc], axis=-1)  # [N, H, 3, 2*P_qk + P_v]
+    qkv_vec = geometry.Vec3Array(qkv_loc[:, :, 0, :], qkv_loc[:, :, 1, :], qkv_loc[:, :, 2, :])
+    qkv_glob = rigid[..., None, None].apply_to_point(qkv_vec)
+
+    # Split back into [N, H, P] components for q, k, v.
+    p_qk = num_point_qk
+    qx = qkv_glob.x[:, :, :p_qk]
+    qy = qkv_glob.y[:, :, :p_qk]
+    qz = qkv_glob.z[:, :, :p_qk]
+    kx = qkv_glob.x[:, :, p_qk:2 * p_qk]
+    ky = qkv_glob.y[:, :, p_qk:2 * p_qk]
+    kz = qkv_glob.z[:, :, p_qk:2 * p_qk]
+    vx = qkv_glob.x[:, :, 2 * p_qk:]
+    vy = qkv_glob.y[:, :, 2 * p_qk:]
+    vz = qkv_glob.z[:, :, 2 * p_qk:]
+
+    # Fused q/k/v scalar projection (3 -> 1 GEMM).
+    wq_s, _ = _get_lin_params('q_scalar_projection', (num_head, num_scalar_qk), use_bias=False)
+    wk_s, _ = _get_lin_params('k_scalar_projection', (num_head, num_scalar_qk), use_bias=False)
+    wv_s, _ = _get_lin_params('v_scalar_projection', (num_head, num_scalar_v), use_bias=False)
+    s_qk = num_head * num_scalar_qk
+    s_v = num_head * num_scalar_v
+    w_s_all = jnp.concatenate([
+        wq_s.reshape((c_in, s_qk)),
+        wk_s.reshape((c_in, s_qk)),
+        wv_s.reshape((c_in, s_v)),
+    ], axis=1)
+    s_all = jnp.matmul(inputs_1d, w_s_all)
+    q_scalar = s_all[:, :s_qk].reshape((num_query_residues, num_head, num_scalar_qk)) * scalar_weights
+    k_scalar = s_all[:, s_qk:2 * s_qk].reshape((num_query_residues, num_head, num_scalar_qk))
+    v_scalar = s_all[:, 2 * s_qk:].reshape((num_query_residues, num_head, num_scalar_v))
+
+    # Exact point distance expansion: drop row-constant -0.5 * w_h * ||q_i||^2 (cancels in softmax).
+    k_norm2 = jnp.sum(kx * kx + ky * ky + kz * kz, axis=-1)  # [N, H]
+    k_bias = (-0.5 * point_weights[None, :] * k_norm2)[None, :, :]  # [1, N, H]
+
+    pw_b = point_weights[None, :, None]
+    q_pt = jnp.concatenate([qx, qy, qz], axis=-1) * pw_b  # [N, H, 3*P_qk]
+    k_pt = jnp.concatenate([kx, ky, kz], axis=-1)  # [N, H, 3*P_qk]
+
+    # Single fused QK logit contraction over (scalar_qk + 3*point_qk) with exact FP32 dot for points.
+    attn_logits = (
+        jnp.einsum('qhc,khc->qkh', q_scalar, k_scalar)
+        + jnp.einsum('qhp,khp->qkh', q_pt, k_pt, precision=jax.lax.Precision.HIGHEST)
+        + k_bias
+    )
+
+    if attention_2d_bias is None:
+      attention_2d_bias = common_modules.Linear(
+          num_head, name='attention_2d')(inputs_2d)
+    attn_logits = attn_logits + attention_2d_bias
+
+    mask_2d = mask * jnp.swapaxes(mask, -1, -2)
+    attn_logits = attn_logits - 1e5 * (1. - mask_2d[..., None])
+    attn_logits = attn_logits * np.sqrt(1. / 3)
+    attn = jax.nn.softmax(attn_logits, axis=-2)  # [Q, K, H]
+
+    # Scalar + point value aggregations via matrix multiplies (zero [N, N, H, P_v, 3] tensor).
+    result_scalar = jnp.einsum('qkh,khc->qhc', attn, v_scalar)
+    v_xyz = jnp.concatenate([vx, vy, vz], axis=-1)  # [K, H, 3*P_v]
+    res_xyz = jnp.einsum('qkh,khp->qhp', attn, v_xyz, precision=jax.lax.Precision.HIGHEST)
+    p_v = num_point_v
+    flat_shape = [num_query_residues, -1]
+    result_point_global = geometry.Vec3Array(
+        res_xyz[:, :, :p_v].reshape(flat_shape),
+        res_xyz[:, :, p_v:2 * p_v].reshape(flat_shape),
+        res_xyz[:, :, 2 * p_v:].reshape(flat_shape),
+    )
+
+    output_features = [jnp.reshape(result_scalar, flat_shape)]
+    result_point_local = rigid[..., None].apply_inverse_to_point(result_point_global)
+    output_features.extend(
+        [result_point_local.x, result_point_local.y, result_point_local.z])
+    output_features.append(result_point_local.norm(self._dist_epsilon))
+
+    ijh_mode = _accel_cuda.fast_ipa_ijh_mode()
+    if ijh_mode == 'matmul':
+      result_attention_over_2d = jnp.matmul(
+          jnp.swapaxes(attn, -1, -2), inputs_2d)  # [N, H, C_2d]
+    elif ijh_mode == 'bf16_matmul':
+      result_attention_over_2d = jnp.matmul(
+          jnp.swapaxes(attn, -1, -2).astype(jnp.bfloat16),
+          inputs_2d.astype(jnp.bfloat16)).astype(inputs_2d.dtype)
+    else:
+      result_attention_over_2d = jnp.einsum('ijh,ijc->ihc', attn, inputs_2d)
+    output_features.append(jnp.reshape(result_attention_over_2d, flat_shape))
+
+    final_init = 'zeros' if self._zero_initialize_last else 'linear'
+    final_act = jnp.concatenate(output_features, axis=-1)
     return common_modules.Linear(
         self.config.num_channel,
         initializer=final_init,
@@ -648,7 +826,16 @@ def generate_monomer_rigids(representations: Mapping[str, jnp.ndarray],
       safe_key = prng.SafeKey(hk.next_rng_key())
     keys = jax.random.split(safe_key.get(), c.num_layer)
 
-  if final_iter_sidechain_only:
+  skip_sc_rec0 = False
+  if (
+      bool(global_config.get('intermediate_recycle', False))
+      and bool(global_config.get('fast_kernels', False))
+      and not hk.running_init()
+  ):
+    from bindcraft import _accel_cuda
+    skip_sc_rec0 = _accel_cuda.rec0_bb_only_enabled()
+
+  if final_iter_sidechain_only or skip_sc_rec0:
     num_head_layers = c.num_layer - 1
     head_keys = None if keys is None else keys[:-1]
     final_key = None if keys is None else keys[-1]
@@ -660,7 +847,7 @@ def generate_monomer_rigids(representations: Mapping[str, jnp.ndarray],
     else:
       head_outputs = None
     activations, final_output = _run_iter(
-        activations, final_key, compute_sidechain=True)
+        activations, final_key, compute_sidechain=(not skip_sc_rec0))
     if head_outputs is not None:
       all_rigids = jax.tree_util.tree_map(
           lambda h, l: jnp.concatenate([h, l[None]], axis=0),
@@ -669,10 +856,16 @@ def generate_monomer_rigids(representations: Mapping[str, jnp.ndarray],
     else:
       all_rigids = jax.tree_util.tree_map(
           lambda l: l[None], final_output['rigid'])
-    output = {
-        'rigid': all_rigids,
-        'sc': jax.tree_util.tree_map(lambda x: x[None], final_output['sc']),
-    }
+    if skip_sc_rec0:
+      output = {
+          'rigid': all_rigids,
+          'sc': None,
+      }
+    else:
+      output = {
+          'rigid': all_rigids,
+          'sc': jax.tree_util.tree_map(lambda x: x[None], final_output['sc']),
+      }
   else:
     def fold_iter(act, key):
       return _run_iter(act, key, compute_sidechain=True)
@@ -722,6 +915,34 @@ class StructureModule(hk.Module):
         safe_key=safe_key)
 
     ret['traj'] = output['rigid'].scale_translation(c.position_scale).to_array()
+    aatype = batch['aatype']
+    seq_mask = batch['seq_mask']
+    atom14_pred_mask = all_atom_multimer.get_atom14_mask(
+        aatype) * seq_mask[:, None]
+    atom37_mask = all_atom_multimer.get_atom37_mask(aatype) * seq_mask[:, None]
+    if output['sc'] is None:
+      # Exact rigid-group-0 backbone atoms (N=0, CA=1, C=2, CB=3) for rec0:
+      # zero MultiRigidSidechain MLP, zero chi torsions, zero 14->37 scatter.
+      final_rigid = output['rigid'][-1].scale_translation(c.position_scale)
+      lit_all = jnp.asarray(
+          residue_constants.restype_atom14_rigid_group_positions,
+          dtype=jnp.float32)  # [21, 14, 3]
+      lit_ncacb = lit_all[aatype][:, (0, 1, 2, 4), :]  # [N, 4, 3]
+      ncacb_vec = final_rigid[:, None].apply_to_point(
+          geometry.Vec3Array.from_array(lit_ncacb)).to_array()  # [N, 4, 3]
+      ncacb_vec = ncacb_vec * atom37_mask[:, :4, None]
+      atom37_pred_positions = jnp.zeros(
+          (aatype.shape[0], 37, 3), dtype=ncacb_vec.dtype
+      ).at[:, :4, :].set(ncacb_vec)
+      ret['final_atom14_positions'] = jnp.zeros(
+          (aatype.shape[0], 14, 3), dtype=ncacb_vec.dtype)
+      ret['final_atom14_mask'] = atom14_pred_mask
+      ret['final_atom_positions'] = atom37_pred_positions  # (N, 37, 3)
+      ret['final_atom_mask'] = atom37_mask  # (N, 37)
+      ret['final_rigids'] = ret['traj'][-1]
+      ret['act'] = output['act']
+      return ret
+
     ret['sidechains'] = output['sc']
     ret['sidechains']['atom_pos'] = ret['sidechains']['atom_pos'].to_array()
     ret['sidechains']['frames'] = ret['sidechains']['frames'].to_array()
@@ -731,16 +952,10 @@ class StructureModule(hk.Module):
       ret['sidechains']['local_frames'] = ret['sidechains'][
           'local_frames'].to_array()
 
-    aatype = batch['aatype']
-    seq_mask = batch['seq_mask']
-
-    atom14_pred_mask = all_atom_multimer.get_atom14_mask(
-        aatype) * seq_mask[:, None]
     atom14_pred_positions = output['sc']['atom_pos'][-1]
     ret['final_atom14_positions'] = atom14_pred_positions  # (N, 14, 3)
     ret['final_atom14_mask'] = atom14_pred_mask  # (N, 14)
 
-    atom37_mask = all_atom_multimer.get_atom37_mask(aatype) * seq_mask[:, None]
     atom37_pred_positions = all_atom_multimer.atom14_to_atom37(
         atom14_pred_positions, aatype)
     atom37_pred_positions *= atom37_mask[:, :, None]

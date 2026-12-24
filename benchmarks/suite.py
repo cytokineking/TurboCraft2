@@ -599,6 +599,26 @@ def inspect_kernel_execution(model, policy_attn):
     return str(policy_attn), tri_mul_mode, None, None, None
 
 
+def _cuda_summary_dict(model, policy_attn, padded_len=None):
+    if str(jax.default_backend()).lower() in ("metal", "tpu"):
+        return None
+    if not os.path.isfile(os.path.join(_pkg_dir, "_accel_cuda.py")):
+        return None
+    try:
+        from bindcraft import _accel_cuda
+        if not _accel_cuda.is_cuda_backend():
+            return None
+        return _accel_cuda.cuda_runtime_summary(
+            fast_kernels=bool(getattr(model, "fast_kernels", True)),
+            attention_backend=policy_attn,
+            n_res=int(padded_len) if padded_len is not None else None,
+            use_remat=bool(getattr(model, "use_remat", True)),
+            validation_mode=bool(getattr(model, "is_validation", False)),
+        )
+    except Exception:
+        return None
+
+
 def collect_metal_dispatch_telemetry(model, policy_attn):
     fk = bool(getattr(model, "fast_kernels", True))
     if str(jax.default_backend()).lower() != "metal" or not os.path.isfile(os.path.join(_pkg_dir, "_accel_metal.py")):
@@ -790,6 +810,7 @@ integrity_errors = _validate_probe_integrity(
     require_exec_record=bool(cfg.get("require_exec_record", True)),
 )
 prov = _child_provenance(cfg["params_dir"])
+_cuda_sum = _cuda_summary_dict(model, policy_attn, grad_padded_len if cfg["mode"] == "grad" else val_padded_len)
 
 out = {
     "ok": len(integrity_errors) == 0,
@@ -814,6 +835,8 @@ out = {
     "fallback_history": fallback_history,
     "native_tpu_routing": native_routing if isinstance(native_routing, dict) else None,
     "tpu_runtime_summary": _tpu_summary_dict(model),
+    "cuda_runtime_summary": _cuda_sum,
+    "remat_policy": (_cuda_sum or {}).get("remat_policy"),
     "device_memory_stats_before": mem_stats_before,
     "device_memory_stats_after": mem_stats_after,
     "output_summary": output_summary,

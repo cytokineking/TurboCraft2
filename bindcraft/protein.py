@@ -8,6 +8,7 @@ import platform
 import re
 import threading
 import warnings
+from collections import OrderedDict
 import biotite.structure as _struc
 import biotite.structure.io.pdb as _pdb
 import biotite.structure.io.pdbx as _pdbx
@@ -227,6 +228,42 @@ def relax_protein_complex(protein_complex: dict[str, 'Protein'], parameters: dic
         relaxed_complex[chain] = protein.replace(atoms=jnp.asarray(kept, dtype=protein.atoms.dtype))
     return relaxed_complex
 
+_STRUCTURE_CHAIN_CACHE: OrderedDict[tuple[str, int, int, int, str | None, str], dict[str, 'Protein']] = OrderedDict()
+_STRUCTURE_CHAIN_CACHE_LOCK = threading.Lock()
+_STRUCTURE_CHAIN_CACHE_MAXSIZE = 32
+
+
+def _file_cache_signature(source: str) -> tuple[str, int, int, int] | None:
+    if '\n' in source or len(source) >= 4096:
+        return None
+    try:
+        abs_source = os.path.abspath(source)
+        st = os.stat(abs_source)
+    except OSError:
+        return None
+    return (abs_source, st.st_ino, st.st_mtime_ns, st.st_size)
+
+
+def cached_structure_chains(source: str, chains: str | None=None, flags: str='') -> dict[str, 'Protein']:
+    """Read structure chains with bounded ``(abspath, ino, mtime_ns, size, chains, flags)`` caching."""
+    file_sig = _file_cache_signature(source)
+    if file_sig is None:
+        return Protein.from_structure(source, chains=chains, flags=flags)
+    cache_key = (*file_sig, chains, flags)
+    with _STRUCTURE_CHAIN_CACHE_LOCK:
+        hit = _STRUCTURE_CHAIN_CACHE.get(cache_key)
+        if hit is not None:
+            _STRUCTURE_CHAIN_CACHE.move_to_end(cache_key)
+            return dict(hit)
+    loaded = Protein.from_structure(source, chains=chains, flags=flags)
+    with _STRUCTURE_CHAIN_CACHE_LOCK:
+        _STRUCTURE_CHAIN_CACHE[cache_key] = dict(loaded)
+        _STRUCTURE_CHAIN_CACHE.move_to_end(cache_key)
+        while len(_STRUCTURE_CHAIN_CACHE) > _STRUCTURE_CHAIN_CACHE_MAXSIZE:
+            _STRUCTURE_CHAIN_CACHE.popitem(last=False)
+    return dict(loaded)
+
+
 @dataclass
 class Protein:
     sequence: Array
@@ -354,15 +391,23 @@ StructurePredictions = dict[str, StructurePrediction]
 STRUCTURE_PATH_SUFFIXES = ('.pdb', '.cif', '.mmcif', '.ent', '.fasta', '.fa', '.faa')
 
 @functools.lru_cache(maxsize=32)
-def read_protein_source(source: str) -> str:
-    if '\n' not in source and len(source) < 4096:
+def _read_protein_source_cached(source: str, file_sig: tuple[str, int, int, int] | None) -> str:
+    if file_sig is not None or ('\n' not in source and len(source) < 4096):
         try:
             with open(source) as fh:
                 return fh.read()
         except OSError:
-            if os.sep in source or source.lower().endswith(STRUCTURE_PATH_SUFFIXES):
+            if file_sig is not None or os.sep in source or source.lower().endswith(STRUCTURE_PATH_SUFFIXES):
                 raise
     return source
+
+
+def read_protein_source(source: str) -> str:
+    return _read_protein_source_cached(source, _file_cache_signature(source))
+
+
+read_protein_source.cache_clear = _read_protein_source_cached.cache_clear  # type: ignore[attr-defined]
+read_protein_source.cache_info = _read_protein_source_cached.cache_info  # type: ignore[attr-defined]
 
 def read_fasta_sequences(source: str) -> dict[str, str]:
     text = read_protein_source(source)
@@ -394,8 +439,8 @@ def is_mmcif_structure(source: str, text: str) -> bool:
     return False
 
 @functools.lru_cache(maxsize=16)
-def read_structure_atoms(source: str) -> tuple[dict, ...]:
-    text = read_protein_source(source)
+def _read_structure_atoms_cached(source: str, file_sig: tuple[str, int, int, int] | None) -> tuple[dict, ...]:
+    text = _read_protein_source_cached(source, file_sig)
     with warnings.catch_warnings():
         warnings.filterwarnings('ignore', message=r".*not found within 'atom_site' category.*", category=UserWarning)
         warnings.filterwarnings('ignore', message=r'\d+ elements were guessed from atom name', category=UserWarning)
@@ -406,6 +451,14 @@ def read_structure_atoms(source: str) -> tuple[dict, ...]:
             structure = _pdb.PDBFile.read(io.StringIO(text)).get_structure(model=1, extra_fields=['b_factor'])
     b_factors = structure.b_factor if 'b_factor' in structure.get_annotation_categories() else _np.zeros(structure.array_length())
     return tuple({'name': str(structure.atom_name[atom_index]), 'res_name': str(structure.res_name[atom_index]), 'res_id': int(structure.res_id[atom_index]), 'chain_id': str(structure.chain_id[atom_index]), 'insertion_code': str(structure.ins_code[atom_index]).strip(), 'is_hetero': bool(structure.hetero[atom_index]), 'b_factor': float(b_factors[atom_index]), 'coord': [float(coordinate) for coordinate in structure.coord[atom_index]]} for atom_index in range(structure.array_length()))
+
+
+def read_structure_atoms(source: str) -> tuple[dict, ...]:
+    return _read_structure_atoms_cached(source, _file_cache_signature(source))
+
+
+read_structure_atoms.cache_clear = _read_structure_atoms_cached.cache_clear  # type: ignore[attr-defined]
+read_structure_atoms.cache_info = _read_structure_atoms_cached.cache_info  # type: ignore[attr-defined]
 
 def structure_source_description(source: str) -> str:
     return source if '\n' not in source and len(source) < 200 else '<inline structure>'
@@ -459,42 +512,49 @@ def written_chains(protein_complex: dict[str, Protein], receptor_chains: dict[st
             segments.append((chain, '', start, residues, 0) if start else (chain, '', 0, residues, 0))
     return [WrittenChain(chain, label, CHAIN_LETTERS[position], start, stop, offset) for position, (chain, label, start, stop, offset) in enumerate(segments)]
 
-def build_atom_array(protein_complex: dict[str, Protein], plddt: Array | None=None, receptor_chains: dict[str, tuple[tuple[str, int, int], ...]] | None=None):
-    atom_names, residue_names, residue_ids, chain_ids, atom_coordinates, elements, b_factors = [], [], [], [], [], [], []
+def build_atom_array(protein_complex: dict[str, Protein], plddt: Array | None=None, receptor_chains: dict[str, tuple[tuple[str, int, int], ...]] | None=None, *, include_bonds: bool=True):
+    atom_names_arr = _np.asarray(ATOM_NAMES)
+    elements_arr = _np.asarray([name[0] for name in ATOM_NAMES])
+    three_letter_arr = _np.asarray([THREE_LETTER_CODE[aa] for aa in AMINO_ACIDS])
+    coord_chunks, atom_name_chunks, res_name_chunks, res_id_chunks, chain_id_chunks, element_chunks, b_factor_chunks = [], [], [], [], [], [], []
     residue_offsets = dict(zip(sorted(protein_complex), accumulate((len(protein_complex[chain]) for chain in sorted(protein_complex)), initial=0)))
     for written in written_chains(protein_complex, receptor_chains):
         chain, chain_letter = written.complex_chain, written.letter
         protein = protein_complex[chain]
+        mask_slice = _np.asarray(protein.atom_mask[written.start:written.stop], dtype=bool)
+        res_offsets, atom_indices = _np.nonzero(mask_slice)
+        if len(res_offsets) == 0:
+            continue
+        abs_res = res_offsets + written.start
         aatype = _np.asarray(protein.sequence.argmax(-1))
-        atom_mask = _np.asarray(protein.atom_mask)
         atoms = _np.asarray(protein.atoms)
         residue_index = _np.asarray(protein.residue_index)
-        chain_plddt = _np.asarray(plddt[residue_offsets[chain]:residue_offsets[chain] + len(protein)]) if plddt is not None else None
-        for residue_position in range(written.start, written.stop):
-            residue_name = THREE_LETTER_CODE[AMINO_ACIDS[int(aatype[residue_position])]]
-            for atom_index, atom_name in enumerate(ATOM_NAMES):
-                if not atom_mask[residue_position, atom_index]:
-                    continue
-                atom_names.append(atom_name)
-                residue_names.append(residue_name)
-                residue_ids.append(int(residue_index[residue_position]) + written.residue_offset)
-                chain_ids.append(chain_letter)
-                atom_coordinates.append(atoms[residue_position, atom_index])
-                elements.append(atom_name[0])
-                b_factors.append(float(chain_plddt[residue_position]) * 100.0 if chain_plddt is not None else 0.0)
-    if not atom_names:
+        coord_chunks.append(atoms[abs_res, atom_indices].astype(_np.float32, copy=False))
+        atom_name_chunks.append(atom_names_arr[atom_indices])
+        res_name_chunks.append(three_letter_arr[aatype[abs_res]])
+        res_id_chunks.append(residue_index[abs_res].astype(_np.int64, copy=False) + written.residue_offset)
+        chain_id_chunks.append(_np.full(len(atom_indices), chain_letter))
+        element_chunks.append(elements_arr[atom_indices])
+        if plddt is not None:
+            chain_plddt = _np.asarray(plddt[residue_offsets[chain]:residue_offsets[chain] + len(protein)])
+            b_factor_chunks.append(chain_plddt[abs_res].astype(_np.float32, copy=False) * _np.float32(100.0))
+        else:
+            b_factor_chunks.append(_np.zeros(len(atom_indices), dtype=_np.float32))
+    if not atom_name_chunks:
         return None
+    atom_names = _np.concatenate(atom_name_chunks)
     atom_array = _struc.AtomArray(len(atom_names))
-    atom_array.coord = _np.asarray(atom_coordinates, dtype=_np.float32).reshape(-1, 3)
-    atom_array.atom_name = _np.asarray(atom_names)
-    atom_array.res_name = _np.asarray(residue_names)
-    atom_array.res_id = _np.asarray(residue_ids)
-    atom_array.chain_id = _np.asarray(chain_ids)
-    atom_array.element = _np.asarray(elements)
-    atom_array.set_annotation('b_factor', _np.asarray(b_factors, dtype=_np.float32))
-    atom_array.bonds = _struc.connect_via_residue_names(atom_array)
-    for first_atom, last_atom in cyclic_backbone_closures(protein_complex, atom_array, receptor_chains):
-        atom_array.bonds.add_bond(last_atom, first_atom, _struc.BondType.SINGLE)
+    atom_array.coord = _np.concatenate(coord_chunks, axis=0)
+    atom_array.atom_name = atom_names
+    atom_array.res_name = _np.concatenate(res_name_chunks)
+    atom_array.res_id = _np.concatenate(res_id_chunks)
+    atom_array.chain_id = _np.concatenate(chain_id_chunks)
+    atom_array.element = _np.concatenate(element_chunks)
+    atom_array.set_annotation('b_factor', _np.concatenate(b_factor_chunks))
+    if include_bonds:
+        atom_array.bonds = _struc.connect_via_residue_names(atom_array)
+        for first_atom, last_atom in cyclic_backbone_closures(protein_complex, atom_array, receptor_chains):
+            atom_array.bonds.add_bond(last_atom, first_atom, _struc.BondType.SINGLE)
     return atom_array
 
 def cyclic_backbone_closures(protein_complex: dict[str, Protein], atom_array, receptor_chains: dict[str, tuple[tuple[str, int, int], ...]] | None=None) -> list[tuple[int, int]]:
