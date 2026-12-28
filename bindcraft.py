@@ -59,7 +59,25 @@ def designs_a_campaign(arguments: list[str]) -> bool:
     named = arguments[0] if arguments else ''
     return named == 'design' or (bool(named) and named not in COMMANDS and named not in COMMAND_MODULES and named not in package_modules() and (not named.startswith('-')))
 
+def _apple_silicon_chip_name() -> str:
+    try:
+        out = subprocess.check_output(['sysctl', '-n', 'machdep.cpu.brand_string'], text=True, stderr=subprocess.DEVNULL, timeout=2).strip()
+        if out:
+            return out
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return 'Apple Silicon'
+
 def design_gpu_note() -> str:
+    from bindcraft._engine import metal_requested, tpu_requested
+    if metal_requested():
+        return f'Apple Silicon Metal GPU visible ({_apple_silicon_chip_name()}), designing on Metal'
+    if tpu_requested():
+        from bindcraft.design_workers import visible_design_tpus
+        tpus = visible_design_tpus()
+        if len(tpus) > 1:
+            return f'{len(tpus)} Cloud TPU chips visible, designing across all of them'
+        return 'Cloud TPU visible, designing on TPU'
     from bindcraft.design_workers import visible_design_gpus
     gpus = visible_design_gpus()
     if len(gpus) > 1:

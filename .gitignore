@@ -48,11 +48,6 @@ Thumbs.db
 # Dev Containers
 .devcontainer/
 
-# Local assistant scratch directories
-.claude/
-.worktrees/
-.licenses/
-
 # Local installer tools, Sphinx builds, weights, and campaign outputs
 .bindcraft-tools/
 docs/build/

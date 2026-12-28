@@ -1,6 +1,6 @@
 # Portions Copyright (c) 2026 Martin Pacesa, University of Zurich, and the BindCraft2 contributors (see LICENSES/BindCraft2-SAL.txt).
 # Modifications and additions Copyright (c) 2026 Ariax Bio, LLC (see LICENSE).
-# SPDX-License-Identifier: LicenseRef-BindCraft2-SAL AND LicenseRef-AriaxBio-SAL-1.0
+# SPDX-License-Identifier: LicenseRef-BindCraft2-SAL AND LicenseRef-AriaxBio-SAL-1.1
 import functools
 import io
 import os
@@ -70,19 +70,284 @@ def has_resolved_atom(atom_mask: Array, name: str) -> Array:
 def alignment_matrix_product(left: Array, right: Array) -> Array:
     return jnp.matmul(left, right, precision=jax.lax.Precision.HIGHEST)
 
+_FALSE_ENV_VALUES = frozenset({'0', 'false', 'f', 'no', 'n', 'off'})
+
+def _use_horn_jacobi_kabsch() -> bool:
+    """Use zero-cuSOLVER Horn/Jacobi strictly on CUDA GPU; keep native svd on CPU/TPU."""
+    try:
+        default_dev = getattr(jax.config, "jax_default_device", None)
+        if default_dev is not None and getattr(default_dev, "platform", "").lower() != "gpu":
+            return False
+        return jax.default_backend() == "gpu" and bool(jax.devices("cuda"))
+    except Exception:
+        return False
+
+
+def _kabsch_rotation_horn_jacobi(alignment_covariance: Array) -> Array:
+    """Proper SO(3) rotation from weighted A.T @ B covariance via Horn/Davenport cyclic Jacobi.
+
+    Zero cuSOLVER, zero D2H sync, zero while-loop; automatically enforces ``det(R) = +1``.
+    Matches ``V @ diag(1, 1, sign(det(V U.T))) @ U.T`` for column-vector application
+    ``(coordinates - center) @ rotation.T``.
+    """
+    orig_dtype = alignment_covariance.dtype
+    work_dtype = jnp.float64 if orig_dtype == jnp.float64 else jnp.float32
+    cov = alignment_covariance.astype(work_dtype)
+    cov_scale = jnp.max(jnp.abs(cov))
+    safe_cov_scale = jax.lax.stop_gradient(jnp.where(cov_scale == 0.0, jnp.ones((), dtype=work_dtype), cov_scale))
+    return _horn_rotation_from_cov(cov / safe_cov_scale).astype(orig_dtype)
+
+
+def _horn_kabsch_enabled() -> bool:
+    """Keep SVD on CPU by default, including CPU work dispatched by GPU hosts."""
+    raw = os.environ.get('BC2_HORN_KABSCH', '').strip().lower()
+    if raw:
+        return raw not in _FALSE_ENV_VALUES
+    from bindcraft._engine import tpu
+    dev = getattr(jax.config, 'jax_default_device', None)
+    if getattr(dev, 'platform', None) == 'cpu':
+        return False
+    return tpu.is_tpu_backend()
+
+def _jacobi_givens(
+    app: Array, aqq: Array, apq: Array, eps_zero: float
+) -> tuple[Array, Array, Array]:
+    """Compute stable symmetric Jacobi (c, s, t) annihilating off-diagonal ``apq``."""
+    diff = aqq - app
+    b = 2.0 * apq
+    r = jnp.sqrt(diff * diff + b * b)
+    sign_d = jnp.where(diff >= 0.0, 1.0, -1.0)
+    denom = diff + sign_d * r
+    tiny = (jnp.abs(apq) <= eps_zero) | (denom == 0.0)
+    safe_denom = jnp.where(tiny, 1.0, denom)
+    t = jnp.where(tiny, 0.0, b / safe_denom)
+    c = jax.lax.rsqrt(1.0 + t * t)
+    s = t * c
+    return c, s, t
+
+def _jacobi4_symmetric_unrolled(k_mat: Array, sweeps: int = 7) -> tuple[Array, Array]:
+    """Diagonalize a single symmetric (4, 4) matrix with fully unrolled scalar Givens sweeps."""
+    dtype = k_mat.dtype
+    zero = jnp.zeros((), dtype=dtype)
+    one = jnp.ones((), dtype=dtype)
+    eps_zero = 1e-30 if dtype == jnp.float32 else 1e-300
+
+    a00, a01, a02, a03 = k_mat[0, 0], k_mat[0, 1], k_mat[0, 2], k_mat[0, 3]
+    a11, a12, a13 = k_mat[1, 1], k_mat[1, 2], k_mat[1, 3]
+    a22, a23 = k_mat[2, 2], k_mat[2, 3]
+    a33 = k_mat[3, 3]
+
+    v00, v01, v02, v03 = one, zero, zero, zero
+    v10, v11, v12, v13 = zero, one, zero, zero
+    v20, v21, v22, v23 = zero, zero, one, zero
+    v30, v31, v32, v33 = zero, zero, zero, one
+
+    for _ in range(sweeps):
+        # (p, q) = (0, 1)
+        c, s, t = _jacobi_givens(a00, a11, a01, eps_zero)
+        a00, a11, a01 = a00 - t * a01, a11 + t * a01, zero
+        a02, a12 = c * a02 - s * a12, s * a02 + c * a12
+        a03, a13 = c * a03 - s * a13, s * a03 + c * a13
+        v00, v01 = c * v00 - s * v01, s * v00 + c * v01
+        v10, v11 = c * v10 - s * v11, s * v10 + c * v11
+        v20, v21 = c * v20 - s * v21, s * v20 + c * v21
+        v30, v31 = c * v30 - s * v31, s * v30 + c * v31
+
+        # (p, q) = (0, 2)
+        c, s, t = _jacobi_givens(a00, a22, a02, eps_zero)
+        a00, a22, a02 = a00 - t * a02, a22 + t * a02, zero
+        a01, a12 = c * a01 - s * a12, s * a01 + c * a12
+        a03, a23 = c * a03 - s * a23, s * a03 + c * a23
+        v00, v02 = c * v00 - s * v02, s * v00 + c * v02
+        v10, v12 = c * v10 - s * v12, s * v10 + c * v12
+        v20, v22 = c * v20 - s * v22, s * v20 + c * v22
+        v30, v32 = c * v30 - s * v32, s * v30 + c * v32
+
+        # (p, q) = (0, 3)
+        c, s, t = _jacobi_givens(a00, a33, a03, eps_zero)
+        a00, a33, a03 = a00 - t * a03, a33 + t * a03, zero
+        a01, a13 = c * a01 - s * a13, s * a01 + c * a13
+        a02, a23 = c * a02 - s * a23, s * a02 + c * a23
+        v00, v03 = c * v00 - s * v03, s * v00 + c * v03
+        v10, v13 = c * v10 - s * v13, s * v10 + c * v13
+        v20, v23 = c * v20 - s * v23, s * v20 + c * v23
+        v30, v33 = c * v30 - s * v33, s * v30 + c * v33
+
+        # (p, q) = (1, 2)
+        c, s, t = _jacobi_givens(a11, a22, a12, eps_zero)
+        a11, a22, a12 = a11 - t * a12, a22 + t * a12, zero
+        a01, a02 = c * a01 - s * a02, s * a01 + c * a02
+        a13, a23 = c * a13 - s * a23, s * a13 + c * a23
+        v01, v02 = c * v01 - s * v02, s * v01 + c * v02
+        v11, v12 = c * v11 - s * v12, s * v11 + c * v12
+        v21, v22 = c * v21 - s * v22, s * v21 + c * v22
+        v31, v32 = c * v31 - s * v32, s * v31 + c * v32
+
+        # (p, q) = (1, 3)
+        c, s, t = _jacobi_givens(a11, a33, a13, eps_zero)
+        a11, a33, a13 = a11 - t * a13, a33 + t * a13, zero
+        a01, a03 = c * a01 - s * a03, s * a01 + c * a03
+        a12, a23 = c * a12 - s * a23, s * a12 + c * a23
+        v01, v03 = c * v01 - s * v03, s * v01 + c * v03
+        v11, v13 = c * v11 - s * v13, s * v11 + c * v13
+        v21, v23 = c * v21 - s * v23, s * v21 + c * v23
+        v31, v33 = c * v31 - s * v33, s * v31 + c * v33
+
+        # (p, q) = (2, 3)
+        c, s, t = _jacobi_givens(a22, a33, a23, eps_zero)
+        a22, a33, a23 = a22 - t * a23, a33 + t * a23, zero
+        a02, a03 = c * a02 - s * a03, s * a02 + c * a03
+        a12, a13 = c * a12 - s * a13, s * a12 + c * a13
+        v02, v03 = c * v02 - s * v03, s * v02 + c * v03
+        v12, v13 = c * v12 - s * v13, s * v12 + c * v13
+        v22, v23 = c * v22 - s * v23, s * v22 + c * v23
+        v32, v33 = c * v32 - s * v33, s * v32 + c * v33
+
+    values = jnp.stack((a00, a11, a22, a33))
+    vectors = jnp.stack((
+        jnp.stack((v00, v01, v02, v03)),
+        jnp.stack((v10, v11, v12, v13)),
+        jnp.stack((v20, v21, v22, v23)),
+        jnp.stack((v30, v31, v32, v33)),
+    ))
+    return values, vectors
+
+def _horn_leading_eig(k_mat: Array) -> tuple[Array, Array, Array, Array, Array]:
+    """Scale-normalize symmetric 4x4 Davenport K-matrix and solve via scalar cyclic Jacobi."""
+    scale = jnp.max(jnp.abs(k_mat))
+    is_zero = scale == 0.0
+    safe_scale = jax.lax.stop_gradient(jnp.where(is_zero, jnp.ones((), dtype=k_mat.dtype), scale))
+    eye_lead = jnp.diag(jnp.array([1.0, 0.0, 0.0, 0.0], dtype=k_mat.dtype))
+    k_norm = jnp.where(is_zero, eye_lead, k_mat / safe_scale)
+    values, vectors = _jacobi4_symmetric_unrolled(k_norm, sweeps=7)
+    idx = jnp.argmax(values)
+    lead_val = values[idx]
+    lead_vec = vectors[:, idx]
+    # Re-normalize defensively to unit length after 42 Givens rotations.
+    norm_sq = jnp.sum(lead_vec * lead_vec)
+    lead_vec = lead_vec * jax.lax.rsqrt(jnp.maximum(norm_sq, jnp.array(1e-30, dtype=k_mat.dtype)))
+    return values, vectors, lead_val, lead_vec, safe_scale
+
+@jax.custom_jvp
+def _horn_leading_eigenvector(k_mat: Array) -> Array:
+    """Return unit leading eigenvector of symmetric (4, 4) Horn/Davenport K-matrix."""
+    _, _, _, lead_vec, _ = _horn_leading_eig(k_mat)
+    return lead_vec
+
+@_horn_leading_eigenvector.defjvp
+def _horn_leading_eigenvector_jvp(primals, tangents):
+    (k_mat,), (k_dot,) = primals, tangents
+    scale = jnp.max(jnp.abs(k_mat))
+    is_zero = scale == 0.0
+    values, vectors, lead_val, lead_vec, safe_scale = _horn_leading_eig(k_mat)
+    gap = lead_val - values
+    gap_tol = jnp.asarray(10.0 * float(jnp.finfo(k_mat.dtype).eps), dtype=k_mat.dtype)
+    valid = (~is_zero) & (jnp.abs(gap) > gap_tol)
+    safe_gap = jnp.where(valid, gap, jnp.ones_like(gap))
+    inv_gap = jnp.where(valid, 1.0 / safe_gap, jnp.zeros_like(gap))
+    k_dot_norm = k_dot / safe_scale
+    projected = alignment_matrix_product(vectors.T, alignment_matrix_product(k_dot_norm, lead_vec[:, None]))[:, 0]
+    derivative = alignment_matrix_product(vectors, (inv_gap * projected)[:, None])[:, 0]
+    return lead_vec, derivative
+
+@jax.custom_jvp
+def _kabsch_rotation_svd(alignment_covariance: Array) -> Array:
+    """Proper SO(3) rotation from 3x3 covariance via SVD with tie-safe polar-factor JVP."""
+    left_vectors, _, right_vectors = jnp.linalg.svd(alignment_covariance)
+    det = jnp.linalg.det(alignment_matrix_product(right_vectors.T, left_vectors.T))
+    rotation_determinant = jnp.where(det < 0.0, -1.0, 1.0).astype(alignment_covariance.dtype)
+    return alignment_matrix_product(
+        right_vectors.T * jnp.array([1.0, 1.0, rotation_determinant], dtype=alignment_covariance.dtype),
+        left_vectors.T,
+    )
+
+@_kabsch_rotation_svd.defjvp
+def _kabsch_rotation_svd_jvp(primals, tangents):
+    (cov,), (cov_dot,) = primals, tangents
+    dtype = cov.dtype
+    u, s, vt = jnp.linalg.svd(cov)
+    v = vt.T
+    det = jnp.linalg.det(alignment_matrix_product(v, u.T))
+    sign_last = jnp.where(det < 0.0, -1.0, 1.0).astype(dtype)
+    signs = jnp.array([1.0, 1.0, sign_last], dtype=dtype)
+    v_signed = v * signs
+    s_signed = s * signs
+    rot = alignment_matrix_product(v_signed, u.T)
+    c_mat = alignment_matrix_product(u.T, alignment_matrix_product(cov_dot, v_signed))
+    denom = s_signed[:, None] + s_signed[None, :]
+    tol = jnp.asarray(10.0 * float(jnp.finfo(dtype).eps), dtype=dtype) * jnp.maximum(jnp.max(jnp.abs(s)), jnp.ones((), dtype=dtype))
+    off_diag = ~jnp.eye(3, dtype=bool)
+    valid = off_diag & (jnp.abs(denom) > tol)
+    safe_denom = jnp.where(valid, denom, jnp.ones_like(denom))
+    omega = jnp.where(valid, (c_mat.T - c_mat) / safe_denom, jnp.zeros_like(denom))
+    rot_dot = alignment_matrix_product(v_signed, alignment_matrix_product(omega, u.T))
+    return rot, rot_dot
+
+def _horn_k_matrix_from_cov(cov_scaled: Array) -> Array:
+    m = cov_scaled.T
+    xx, xy, xz = m[0, 0], m[0, 1], m[0, 2]
+    yx, yy, yz = m[1, 0], m[1, 1], m[1, 2]
+    zx, zy, zz = m[2, 0], m[2, 1], m[2, 2]
+    return jnp.stack((
+        jnp.stack((xx + yy + zz, zy - yz, xz - zx, yx - xy)),
+        jnp.stack((zy - yz, xx - yy - zz, xy + yx, xz + zx)),
+        jnp.stack((xz - zx, xy + yx, yy - xx - zz, yz + zy)),
+        jnp.stack((yx - xy, xz + zx, yz + zy, zz - xx - yy)),
+    ))
+
+def _horn_rotation_from_cov(cov_scaled: Array) -> Array:
+    k_mat = _horn_k_matrix_from_cov(cov_scaled)
+    q = _horn_leading_eigenvector(k_mat)
+    w, x, y, z = q[0], q[1], q[2], q[3]
+    return jnp.stack((
+        jnp.stack((w * w + x * x - y * y - z * z, 2.0 * (x * y - w * z), 2.0 * (x * z + w * y))),
+        jnp.stack((2.0 * (x * y + w * z), w * w - x * x + y * y - z * z, 2.0 * (y * z - w * x))),
+        jnp.stack((2.0 * (x * z - w * y), 2.0 * (y * z + w * x), w * w - x * x - y * y + z * z)),
+    ))
+
+def _kabsch_rotation_horn_jacobi_tpu(alignment_covariance: Array) -> Array:
+    """Proper SO(3) rotation from weighted A.T @ B covariance via Horn/Davenport cyclic Jacobi.
+
+    Portable pure FP32/FP64 JAX with zero SVD while-loop, zero host sync, and guaranteed
+    ``det(R) = +1``. Matches ``V @ diag(1, 1, sign(det(V U.T))) @ U.T`` for column-vector
+    application ``(coordinates - center) @ rotation.T``. Falls back to 3x3 SVD only when
+    a non-zero covariance has an unresolved leading Davenport eigenvalue gap.
+    """
+    orig_dtype = alignment_covariance.dtype
+    work_dtype = jnp.float64 if orig_dtype == jnp.float64 else jnp.float32
+    cov = alignment_covariance.astype(work_dtype)
+    cov_scale = jnp.max(jnp.abs(cov))
+    is_zero_cov = cov_scale == 0.0
+    # Stop gradient through the max-abs scale so tiny covariances (e.g. 1e-22) never
+    # overflow 1/scale^2 into NaN reverse-mode gradients.
+    safe_cov_scale = jax.lax.stop_gradient(jnp.where(is_zero_cov, jnp.ones((), dtype=work_dtype), cov_scale))
+    cov_scaled = cov / safe_cov_scale
+    values_probe, _, _, _, _ = _horn_leading_eig(jax.lax.stop_gradient(_horn_k_matrix_from_cov(cov_scaled)))
+    sorted_vals = jnp.sort(values_probe)
+    gap = sorted_vals[-1] - sorted_vals[-2]
+    tie_tol = jnp.asarray(1e-5, dtype=work_dtype) * jnp.maximum(jnp.abs(sorted_vals[-1]), jnp.ones((), dtype=work_dtype))
+    near_tie = jax.lax.stop_gradient((~jnp.isfinite(gap)) | ((~is_zero_cov) & (gap <= tie_tol)))
+    rot = jax.lax.cond(near_tie, _kabsch_rotation_svd, _horn_rotation_from_cov, cov_scaled)
+    return rot.astype(orig_dtype)
+
 def kabsch(coordinates: Array, reference_coordinates: Array, alignment_weights: Array) -> tuple[Array, Array, Array]:
-    from bindcraft._apple import is_metal_backend, metal_requested
+    from bindcraft._engine.metal import is_metal_backend
 
     alignment_weight_sum = alignment_weights.sum() + 1e-08
     coordinate_center = (coordinates * alignment_weights[:, None]).sum(0) / alignment_weight_sum
     reference_center = (reference_coordinates * alignment_weights[:, None]).sum(0) / alignment_weight_sum
     alignment_covariance = jnp.where(alignment_weights.sum() > 0, alignment_matrix_product(((coordinates - coordinate_center) * alignment_weights[:, None]).T, reference_coordinates - reference_center), jnp.eye(3, dtype=coordinates.dtype))
-    if metal_requested() and is_metal_backend():
+    if is_metal_backend():
         from bindcraft._metal_alignment import rotation_from_covariance
         return rotation_from_covariance(alignment_covariance), coordinate_center, reference_center
-    left_vectors, _, right_vectors = jnp.linalg.svd(alignment_covariance)
-    rotation_determinant = jnp.sign(jnp.linalg.det(alignment_matrix_product(right_vectors.T, left_vectors.T)))
-    rotation = alignment_matrix_product(right_vectors.T * jnp.array([1.0, 1.0, rotation_determinant], dtype=coordinates.dtype), left_vectors.T)
+    if _use_horn_jacobi_kabsch():
+        rotation = _kabsch_rotation_horn_jacobi(alignment_covariance)
+    elif _horn_kabsch_enabled():
+        rotation = _kabsch_rotation_horn_jacobi_tpu(alignment_covariance)
+    else:
+        left_vectors, _, right_vectors = jnp.linalg.svd(alignment_covariance)
+        rotation_determinant = jnp.sign(jnp.linalg.det(alignment_matrix_product(right_vectors.T, left_vectors.T)))
+        rotation = alignment_matrix_product(right_vectors.T * jnp.array([1.0, 1.0, rotation_determinant], dtype=coordinates.dtype), left_vectors.T)
     return rotation, coordinate_center, reference_center
 
 RELAX_VDW_RADIUS_BY_ELEMENT: dict[str, float] = {'C': 1.7, 'N': 1.55, 'O': 1.52, 'S': 1.8}

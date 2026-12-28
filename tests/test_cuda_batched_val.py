@@ -1,5 +1,5 @@
 # Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.0
+# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
 """CUDA vmap batched validation: cascade compaction, template grouping, OOM ladder, isolation, and compile dedup."""
 from __future__ import annotations
 

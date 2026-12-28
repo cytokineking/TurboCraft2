@@ -1,5 +1,5 @@
 # Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.0
+# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
 """CUDA memory budget policy, OOM ladder, finite-grad guard, rollback, and sequence-opt parity tests."""
 from __future__ import annotations
 
@@ -14,7 +14,9 @@ import numpy as np
 import optax
 import pytest
 
-from bindcraft import _accel_cuda as cuda, trajectory as traj_mod
+from bindcraft._engine import cuda as cuda_engine
+from bindcraft.af import cuda_fallback
+from bindcraft import _gpu_memory as cuda, trajectory as traj_mod
 from bindcraft.af import accel
 from bindcraft.protein import AMINO_ACIDS, ATOM_INDEX, Protein, ResidueFlags, StructurePrediction
 from bindcraft.target_schedule import FixedTargetSchedule
@@ -44,7 +46,10 @@ def clean_cuda_policy(monkeypatch):
 @pytest.fixture
 def allocator(monkeypatch):
     stats = {"bytes_limit": 0, "bytes_in_use": 0}
-    monkeypatch.setattr(cuda.jax, "devices", lambda: [SimpleNamespace(memory_stats=lambda: stats)])
+    monkeypatch.setattr(cuda, "target_device", lambda: SimpleNamespace(memory_stats=lambda: stats))
+    monkeypatch.setattr(cuda_engine, "is_cuda_backend", lambda: True)
+    monkeypatch.setattr(cuda_engine, "cuda_compute_capability", lambda: (8, 0))
+    monkeypatch.setattr(cuda_engine, "native_trunk_enabled", lambda: False)
     monkeypatch.setattr(cuda, "is_cuda_backend", lambda: True)
     return stats
 
@@ -108,7 +113,7 @@ class _FakeAsyncModel:
 def test_worker_memory_budget_and_fit_limit(clean_cuda_policy, monkeypatch, allocator):
     from bindcraft import af2, design_workers
 
-    monkeypatch.setattr(af2._apple, "is_metal_backend", lambda: False)
+    monkeypatch.setattr(af2.metal_engine, "is_metal_backend", lambda: False)
     monkeypatch.setattr(af2.jax, "devices", lambda: [SimpleNamespace(memory_stats=lambda: allocator)])
     monkeypatch.setattr(design_workers, "visible_design_gpus", lambda: ["GPU-0"])
     allocator["bytes_limit"] = 0
@@ -128,13 +133,13 @@ def test_worker_memory_budget_and_fit_limit(clean_cuda_policy, monkeypatch, allo
 def test_budget_invariant_to_cached_cuda_async_mempool_reserved_bytes(clean_cuda_policy, monkeypatch, allocator):
     from bindcraft import af2, design_workers
 
-    monkeypatch.setattr(af2._apple, "is_metal_backend", lambda: False)
+    monkeypatch.setattr(af2.metal_engine, "is_metal_backend", lambda: False)
     monkeypatch.setattr(af2.jax, "devices", lambda: [SimpleNamespace(memory_stats=lambda: allocator)])
     monkeypatch.setattr(design_workers, "visible_design_gpus", lambda: ["GPU-0"])
     allocator["bytes_limit"] = 0
     allocator["bytes_in_use"] = int(2.4 * GIB)
     monkeypatch.setattr(cuda, "cuda_default_mempool_reserved_bytes", lambda: int(9.0 * GIB))
-    monkeypatch.setattr(cuda.subprocess, "run", lambda *a, **kw: SimpleNamespace(stdout="6656, 16384\n", returncode=0))
+    monkeypatch.setattr(cuda, "_query_nvidia_smi_rows", lambda *a, **kw: [("6656", "16384")])
     monkeypatch.setattr(design_workers, "design_gpu_memory_gb", lambda: {"GPU-0": (6.5, 16.0)})
     assert cuda.effective_cuda_vram_gib() == pytest.approx(12.0, abs=0.05)
     assert af2.worker_memory_budget_bytes() / GIB == pytest.approx(12.0, abs=0.05)
@@ -143,10 +148,13 @@ def test_budget_invariant_to_cached_cuda_async_mempool_reserved_bytes(clean_cuda
 def test_predict_oom_steps_down_subbatch_ladder_and_remembers(clean_cuda_policy, monkeypatch):
     from bindcraft import af2
 
-    monkeypatch.setattr(af2._apple, "is_metal_backend", lambda: False)
+    monkeypatch.setattr(af2.metal_engine, "is_metal_backend", lambda: False)
+    monkeypatch.setattr(cuda_engine, "is_cuda_backend", lambda: True)
+    monkeypatch.setattr(cuda_engine, "cuda_compute_capability", lambda: (8, 0))
+    monkeypatch.setattr(cuda_engine, "native_trunk_enabled", lambda: False)
     monkeypatch.setattr(cuda, "is_cuda_backend", lambda: True)
-    monkeypatch.setattr(cuda, "cueq_tri_attn_available", lambda: True)
-    monkeypatch.setattr(cuda, "recommended_cuda_unchunked_max_len", lambda *a, **kw: 768)
+    monkeypatch.setattr(cuda_fallback, "cueq_tri_attn_available", lambda: True)
+    monkeypatch.setattr(cuda_fallback, "recommended_cuda_unchunked_max_len", lambda *a, **kw: 768)
     monkeypatch.setattr(af2.af_data, "get_model_haiku_params", lambda **kw: {"p": jnp.zeros((1,))})
     monkeypatch.setattr(af2.af_model, "RunModel", lambda cfg, params=None, use_multimer=False: SimpleNamespace(config=cfg))
 
@@ -317,3 +325,128 @@ def test_kdtree_clashes_contacts_and_semigreedy_sampler_parity():
             st_f = sf.propose_sequence_mutation(sf.select_best_sequence(ls, {"complex": StructurePrediction(st_f["complex"], metrics)}))
         np.testing.assert_array_equal(np.asarray(st_f["complex"]["binder"].sequence), np.asarray(st_e["complex"]["binder"].sequence))
     np.testing.assert_array_equal(np.asarray(sf.key), np.asarray(se.key))
+
+
+def test_fit_widest_shard_cuda_oom_two_tier_reclaim(monkeypatch):
+    """Verify Tier-1 (cf-af2/async pool) and Tier-2 (epoch-safe ext-tape) compile-OOM recovery."""
+    import threading
+    from collections import OrderedDict
+    from bindcraft import _cfaf2_validator, _gpu_memory, af2 as af2_mod
+    from bindcraft._engine import cuda as cuda_engine
+
+    class _FakeExec:
+        def memory_analysis(self):
+            return None
+
+        def as_text(self):
+            return ""
+
+    class _FakeLowered:
+        def __init__(self, should_oom):
+            self._should_oom = should_oom
+
+        def compile(self):
+            if self._should_oom():
+                raise RuntimeError("Out of memory: FULL_EVO tape plan infeasible (status=3, est_bytes=5899660288, preset=1)")
+            return _FakeExec()
+
+    class _FakeJit:
+        def __init__(self, should_oom):
+            self._should_oom = should_oom
+
+        def lower(self, *args):
+            return _FakeLowered(self._should_oom)
+
+    def _make_model(oom_count_box):
+        m = af2_mod.AlphaFoldDesignModel.__new__(af2_mod.AlphaFoldDesignModel)
+        m._state_lock = threading.RLock()
+        m._tls = threading.local()
+        m.fast_kernels = True
+        m.use_remat = True
+        m.attention_backend = "cudnn"
+        m.requested_attention_backend = "cudnn"
+        m.subbatch_size = "auto"
+        m.model_families = {"model_1_multimer_v3": "multimer"}
+        m._param_tree_bytes = {"model_1_multimer_v3": 1e8}
+        m.tpu_kernel_config = ()
+        m.gradient_compile_cache = af2_mod._GradientCompileCache(4, on_evict=m._invalidate_grad_compile_key)
+        m.gradient_compile_cache.set("stale_key", object())
+        m._compiled_grad_exec_keys = af2_mod.CompiledModelCache(8)
+        m._compiled_grad_exec_keys.set(("stale_key", "s", "a"), object())
+        m._grad_fence_tokens = {("stale_key", "a"): (object(), 1)}
+        m.executed_lengths = {("stale_key", "a")}
+        m._prepared_grad_dispatches = OrderedDict({("k",): type("P", (), {"grad_compile_key": "stale_key"})()})
+        m._prepared_native_calls = OrderedDict()
+        m.shape_attention_backend = {"s": "cudnn"}
+        m.shape_subbatch_size = {"s": None}
+        m._shape_tri_attn_override = {}
+        m._shape_tpu_remat_override = {}
+        m.subbatch_ladder = lambda _n, _b: (None,)
+        m._effective_tpu_remat_policy = lambda _o=None: "auto"
+        m._retry_cuda_full_remat = lambda _m, _s: False
+
+        def _fake_compiled(*_a, **_kw):
+            def _should_oom():
+                if oom_count_box[0] > 0:
+                    oom_count_box[0] -= 1
+                    return True
+                return False
+            return _FakeJit(_should_oom)
+
+        m._compiled_sequence_gradients = _fake_compiled
+        return m
+
+    monkeypatch.setattr(cuda_engine, "is_cuda_backend", lambda: True)
+    monkeypatch.setattr(af2_mod.metal_engine, "is_metal_backend", lambda: False)
+    monkeypatch.setattr(af2_mod, "_default_backend_is_tpu_fail_closed", lambda: False)
+    monkeypatch.setattr(af2_mod, "_fits_monkeypatched", lambda: False)
+
+    # Case 1: Tier-1 idle cf-af2 shutdown recovers WITHOUT releasing ext tape or clearing grad cache.
+    events = {"cfaf2": 0, "ext_release": 0, "jax_clear": 0}
+    monkeypatch.setattr(_cfaf2_validator, "shutdown_all_servers", lambda: (events.__setitem__("cfaf2", events["cfaf2"] + 1) or 2))
+    monkeypatch.setattr(_gpu_memory, "cuda_default_mempool_reserved_bytes", lambda: 0)
+    monkeypatch.setattr(_gpu_memory, "trim_cuda_async_mempool", lambda _n=0: True)
+    monkeypatch.setattr(cuda_engine, "external_tape_mapped_bytes", lambda: 23 << 30)
+    monkeypatch.setattr(cuda_engine, "release_external_tape_pool", lambda: (events.__setitem__("ext_release", events["ext_release"] + 1) or True))
+    monkeypatch.setattr(af2_mod.jax, "clear_caches", lambda: events.__setitem__("jax_clear", events["jax_clear"] + 1))
+
+    m1 = _make_model([1])
+    _, rec1 = m1._fit_widest_shard("model_1_multimer_v3", (), (), {}, (), ("sig",), "cudnn", 288, 288, allow_ext_tape_release=True)
+    assert events == {"cfaf2": 1, "ext_release": 0, "jax_clear": 0}
+    assert "stale_key" in m1.gradient_compile_cache.compiled_functions
+    assert any(ev.get("event") == "compile_oom_cuda_idle_reclaim" for ev in rec1.fallback_history)
+
+    # Case 2: Tier-2 releases ext tape & clears stale grad caches when Tier-1 frees nothing.
+    events2 = {"ext_release": 0, "jax_clear": 0}
+    monkeypatch.setattr(_cfaf2_validator, "shutdown_all_servers", lambda: 0)
+    monkeypatch.setattr(cuda_engine, "release_external_tape_pool", lambda: (events2.__setitem__("ext_release", events2["ext_release"] + 1) or True))
+    monkeypatch.setattr(af2_mod.jax, "clear_caches", lambda: events2.__setitem__("jax_clear", events2["jax_clear"] + 1))
+
+    m2 = _make_model([1])
+    _, rec2 = m2._fit_widest_shard("model_1_multimer_v3", (), (), {}, (), ("sig",), "cudnn", 288, 288, allow_ext_tape_release=True)
+    assert events2 == {"ext_release": 1, "jax_clear": 1}
+    assert len(m2.gradient_compile_cache.compiled_functions) == 0
+    assert len(m2._compiled_grad_exec_keys.compiled_functions) == 0
+    assert len(m2.executed_lengths) == 0
+    assert any(ev.get("event") == "compile_oom_cuda_ext_tape_reclaim" for ev in rec2.fallback_history)
+
+    # Case 3: Background compile (allow_ext_tape_release=False) MUST NOT shut down cf-af2,
+    # release ext tape, or clear cache.
+    events3 = {"cfaf2": 0, "ext_release": 0}
+    monkeypatch.setattr(_cfaf2_validator, "shutdown_all_servers", lambda: (events3.__setitem__("cfaf2", events3["cfaf2"] + 1) or 2))
+    monkeypatch.setattr(cuda_engine, "release_external_tape_pool", lambda: (events3.__setitem__("ext_release", events3["ext_release"] + 1) or True))
+    m3 = _make_model([5])
+    with pytest.raises(RuntimeError, match="ran out of memory"):
+        m3._fit_widest_shard("model_1_multimer_v3", (), (), {}, (), ("sig",), "cudnn", 288, 288, allow_ext_tape_release=False)
+    assert events3 == {"cfaf2": 0, "ext_release": 0}
+    assert "stale_key" in m3.gradient_compile_cache.compiled_functions
+
+    # Verify effective_cuda_vram_gib() adds back our own mapped ext_tape bytes (never mistaken for a co-tenant).
+    monkeypatch.setattr(_gpu_memory, "is_cuda_backend", lambda: True)
+    monkeypatch.setattr(_gpu_memory, "target_device", lambda: type("D", (), {"local_hardware_id": 0, "memory_stats": lambda self: {"bytes_limit": 0, "bytes_in_use": 3 << 30}})())
+    monkeypatch.setattr(_gpu_memory, "cuda_default_mempool_reserved_bytes", lambda: 4 << 30)
+    monkeypatch.setattr(_gpu_memory, "external_tape_mapped_bytes", lambda: 22 << 30)
+    monkeypatch.setattr(_gpu_memory, "_query_nvidia_smi_rows", lambda *_a, **_kw: [["4096", "32768"]])
+    monkeypatch.delenv("XLA_PYTHON_CLIENT_MEM_FRACTION", raising=False)
+    monkeypatch.delenv("XLA_CLIENT_MEM_FRACTION", raising=False)
+    assert _gpu_memory.effective_cuda_vram_gib() == pytest.approx(24.0, abs=0.05)

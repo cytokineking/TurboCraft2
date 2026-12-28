@@ -1,6 +1,6 @@
 # Portions Copyright (c) 2026 Martin Pacesa, University of Zurich, and the BindCraft2 contributors (see LICENSES/BindCraft2-SAL.txt).
 # Modifications and additions Copyright (c) 2026 Ariax Bio, LLC (see LICENSE).
-# SPDX-License-Identifier: LicenseRef-BindCraft2-SAL AND LicenseRef-AriaxBio-SAL-1.0
+# SPDX-License-Identifier: LicenseRef-BindCraft2-SAL AND LicenseRef-AriaxBio-SAL-1.1
 import math
 import os
 import tomllib
@@ -128,7 +128,7 @@ def redesigns_kept(kept_candidates: tuple[tuple[int, float], ...], accepted_coun
     return f'  {accepted_count} of {candidate_count} redesigns passed, keeping the best {len(kept_candidates)} by {metric}: {ranked}'
 
 def campaign_metadata_written(version: str, settings_path: str, metadata_path: str) -> str:
-    return f'campaign metadata: {version} | settings {settings_path} | written {metadata_path}'
+    return f'campaign metadata: settings {settings_path} | {os.path.basename(metadata_path)}'
 
 def scaffold_name(settings: dict) -> str:
     return os.path.splitext(os.path.basename(str(settings.get('binder_scaffold') or '')))[0]
@@ -152,7 +152,7 @@ def trajectory_design_label(settings: dict, target_objectives: tuple[str, ...]=(
 def trajectory_already_designed(design: str) -> str:
     return f'  skipped: {design} is already designed in this folder'
 
-def campaign_header(campaign: str, settings: dict, chain_residues: dict[str, dict[str, int]], losses: dict, targets: tuple=()) -> tuple[str, ...]:
+def campaign_header(campaign: str, settings: dict, chain_residues: dict[str, dict[str, int]], losses: dict, targets: tuple=(), *, early_exit_explicit: bool=False) -> tuple[str, ...]:
     lines = [VERSION, f'campaign {campaign}']
     scaffold, copies = scaffold_name(settings), int(settings.get('copies', 1) or 1)
     lengths = list(sampled_binder_lengths(settings))
@@ -182,7 +182,8 @@ def campaign_header(campaign: str, settings: dict, chain_residues: dict[str, dic
     from bindcraft.early_exit import DEFAULT_EARLY_EXIT_MODE, resolve_early_exit_plan
     if settings.get('early_exit', DEFAULT_EARLY_EXIT_MODE) not in (None, False, 'off'):
         ee_plan = resolve_early_exit_plan(settings, tuple(targets))
-        lines.append(f'early_exit {ee_plan.describe()}')
+        if ee_plan.effective_mode != 'bypassed' or early_exit_explicit:
+            lines.append(f'early_exit {ee_plan.describe()}')
     filters = acceptance_filters(settings)
     if filters:
         lines.append('filters ' + ', '.join(filters))

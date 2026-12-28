@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.0
+# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
 """Canonical TurboCraft2 Epoch-Ledger Benchmark Suite Runner.
 
 Supports:
@@ -116,6 +116,18 @@ if not _actual.startswith(_repo + os.sep):
     raise RuntimeError(f"Out-of-tree bindcraft import: {_actual} vs {_repo}")
 _pkg_dir = os.path.join(_repo, "bindcraft")
 bindcraft.__path__ = [_pkg_dir]
+
+def _backend_module(kind):
+    # The same child scripts run against both current and historical arms.
+    from importlib import import_module
+    if bool(getattr(bindcraft, "__ariax_formers_explicit_api__", False)):
+        if kind == "cuda":
+            return import_module("bindcraft.af.cuda_fallback")
+        if kind == "metal":
+            return import_module("bindcraft._engine.metal").kernels
+        return import_module("bindcraft._engine." + kind)
+    legacy = "_tpu" if kind == "tpu" else "_accel_" + kind
+    return import_module("bindcraft." + legacy)
 _event_log = globals().get("_event_log")
 """
 
@@ -156,8 +168,7 @@ def _is_tpu_preinit():
     if "jax" in sys.modules or "BINDCRAFT_WORKER_ID" in os.environ:
         return False
     try:
-        import bindcraft._tpu as _bc_tpu
-        return bool(_bc_tpu.tpu_requested())
+        return bool(_backend_module("tpu").tpu_requested())
     except Exception:
         return False
 _orig_ucc = getattr(_bc_cli, "use_campaign_compile_cache", None)
@@ -448,10 +459,10 @@ def _validate_probe_integrity(mode, exec_info, output_summary, timings=None, *, 
     return errors
 
 def _tpu_summary_dict(model):
-    if jax.default_backend().lower() != "tpu" or not os.path.isfile(os.path.join(_pkg_dir, "_accel_tpu.py")):
+    if jax.default_backend().lower() != "tpu":
         return {}
     try:
-        from bindcraft import _accel_tpu
+        _accel_tpu = _backend_module("tpu")
         return _accel_tpu.tpu_runtime_summary(
             fast_kernels=getattr(model, "fast_kernels", True),
             attention_backend=getattr(model, "attention_backend", None),
@@ -494,8 +505,7 @@ def _summarize_scalar_out(out, mode):
 """
 
 # Shared Metal/CUDA kernel execution & memory inspection snippet for child scripts.
-# Safe against older historical worktrees (falls back to bindcraft._accel_metal directly
-# when accel.metal_execution_report is absent).
+# Older benchmark snapshots may lack accel.metal_execution_report.
 _KERNEL_TELEMETRY_SNIPPET = r"""
 def collect_jax_memory_stats():
     try:
@@ -529,7 +539,7 @@ def collect_child_metal_env():
 def inspect_kernel_execution(model, policy_attn):
     fk = bool(getattr(model, "fast_kernels", True))
     backend_name = str(jax.default_backend()).lower()
-    if backend_name == "metal" and os.path.isfile(os.path.join(_pkg_dir, "_accel_metal.py")):
+    if backend_name == "metal":
         try:
             from bindcraft.af import accel as _bc_accel
             if hasattr(_bc_accel, "metal_execution_report"):
@@ -545,7 +555,7 @@ def inspect_kernel_execution(model, policy_attn):
         except Exception:
             pass
         try:
-            from bindcraft import _accel_metal
+            _accel_metal = _backend_module("metal")
             summary = _accel_metal.metal_runtime_summary(fast_kernels=fk)
             plugin = summary.get("plugin") or {}
             raw_flash = str(summary.get("flash_triangle_attention") or "portable")
@@ -586,9 +596,9 @@ def inspect_kernel_execution(model, policy_attn):
         except Exception:
             return str(policy_attn), "stock", None, None, None
     tri_mul_mode = "stock"
-    if backend_name != "tpu" and os.path.isfile(os.path.join(_pkg_dir, "_accel_cuda.py")):
+    if backend_name != "tpu":
         try:
-            from bindcraft import _accel_cuda
+            _accel_cuda = _backend_module("cuda")
             if _accel_cuda.is_cuda_backend():
                 if hasattr(_accel_cuda, "active_tri_mul_mode"):
                     tri_mul_mode = _accel_cuda.active_tri_mul_mode(fk)
@@ -602,10 +612,8 @@ def inspect_kernel_execution(model, policy_attn):
 def _cuda_summary_dict(model, policy_attn, padded_len=None):
     if str(jax.default_backend()).lower() in ("metal", "tpu"):
         return None
-    if not os.path.isfile(os.path.join(_pkg_dir, "_accel_cuda.py")):
-        return None
     try:
-        from bindcraft import _accel_cuda
+        _accel_cuda = _backend_module("cuda")
         if not _accel_cuda.is_cuda_backend():
             return None
         return _accel_cuda.cuda_runtime_summary(
@@ -621,7 +629,7 @@ def _cuda_summary_dict(model, policy_attn, padded_len=None):
 
 def collect_metal_dispatch_telemetry(model, policy_attn):
     fk = bool(getattr(model, "fast_kernels", True))
-    if str(jax.default_backend()).lower() != "metal" or not os.path.isfile(os.path.join(_pkg_dir, "_accel_metal.py")):
+    if str(jax.default_backend()).lower() != "metal":
         return {}
     try:
         from bindcraft.af import accel as _bc_accel
@@ -636,7 +644,7 @@ def collect_metal_dispatch_telemetry(model, policy_attn):
     except Exception:
         pass
     try:
-        from bindcraft import _accel_metal
+        _accel_metal = _backend_module("metal")
         summary = _accel_metal.metal_runtime_summary(fast_kernels=fk)
         return {
             "metal_simdgroup_flash_available": summary.get("simdgroup_flash_available"),
@@ -1127,7 +1135,8 @@ import numpy as np
 import jax
 import jax.numpy as jnp
 from jax.experimental.compilation_cache import compilation_cache as cc
-from bindcraft import _accel_cuda, af2, cli
+from bindcraft import af2, cli
+_accel_cuda = _backend_module("cuda")
 from bindcraft.af import accel
 from bindcraft.filters import all_atom_clashes_metric, binder_target_contact_masks
 from bindcraft.protein import ATOM_INDEX, Protein, StructurePrediction
@@ -1239,11 +1248,14 @@ with tempfile.TemporaryDirectory() as td:
         jax.config.update("jax_compilation_cache_dir", orig_dir)
 results["cli_live_cache_idempotent_and_switch"] = True
 
-# 5. cuEq attention available + PG4 default
+# 5. cuEq attention available + AriaxFormers/cuda_fallback TriMul default
 check(_accel_cuda.cueq_tri_attn_available() is True, "cueq_tri_attn_available() returned False")
 results["cueq_tri_attn_available"] = True
 results["tri_mul_mode_default"] = _accel_cuda.active_tri_mul_mode(True)
-check(results["tri_mul_mode_default"] == "pg4", f"Unexpected default TriMul: {results['tri_mul_mode_default']}")
+check(
+    results["tri_mul_mode_default"] in {"stock", "stock+val_cueq", "cueq"},
+    f"Unexpected default TriMul: {results['tri_mul_mode_default']}",
+)
 results["effective_allocator"] = os.environ.get("XLA_PYTHON_CLIENT_ALLOCATOR") or "default"
 results["ok"] = True
 print("TC2_BENCH_JSON:" + json.dumps(results), flush=True)

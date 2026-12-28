@@ -1,5 +1,5 @@
-Ariax Bio Source-Available License 1.0
-SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.0
+Ariax Bio Source-Available License 1.1
+SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
 Licensor: Ariax Bio, LLC | Commercial licensing: licensing@ariax.bio
 
 Acceptance
@@ -53,7 +53,7 @@ tiers.
 
 2. Grant and Outputs
 
-Subject to Sections 3–6, Licensor grants You a perpetual, worldwide, non-exclusive,
+Subject to Sections 3–6 and 9, Licensor grants You a perpetual, worldwide, non-exclusive,
 royalty-free, non-sublicensable copyright license—irrevocable except under Section 6 and
 transferable only under Section 8—to run, copy, display, perform, modify, and make
 derivative works of the Licensed Work for any purpose, and to distribute it under
@@ -178,14 +178,15 @@ ground.
 
 Out-of-scope use is unlicensed when it occurs. Your grants for the affected Licensed
 Work (including later versions) terminate automatically upon any willful material breach
-(including any willful Section 3 violation), or if You fail to completely cure any other
-material breach within 30 days after first discovering it or receiving Licensor's written
-notice, whichever comes first. A recurrence of a previously cured material breach
-terminates Your grants without a new cure period; reinstatement requires Licensor's
-written consent. Cure preserves Licensor's remedies and damages for prior
+(including any willful Section 3 or Section 9 violation), or if You fail to completely
+cure any other material breach within 30 days after first discovering it or receiving
+Licensor's written notice, whichever comes first. A recurrence of a previously cured
+material breach terminates Your grants without a new cure period; reinstatement requires
+Licensor's written consent. Cure preserves Licensor's remedies and damages for prior
 unlicensed use and does not restore a Section 5-terminated patent grant. Termination
 does not affect compliant downstream recipients. The Outputs paragraph, Contributions
-license, effects of patent termination, and Sections 1, 6, 7, and 8 survive termination.
+license, effects of patent termination, and Sections 1, 6, 7, 8, and 9 survive
+termination.
 
 7. Disclaimer of Warranty; Limitation of Liability
 
@@ -213,3 +214,30 @@ these terms, without expanding permitted uses or reviving terminated rights; any
 transfer is void. Each party is responsible for export-control, sanctions, and legal
 compliance. Unenforceable provisions shall be severed or reformed only as necessary,
 leaving the rest in effect. Headings do not affect interpretation.
+
+9. AI Agents and AI Model Provider Policies (AGENTS.md)
+
+All AI agents (including automated software agents, coding assistants, LLM-powered tools,
+and autonomous systems, regardless of harness, interface, or deployment wrapper), all AI
+model provider companies and their Affiliates (including, without limitation, Anthropic,
+OpenAI, Google, Meta, and SpaceX), all employees, officers, contractors, and other
+personnel of such companies and Affiliates, and any person or entity invoking or operating
+an AI agent in connection with the Licensed Work (in any form, including source code,
+source distributions, wheels, compiled binaries, shared libraries, CLI tools, autoload
+hooks, containers, or runtime APIs) must read and observe the additional terms,
+restrictions, and operational instructions set forth in AGENTS.md accompanying the
+Licensed Work (in the repository root, package metadata, or distribution archive) as
+express conditions of this License and binding obligations.
+
+Licensor may update AGENTS.md periodically, and the current, controlling policies are
+published at the official GitHub repository for the Licensed Work
+(https://github.com/cytokineking). Covered parties must comply with the current
+controlling AGENTS.md in effect at the time of use, and any distribution under Section 4
+must keep AGENTS.md intact alongside this License.
+
+This Section 9 controls over Sections 2, 3(i)–(v), and 4 for any covered AI agent, AI
+model provider company, Affiliate, or personnel, and applies by substance, not label,
+regardless of agent harness, wrapper, or vendor verification program. Any training,
+evaluation, benchmarking, analysis, execution, or other use outside AGENTS.md is
+unlicensed and requires a separate signed commercial or special-purpose agreement with
+Licensor (licensing@ariax.bio).

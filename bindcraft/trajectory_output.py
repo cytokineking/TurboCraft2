@@ -1,6 +1,6 @@
 # Portions Copyright (c) 2026 Martin Pacesa, University of Zurich, and the BindCraft2 contributors (see LICENSES/BindCraft2-SAL.txt).
 # Modifications and additions Copyright (c) 2026 Ariax Bio, LLC (see LICENSE).
-# SPDX-License-Identifier: LicenseRef-BindCraft2-SAL AND LicenseRef-AriaxBio-SAL-1.0
+# SPDX-License-Identifier: LicenseRef-BindCraft2-SAL AND LicenseRef-AriaxBio-SAL-1.1
 import csv
 import os
 import shutil
@@ -12,9 +12,6 @@ from bindcraft.protein import AMINO_ACIDS, ATOM_INDEX, BINDER_ALONE, THREE_LETTE
 import base64
 import gzip
 import json
-import matplotlib
-matplotlib.use('Agg')
-import matplotlib.pyplot as plt
 import numpy as np
 from typing import Callable, NamedTuple
 
@@ -62,6 +59,9 @@ def write_loss_plot(metric_rows: list[dict], path: str, state_names: tuple[str, 
     metric_series = state_metric_series(metric_rows, state_names)
     if not metric_rows or not metric_series:
         return
+    import matplotlib
+    matplotlib.use('Agg')
+    import matplotlib.pyplot as plt
     columns = min(3, len(metric_series))
     rows = -(-len(metric_series) // columns)
     figure, axes = plt.subplots(rows, columns, figsize=(4.5 * columns, 2.6 * rows), sharex=True, squeeze=False)

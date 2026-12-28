@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.0
+# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
 """Deterministic non-degenerate IEEE-FP32-oracle VJP parity probe for TurboCraft2.
 
 Compares TC2 fast-kernel candidates against an isolated stock IEEE-FP32 AlphaFold2
@@ -45,8 +45,6 @@ def _configure_env(is_ref: bool, fast_kernels: bool, remat_mode: str | None, tai
         os.environ["BC2_FAST_KERNELS"] = "0"
         os.environ["BC2_BF16_WEIGHT_RESIDENCY"] = "0"
         os.environ["BC2_CUDA_SM90_CUDNN_TRI_ATTN"] = "0"
-        os.environ["BC2_CUDA_LN_IMPL"] = "stock"
-        os.environ["BC2_CUDA_FUSED_TRANSITION"] = "0"
         os.environ["BC2_CUDA_TRI_MUL_IMPL"] = "stock"
         os.environ["BC2_CUDA_BF16_PAIR_OUTPUT"] = "0"
     else:
@@ -350,7 +348,11 @@ def _eval_padded_vjp(
         pad_leak_rel = float(np.linalg.norm(pad_grad) / max(real_norm, 1e-12)) if pad_grad.size else 0.0
         real_idx = np.asarray(aux["real_pos"], dtype=np.int32)
 
-        from bindcraft import _accel_cuda
+        import bindcraft
+        if bool(getattr(bindcraft, "__ariax_formers_explicit_api__", False)):
+            from bindcraft.af import cuda_fallback as _accel_cuda
+        else:  # Historical benchmark arm.
+            from bindcraft import _accel_cuda
         cuda_sum = _accel_cuda.cuda_runtime_summary(
             fast_kernels=bool(model.fast_kernels),
             attention_backend=attention_backend,

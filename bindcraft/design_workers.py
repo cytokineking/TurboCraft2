@@ -1,6 +1,7 @@
 # Portions Copyright (c) 2026 Martin Pacesa, University of Zurich, and the BindCraft2 contributors (see LICENSES/BindCraft2-SAL.txt).
 # Modifications and additions Copyright (c) 2026 Ariax Bio, LLC (see LICENSE).
-# SPDX-License-Identifier: LicenseRef-BindCraft2-SAL AND LicenseRef-AriaxBio-SAL-1.0
+# SPDX-License-Identifier: LicenseRef-BindCraft2-SAL AND LicenseRef-AriaxBio-SAL-1.1
+from bindcraft._engine import metal as metal_engine
 import ctypes
 import json
 import math
@@ -64,15 +65,16 @@ def selected_design_gpus(gpu_ids: str | int | list | None=None) -> list[str]:
     requested = [str(device).strip() for device in named if str(device).strip()]
     missing = [device for device in requested if device not in aliases]
     if missing:
-        raise ValueError(f'requested GPUs {missing} are not visible to this process')
+        from bindcraft.preflight import CampaignPreflightError
+        raise CampaignPreflightError(f'requested GPUs {missing} are not visible to this process')
     return list(dict.fromkeys(aliases[device] for device in requested))
 
 def visible_design_tpus() -> list[str]:
     parent_chips = os.environ.get('BINDCRAFT_TPU_PARENT_CHIPS', '').strip()
     if parent_chips:
         return [tok.strip() for tok in parent_chips.split(',') if tok.strip()]
-    from bindcraft import _tpu
-    return _tpu.visible_tpu_chips()
+    from bindcraft._engine import tpu as tpu_platform
+    return tpu_platform.visible_tpu_chips()
 
 def selected_design_tpus(tpu_ids: str | int | list | None=None) -> list[str]:
     chips = visible_design_tpus()
@@ -81,10 +83,11 @@ def selected_design_tpus(tpu_ids: str | int | list | None=None) -> list[str]:
         return chips
     if os.environ.get('BINDCRAFT_TPU_SINGLE_CHIP_RESOLVED', '').strip() == '1' and len(chips) == 1:
         return chips
-    from bindcraft import _tpu
-    selected, missing = _tpu.resolve_tpu_chip_selection(chips, tpu_ids)
+    from bindcraft._engine import tpu as tpu_platform
+    selected, missing = tpu_platform.resolve_tpu_chip_selection(chips, tpu_ids)
     if missing:
-        raise ValueError(f'requested TPU chips {missing} are not visible to this process')
+        from bindcraft.preflight import CampaignPreflightError
+        raise CampaignPreflightError(f'requested TPU chips {missing} are not visible to this process')
     return selected
 
 def design_gpu_memory_gb() -> dict[str, tuple[float, float]]:
@@ -141,13 +144,12 @@ def _env_positive_int(env: Mapping[str, str], name: str) -> int | None:
     return val if val > 0 else None
 
 def _metal_backend_selected() -> bool:
-    from bindcraft import _apple
-    return _apple.metal_requested()
+    return metal_engine.metal_requested()
 
 def _total_and_available_ram_gib() -> tuple[float | None, float | None]:
     if sys.platform == 'darwin':
         try:
-            from bindcraft import _metal_memory_policy as mem_policy
+            from bindcraft._engine.metal import memory as mem_policy
             snap = mem_policy.query_unified_memory()
             if snap.total_bytes > 0:
                 avail_bytes = max(0, snap.total_bytes - snap.claimed_bytes)
@@ -189,7 +191,9 @@ def _metal_budget_decision(
     available_ram_gib: float | None=None,
     env: Mapping[str, str] | None=None,
 ):
-    from bindcraft import _metal_memory_policy as mem_policy
+    from bindcraft._engine.metal import memory as mem_policy
+    if mem_policy is None:
+        return None
 
     environ = os.environ if env is None else env
     planner_env = {k: str(v) for k, v in environ.items() if k != 'METALJAX_MEM_BUDGET_MB'}
@@ -398,8 +402,8 @@ def worker_cpu_slices(worker_count: int) -> list[list[int]]:
 PACKED_LAUNCH_STAGGER_SECONDS = 0.0
 
 def design_worker_launch_stagger(settings: dict) -> float:
-    from bindcraft import _tpu
-    if _tpu.tpu_requested() or os.environ.get('BINDCRAFT_TPU_PARENT_CHIPS', '').strip():
+    from bindcraft._engine import tpu as tpu_platform
+    if tpu_platform.tpu_requested() or os.environ.get('BINDCRAFT_TPU_PARENT_CHIPS', '').strip():
         tpu_stagger = os.environ.get('BC2_TPU_WORKER_STAGGER', '')
         if tpu_stagger.strip() != '':
             return max(0.0, float(tpu_stagger))
@@ -457,8 +461,8 @@ def _plan_tpu_design_workers(settings: dict, residue_count: int | None=None, tra
     return plan
 
 def plan_design_workers(settings: dict, residue_count: int | None=None, trajectory_budget: int | None=None) -> list[dict]:
-    from bindcraft import _tpu
-    if os.environ.get('BINDCRAFT_TPU_PARENT_CHIPS', '').strip() or _tpu.tpu_requested():
+    from bindcraft._engine import tpu as tpu_platform
+    if os.environ.get('BINDCRAFT_TPU_PARENT_CHIPS', '').strip() or tpu_platform.tpu_requested():
         return _plan_tpu_design_workers(settings, residue_count, trajectory_budget)
     gpus = selected_design_gpus(os.environ.get('BINDCRAFT_GPU_IDS', settings.get('gpu_ids')))
     if not gpus and _metal_backend_selected():
@@ -692,18 +696,19 @@ def launch_design_workers(plan: list[dict], log_directory: str, worker_command: 
                         else:
                             environment['JAX_PLATFORMS'] = orig_jp
                 elif is_metal_worker:
-                    from bindcraft import _metal_memory_policy as mem_policy
-                    mem_policy.strip_auto_mlx_cbuf_env(environment)
-                    worker_res = worker.get('residue_count') or None
-                    if worker_res:
-                        try:
-                            cbuf_updates = mem_policy.resolve_cbuf_env(env=environment, residue_count=int(worker_res))
-                        except ValueError:
-                            cbuf_updates = mem_policy.resolve_cbuf_env(env=environment, profile=mem_policy.DEFAULT_CBUF_PROFILE)
-                        if cbuf_updates:
-                            environment.update(cbuf_updates)
-                            environment[mem_policy.AUTO_MLX_CBUF_ENV] = '1'
-                            environment[mem_policy.AUTO_MLX_CBUF_KEYS_ENV] = ','.join(sorted(cbuf_updates))
+                    from bindcraft._engine.metal import memory as mem_policy
+                    if mem_policy is not None:
+                        mem_policy.strip_auto_mlx_cbuf_env(environment)
+                        worker_res = worker.get('residue_count') or None
+                        if worker_res:
+                            try:
+                                cbuf_updates = mem_policy.resolve_cbuf_env(env=environment, residue_count=int(worker_res))
+                            except ValueError:
+                                cbuf_updates = mem_policy.resolve_cbuf_env(env=environment, profile=mem_policy.DEFAULT_CBUF_PROFILE)
+                            if cbuf_updates:
+                                environment.update(cbuf_updates)
+                                environment[mem_policy.AUTO_MLX_CBUF_ENV] = '1'
+                                environment[mem_policy.AUTO_MLX_CBUF_KEYS_ENV] = ','.join(sorted(cbuf_updates))
                     environment['TC2_METAL_WORKER_COUNT'] = str(worker.get('metal_worker_count', len(plan)))
                     if worker.get('metal_budget_mb'):
                         environment['METALJAX_MEM_BUDGET_MB'] = str(int(worker['metal_budget_mb']))

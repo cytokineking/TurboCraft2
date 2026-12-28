@@ -34,7 +34,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 """
 
-import os
+from bindcraft._engine import kernel_env
 
 import jax
 import jax.numpy as jnp
@@ -44,7 +44,7 @@ _GAP_EPS = 1e-6
 
 def _align_impl() -> str:
     """Return active 4x4 symmetric eigensolver backend ('eigh' default, or 'jacobi')."""
-    raw = os.environ.get("TC2_METAL_ALIGN_IMPL", "eigh").strip().lower() or "eigh"
+    raw = kernel_env("TC2_METAL_ALIGN_IMPL", "eigh").strip().lower() or "eigh"
     if raw not in ("eigh", "jacobi"):
         raise ValueError(
             f"Unsupported TC2_METAL_ALIGN_IMPL={raw!r}; expected 'eigh' or 'jacobi'."

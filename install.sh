@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Portions Copyright (c) 2026 Martin Pacesa, University of Zurich, and the BindCraft2 contributors (see LICENSES/BindCraft2-SAL.txt).
 # Modifications and additions Copyright (c) 2026 Ariax Bio, LLC (see LICENSE).
-# SPDX-License-Identifier: LicenseRef-BindCraft2-SAL AND LicenseRef-AriaxBio-SAL-1.0
+# SPDX-License-Identifier: LicenseRef-BindCraft2-SAL AND LicenseRef-AriaxBio-SAL-1.1
 # Install TurboCraft2 (an independent accelerated fork derived from BindCraft2):
 #   bash install.sh [metal|cuda13|cuda12|rocm|tpu] [--no-weights] [--no-mol1] [--no-cf-af2] [--no-backend-check]
 # Native Apple Silicon defaults to metal; elsewhere the accelerator is read off the driver.
@@ -168,9 +168,9 @@ if macos_major < 14:
 darwin_parts = [int(p) for p in platform.release().split(".") if p.isdigit()]
 darwin_ver = tuple((darwin_parts + [0, 0])[:2])
 if darwin_ver >= (25, 6):
-    wheel_hint = "metaljax 0.11.9+fbc7 (macOS 26.6.2+, vendored MLX minos 26.6.2)"
+    wheel_hint = "metaljax 0.11.9+fbc8 (macOS 26.6.2+, vendored MLX minos 26.6.2)"
     if tuple((ver_parts + [0, 0, 0])[:3]) < (26, 6, 2):
-        sys.exit(f"turbocraft2: detected macOS {platform.mac_ver()[0]} (Darwin {platform.release()}); metaljax 0.11.9+fbc7 requires macOS 26.6.2 or newer — please update macOS before installing")
+        sys.exit(f"turbocraft2: detected macOS {platform.mac_ver()[0]} (Darwin {platform.release()}); metaljax 0.11.9+fbc8 requires macOS 26.6.2 or newer — please update macOS before installing")
 else:
     wheel_hint = "metaljax 0.11.9+fbc3 (macOS 14-15 / 26.0-26.5)"
 print(f"turbocraft2: Apple Silicon Darwin {platform.release()} -> {wheel_hint}")'

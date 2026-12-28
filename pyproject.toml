@@ -1,8 +1,9 @@
 [project]
 name = "turbocraft2"
-version = "1.4.0"
+version = "2.0.0"
 description = "TurboCraft2: independent CUDA + Cloud TPU + Apple Silicon accelerated fork derived from BindCraft2"
-license-files = ["LICENSE", "NOTICE", "LICENSES/*"]
+license = "LicenseRef-AriaxBio-SAL-1.1"
+license-files = ["LICENSE", "AGENTS.md", "NOTICE", "LICENSES/*"]
 requires-python = ">=3.12"
 dependencies = [
     "jax>=0.11,<0.12",
@@ -27,38 +28,45 @@ bindcraft = "bindcraft.cli:main"
 # does not ride along with it: cuequivariance-jax is pure python and its fused kernels come from
 # ops + jax-ops wheels built against one CUDA major version, so each extra names the matching pair.
 cuda12 = [
+    "ariax-formers>=1.0.0",
     "jax[cuda12]>=0.11,<0.12",
     "cuequivariance-jax>=0.14,<1.0",
     "cuequivariance-ops-cu12>=0.14,<1.0",
     "cuequivariance-ops-jax-cu12>=0.14,<1.0",
 ]
 cuda13 = [
+    "ariax-formers>=1.0.0",
     "jax[cuda13]>=0.11,<0.12",
     "cuequivariance-jax>=0.14,<1.0",
     "cuequivariance-ops-cu13>=0.14,<1.0",
     "cuequivariance-ops-jax-cu13>=0.14,<1.0",
 ]
 rocm = ["jax[rocm7-local]>=0.11,<0.12"]
-tpu = ["jax[tpu]>=0.11,<0.12", "zstandard>=0.22"]
+tpu = [
+    "ariax-formers>=1.0.0",
+    "jax[tpu]>=0.11,<0.12",
+    "zstandard>=0.22",
+]
 # Native Apple Silicon Metal support: Darwin >= 25.6 (macOS 26.6.2+, vendored MLX minos 26.6.2;
-# M5 NAX + fbc7 super-kernels & T-batched FFI) uses metaljax 0.11.9+fbc7;
+# M5 NAX + fbc8 native trunk/IPA/template/LowerCache & T-batched FFI) uses metaljax 0.11.9+fbc8;
 # Darwin 23.0-25.5 (macOS 14-15 and 26.0-26.5) uses 0.11.9+fbc3.
 metal = [
+    "ariax-formers>=1.0.0",
     "jax==0.11.2",
     "jaxlib==0.11.2",
-    "metaljax @ https://github.com/cytokineking/metaljax/releases/download/v0.11.9-fbc7/metaljax-0.11.9+fbc7-py3-none-macosx_26_0_arm64.whl#sha256=5ba7a7d206b23899cfd8d6d79859540e4517749c06ced1a96a0756c30b27a957 ; sys_platform == 'darwin' and platform_machine == 'arm64' and platform_release >= '25.6'",
+    "metaljax @ https://github.com/cytokineking/metaljax/releases/download/v0.11.9-fbc8/metaljax-0.11.9+fbc8-py3-none-macosx_26_0_arm64.whl#sha256=4c3767ea111b92d4cc82c68ee6ca76752f635c91123361e4f61805ee786f225c ; sys_platform == 'darwin' and platform_machine == 'arm64' and platform_release >= '25.6'",
     "metaljax @ https://github.com/cytokineking/metaljax/releases/download/v0.11.9-fbc3/metaljax-0.11.9+fbc3-py3-none-macosx_14_0_arm64.whl#sha256=0fa13c5def15e89024c624b81f5537492d269c6cb209602a5ba1e00baf25faa2 ; sys_platform == 'darwin' and platform_machine == 'arm64' and platform_release >= '23' and platform_release < '25.6'",
     "psutil>=7,<8",
 ]
 docs = ["sphinx", "furo", "myst-parser", "sphinx-copybutton"]
-test = ["pytest>=8"]
+test = ["pytest>=8", "pytest-xdist>=3"]
 
 [build-system]
 requires = ["setuptools>=77.0.3"]
 build-backend = "setuptools.build_meta"
 
-#The package sits at the repository root, so discovery is told which top-level name is the package
-#and leaves containers, docs and examples alone.
+# Ship presets and scaffolds under share/turbocraft2/ so top-level settings/
+# and scaffolds/ never collide with other packages in site-packages/.
 [tool.setuptools.packages.find]
 include = ["bindcraft*"]
 
@@ -66,17 +74,24 @@ include = ["bindcraft*"]
 # AlphaFold parameters are 5.3 GB and are downloaded on first use instead; weights/alphafold is
 # where a container bakes them.
 [tool.setuptools.package-data]
-"bindcraft.cuda_foldjet" = ["**/*.cu", "**/*.cuh", "**/*.inc", "**/*.txt", "**/*.md"]
 bindcraft = ["weights/proteinmpnn/*/*.npz", "weights/README.md"]
 
 [tool.setuptools.data-files]
 "share/turbocraft2/scripts" = ["scripts/install_cf_af2.sh"]
 "share/turbocraft2/scripts/patches" = ["scripts/patches/cf_af2_mask_template_interchain.patch"]
+"share/turbocraft2/scaffolds" = ["scaffolds/*.cif"]
+"share/turbocraft2/settings/core" = ["settings/core/*.json"]
+"share/turbocraft2/settings/metadata" = ["settings/metadata/*.json"]
+"share/turbocraft2/settings/modality" = ["settings/modality/*.json"]
+"share/turbocraft2/settings/property" = ["settings/property/*.json"]
+"share/turbocraft2/settings/target" = ["settings/target/*.json"]
+"share/turbocraft2/settings/target/structures" = ["settings/target/structures/*.pdb", "settings/target/structures/*.fasta"]
 
 [tool.pytest.ini_options]
 pythonpath = ["."]
 markers = [
     "cuda: live NVIDIA CUDA GPU test",
+    "gpu: live GPU hardware test",
     "metal: live Apple Silicon Metal GPU test",
     "tpu: live Google Cloud TPU test",
     "live: live accelerator integration test",

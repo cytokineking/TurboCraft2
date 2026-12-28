@@ -1,6 +1,8 @@
 # Portions Copyright (c) 2026 Martin Pacesa, University of Zurich, and the BindCraft2 contributors (see LICENSES/BindCraft2-SAL.txt).
 # Modifications and additions Copyright (c) 2026 Ariax Bio, LLC (see LICENSE).
-# SPDX-License-Identifier: LicenseRef-BindCraft2-SAL AND LicenseRef-AriaxBio-SAL-1.0
+# SPDX-License-Identifier: LicenseRef-BindCraft2-SAL AND LicenseRef-AriaxBio-SAL-1.1
+from bindcraft._engine import bundled_dir, kernel_env
+from bindcraft._engine import metal as metal_engine
 import ast
 from contextlib import contextmanager
 import importlib
@@ -16,7 +18,7 @@ from bindcraft.model_weights import missing_model_weights, model_weights
 
 COMMANDS = ('design', 'warmup', 'archive', 'unarchive', 'fetch-weights')
 COMMAND_MODULES = {'filter': 'campaign_filter', 'mol1-rank': 'mol1_rank'}
-CAMPAIGN_PRESETS = Path(__file__).parent.parent / 'settings'
+CAMPAIGN_PRESETS = bundled_dir('settings')
 USAGE = '\n'.join(('usage: bindcraft design <settings.json> [--core NAME] [--modality NAME[,NAME]] [--early-exit safe|balanced|shadow|off] [--humanize ...] [--metadata <metadata.json>] [--set KEY=VALUE]...',
                    '       bindcraft design --list-targets | --list-modalities | --list-properties | --list-core | --list-settings',
                    '       bindcraft warmup <settings.json> [--core NAME] [--modality NAME[,NAME]] [--set KEY=VALUE]...',
@@ -50,7 +52,8 @@ def command_help_text(command: str) -> str:
 def usage_text() -> str:
     spelled = {name for line in USAGE.splitlines() for name in usage_command(line).split('|')} | set(COMMAND_MODULES.values())
     return '\n'.join((USAGE, *(f'       bindcraft {name} [...]' for name in command_modules() if name not in spelled),
-                      '', 'bindcraft design -h names every binder format and design property this package ships.'))
+                      '', 'bindcraft design -h names every binder format and design property this package ships.',
+                      'License: AriaxBio-SAL-1.1 (AI agent policy: AGENTS.md)'))
 
 def split_setting_overrides(arguments: list[str]) -> tuple[list[str], list[str]]:
     paths, assignments, overridden = [], [], False
@@ -68,7 +71,7 @@ def shipped_preset_names(tier: str) -> tuple[str, ...]:
 def design_property_flags() -> dict[str, str]:
     return {'--' + name.replace('_', '-'): name for name in shipped_preset_names('property')}
 
-DESIGN_HELP = '\n'.join(('usage: bindcraft design <settings.json> [--modality NAME[,NAME]] [--early-exit safe|balanced|shadow|off] [--<property>]...',
+DESIGN_HELP = '\n'.join(('usage: bindcraft design <settings.json> [--core NAME] [--modality NAME[,NAME]] [--early-exit safe|balanced|shadow|off] [--<property>]...',
                          '                        [--metadata <metadata.json>] [--set KEY=VALUE]...',
                          '',
                          'Design binders against the target a settings file names, on the best practice asked for by name.',
@@ -131,7 +134,8 @@ def design_help_text() -> str:
                       *SETTING_EXAMPLES, '',
                       f'--list-settings names all {len(campaign_setting_names())} of them, and docs/source/reference.md says what each one does.', '',
                       'A preset only sets a default: --set and the settings file both win over it, and a combination',
-                      'this package declares unsupported is refused before the campaign starts.'))
+                      'this package declares unsupported is refused before the campaign starts.', '',
+                      'License: AriaxBio-SAL-1.1 (AI agent policy: AGENTS.md)'))
 
 def split_campaign_presets(arguments: list[str]) -> tuple[list[str], list[str]]:
     property_flags = design_property_flags()
@@ -170,25 +174,37 @@ def split_metadata_file(arguments: list[str]) -> tuple[list[str], str | None]:
             paths.append(argument)
     return paths, '' if named else metadata_path
 
-def design_card_name() -> str | None:
-    from bindcraft import _tpu
-    from bindcraft.design_workers import visible_design_gpus
+def _query_cuda_gpus() -> list[tuple[str, str, str]]:
     try:
-        listing = subprocess.run(['nvidia-smi', '--query-gpu=uuid,name', '--format=csv,noheader'], capture_output=True, text=True, check=True).stdout
+        listing = subprocess.run(
+            ['nvidia-smi', '--query-gpu=uuid,name,compute_cap', '--format=csv,noheader'],
+            capture_output=True, text=True, check=True,
+        ).stdout
     except (OSError, subprocess.CalledProcessError):
-        listing = ''
-    names = {row[0].strip(): row[1].strip() for row in (line.split(',', 1) for line in listing.splitlines() if line.strip()) if len(row) == 2}
+        return []
+    rows = []
+    for line in listing.splitlines():
+        parts = [p.strip() for p in line.split(',')]
+        if len(parts) >= 3:
+            rows.append((parts[0], ','.join(parts[1:-1]).strip(), parts[-1]))
+    return rows
+
+
+def design_card_name() -> str | None:
+    from bindcraft._engine import tpu as tpu_platform
+    from bindcraft.design_workers import visible_design_gpus
+    names = {uuid: name for uuid, name, _cc in _query_cuda_gpus()}
     gpu_name = next(filter(None, map(names.get, visible_design_gpus())), None)
     if gpu_name:
         return gpu_name
-    if _tpu.tpu_requested():
-        return f"tpu_{_tpu.tpu_accelerator_name() or 'generic'}"
+    if tpu_platform.tpu_requested():
+        return f"tpu_{tpu_platform.tpu_accelerator_name() or 'generic'}"
     return None
 
 def campaign_compile_cache_root(settings_path: str, assignments: list[str]=()) -> str | None:
     named = [value for name, _, value in (assignment.partition('=') for assignment in assignments) if name.strip() == 'project_folder']
     try:
-        project_folder = named[-1] if named else json.loads(open(settings_path).read()).get('project_folder', 'bindcraft_campaign')
+        project_folder = named[-1] if named else json.loads(Path(settings_path).read_text(encoding='utf-8')).get('project_folder', 'bindcraft_campaign')
         return os.path.join(os.path.abspath(project_folder), 'compile_cache')
     except (OSError, ValueError, AttributeError):
         return None
@@ -202,11 +218,129 @@ def operator_compile_cache_root() -> str | None:
     except OSError:
         return None
 
-def compile_cache_namespace(card: str) -> str:
-    """Build a compile-cache directory key namespaced by GPU card, jaxlib, and cueq-ops-jax versions.
+_FALSE_ENV_VALUES = frozenset({'0', 'false', 'f', 'no', 'n', 'off'})
+_CUDA_CACHE_ENV_KEYS = (
+    'JAX_COMPILATION_CACHE_DIR',
+    'TRITON_CACHE_DIR',
+    'JAX_PERSISTENT_CACHE_MIN_COMPILE_TIME_SECS',
+    'JAX_PERSISTENT_CACHE_MIN_ENTRY_SIZE_BYTES',
+)
+_CUDA_CACHE_JAX_CONFIG_KEYS = (
+    'jax_compilation_cache_dir',
+    'jax_persistent_cache_min_compile_time_secs',
+    'jax_persistent_cache_min_entry_size_bytes',
+)
+_JAX_CACHE_THRESHOLD_DEFAULTS = {
+    'jax_persistent_cache_min_compile_time_secs': 1.0,
+    'jax_persistent_cache_min_entry_size_bytes': 0,
+}
+_CACHE_PRIOR_STATES: dict[str, tuple[dict[str, str | None] | None, dict[str, object] | None, bool]] = {
+    'cuda': (None, None, False),
+    'metal': (None, None, False),
+}
 
-    Pure stdlib (importlib.metadata) so JAX is never imported before JAX_COMPILATION_CACHE_DIR is set.
-    """
+
+def _cuda_persistent_cache_env_disabled() -> bool:
+    return kernel_env('BC2_CUDA_PERSISTENT_CACHE', '').strip().lower() in _FALSE_ENV_VALUES
+
+
+def _capture_jax_cache_config(jax_mod, keys: tuple[str, ...]) -> dict[str, object]:
+    cfg = getattr(jax_mod, 'config', None)
+    return {k: getattr(cfg, k, None) for k in keys}
+
+
+def _restore_jax_cache_config(jax_mod, prior_cfg: dict[str, object] | None, prior_env: dict[str, str | None] | None, keys: tuple[str, ...]) -> None:
+    from jax.experimental.compilation_cache import compilation_cache as _cc
+    _cc.reset_cache()
+    if prior_cfg is not None:
+        prior_dir = prior_cfg.get('jax_compilation_cache_dir')
+        if prior_dir:
+            _cc.set_cache_dir(str(prior_dir))
+        else:
+            jax_mod.config.update('jax_compilation_cache_dir', None)
+        for key in keys:
+            if key != 'jax_compilation_cache_dir' and key in prior_cfg and prior_cfg[key] is not None:
+                jax_mod.config.update(key, prior_cfg[key])
+        return
+    if prior_env is not None:
+        prev_dir = prior_env.get('JAX_COMPILATION_CACHE_DIR')
+        if prev_dir:
+            _cc.set_cache_dir(str(prev_dir))
+        else:
+            jax_mod.config.update('jax_compilation_cache_dir', None)
+        for env_key, cfg_key, cast in (
+            ('JAX_PERSISTENT_CACHE_MIN_COMPILE_TIME_SECS', 'jax_persistent_cache_min_compile_time_secs', float),
+            ('JAX_PERSISTENT_CACHE_MIN_ENTRY_SIZE_BYTES', 'jax_persistent_cache_min_entry_size_bytes', int),
+        ):
+            if cfg_key not in keys:
+                continue
+            prev_val = prior_env.get(env_key)
+            if prev_val is not None:
+                try:
+                    jax_mod.config.update(cfg_key, cast(prev_val))
+                except ValueError:
+                    pass
+            else:
+                entry = (getattr(jax_mod.config, 'meta', None) or {}).get(cfg_key)
+                default_val = entry.default if hasattr(entry, 'default') else _JAX_CACHE_THRESHOLD_DEFAULTS[cfg_key]
+                jax_mod.config.update(cfg_key, default_val)
+
+
+def _snapshot_cache_state(kind: str, env_keys: tuple[str, ...], cfg_keys: tuple[str, ...]) -> None:
+    prior_env, prior_cfg, captured = _CACHE_PRIOR_STATES[kind]
+    if prior_env is None:
+        prior_env = {k: os.environ.get(k) for k in env_keys}
+    if not captured and 'jax' in sys.modules:
+        prior_cfg = _capture_jax_cache_config(sys.modules['jax'], cfg_keys)
+        captured = True
+    _CACHE_PRIOR_STATES[kind] = (prior_env, prior_cfg, captured)
+
+
+def _restore_cache_state(kind: str, cfg_keys: tuple[str, ...], *, require_captured: bool = False) -> None:
+    prior_env, prior_cfg, captured = _CACHE_PRIOR_STATES[kind]
+    if prior_env is not None:
+        for key, prev in prior_env.items():
+            if prev is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = prev
+    should_restore_jax = (captured if require_captured else (prior_cfg is not None or prior_env is not None))
+    if should_restore_jax and 'jax' in sys.modules:
+        try:
+            _restore_jax_cache_config(sys.modules['jax'], prior_cfg, prior_env, cfg_keys)
+        except Exception as exc:
+            print(f'warning: unable to restore JAX compilation cache: {exc}', file=sys.stderr)
+    _CACHE_PRIOR_STATES[kind] = (None, None, False)
+
+
+def restore_cuda_compile_cache() -> None:
+    """Restore env vars and JAX cache config mutated by an earlier CUDA cache activation."""
+    _restore_cache_state('cuda', _CUDA_CACHE_JAX_CONFIG_KEYS)
+
+
+def _snapshot_cuda_cache_state() -> None:
+    _snapshot_cache_state('cuda', _CUDA_CACHE_ENV_KEYS, _CUDA_CACHE_JAX_CONFIG_KEYS)
+
+
+def _detect_cuda_cc() -> tuple[int, int] | None:
+    """Pure-stdlib compute-cap probe (never imports JAX)."""
+    from bindcraft.design_workers import visible_design_gpus
+    caps = {uuid: cc for uuid, _name, cc in _query_cuda_gpus() if cc}
+    cc_raw = next(filter(None, map(caps.get, visible_design_gpus())), None)
+    if cc_raw is None and caps:
+        cc_raw = next(iter(caps.values()))
+    if cc_raw and '.' in cc_raw:
+        try:
+            maj_s, min_s = cc_raw.split('.', 1)
+            return (int(maj_s), int(min_s))
+        except ValueError:
+            return None
+    return None
+
+
+def compile_cache_namespace(card: str) -> str:
+    """Choose the application cache directory before importing JAX."""
+    from bindcraft._engine import cuda_dso_tag
     from importlib.metadata import PackageNotFoundError, version
     try:
         jaxlib_ver = version('jaxlib')
@@ -228,7 +362,8 @@ def compile_cache_namespace(card: str) -> str:
             break
         except PackageNotFoundError:
             continue
-    raw = f'{card}_jaxlib_{jaxlib_ver}_cueq_{cueq_tag}_{cueq_ver}'
+    trunk_tag = cuda_dso_tag(_detect_cuda_cc())
+    raw = f'{card}_jaxlib_{jaxlib_ver}_cueq_{cueq_tag}_{cueq_ver}' + (f'_tc2_{trunk_tag}' if trunk_tag else '')
     return re.sub(r'[^A-Za-z0-9._-]+', '_', raw).strip('_')
 
 def _norm_cache_path(path_obj) -> str | None:
@@ -244,7 +379,7 @@ def _norm_cache_path(path_obj) -> str | None:
     return os.path.realpath(s) if s else None
 
 
-def _apply_jax_compile_cache(compile_cache: str, *, set_thresholds: bool=False) -> None:
+def _apply_jax_compile_cache(compile_cache: str, *, set_thresholds: bool=False, is_metal: bool=False) -> None:
     if 'jax' not in sys.modules:
         return
     try:
@@ -271,11 +406,95 @@ def _apply_jax_compile_cache(compile_cache: str, *, set_thresholds: bool=False) 
                 jax_mod.config.update('jax_persistent_cache_min_compile_time_secs', 0)
             if os.environ.get('JAX_PERSISTENT_CACHE_MIN_ENTRY_SIZE_BYTES', '-1') == '-1':
                 jax_mod.config.update('jax_persistent_cache_min_entry_size_bytes', -1)
+        if is_metal and metal_engine.backend is not None and hasattr(jax_mod, 'devices'):
+            metal_engine.kernels.enable_metal_jax_persistent_cache()
     except Exception as exc:
         print(f'warning: unable to switch JAX compilation cache to {compile_cache}: {exc}', file=sys.stderr)
 
+CAP_M7_LOWERCACHE = 1 << 33  # 0x200000000 (metaljax_fbc_kernels_abi_v2)
+_METAL_CACHE_ENV_KEYS = (
+    'JAX_COMPILATION_CACHE_DIR',
+    'JAX_PERSISTENT_CACHE_MIN_COMPILE_TIME_SECS',
+    'JAX_PERSISTENT_CACHE_MIN_ENTRY_SIZE_BYTES',
+)
+_METAL_CACHE_JAX_CONFIG_KEYS = ('jax_compilation_cache_dir',)
+
+
+def _metal_lowercache_env_disabled() -> bool:
+    return kernel_env('TC2_METAL_LOWERCACHE', '').strip().lower() in _FALSE_ENV_VALUES
+
+
+def restore_metal_compile_cache() -> None:
+    """Restore env vars and JAX cache config mutated by an earlier Metal cache activation."""
+    _restore_cache_state('metal', _METAL_CACHE_JAX_CONFIG_KEYS, require_captured=True)
+
+
+def _snapshot_metal_cache_state() -> None:
+    _snapshot_cache_state('metal', _METAL_CACHE_ENV_KEYS, _METAL_CACHE_JAX_CONFIG_KEYS)
+
+def metal_compile_cache_namespace(chip: str, plugin_sha256: str | None, caps_v2: int) -> str:
+    """Build a Metal persistent compile-cache namespace (chip + plugin sha[:12] + caps_v2 + jaxlib)."""
+    from importlib.metadata import PackageNotFoundError, version
+    try:
+        jaxlib_ver = version('jaxlib')
+    except PackageNotFoundError:
+        jaxlib_ver = 'unknown'
+    sha_tag = (plugin_sha256 or 'unknown')[:12]
+    raw = f'metal_{chip or "apple"}_{sha_tag}_caps_{int(caps_v2):x}_jaxlib_{jaxlib_ver}'
+    return re.sub(r'[^A-Za-z0-9._-]+', '_', raw).strip('_')
+
+def _probe_metal_caps_v2(dylib_path: str | None, *, already_loaded: bool) -> int:
+    """Probe metaljax_fbc_kernels_abi_v2() without mutating parent MLX env vars pre-config."""
+    if not dylib_path or not os.path.isfile(dylib_path):
+        return 0
+    import ctypes
+    if already_loaded:
+        try:
+            lib = ctypes.CDLL(dylib_path)
+            fn = getattr(lib, 'metaljax_fbc_kernels_abi_v2', None)
+            if fn is None:
+                return 0
+            fn.argtypes = []
+            fn.restype = ctypes.c_uint64
+            return int(fn())
+        except OSError:
+            return 0
+    probe_code = (
+        'import ctypes, sys; '
+        'lib = ctypes.CDLL(sys.argv[1]); '
+        'fn = getattr(lib, "metaljax_fbc_kernels_abi_v2", None); '
+        'print(0 if fn is None else int((setattr(fn, "restype", ctypes.c_uint64) or fn())))'
+    )
+    try:
+        out = subprocess.run(
+            [sys.executable, '-c', probe_code, dylib_path],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        if out.returncode == 0 and out.stdout.strip():
+            return int(out.stdout.strip())
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return 0
+    return 0
+
+def _resolve_metal_compile_cache_key() -> str | None:
+    """Return a Metal JAX persistent compile-cache namespace when persistent cache support is lit."""
+    if _metal_lowercache_env_disabled():
+        return None
+    from bindcraft._engine.metal import memory as _mmp
+    if _mmp is None:
+        return None
+    ident = _mmp.metal_plugin_identity()
+    caps_v2 = _probe_metal_caps_v2(ident.get('dylib_path'), already_loaded=bool(ident.get('loaded')))
+    if not (caps_v2 & CAP_M7_LOWERCACHE):
+        return None
+    chip = str(ident.get('chip') or 'apple')
+    return metal_compile_cache_namespace(chip, ident.get('dylib_sha256'), caps_v2)
+
 def use_campaign_compile_cache(settings_path: str, assignments: list[str]=()) -> str | None:
-    from bindcraft import _tpu
+    from bindcraft._engine import tpu as tpu_platform
     if OPERATOR_COMPILATION_CACHE:
         is_gcs = OPERATOR_COMPILATION_CACHE.strip().startswith('gs://')
         target_cache = _norm_cache_path(OPERATOR_COMPILATION_CACHE) if is_gcs else OPERATOR_COMPILATION_CACHE
@@ -290,17 +509,27 @@ def use_campaign_compile_cache(settings_path: str, assignments: list[str]=()) ->
                     missing_gcs.append(pkg)
             if missing_gcs:
                 print(f'warning: GCS compilation cache {target_cache} requires {", ".join(missing_gcs)} to persist across processes', file=sys.stderr)
-        if not OPERATOR_TRITON_CACHE and not is_gcs and not _tpu.tpu_requested():
+        if not OPERATOR_TRITON_CACHE and not is_gcs and not tpu_platform.tpu_requested():
             os.environ['TRITON_CACHE_DIR'] = os.path.join(OPERATOR_COMPILATION_CACHE, 'triton')
-        _apply_jax_compile_cache(target_cache, set_thresholds=False)
+        _apply_jax_compile_cache(target_cache, set_thresholds=False, is_metal=metal_engine.metal_requested())
         return target_cache
-    from bindcraft import _apple
-    if _apple.metal_requested():
-        return None
-    card = design_card_name()
-    if card is None:
-        return None
-    cache_key = compile_cache_namespace(card)
+    is_cuda_card = False
+    is_metal = metal_engine.metal_requested()
+    if is_metal:
+        cache_key = _resolve_metal_compile_cache_key()
+        if cache_key is None:
+            restore_metal_compile_cache()
+            return None
+        card = 'metal_'
+    else:
+        card = design_card_name()
+        if card is None:
+            return None
+        is_cuda_card = not card.lower().startswith('tpu_')
+        if is_cuda_card and _cuda_persistent_cache_env_disabled():
+            restore_cuda_compile_cache()
+            return None
+        cache_key = compile_cache_namespace(card)
     # Prefer the user-wide persistent cache (~/.cache/bindcraft/compile_cache/<namespace>)
     # so separate campaigns on the same GPU reuse compiled graphs as documented, falling back
     # to the campaign folder when the user cache directory is read-only.
@@ -314,13 +543,21 @@ def use_campaign_compile_cache(settings_path: str, assignments: list[str]=()) ->
             continue
         if not os.access(compile_cache, os.W_OK):
             continue
+        if is_metal:
+            _snapshot_metal_cache_state()
+        if is_cuda_card:
+            _snapshot_cuda_cache_state()
         os.environ['JAX_COMPILATION_CACHE_DIR'] = compile_cache
-        if not OPERATOR_TRITON_CACHE and not card.lower().startswith('tpu_'):
+        if not OPERATOR_TRITON_CACHE and is_cuda_card:
             os.environ['TRITON_CACHE_DIR'] = os.path.join(compile_cache, 'triton')
         os.environ.setdefault('JAX_PERSISTENT_CACHE_MIN_COMPILE_TIME_SECS', '0')
         os.environ.setdefault('JAX_PERSISTENT_CACHE_MIN_ENTRY_SIZE_BYTES', '-1')
-        _apply_jax_compile_cache(compile_cache, set_thresholds=True)
+        _apply_jax_compile_cache(compile_cache, set_thresholds=True, is_metal=is_metal)
         return compile_cache
+    if is_cuda_card:
+        restore_cuda_compile_cache()
+    if is_metal:
+        restore_metal_compile_cache()
     return None
 
 def _parse_simple_override(raw: str):
@@ -420,10 +657,10 @@ def _cli_tpu_chip_plan(settings_path: str, assignments: list[str] = ()) -> tuple
     """
     if 'BINDCRAFT_WORKER_ID' in os.environ:
         return [], None
-    from bindcraft import _tpu
-    if not _tpu.tpu_requested():
+    from bindcraft._engine import tpu as tpu_platform
+    if not tpu_platform.tpu_requested():
         return [], None
-    chips = _tpu.visible_tpu_chips()
+    chips = tpu_platform.visible_tpu_chips()
     if not chips:
         return [], None
     settings = _resolve_cli_settings(settings_path, assignments)
@@ -431,7 +668,7 @@ def _cli_tpu_chip_plan(settings_path: str, assignments: list[str] = ()) -> tuple
     if len(chips) < 2 and not mol1_enabled:
         return [], None
     selector = os.environ.get('BINDCRAFT_TPU_IDS', os.environ.get('BINDCRAFT_GPU_IDS', settings.get('gpu_ids')))
-    selected, missing = _tpu.resolve_tpu_chip_selection(chips, selector)
+    selected, missing = tpu_platform.resolve_tpu_chip_selection(chips, selector)
     if missing:
         raise ValueError(f'requested TPU chips {missing} are not visible to this process')
     if not selected:
@@ -489,21 +726,20 @@ def design(settings_path: str, assignments: list[str]=(), metadata_path: str | N
             print(f'campaign refused:\n{refusal}', file=sys.stderr)
             raise SystemExit(2)
     else:
-        from bindcraft import _tpu
-        if 'BINDCRAFT_WORKER_ID' not in os.environ and _tpu.tpu_requested():
+        from bindcraft._engine import tpu as tpu_platform
+        if 'BINDCRAFT_WORKER_ID' not in os.environ and tpu_platform.tpu_requested():
             try:
                 preinit_fanout, preinit_single = _cli_tpu_chip_plan(settings_path, assignments)
             except ValueError as refusal:
                 print(f'campaign refused:\n{refusal}', file=sys.stderr)
                 raise SystemExit(2)
-            allow_preinit = os.environ.get('BC2_TPU_ALLOW_PREINIT_JAX', '').strip().lower() in ('1', 'true', 'yes', 'on')
             already_parent = os.environ.get('BINDCRAFT_TPU_PARENT_RESOLVED') == '1'
-            if preinit_fanout and not already_parent and not allow_preinit:
+            if preinit_fanout and not already_parent:
                 print(
                     'campaign refused:\n'
                     'JAX was already imported before CLI multi-chip TPU isolation planning '
                     f'(requested chips {preinit_fanout}). Restart in a clean process where JAX is '
-                    'imported after CLI chip planning, or set BC2_TPU_ALLOW_PREINIT_JAX=1 to override.',
+                    'imported after CLI chip planning.',
                     file=sys.stderr,
                     flush=True,
                 )
@@ -539,20 +775,20 @@ def design(settings_path: str, assignments: list[str]=(), metadata_path: str | N
         from bindcraft.preflight import CampaignPreflightError
         try:
             status = launch_campaign(settings_path, assignments, metadata_path=metadata_path)
-        except (CampaignPreflightError, ValueError, OSError) as refusal:
+        except CampaignPreflightError as refusal:
             print(f'campaign refused:\n{refusal}', file=sys.stderr)
             raise SystemExit(2)
         if status:
             raise SystemExit(status)
 
 def warmup(settings_path: str, assignments: list[str]=()) -> None:
-    from bindcraft import _apple, _tpu
-    if _apple.metal_requested():
+    from bindcraft._engine import tpu as tpu_platform
+    if metal_engine.metal_requested() and _resolve_metal_compile_cache_key() is None:
         print('warmup skipped on Apple Silicon Metal: Metal backend does not use a persistent XLA disk cache', flush=True)
         return
     compile_cache = use_campaign_compile_cache(settings_path, assignments)
     env_updates: dict[str, str] = {}
-    if 'jax' not in sys.modules and _tpu.tpu_requested():
+    if 'jax' not in sys.modules and tpu_platform.tpu_requested():
         try:
             fanout_chips, single_chip = _cli_tpu_chip_plan(settings_path, assignments)
         except ValueError as refusal:
@@ -573,7 +809,7 @@ def warmup(settings_path: str, assignments: list[str]=()) -> None:
         from bindcraft.preflight import CampaignPreflightError
         try:
             status = warmup_campaign(settings_path, assignments)
-        except (CampaignPreflightError, ValueError, OSError) as refusal:
+        except CampaignPreflightError as refusal:
             print(f'warmup refused:\n{refusal}', file=sys.stderr)
             raise SystemExit(2)
         if status:

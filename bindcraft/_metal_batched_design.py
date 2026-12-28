@@ -1,8 +1,8 @@
 # Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.0
-# Governed by the Ariax Bio Source-Available License 1.0 (see LICENSE).
+# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
+# Governed by the Ariax Bio Source-Available License 1.1 (see LICENSE).
 
-"""Native ``T``-batched multi-trajectory design engine (``T in {2, 4, 8}``).
+"""Native ``T``-batched multi-trajectory design engine (``T in {2, 4, 6, 8}``).
 
 Runs ``T`` independent trajectories of identical padded complex shape and loss
 signature simultaneously through a single ``jax.jit(jax.vmap(...))``-compiled
@@ -34,10 +34,12 @@ Key invariants:
     activates ``T=4`` (``N <= 256``) or ``T=2`` (``257 <= N <= 384``) only on
     ``>= 64 GiB`` Metal Macs whose loaded plugin advertises capability bit
     ``0x80`` (staying safely at ``1`` on legacy ``fbc4``/``fbc6``). Explicit
-    ``TC2_METAL_DESIGN_BATCH_SIZE=2|4|8`` always overrides for benchmarking.
+    ``TC2_METAL_DESIGN_BATCH_SIZE=2|4|6|8`` always overrides for benchmarking.
 """
 from __future__ import annotations
 
+from bindcraft._engine import metal as metal_engine
+from collections import OrderedDict
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 import hashlib
@@ -46,6 +48,7 @@ import os
 import threading
 import time
 from typing import Any
+import warnings
 
 import jax
 import jax.numpy as jnp
@@ -85,6 +88,7 @@ from bindcraft.sequence_optimization import (
     SemigreedySequenceSampler,
     SequenceAnnealingOptimizer,
     SequenceOptimizer,
+    _sum_state_gradients,
     normalize_sequence_gradient,
     omitted_amino_acid_mask,
 )
@@ -95,16 +99,64 @@ from bindcraft.settings import (
 )
 from bindcraft.trajectory import STAGE_NAMES, TrajectoryState, judge_stage, transfer_binder_sequences
 
-# Native T-batched Metal FFI capability bit advertised by W4-K1/W4-K2 plugins.
+from bindcraft._engine.metal import (
+    ENV_DESIGN_SLOT_COMPACT,
+    ENV_NATIVE_BATCHED_FFI,
+    ENV_TRUNK_TIER,
+    caps_has_evo_trunk_grad,
+    caps_has_governor_trunk,
+)
+
+# Native T-batched Metal FFI capability bit advertised by compatible Metal plugins.
 CAP_NATIVE_BATCHED_FFI = 0x80
 ENV_METAL_DESIGN_BATCH_SIZE = "TC2_METAL_DESIGN_BATCH_SIZE"
-SUPPORTED_BATCH_SIZES: tuple[int, ...] = (1, 2, 4, 8)
-AUTO_MIN_RAM_GIB = 64.0
+ENV_METAL_BATCHED_FUSED_STEP = "TC2_METAL_BATCHED_FUSED_STEP"
+ENV_METAL_BATCHED_MUTATE = "TC2_METAL_BATCHED_MUTATE"
+ENV_METAL_GROUPED_GATE_DRAWS = "TC2_METAL_GROUPED_GATE_DRAWS"
+ENV_METAL_PAD_SINGLETON_GATE = "TC2_METAL_PAD_SINGLETON_GATE"
+ENV_METAL_RUNNER_CACHE_MAX = "TC2_METAL_RUNNER_CACHE_MAX"
+ENV_METAL_DESIGN_SLOT_COMPACT = ENV_DESIGN_SLOT_COMPACT
+ENV_METAL_STRIP_BEST_DISTOGRAM = "TC2_METAL_STRIP_BEST_DISTOGRAM"
+ENV_METAL_ASYNC_STEP_WINDOW = "TC2_METAL_ASYNC_STEP_WINDOW"
+SUPPORTED_BATCH_SIZES: tuple[int, ...] = (1, 2, 4, 6, 8)
+_CANONICAL_COMPACT_WIDTHS: tuple[int, ...] = (1, 2, 4, 8)
+_MAX_FUSED_STEP_CACHE = 32
+_DEFAULT_RUNNER_CACHE_MAX = 16
+# Multi-SKU unified-memory admission thresholds (GiB):
+#   * < 34 GiB (16-24 GiB Macs): stay at T=1.
+#   * 34..60 GiB (36-48 GiB Macs): unlock T=2 for N <= 256 when governor+native trunk grad are active.
+#   * >= 60 GiB (64+ GiB Macs): T=4 for N <= 256, T=2 for 257..384.
+#   * N > 384 (e.g. medium_457 N=480): kept at T=1 by default — measured
+#     T=1 3630.6 ms/traj/step (51.871 GiB) vs T=2 3547.8 ms/traj/step (63.306 GiB, 1.023x,
+#     pageout_delta=34 under --strict-pageouts). Explicit =2 still requires >= 72 GiB free.
+AUTO_MIN_RAM_GIB = 34.0
+AUTO_HIGH_RAM_GIB = 60.0
+AUTO_HIGH_MEM_T2_RAM_GIB = 90.0
 AUTO_PRESSURE_WARN_MAX_BATCH = 2
-AUTO_LOW_AVAIL_GIB_T1 = 32.0
-AUTO_LOW_AVAIL_GIB_T2 = 48.0
+# Calibrated on M5 Max 128 GB (pdl1_fixed N=192 dr=True):
+#   T=1: 719.9 ms/traj/step, 16.72 GiB peak phys
+#   T=2: 589.5 ms/traj/step, 30.88 GiB peak phys (1.221x vs T=1)
+#   T=4: 546.7 ms/traj/step, 56.43 GiB peak phys (1.317x vs T=1, 1.078x vs T=2)
+# Re-calibrated with native Metal trunk gradients (TC2_METAL_TRUNK_TIER=3, caps=0x5ffbff,
+# pdl1_fixed N=192 dr=True, rotating model_1/2_multimer_v3):
+#   T=1: 449.32 ms/traj/step, 11.555 GiB peak phys (-5.16 GiB vs baseline)
+#   T=2: 419.45 ms/traj/step, 19.198 GiB peak phys (-11.68 GiB vs baseline, 1.071x vs T=1)
+#   T=4: 428.92 ms/traj/step median (418.08 ms unthrottled early), 34.578 GiB peak phys (-21.85 GiB vs baseline)
+#   ABBA geomean (under multi-lane thermal load): T=2 545.1 vs T=4 507.3 ms/traj/step.
+#   T=2 vs T=4 cool delta is 2.21% median (-0.45% unthrottled), below the >= 3% rule -> keep T=4 default.
+# Mid-RAM calibration: pdl1_n192 T=2 peak phys=17.100 GiB (495.9 ms/traj/step)
+# -> 22.0 GiB free-RAM floor leaves +4.9 GiB safety margin on 36-48 GiB Macs.
+AUTO_LOW_AVAIL_GIB_T1 = 36.0
+AUTO_LOW_AVAIL_GIB_T2 = 64.0
+AUTO_LOW_AVAIL_GIB_T1_T3TM = 28.0
+AUTO_LOW_AVAIL_GIB_T2_T3TM = 48.0
+AUTO_MID_RAM_LOW_AVAIL_GIB_T2 = 22.0
+AUTO_HIGH_MEM_T2_LOW_AVAIL_GIB = 72.0
 AUTO_T4_MAX_LEN = 256
 AUTO_T2_MAX_LEN = 384
+AUTO_T2_HIGH_MEM_MAX_LEN = 384
+_ORIG_COMPILED_WEIGHTED_DESIGN_LOSS = compiled_weighted_design_loss
+_TRUE_VALUES = frozenset({"1", "true", "t", "yes", "y", "on"})
 
 _FALSE_VALUES = frozenset({"0", "false", "f", "no", "n", "off"})
 
@@ -137,8 +189,153 @@ def caps_has_native_batched_ffi(caps: int) -> bool:
     return bool(int(caps) & CAP_NATIVE_BATCHED_FFI)
 
 
+def batched_fused_step_enabled(env: Mapping[str, str] | None = None) -> bool:
+    """Return True when the single-JIT fused T-batched design step is enabled (default-ON)."""
+    environ = os.environ if env is None else env
+    raw = str(environ.get(ENV_METAL_BATCHED_FUSED_STEP, "")).strip().lower()
+    if not raw:
+        return True
+    return raw not in _FALSE_VALUES
+
+
+def batched_mutate_enabled(env: Mapping[str, str] | None = None) -> bool:
+    """Return True when on-device T=B batched Stage-4 mutate loss/selection/proposal is enabled (default-ON)."""
+    environ = os.environ if env is None else env
+    raw = str(environ.get(ENV_METAL_BATCHED_MUTATE, "")).strip().lower()
+    if not raw:
+        return True
+    return raw not in _FALSE_VALUES
+
+
+def grouped_gate_draws_enabled(env: Mapping[str, str] | None = None) -> bool:
+    """Return True when Stage-4 gate_draws group active slots by drawn model (default-ON)."""
+    environ = os.environ if env is None else env
+    raw = str(environ.get(ENV_METAL_GROUPED_GATE_DRAWS, "")).strip().lower()
+    if not raw:
+        return True
+    return raw not in _FALSE_VALUES
+
+
+def pad_singleton_gate_enabled(env: Mapping[str, str] | None = None) -> bool:
+    """Return True when sub-batch gate groups pad up to T=B (default-OFF; opt-in via =1).
+
+    Empirical measurements (pdl1_fixed T=4, N=192): padding size-1/size-2 gate
+    groups to T=4 wasted 2x-4x Metal forward FLOPs (pad1=3961/5034 ms vs T=1=2161/2246 ms;
+    cold T=1 compile was only ~303 ms).
+    """
+    environ = os.environ if env is None else env
+    raw = str(environ.get(ENV_METAL_PAD_SINGLETON_GATE, "")).strip().lower()
+    if not raw:
+        return False
+    return raw not in _FALSE_VALUES
+
+
+def _max_runner_cache_entries(env: Mapping[str, str] | None = None) -> int:
+    environ = os.environ if env is None else env
+    raw = str(environ.get(ENV_METAL_RUNNER_CACHE_MAX, "")).strip()
+    if not raw:
+        return _DEFAULT_RUNNER_CACHE_MAX
+    val = int(raw)
+    if val < 1:
+        raise ValueError(f"Invalid {ENV_METAL_RUNNER_CACHE_MAX}={raw!r}; must be >= 1.")
+    return val
+
+
+def _lru_get(cache: OrderedDict, key: Any) -> Any:
+    val = cache.get(key)
+    if val is not None:
+        cache.move_to_end(key)
+    return val
+
+
+def _lru_set(cache: OrderedDict, key: Any, value: Any, max_entries: int) -> Any:
+    existing = cache.get(key)
+    if existing is not None:
+        cache.move_to_end(key)
+        return existing
+    cache[key] = value
+    cache.move_to_end(key)
+    cap = max(1, int(max_entries))
+    while len(cache) > cap:
+        cache.popitem(last=False)
+    return value
+
+
+def design_slot_compact_enabled(env: Mapping[str, str] | None = None) -> bool:
+    """Return True when stage-boundary active-slot compaction is enabled (default-ON, opt-out=0)."""
+    environ = os.environ if env is None else env
+    raw = str(environ.get(ENV_METAL_DESIGN_SLOT_COMPACT, "")).strip().lower()
+    if not raw:
+        return True
+    return raw not in _FALSE_VALUES
+
+
+def strip_best_distogram_enabled(
+    env: Mapping[str, str] | None = None,
+    *,
+    is_metal: bool | None = None,
+) -> bool:
+    """Return True when ``distogram`` is stripped before ``best_preds_b`` selection.
+
+    Default-ON on Metal (opt-out via ``TC2_METAL_STRIP_BEST_DISTOGRAM=0``); explicit
+    ``=1`` opts in on non-Metal backends for testing/verification.
+    """
+    environ = os.environ if env is None else env
+    raw = str(environ.get(ENV_METAL_STRIP_BEST_DISTOGRAM, "")).strip().lower()
+    if raw:
+        return raw not in _FALSE_VALUES
+    if is_metal is None:
+        try:
+            return bool(metal_engine.is_metal_backend())
+        except Exception:
+            return False
+    return bool(is_metal)
+
+
+def async_step_window_size(env: Mapping[str, str] | None = None) -> int:
+    """Return explicit async step drain window for debugging/ABBA (``0`` = full-stage async).
+
+    ``run_gradient_stage`` already executes steps asynchronously without per-step
+    ``device_get(loss_b)``; setting ``TC2_METAL_ASYNC_STEP_WINDOW=1`` forces a
+    per-step host sync solely as an opt-out/ABBA baseline.
+    """
+    environ = os.environ if env is None else env
+    raw = str(environ.get(ENV_METAL_ASYNC_STEP_WINDOW, "")).strip().lower()
+    if not raw or raw == "auto":
+        return 0
+    val = int(raw)
+    if val < 0:
+        raise ValueError(f"Invalid {ENV_METAL_ASYNC_STEP_WINDOW}={raw!r}; must be >= 0.")
+    return val
+
+
+def _strip_best_distogram(
+    pred_arrays_b: dict[str, tuple[Any, Any, dict[str, Any]]],
+) -> dict[str, tuple[Any, Any, dict[str, Any]]]:
+    """Omit ``distogram`` logits from each state's metrics dict (leaves input untouched)."""
+    return {
+        state_name: (pos, mask, {k: v for k, v in metrics.items() if k != "distogram"})
+        for state_name, (pos, mask, metrics) in pred_arrays_b.items()
+    }
+
+
+def canonical_compact_batch_size(active_count: int, current_batch_size: int) -> int:
+    """Return smallest supported canonical width >= ``active_count``, capped at ``current_batch_size``.
+
+    Keeps the JIT cache compact: e.g. ``T=4`` compacts ``2`` survivors to ``T=2``
+    and ``1`` survivor to ``T=1``, while ``3`` survivors stay at ``T=4`` (no ``T=3`` compile),
+    and ``T=8`` keeps ``5`` survivors at ``T=8`` (no extra ``T=6`` compile unless started at ``T=6``).
+    """
+    k = int(active_count)
+    cur = int(current_batch_size)
+    if k <= 0 or k >= cur:
+        return cur
+    widths = _CANONICAL_COMPACT_WIDTHS if cur in _CANONICAL_COMPACT_WIDTHS else SUPPORTED_BATCH_SIZES
+    return min((w for w in widths if k <= w <= cur), default=cur)
+
+
 def parse_design_batch_size_env(env: Mapping[str, str] | None = None) -> int | str:
-    """Parse ``TC2_METAL_DESIGN_BATCH_SIZE`` returning ``'auto'`` or ``1|2|4|8``."""
+    """Parse ``TC2_METAL_DESIGN_BATCH_SIZE`` returning ``'auto'`` or ``1|2|4|6|8``."""
     environ = os.environ if env is None else env
     raw = str(environ.get(ENV_METAL_DESIGN_BATCH_SIZE, "")).strip().lower()
     if not raw or raw == "auto":
@@ -171,8 +368,7 @@ def _default_live_memory_pressure() -> tuple[float | None, int]:
     """Return ``(effective_available_gib, pressure_level)`` using reclaim-aware Metal memory policy."""
     budget_gib: float | None = None
     try:
-        from bindcraft import _apple
-        budget_bytes = _apple.memory_budget_bytes()
+        budget_bytes = metal_engine.memory_budget_bytes()
         if budget_bytes and budget_bytes > 0:
             budget_gib = float(budget_bytes) / float(1 << 30)
     except Exception:
@@ -181,7 +377,7 @@ def _default_live_memory_pressure() -> tuple[float | None, int]:
     live_avail_gib: float | None = None
     pressure = 1
     try:
-        from bindcraft import _metal_memory_policy as mem_policy
+        from bindcraft._engine.metal import memory as mem_policy
         snap = mem_policy.query_unified_memory()
         pressure = int(getattr(snap, "pressure_level", 1) or 1)
         total_bytes = int(getattr(snap, "total_bytes", 0) or 0)
@@ -210,6 +406,183 @@ def _deterministic_batch_seed(base_seed: int, batch_identity: int | str | Sequen
     return int.from_bytes(digest, "little")
 
 
+def _prng_supports_key_vmap(key: Array) -> bool:
+    """Return False for non-Threefry PRNG impls (e.g. rbg/unsafe_rbg) unsafe under outer key vmap."""
+    try:
+        if hasattr(jax.dtypes, "prng_key") and jnp.issubdtype(key.dtype, jax.dtypes.prng_key) and hasattr(jax.random, "key_impl"):
+            impl = jax.random.key_impl(key)
+            name = str(getattr(impl, "name", impl)).lower()
+        else:
+            name = str(jax.config.jax_default_prng_impl).lower()
+    except Exception:
+        return False
+    return "rbg" not in name
+
+
+def _use_t3_headroom_for_caps(
+    caps: int,
+    n_res: int,
+    environ: Mapping[str, str],
+    *,
+    fast_kernels: bool = True,
+    use_cueq: bool = False,
+    native_trunk_grad_enabled: bool | None = None,
+    caps_was_live: bool = False,
+) -> bool:
+    """Return True only when governor trunk AND native gradient execution are enabled."""
+    if not fast_kernels or use_cueq:
+        return False
+    if str(environ.get("BC2_FAST_KERNELS", "")).strip().lower() in _FALSE_VALUES:
+        return False
+    if n_res > AUTO_T4_MAX_LEN or not caps_has_governor_trunk(caps):
+        return False
+    trunk_tier_raw = str(environ.get(ENV_TRUNK_TIER, "")).strip().lower()
+    allow_auto_t4 = (
+        str(environ.get("METALJAX_EVO_TRUNK_ALLOW_AUTO_T4", "")).strip().lower()
+        in _TRUE_VALUES
+    )
+    if trunk_tier_raw not in ("", "auto", "3") or allow_auto_t4:
+        return False
+    if str(environ.get("TC2_METAL_TRUNK_GRAD", "")).strip().lower() in _FALSE_VALUES:
+        return False
+    if str(environ.get("TC2_METAL_TRUNK_T0", "")).strip().lower() in _FALSE_VALUES:
+        return False
+    if str(environ.get(ENV_NATIVE_BATCHED_FFI, "")).strip().lower() in _FALSE_VALUES:
+        return False
+    if native_trunk_grad_enabled is not None:
+        return bool(native_trunk_grad_enabled)
+    if caps_was_live:
+        return caps_has_evo_trunk_grad(caps)
+    return True
+
+
+def _apply_headroom_and_pressure_clamp(
+    width: int,
+    *,
+    n_res: int | None,
+    system_ram_gib: float | None,
+    available_ram_gib: float | None,
+    pressure_level: int,
+    use_t3_headroom: bool,
+    explicit: bool = False,
+) -> int:
+    """Clamp ``width`` down along ``SUPPORTED_BATCH_SIZES`` under memory pressure or low headroom."""
+    cur = int(width)
+    if cur <= 1:
+        return 1
+    orig = cur
+    reason: str | None = None
+    if int(pressure_level) >= 4:
+        cur = 1
+        reason = f"critical memory pressure (level={pressure_level})"
+    elif int(pressure_level) >= 2 and cur > AUTO_PRESSURE_WARN_MAX_BATCH:
+        cur = AUTO_PRESSURE_WARN_MAX_BATCH
+        reason = f"elevated memory pressure (level={pressure_level})"
+    if cur > 1 and (available_ram_gib is None or not math.isfinite(float(available_ram_gib))):
+        # Fail closed when live available-RAM telemetry is unavailable unless explicitly overridden.
+        cur = 1
+        reason = "missing available RAM telemetry"
+    elif cur > 1 and available_ram_gib is not None:
+        avail = float(available_ram_gib)
+        sys_ram = float(system_ram_gib) if (system_ram_gib is not None and math.isfinite(float(system_ram_gib))) else None
+        if n_res is not None and n_res > AUTO_T2_MAX_LEN:
+            if avail < AUTO_HIGH_MEM_T2_LOW_AVAIL_GIB:
+                cur = 1
+                reason = f"low available RAM ({avail:.1f} GiB < {AUTO_HIGH_MEM_T2_LOW_AVAIL_GIB:.1f} GiB) for N={n_res}"
+            elif cur > 2:
+                cur = 2
+                reason = f"width capped at T=2 for N={n_res}"
+        elif n_res is not None and n_res > AUTO_T4_MAX_LEN:
+            # T=2 at 257..384 requires ~49.4 GiB pair tape alone even with native trunk gradients.
+            if avail < AUTO_LOW_AVAIL_GIB_T2:
+                cur = 1
+                reason = f"low available RAM ({avail:.1f} GiB < {AUTO_LOW_AVAIL_GIB_T2:.1f} GiB) for N={n_res}"
+            elif cur > 2:
+                cur = 2
+                reason = f"width capped at T=2 for N={n_res}"
+        elif sys_ram is not None and sys_ram < AUTO_HIGH_RAM_GIB:
+            # 36-48 GiB Macs: only allow T=2 with native trunk gradient headroom.
+            if not use_t3_headroom:
+                cur = 1
+                reason = "36-48 GiB Mac requires active native Metal trunk gradient support for T>1"
+            elif avail < AUTO_MID_RAM_LOW_AVAIL_GIB_T2:
+                cur = 1
+                reason = f"low available RAM ({avail:.1f} GiB < {AUTO_MID_RAM_LOW_AVAIL_GIB_T2:.1f} GiB) on {sys_ram:.0f} GiB Mac"
+            elif cur > 2:
+                cur = 2
+                reason = f"width capped at T=2 on {sys_ram:.0f} GiB Mac"
+        else:
+            low_t1 = AUTO_LOW_AVAIL_GIB_T1_T3TM if use_t3_headroom else AUTO_LOW_AVAIL_GIB_T1
+            low_t2 = AUTO_LOW_AVAIL_GIB_T2_T3TM if use_t3_headroom else AUTO_LOW_AVAIL_GIB_T2
+            if avail < low_t1:
+                cur = 1
+                reason = f"low available RAM ({avail:.1f} GiB < {low_t1:.1f} GiB)"
+            elif avail < low_t2 and cur > 2:
+                cur = 2
+                reason = f"moderate available RAM ({avail:.1f} GiB < {low_t2:.1f} GiB)"
+    cur = max((b for b in SUPPORTED_BATCH_SIZES if b <= cur), default=1)
+    if explicit and cur < orig and reason is not None:
+        warnings.warn(
+            f"Backing off explicit {ENV_METAL_DESIGN_BATCH_SIZE}={orig} to T={cur}: {reason}.",
+            RuntimeWarning,
+            stacklevel=3,
+        )
+    return cur
+
+
+def backoff_batch_width_for_pressure(
+    current_width: int,
+    padded_len: int | None = None,
+    *,
+    caps: int | None = None,
+    system_ram_gib: float | None = None,
+    available_ram_gib: float | None = None,
+    pressure_level: int | None = None,
+    fast_kernels: bool = True,
+    use_cueq: bool = False,
+    native_trunk_grad_enabled: bool | None = None,
+    env: Mapping[str, str] | None = None,
+) -> int:
+    """Step a running batched width down (e.g. ``4 -> 2 -> 1``) when memory headroom drops."""
+    cur = int(current_width)
+    if cur <= 1:
+        return 1
+    environ = os.environ if env is None else env
+    caps_was_live = False
+    if caps is None:
+        if not metal_engine.metal_native_available():
+            return 1
+        caps = metal_engine.kernels.metal_plugin_capabilities()
+        caps_was_live = True
+    if system_ram_gib is None:
+        system_ram_gib = _default_system_ram_gib()
+    live_avail = available_ram_gib
+    live_pressure = pressure_level
+    if live_avail is None and live_pressure is None:
+        live_avail, live_pressure = _default_live_memory_pressure()
+    elif live_pressure is None:
+        live_pressure = 1
+    n_res = int(padded_len) if padded_len is not None else None
+    use_t3 = _use_t3_headroom_for_caps(
+        int(caps),
+        n_res if n_res is not None else 0,
+        environ,
+        fast_kernels=fast_kernels,
+        use_cueq=use_cueq,
+        native_trunk_grad_enabled=native_trunk_grad_enabled,
+        caps_was_live=caps_was_live,
+    )
+    return _apply_headroom_and_pressure_clamp(
+        cur,
+        n_res=n_res,
+        system_ram_gib=system_ram_gib,
+        available_ram_gib=live_avail,
+        pressure_level=int(live_pressure),
+        use_t3_headroom=use_t3,
+        explicit=False,
+    )
+
+
 def resolve_metal_design_batch_size(
     padded_len: int | None = None,
     *,
@@ -221,39 +594,108 @@ def resolve_metal_design_batch_size(
     remaining_trajectories: int | None = None,
     variable_length: bool = False,
     fast_kernels: bool = True,
+    native_trunk_grad_enabled: bool | None = None,
+    enforce_explicit_safety: bool = True,
     env: Mapping[str, str] | None = None,
 ) -> int:
     """Resolve effective ``T``-batched trajectory design width (1 = serial).
 
     Policy for ``TC2_METAL_DESIGN_BATCH_SIZE``:
-      * Explicit ``1|2|4|8`` (or ``0|off|false`` -> ``1``): honored directly so
-        benchmarking works even on legacy ``fbc4``/``fbc6`` plugins (where
-        ``native_batched_ffi_available()`` still enforces ``caps & 0x80`` so
-        unsupported native batched targets are never emitted).
-      * Unset / ``auto``: enables ``T=4`` for ``N <= 256`` and ``T=2`` for
-        ``257 <= N <= 384`` ONLY when running on a ``>= 64 GiB`` Metal Mac
-        with ``fast_kernels=True``, fixed-length (``not variable_length``), and
-        plugin capability bit ``0x80`` (``CAP_NATIVE_BATCHED_FFI``), further
-        capped by live reclaim-aware memory pressure and ``remaining_trajectories``.
-        Otherwise safely returns ``1``.
+      * Explicit ``1|2|4|6|8`` (or ``0|off|false`` -> ``1``): respects hard safety
+        guards (native batched capability, system RAM floor, live headroom, OS
+        memory pressure) and backs off cleanly with a warning.
+      * Unset / ``auto``:
+          - ``< 34 GiB`` (16-24 GiB Macs): ``1`` (serial).
+          - ``34..60 GiB`` (36-48 GiB Macs): ``2`` for ``N <= 256`` only when
+            governor + native trunk grad are enabled and live headroom passes.
+          - ``>= 60 GiB`` (64+ GiB Macs): ``4`` for ``N <= 256`` and ``2`` for
+            ``257 <= N <= 384`` when ``caps & 0x80`` and live headroom passes.
+          - ``N > 384``: stays ``1`` by default (explicit ``=2`` requires ``>= 72 GiB`` free).
+        Note: explicit ``caps=...`` callers without ``native_trunk_grad_enabled``
+        keep backward compatibility with unit tests that pass minimal
+        bitmasks; live ``caps is None`` queries require ``CAP_FBC10_EVO_TRUNK_GRAD``
+        (``0x8000``) alongside ``CAP_FBC11_GOVERNOR_TRUNK`` (``0x40000``).
     """
-    choice = parse_design_batch_size_env(env)
+    environ = os.environ if env is None else env
+    choice = parse_design_batch_size_env(environ)
+    n_res = int(padded_len) if padded_len is not None else None
     if isinstance(choice, int):
-        return choice
+        if choice <= 1 or not enforce_explicit_safety:
+            return choice
+        if is_metal is None:
+            is_metal = metal_engine.is_metal_backend()
+        caps_was_live = False
+        if is_metal or caps is not None:
+            if caps is None:
+                if not metal_engine.metal_native_available():
+                    caps = 0
+                else:
+                    caps = metal_engine.kernels.metal_plugin_capabilities()
+                    caps_was_live = True
+            if not caps_has_native_batched_ffi(caps) or (
+                str(environ.get(ENV_NATIVE_BATCHED_FFI, "")).strip().lower() in _FALSE_VALUES
+            ):
+                warnings.warn(
+                    f"Backing off explicit {ENV_METAL_DESIGN_BATCH_SIZE}={choice} to T=1: "
+                    f"native batched FFI unavailable (caps={hex(int(caps))}).",
+                    RuntimeWarning,
+                    stacklevel=2,
+                )
+                return 1
+        sys_ram = system_ram_gib
+        if sys_ram is None and is_metal:
+            sys_ram = _default_system_ram_gib()
+        if sys_ram is not None and (not math.isfinite(float(sys_ram)) or float(sys_ram) < AUTO_MIN_RAM_GIB):
+            warnings.warn(
+                f"Backing off explicit {ENV_METAL_DESIGN_BATCH_SIZE}={choice} to T=1: "
+                f"system RAM ({sys_ram} GiB) below safe batched floor ({AUTO_MIN_RAM_GIB:.0f} GiB).",
+                RuntimeWarning,
+                stacklevel=2,
+            )
+            return 1
+        live_avail = available_ram_gib
+        live_pressure = pressure_level
+        if is_metal and live_avail is None and live_pressure is None:
+            live_avail, live_pressure = _default_live_memory_pressure()
+        elif live_pressure is None:
+            live_pressure = 1
+        use_t3_headroom = False
+        if caps is not None:
+            use_t3_headroom = _use_t3_headroom_for_caps(
+                int(caps),
+                n_res if n_res is not None else 0,
+                environ,
+                fast_kernels=fast_kernels,
+                native_trunk_grad_enabled=native_trunk_grad_enabled,
+                caps_was_live=caps_was_live,
+            )
+        return _apply_headroom_and_pressure_clamp(
+            choice,
+            n_res=n_res,
+            system_ram_gib=sys_ram,
+            available_ram_gib=live_avail,
+            pressure_level=int(live_pressure),
+            use_t3_headroom=use_t3_headroom,
+            explicit=True,
+        )
 
     if remaining_trajectories is not None and int(remaining_trajectories) <= 1:
         return 1
 
     if is_metal is None:
-        from bindcraft import _apple
-        is_metal = _apple.is_metal_backend()
+        is_metal = metal_engine.is_metal_backend()
     if not is_metal or not fast_kernels or variable_length:
         return 1
 
+    caps_was_live = False
     if caps is None:
-        from bindcraft import _accel_metal
-        caps = _accel_metal.metal_plugin_capabilities()
+        if not metal_engine.metal_native_available():
+            return 1
+        caps = metal_engine.kernels.metal_plugin_capabilities()
+        caps_was_live = True
     if not caps_has_native_batched_ffi(caps):
+        return 1
+    if str(environ.get(ENV_NATIVE_BATCHED_FFI, "")).strip().lower() in _FALSE_VALUES:
         return 1
 
     if system_ram_gib is None:
@@ -261,14 +703,28 @@ def resolve_metal_design_batch_size(
     if system_ram_gib is None or not math.isfinite(float(system_ram_gib)) or float(system_ram_gib) < AUTO_MIN_RAM_GIB:
         return 1
 
-    if padded_len is None:
+    if n_res is None or n_res <= 0:
         return 1
-    n_res = int(padded_len)
-    if n_res <= 0:
-        return 1
-    if n_res <= AUTO_T4_MAX_LEN:
+    sys_ram = float(system_ram_gib)
+    use_t3_headroom = _use_t3_headroom_for_caps(
+        int(caps),
+        n_res,
+        environ,
+        fast_kernels=fast_kernels,
+        native_trunk_grad_enabled=native_trunk_grad_enabled,
+        caps_was_live=caps_was_live,
+    )
+    if sys_ram < AUTO_HIGH_RAM_GIB:
+        # 36-48 GiB Macs: unlock T=2 for N <= 256 only with native trunk gradient headroom.
+        if n_res <= AUTO_T4_MAX_LEN and use_t3_headroom:
+            width = 2
+        else:
+            return 1
+    elif n_res <= AUTO_T4_MAX_LEN:
         width = 4
     elif n_res <= AUTO_T2_MAX_LEN:
+        width = 2
+    elif sys_ram >= AUTO_HIGH_MEM_T2_RAM_GIB and n_res <= AUTO_T2_HIGH_MEM_MAX_LEN:
         width = 2
     else:
         return 1
@@ -280,16 +736,17 @@ def resolve_metal_design_batch_size(
         live_avail, live_pressure = _default_live_memory_pressure()
     elif live_pressure is None:
         live_pressure = 1
-    if int(live_pressure) >= 4:
+    width = _apply_headroom_and_pressure_clamp(
+        width,
+        n_res=n_res,
+        system_ram_gib=sys_ram,
+        available_ram_gib=live_avail,
+        pressure_level=int(live_pressure),
+        use_t3_headroom=use_t3_headroom,
+        explicit=False,
+    )
+    if width <= 1:
         return 1
-    if int(live_pressure) >= 2:
-        width = min(width, AUTO_PRESSURE_WARN_MAX_BATCH)
-    if live_avail is not None and math.isfinite(float(live_avail)):
-        avail = float(live_avail)
-        if avail < AUTO_LOW_AVAIL_GIB_T1:
-            return 1
-        if avail < AUTO_LOW_AVAIL_GIB_T2:
-            width = min(width, 2)
 
     if remaining_trajectories is not None:
         cap = min(width, max(1, int(remaining_trajectories)))
@@ -387,15 +844,18 @@ def _unwrap_jit(fn: Callable) -> Callable:
 def build_vmapped_sequence_gradients_fn(
     grad_fn: Callable,
     *,
-    batch_dynamic_scalars: bool = False,
     batch_templates: bool = False,
     batch_weights: bool = False,
+    batch_dynamic_scalars: bool = False,
+    has_kv_perm: bool = False,
+    has_static_embeds: bool = False,
+    has_trunk_slabs: bool = False,
 ) -> Callable:
-    """Wrap a 12-arg ``AlphaFoldDesignModel._compiled_sequence_gradients`` callable in ``jit(vmap)``.
+    """Wrap an ``AlphaFoldDesignModel._compiled_sequence_gradients`` callable in ``jit(vmap)``.
 
-    Shares ``model_parameters``, ``reference_templates``, and ``frozen_interfaces``
-    across all ``T`` slots (and shares ``state_templates``, ``weights``, and step
-    scalars by default).
+    Shares ``model_parameters``, ``reference_templates``, ``frozen_interfaces``,
+    and optional ``state_kv_perms``/``state_static_embeds``/``trunk_slabs`` across all ``T`` slots
+    (and shares ``state_templates``, ``weights``, and step scalars by default).
     """
     inner = _unwrap_jit(grad_fn)
     in_axes = list(_GRAD_BASE_IN_AXES)
@@ -408,6 +868,12 @@ def build_vmapped_sequence_gradients_fn(
         in_axes[9] = 0
         in_axes[10] = 0
         in_axes[11] = 0
+    if has_kv_perm:
+        in_axes.append(None)
+    if has_static_embeds:
+        in_axes.append(None)
+    if has_trunk_slabs:
+        in_axes.append(None)
     return jax.jit(jax.vmap(inner, in_axes=tuple(in_axes)))
 
 
@@ -416,18 +882,145 @@ def build_vmapped_predict_fn(
     *,
     batch_dynamic_scalars: bool = False,
     batch_static_inputs: bool = False,
+    has_kv_perm: bool = False,
+    has_static_embeds: bool = False,
+    has_trunk_slabs: bool = False,
 ) -> Callable:
-    """Wrap a 16-arg ``AlphaFoldDesignModel._compiled_complex_prediction`` callable in ``jit(vmap)``."""
+    """Wrap an ``AlphaFoldDesignModel._compiled_complex_prediction`` callable in ``jit(vmap)``."""
     inner = _unwrap_jit(predict_fn)
     if batch_static_inputs:
-        in_axes = (
+        in_axes = list(
             _PREDICT_BATCHED_STATIC_DYNAMIC_SCALARS_IN_AXES
             if batch_dynamic_scalars
             else _PREDICT_BATCHED_STATIC_IN_AXES
         )
     else:
-        in_axes = _PREDICT_DYNAMIC_SCALARS_IN_AXES if batch_dynamic_scalars else _PREDICT_STATIC_IN_AXES
-    return jax.jit(jax.vmap(inner, in_axes=in_axes))
+        in_axes = list(_PREDICT_DYNAMIC_SCALARS_IN_AXES if batch_dynamic_scalars else _PREDICT_STATIC_IN_AXES)
+    if has_kv_perm:
+        in_axes.append(None)
+    if has_static_embeds:
+        in_axes.append(None)
+    if has_trunk_slabs:
+        in_axes.append(None)
+    return jax.jit(jax.vmap(inner, in_axes=tuple(in_axes)))
+
+
+def _maybe_trunk_slabs(
+    model: Any,
+    model_name: str,
+    *,
+    is_validation: bool,
+    num_recycle: int,
+    batched: bool,
+) -> dict[str, Array] | None:
+    fn = getattr(model, "_get_or_compute_trunk_slabs", None)
+    if not callable(fn):
+        return None
+    return fn(model_name, is_validation=is_validation, num_recycle=num_recycle, batched=batched)
+
+
+def _model_env_cache_sig(model: Any) -> tuple:
+    fn = getattr(model, "_cuda_kernel_env_identity", None)
+    return tuple(fn()) if callable(fn) else ()
+
+
+def _maybe_static_embeds_for_grad(
+    model: Any,
+    model_name: str,
+    complex_shapes: tuple,
+    sequences: Mapping[str, Array],
+    state_templates: Mapping[str, Mapping[str, Array]],
+    target_flexibility: float,
+) -> dict[str, dict[str, Array]]:
+    active_fn = getattr(model, "_static_embed_cache_active", None)
+    get_fn = getattr(model, "_get_or_compute_state_static_embeds", None)
+    if not (callable(active_fn) and callable(get_fn)):
+        return {}
+    if not active_fn(model.model_families[model_name]):
+        return {}
+    out: dict[str, dict[str, Array]] = {}
+    for sn, s_chains, s_lens in complex_shapes:
+        tmpl = state_templates[sn]
+        se = get_fn(
+            model_name,
+            s_chains,
+            s_lens,
+            sequences,
+            tmpl["atoms"],
+            tmpl["atom_mask"],
+            tmpl["flags"],
+            tmpl["residue_index"],
+            target_flexibility=target_flexibility,
+        )
+        if se is None:
+            return {}
+        out[sn] = se
+    return out
+
+
+def _pure_template_seqs_match_batch(
+    packed_all: Sequence[tuple],
+    flags0: Array,
+    chain_names: tuple[str, ...],
+    chain_lengths: tuple[int, ...],
+) -> bool:
+    if len(packed_all) <= 1:
+        return True
+    flags_np = np.asarray(flags0)
+    tmpl_mask = (flags_np & int(ResidueFlags.TEMPLATE)) != 0
+    if not bool(np.any(tmpl_mask)):
+        return True
+    design_mask = (flags_np & int(ResidueFlags.DESIGN)) != 0
+    if bool(np.any(tmpl_mask & design_mask)):
+        return False
+    seq0_np = np.asarray(packed_all[0][5])
+    tmpl_idx = np.flatnonzero(tmpl_mask)
+    for item in packed_all[1:]:
+        seq_t_np = np.asarray(item[5])
+        if seq_t_np.shape != seq0_np.shape or not bool(np.array_equal(seq_t_np[tmpl_idx], seq0_np[tmpl_idx])):
+            return False
+    return True
+
+
+def _maybe_static_embeds_for_predict(
+    model: Any,
+    model_name: str,
+    protein_complex: Mapping[str, Protein],
+    chain_names: tuple[str, ...],
+    chain_lengths: tuple[int, ...],
+    sequence: Array,
+    atoms: Array,
+    atom_mask: Array,
+    flags: Array,
+    residue_index: Array,
+    asym_id: Array,
+    entity_id: Array,
+    seq_mask: Array,
+    target_flexibility: float,
+) -> dict[str, Array] | None:
+    active_fn = getattr(model, "_static_embed_cache_active", None)
+    get_fn = getattr(model, "_get_or_compute_static_embeds", None)
+    if not (callable(active_fn) and callable(get_fn)):
+        return None
+    if not active_fn(model.model_families[model_name]):
+        return None
+    return get_fn(
+        model_name,
+        chain_names=chain_names,
+        chain_lengths=chain_lengths,
+        sequence=sequence,
+        atoms=atoms,
+        atom_mask=atom_mask,
+        flags=flags,
+        residue_index=residue_index,
+        asym_id=asym_id,
+        entity_id=entity_id,
+        seq_mask=seq_mask,
+        target_flexibility=target_flexibility,
+        cyclic_offset_mode=model.cyclic_offset_mode,
+        raw_chain_seqs={name: protein_complex[name].sequence for name in chain_names},
+        layout_tag="pred",
+    )
 
 
 def _array_content_equal(a: Any, b: Any) -> bool:
@@ -901,6 +1494,71 @@ def items_templates_compatible(
     return True, ""
 
 
+def _transform_cache_sig(obj: Any, _depth: int = 0, _seen: set[int] | None = None) -> tuple[Any, bool]:
+    """Build a structural cache signature for an optax transform/closure.
+
+    Returns ``(sig, needs_ref_retention)``. Identical unmodified ``optax.sgd(lr)``
+    instances yield identical signatures across stages/batches, while replacing
+    ``gradient_transform`` (e.g. ``sgd(0.1)`` -> ``sgd(0.01)`` or a custom callable)
+    always yields a distinct signature. Any non-primitive/cyclic leaf falls back
+    to ``("id", id(obj))`` and requests retaining the transform reference so Python
+    cannot recycle its address while cached.
+    """
+    if _seen is None:
+        _seen = set()
+    if obj is None or type(obj) in (bool, int, float, str, bytes):
+        return (type(obj).__name__, obj), False
+    if _depth >= 8:
+        return ("id", id(obj)), True
+    oid = id(obj)
+    if isinstance(obj, (tuple, list)):
+        if oid in _seen:
+            return ("cycle", oid), True
+        _seen.add(oid)
+        try:
+            parts = []
+            retain = False
+            for item in obj:
+                sub_sig, sub_ret = _transform_cache_sig(item, _depth + 1, _seen)
+                parts.append(sub_sig)
+                retain = retain or sub_ret
+            return (type(obj).__name__, tuple(parts)), retain
+        finally:
+            _seen.discard(oid)
+    if callable(obj) and hasattr(obj, "__code__"):
+        if oid in _seen:
+            return ("cycle", oid), True
+        _seen.add(oid)
+        try:
+            closure_parts = []
+            retain = False
+            for cell in getattr(obj, "__closure__", None) or ():
+                try:
+                    val = cell.cell_contents
+                except ValueError:
+                    closure_parts.append(("empty_cell",))
+                    continue
+                sub_sig, sub_ret = _transform_cache_sig(val, _depth + 1, _seen)
+                closure_parts.append(sub_sig)
+                retain = retain or sub_ret
+            defaults_sig, def_ret = _transform_cache_sig(getattr(obj, "__defaults__", None), _depth + 1, _seen)
+            kwdefaults = getattr(obj, "__kwdefaults__", None)
+            if kwdefaults is not None:
+                kw_items = []
+                kw_ret = False
+                for k, v in sorted(kwdefaults.items()):
+                    vs, vr = _transform_cache_sig(v, _depth + 1, _seen)
+                    kw_items.append((k, vs))
+                    kw_ret = kw_ret or vr
+                kw_sig: Any = tuple(kw_items)
+            else:
+                kw_sig, kw_ret = None, False
+            return ("fn", obj.__code__, tuple(closure_parts), defaults_sig, kw_sig), (retain or def_ret or kw_ret)
+        finally:
+            _seen.discard(oid)
+    return ("id", oid), True
+
+
 def _resolve_model_subbatch(model: Any, residue_total: int, *, is_inference: bool) -> int | None:
     from bindcraft.af2 import resolve_subbatch_size
 
@@ -914,13 +1572,16 @@ def _resolve_model_subbatch(model: Any, residue_total: int, *, is_inference: boo
 
 
 class BatchedGradientDesignRunner:
-    """Runs ``T in {1, 2, 4, 8}`` fixed-length trajectories in lockstep via ``jax.vmap``.
+    """Runs ``T in {1, 2, 4, 6, 8}`` fixed-length trajectories in lockstep via ``jax.vmap``.
 
     All active slots execute both the gradient stages (``screen``, ``refine``,
     ``anneal``, ``harden``) and the forward-only ``mutate`` stage (plus gate
     draws) through cached ``jax.jit(jax.vmap(...))`` executables that share one
     resident copy of ``model_parameters`` and static target templates.
     """
+
+    # TPU shares the serial loop and owns its own fusion and packing policies.
+    _metal_optimizations = True
 
     def __init__(
         self,
@@ -942,9 +1603,33 @@ class BatchedGradientDesignRunner:
         self.split_key_per_round = bool(split_key_per_round)
         self.seed = int(seed)
         self._lock = threading.Lock()
-        self._grad_cache: dict[tuple, Callable] = {}
-        self._predict_cache: dict[tuple, Callable] = {}
+        self._grad_cache: OrderedDict[tuple, Callable] = OrderedDict()
+        self._predict_cache: OrderedDict[tuple, Callable] = OrderedDict()
+        self._mutate_post_cache: OrderedDict[tuple, Callable] = OrderedDict()
+        self._fused_step_cache: OrderedDict[tuple, tuple[Callable, Any, Any, Any]] = OrderedDict()
+        self._compact_runners: OrderedDict[int, BatchedGradientDesignRunner] = OrderedDict()
         self._update_best_fn = _default_stage_best_update_fn()
+
+    def _get_compact_runner(self, target_bs: int) -> BatchedGradientDesignRunner:
+        """Return a cached child runner matching canonical compacted width ``target_bs``."""
+        w = int(target_bs)
+        if w == self.batch_size:
+            return self
+        if w not in SUPPORTED_BATCH_SIZES:
+            raise ValueError(f"Compacted batch_size must be one of {SUPPORTED_BATCH_SIZES}, got {w!r}")
+        with self._lock:
+            runner = _lru_get(self._compact_runners, w)
+            if runner is None:
+                runner = BatchedGradientDesignRunner(
+                    self.design_model,
+                    w,
+                    model_schedule=self.model_schedule,
+                    optimizer_factory=self.optimizer_factory,
+                    split_key_per_round=self.split_key_per_round,
+                    seed=self.seed,
+                )
+                runner = _lru_set(self._compact_runners, w, runner, _max_runner_cache_entries())
+            return runner
 
     def _get_vmapped_grad_fn(
         self,
@@ -958,6 +1643,8 @@ class BatchedGradientDesignRunner:
         large_complex_initialization: bool,
         key_dtype: Any,
         key_shape: tuple[int, ...],
+        has_static_embeds: bool = False,
+        has_trunk_slabs: bool = False,
     ) -> Callable:
         model = self.design_model
         model_family = model.model_families[model_name]
@@ -980,25 +1667,313 @@ class BatchedGradientDesignRunner:
             param_sig,
             str(key_dtype),
             key_shape,
+            bool(has_static_embeds),
+            bool(has_trunk_slabs),
+            _model_env_cache_sig(model),
         )
         with self._lock:
-            fn = self._grad_cache.get(cache_key)
+            fn = _lru_get(self._grad_cache, cache_key)
         if fn is None:
-            single_grad = model._compiled_sequence_gradients(
-                model_name,
-                complex_shapes,
-                reference_shapes,
-                losses,
+            grad_kwargs: dict[str, Any] = dict(
                 attention_backend=attention_backend,
                 subbatch_size=subbatch,
                 num_recycle=num_recycle,
                 target_flexibility=target_flexibility,
                 large_complex_initialization=large_complex_initialization,
+                has_static_embeds=has_static_embeds,
             )
-            fn = build_vmapped_sequence_gradients_fn(single_grad)
+            if has_trunk_slabs:
+                grad_kwargs["has_trunk_slabs"] = True
+            single_grad = model._compiled_sequence_gradients(
+                model_name,
+                complex_shapes,
+                reference_shapes,
+                losses,
+                **grad_kwargs,
+            )
+            fn = build_vmapped_sequence_gradients_fn(
+                single_grad,
+                has_static_embeds=has_static_embeds,
+                has_trunk_slabs=has_trunk_slabs,
+            )
             with self._lock:
-                fn = self._grad_cache.setdefault(cache_key, fn)
+                fn = _lru_set(self._grad_cache, cache_key, fn, _max_runner_cache_entries())
         return fn
+
+    def _get_fused_step_entry(
+        self,
+        *,
+        model_name: str,
+        complex_shapes: tuple,
+        reference_shapes: tuple,
+        renamed_losses: dict[str, DesignLoss],
+        state_source_names: dict[str, str],
+        metric_source_names: dict[str, str],
+        chain_names: dict[str, str],
+        orig_lengths: dict[str, int],
+        padded_lengths: dict[str, int],
+        designed_src_names: tuple[str, ...],
+        designed_chain_lengths: tuple[int, ...],
+        designed_seq_dtypes: tuple[Any, ...],
+        multi_chain_binders: tuple[tuple[str, ...], ...],
+        sequence_optimizer: SequenceOptimizer,
+        batched_opt: BatchedSequenceOptimizer | None,
+        num_recycle: int,
+        target_flexibility: float,
+        large_complex_initialization: bool,
+        key_dtype: Any,
+        key_shape: tuple[int, ...],
+        has_static_embeds: bool,
+        extract_scalars: bool,
+        return_pred_arrays: bool,
+        dropout_dtype: Any,
+        scalar_avals_sig: tuple,
+        has_trunk_slabs: bool = False,
+        strip_best_distogram: bool = False,
+    ) -> tuple[Callable, tuple, Any]:
+        """Build/retrieve a single-JIT fused (key_split + vmap_grad + opt + pad + best) step.
+
+        ``params`` and optional ``state_static_embeds`` remain dynamic PyTree args
+        so AF2 weights are never serialized as dense ``stablehlo.constant`` tables.
+        """
+        model = self.design_model
+        model_family = model.model_families[model_name]
+        residue_total = sum(sum(clens) for _, _, clens in complex_shapes)
+        subbatch = _resolve_model_subbatch(model, residue_total, is_inference=False)
+        attention_backend = model.attention_backend
+        param_sig = getattr(model, "_param_tree_sigs", {}).get(model_name)
+        has_opt = batched_opt is not None
+        opt_ref = None
+        combine_ref = None
+        if has_opt:
+            tx = sequence_optimizer.gradient_transform
+            combine_fn = getattr(sequence_optimizer, "combine_state_gradients", _sum_state_gradients)
+            default_sgd_lr = getattr(sequence_optimizer, "_default_sgd_lr", None)
+            default_sgd_tx = getattr(sequence_optimizer, "_default_sgd_transform", None)
+            if (
+                default_sgd_lr is not None
+                and default_sgd_tx is not None
+                and tx is default_sgd_tx
+                and combine_fn is _sum_state_gradients
+            ):
+                opt_cache_key: tuple = ("sgd", default_sgd_lr)
+            else:
+                tx_sig, tx_retain = _transform_cache_sig(tx)
+                if tx_retain:
+                    opt_ref = tx
+                if combine_fn is _sum_state_gradients:
+                    combine_sig: tuple = ("sum",)
+                else:
+                    combine_ref = combine_fn
+                    combine_sig = ("custom_combine", id(combine_fn))
+                opt_cache_key = ("tx", tx_sig, combine_sig)
+        else:
+            opt_cache_key = ("none",)
+        cache_key = (
+            model_family,
+            complex_shapes,
+            reference_shapes,
+            model._grad_loss_signature(renamed_losses),
+            tuple(sorted(state_source_names.items())),
+            tuple(sorted(metric_source_names.items())),
+            self.batch_size,
+            attention_backend,
+            subbatch,
+            num_recycle,
+            target_flexibility,
+            large_complex_initialization,
+            bool(model.fast_kernels),
+            param_sig,
+            str(key_dtype),
+            key_shape,
+            bool(has_static_embeds),
+            bool(has_trunk_slabs),
+            _model_env_cache_sig(model),
+            bool(self.split_key_per_round),
+            designed_src_names,
+            designed_chain_lengths,
+            tuple(str(d) for d in designed_seq_dtypes),
+            tuple(sorted(padded_lengths.items())),
+            tuple(sorted(orig_lengths.items())),
+            tuple(sorted(chain_names.items())),
+            multi_chain_binders,
+            has_opt,
+            opt_cache_key,
+            bool(extract_scalars),
+            bool(return_pred_arrays),
+            str(dropout_dtype),
+            scalar_avals_sig,
+            bool(strip_best_distogram),
+        )
+        with self._lock:
+            entry = self._fused_step_cache.get(cache_key)
+            if entry is not None:
+                self._fused_step_cache.move_to_end(cache_key)
+                return entry[0], cache_key, entry[1]
+
+        vmapped_grad = self._get_vmapped_grad_fn(
+            model_name,
+            complex_shapes,
+            reference_shapes,
+            renamed_losses,
+            num_recycle=num_recycle,
+            target_flexibility=target_flexibility,
+            large_complex_initialization=large_complex_initialization,
+            key_dtype=key_dtype,
+            key_shape=key_shape,
+            has_static_embeds=has_static_embeds,
+            has_trunk_slabs=has_trunk_slabs,
+        )
+        # Strip outer jax.jit so key_split, vmap(grad), opt, pad, and best-update fuse into one XLA exec.
+        inner_grad = _unwrap_jit(vmapped_grad)
+        opt_vmap_fn = _unwrap_jit(batched_opt._get_step_fn()) if batched_opt is not None else None
+        bs = self.batch_size
+        split_key_per_round = self.split_key_per_round
+        needed_grad_srcs = tuple(
+            sorted(set(designed_src_names).union(*multi_chain_binders))
+            if multi_chain_binders
+            else designed_src_names
+        )
+        chain_names_map = dict(chain_names)
+        orig_lengths_map = dict(orig_lengths)
+        padded_lengths_map = dict(padded_lengths)
+        state_src_map = dict(state_source_names)
+        metric_src_map = dict(metric_source_names)
+        inf_init = jnp.full((bs,), jnp.inf, dtype=jnp.float32)
+
+        def _fused_step(
+            params,
+            slot_keys,
+            padded_seqs_b,
+            unpadded_designed_b,
+            batched_opt_state,
+            design_masks,
+            state_templates,
+            reference_templates,
+            weights,
+            frozen_interfaces,
+            best_losses_b,
+            best_seqs_b,
+            best_preds_b,
+            has_finite_b,
+            stage_skip_counts_b,
+            active_arr,
+            dropout_arr,
+            softmax_w_arr,
+            one_hot_w_arr,
+            temp_arr,
+            logit_scale_arr,
+            init_best_arr,
+            *grad_extra,
+        ):
+            if split_key_per_round:
+                round_keys, next_slot_keys = jax.vmap(lambda k: tuple(jax.random.split(k, 2)))(slot_keys)
+            else:
+                round_keys, next_slot_keys = slot_keys, slot_keys
+
+            (losses_b, pred_arrays_b), shared_grads_b = inner_grad(
+                params,
+                round_keys,
+                padded_seqs_b,
+                state_templates,
+                reference_templates,
+                weights,
+                frozen_interfaces,
+                dropout_arr,
+                softmax_w_arr,
+                one_hot_w_arr,
+                temp_arr,
+                logit_scale_arr,
+                *grad_extra,
+            )
+            losses_f32_b = losses_b.astype(jnp.float32)
+            pre_step_seqs_b = unpadded_designed_b
+
+            if opt_vmap_fn is not None:
+                unpadded_grads_b = {
+                    src: shared_grads_b[chain_names_map[src]][:, : orig_lengths_map[src]]
+                    for src in needed_grad_srcs
+                    if chain_names_map[src] in shared_grads_b
+                }
+                updated_unpadded_b, next_opt_state, slot_valid_b, _grad_finite_b = opt_vmap_fn(
+                    unpadded_designed_b,
+                    unpadded_grads_b,
+                    design_masks,
+                    batched_opt_state,
+                    losses_f32_b,
+                    active_arr,
+                    jnp.asarray(softmax_w_arr, dtype=jnp.float32),
+                    jnp.asarray(temp_arr, dtype=jnp.float32),
+                )
+                next_skip_counts_b = stage_skip_counts_b + (active_arr & ~slot_valid_b).astype(jnp.int32)
+                next_padded_seqs_b = dict(padded_seqs_b)
+                for src in designed_src_names:
+                    canon = chain_names_map[src]
+                    pad_amt = padded_lengths_map[canon] - orig_lengths_map[src]
+                    next_padded_seqs_b[canon] = (
+                        jnp.pad(updated_unpadded_b[src], ((0, 0), (0, pad_amt), (0, 0)))
+                        if pad_amt > 0
+                        else updated_unpadded_b[src]
+                    )
+            else:
+                slot_valid_b = active_arr & jnp.isfinite(losses_f32_b)
+                updated_unpadded_b = unpadded_designed_b
+                next_opt_state = batched_opt_state
+                next_skip_counts_b = stage_skip_counts_b
+                next_padded_seqs_b = padded_seqs_b
+
+            is_better = slot_valid_b & (losses_f32_b < best_losses_b)
+            sel_mask = init_best_arr | is_better
+            next_best_losses_b = jnp.where(
+                init_best_arr,
+                jnp.where(slot_valid_b, losses_f32_b, inf_init),
+                jnp.where(is_better, losses_f32_b, best_losses_b),
+            )
+            next_best_seqs_b = _where_batch_tree(sel_mask, pre_step_seqs_b, best_seqs_b)
+            best_src_preds_b = _strip_best_distogram(pred_arrays_b) if strip_best_distogram else pred_arrays_b
+            next_best_preds_b = _where_batch_tree(sel_mask, best_src_preds_b, best_preds_b)
+            next_has_finite_b = jnp.where(init_best_arr, slot_valid_b, has_finite_b | slot_valid_b)
+
+            if extract_scalars:
+                scalar_metrics_per_slot: list[dict[str, Array]] | None = [{} for _ in range(bs)]
+                for canonical_state, _canonical_chains, _chain_lengths in complex_shapes:
+                    s_name = state_src_map[canonical_state]
+                    _pos_b, _mask_b, metrics_b = pred_arrays_b[canonical_state]
+                    for raw_key, val_b in metrics_b.items():
+                        if getattr(val_b, "ndim", 0) == 1:
+                            mname = metric_src_map.get(raw_key, raw_key)
+                            full_name = f"{s_name}.{mname}"
+                            for t in range(bs):
+                                scalar_metrics_per_slot[t][full_name] = val_b[t]
+            else:
+                scalar_metrics_per_slot = None
+            iptm_vec_b = _extract_state_iptm_vec(pred_arrays_b)
+            return (
+                next_slot_keys,
+                next_padded_seqs_b,
+                updated_unpadded_b,
+                next_opt_state,
+                next_best_losses_b,
+                next_best_seqs_b,
+                next_best_preds_b,
+                next_has_finite_b,
+                next_skip_counts_b,
+                losses_f32_b,
+                iptm_vec_b,
+                scalar_metrics_per_slot,
+                pred_arrays_b if return_pred_arrays else None,
+            )
+
+        fused_jit = jax.jit(_fused_step)
+        with self._lock:
+            existing = self._fused_step_cache.get(cache_key)
+            if existing is not None:
+                self._fused_step_cache.move_to_end(cache_key)
+                return existing[0], cache_key, existing[1]
+            self._fused_step_cache[cache_key] = (fused_jit, None, opt_ref, combine_ref)
+            while len(self._fused_step_cache) > _MAX_FUSED_STEP_CACHE:
+                self._fused_step_cache.popitem(last=False)
+        return fused_jit, cache_key, None
 
     def _get_vmapped_predict_fn(
         self,
@@ -1012,6 +1987,8 @@ class BatchedGradientDesignRunner:
         key_dtype: Any,
         key_shape: tuple[int, ...],
         batch_static_inputs: bool = False,
+        has_static_embeds: bool = False,
+        has_trunk_slabs: bool = False,
     ) -> Callable:
         model = self.design_model
         model_family = model.model_families[model_name]
@@ -1032,23 +2009,276 @@ class BatchedGradientDesignRunner:
             str(key_dtype),
             key_shape,
             bool(batch_static_inputs),
+            bool(has_static_embeds),
+            bool(has_trunk_slabs),
+            _model_env_cache_sig(model),
         )
         with self._lock:
-            fn = self._predict_cache.get(cache_key)
+            fn = _lru_get(self._predict_cache, cache_key)
         if fn is None:
-            single_pred = model._compiled_complex_prediction(
-                model_name,
-                padded_residue_count,
+            pred_kwargs: dict[str, Any] = dict(
                 num_recycle=num_recycle,
                 target_flexibility=target_flexibility,
                 large_complex_initialization=large_complex_initialization,
                 static_no_dropout=static_no_dropout,
                 subbatch_size=subbatch,
+                has_static_embeds=has_static_embeds,
             )
-            fn = build_vmapped_predict_fn(single_pred, batch_static_inputs=batch_static_inputs)
+            if has_trunk_slabs:
+                pred_kwargs["has_trunk_slabs"] = True
+            single_pred = model._compiled_complex_prediction(
+                model_name,
+                padded_residue_count,
+                **pred_kwargs,
+            )
+            fn = build_vmapped_predict_fn(
+                single_pred,
+                batch_static_inputs=batch_static_inputs,
+                has_static_embeds=has_static_embeds,
+                has_trunk_slabs=has_trunk_slabs,
+            )
             with self._lock:
-                fn = self._predict_cache.setdefault(cache_key, fn)
+                fn = _lru_set(self._predict_cache, cache_key, fn, _max_runner_cache_entries())
         return fn
+
+    def _has_cached_vmapped_predict(
+        self,
+        model_name: str,
+        padded_residue_count: int,
+        *,
+        num_recycle: int,
+        target_flexibility: float,
+        large_complex_initialization: bool,
+        static_no_dropout: bool,
+        key_dtype: Any,
+        key_shape: tuple[int, ...],
+        batch_static_inputs: bool = False,
+        has_static_embeds: bool = False,
+        has_trunk_slabs: bool = False,
+    ) -> bool:
+        model = self.design_model
+        model_family = model.model_families[model_name]
+        subbatch = _resolve_model_subbatch(model, padded_residue_count, is_inference=True)
+        param_sig = getattr(model, "_param_tree_sigs", {}).get(model_name)
+        cache_key = (
+            model_family,
+            padded_residue_count,
+            self.batch_size,
+            subbatch,
+            num_recycle,
+            target_flexibility,
+            large_complex_initialization,
+            static_no_dropout,
+            bool(model.fast_kernels),
+            bool(getattr(model, "is_validation", False)),
+            param_sig,
+            str(key_dtype),
+            key_shape,
+            bool(batch_static_inputs),
+            bool(has_static_embeds),
+            bool(has_trunk_slabs),
+            _model_env_cache_sig(model),
+        )
+        with self._lock:
+            return cache_key in self._predict_cache
+
+    def _get_mutate_post_fn(
+        self,
+        *,
+        state_name: str,
+        chain_names: tuple[str, ...],
+        chain_lengths: tuple[int, ...],
+        true_lengths: tuple[int, ...],
+        residue_count: int,
+        binder_chain_idx: int,
+        losses_ref: dict[str, DesignLoss],
+        active_loss_names: tuple[str, ...],
+        iface_mask_names: tuple[str, ...],
+        metric_names: tuple[str, ...],
+        leaf_dtypes: tuple[str, ...],
+        fast_kernels: bool,
+        do_propose: bool,
+        extract_scalars: bool,
+        seq_dtype: Any,
+        aa_count: int,
+    ) -> Callable:
+        """Build/retrieve cached ``jit(vmap(...))`` Stage-4 mutate loss + greedy select + propose kernel.
+
+        Evaluates ``weighted_design_loss`` on-device with ``distogram`` still present,
+        updates ``best_loss`` / ``best_seq`` / ``plddt`` / ``iface_w`` on-device without
+        host syncs, optionally proposes the next mutation into ``seqs_b`` directly, and
+        drops ``distogram`` immediately so it is never copied to host or retained across steps.
+        """
+        loss_sig = tuple(
+            (name, losses_ref[name].function, losses_ref[name].required_states, losses_ref[name].interface_mask is not None)
+            for name in active_loss_names
+        )
+        cache_key = (
+            state_name,
+            chain_names,
+            chain_lengths,
+            true_lengths,
+            int(residue_count),
+            int(binder_chain_idx),
+            loss_sig,
+            metric_names,
+            leaf_dtypes,
+            bool(fast_kernels),
+            bool(do_propose),
+            bool(extract_scalars),
+            str(seq_dtype),
+            int(aa_count),
+        )
+        with self._lock:
+            fn = _lru_get(self._mutate_post_cache, cache_key)
+        if fn is not None:
+            return fn
+
+        from bindcraft.af2 import align_prediction_to_target_template, real_residue_positions, trim_padded_metrics, trim_prediction_padding
+        from bindcraft.protein import is_binder_chain
+        from bindcraft.sequence_optimization import INTERFACE_CUTOFF, pseudo_beta_interface_mask
+
+        static_entries = tuple((name, losses_ref[name].function, losses_ref[name].required_states) for name in active_loss_names)
+        binder_name = chain_names[binder_chain_idx]
+        binder_len = int(true_lengths[binder_chain_idx])
+        binder_real_offset = sum(true_lengths[:binder_chain_idx])
+        binder_padded_offset = sum(chain_lengths[:binder_chain_idx])
+        total_real_len = sum(true_lengths)
+        needs_trim = chain_lengths != true_lengths
+        real_pos = real_residue_positions(chain_lengths, true_lengths) if needs_trim else None
+        has_iface_split = (
+            "iptm_per_residue" in metric_names
+            and any(is_binder_chain(n) for n in chain_names)
+            and any(not is_binder_chain(n) for n in chain_names)
+        )
+        has_plddt = "plddt" in metric_names
+        scalar_metric_names = tuple(k for k in metric_names if k != "distogram")
+
+        def _single_slot_post(
+            seqs_t,
+            atoms_pad_t,
+            atom_mask_pad_t,
+            flags_pad_t,
+            res_idx_pad_t,
+            pos_pad_t,
+            mask_pad_t,
+            metrics_pad_t,
+            best_loss_t,
+            best_seq_t,
+            prev_plddt_t,
+            prev_iface_w_t,
+            mut_key_t,
+            omitted_mask_t,
+            active_t,
+            init_best_t,
+            weights_arr,
+            iface_masks_arr,
+        ):
+            # Slice padded tensors down to real residues (matching _slice_predict_output).
+            seq_rc = seqs_t[:residue_count]
+            atoms_rc = atoms_pad_t[:residue_count]
+            atom_mask_rc = atom_mask_pad_t[:residue_count]
+            flags_rc = flags_pad_t[:residue_count]
+            res_idx_rc = res_idx_pad_t[:residue_count]
+            pos_rc = pos_pad_t[:residue_count]
+            mask_rc = mask_pad_t[:residue_count]
+            metrics_t = {k: trim_prediction_padding(v, residue_count) for k, v in metrics_pad_t.items()}
+            if not fast_kernels:
+                pos_rc = align_prediction_to_target_template(pos_rc, mask_rc, atoms_rc, atom_mask_rc, flags_rc)
+            cand_chain_arrays = split_residue_arrays_by_chain(
+                chain_names,
+                chain_lengths,
+                sequence=seq_rc,
+                atoms=atoms_rc,
+                atom_mask=atom_mask_rc,
+                flags=flags_rc,
+                residue_index=res_idx_rc,
+            )
+            pred_chain_arrays = split_residue_arrays_by_chain(
+                chain_names, chain_lengths, atoms=pos_rc, atom_mask=mask_rc
+            )
+            cand_complex = {
+                n: Protein(**{f: v[:tl] for f, v in cand_chain_arrays[n].items()})
+                for n, tl in zip(chain_names, true_lengths)
+            }
+            pred_complex = {
+                n: cand_complex[n].replace(**{f: v[:tl] for f, v in pred_chain_arrays[n].items()})
+                for n, tl in zip(chain_names, true_lengths)
+            }
+            if needs_trim:
+                metrics_t = trim_padded_metrics(metrics_t, real_pos)
+            traced_states = {state_name: cand_complex}
+            traced_preds = {state_name: StructurePrediction(protein_complex=pred_complex, metrics=metrics_t)}
+            if static_entries:
+                m_map = dict(zip(iface_mask_names, iface_masks_arr))
+                traced_losses = {
+                    name: DesignLoss(func, w_val, req_states, m_map.get(name))
+                    for (name, func, req_states), w_val in zip(static_entries, weights_arr)
+                }
+                loss_t = jnp.asarray(weighted_design_loss(traced_losses, traced_states, traced_preds), dtype=jnp.float32)
+            else:
+                loss_t = jnp.asarray(0.0, dtype=jnp.float32)
+
+            # Match SemigreedySequenceSampler.select_best_sequence:
+            # plddt & interface weights update on EVERY active step (not only on accept).
+            cand_binder_seq_t = cand_complex[binder_name].sequence
+            is_better = active_t & (init_best_t | (loss_t < best_loss_t))
+            next_best_loss_t = jnp.where(is_better, loss_t, best_loss_t)
+            next_best_seq_t = jnp.where(is_better, cand_binder_seq_t, best_seq_t)
+
+            if has_plddt:
+                new_plddt_t = jnp.where(active_t, metrics_t["plddt"], prev_plddt_t)
+            else:
+                new_plddt_t = prev_plddt_t
+
+            if has_iface_split:
+                imask = pseudo_beta_interface_mask(pred_complex, INTERFACE_CUTOFF)
+                iconf = jnp.where(imask, 1.0 - metrics_t["iptm_per_residue"], 0.0)
+                imean = iconf.sum() / jnp.maximum(imask.sum(), 1.0)
+                raw_iface_w = jnp.where(imask & (imean > 0), iconf / jnp.maximum(imean, 1e-08), 1.0)
+                new_iface_w_t = jnp.where(active_t, raw_iface_w, prev_iface_w_t)
+            else:
+                new_iface_w_t = jnp.where(active_t, jnp.ones((total_real_len,), dtype=jnp.float32), prev_iface_w_t)
+
+            if do_propose:
+                flags_real_t = jnp.concatenate([cand_complex[n].flags for n in chain_names], axis=0)
+                designed_mask = has_residue_flag(flags_real_t, ResidueFlags.DESIGN)
+                probs = jnp.where(designed_mask, (1.0 - new_plddt_t) * new_iface_w_t, 0.0)
+                probs = probs / (probs.sum() + 1e-08)
+                prop_key, res_key, aa_key = jax.random.split(mut_key_t, 3)
+                mut_res_idx = jax.random.choice(res_key, total_real_len, p=probs)
+                chain_mut_idx = mut_res_idx - binder_real_offset
+                cur_aa = jnp.argmax(next_best_seq_t[chain_mut_idx])
+                exclude_cur = jax.nn.one_hot(cur_aa, aa_count) * -100000000.0
+                mut_probs = jax.nn.softmax(
+                    jnp.where(omitted_mask_t, OMITTED_AMINO_ACID_LOGIT, next_best_seq_t[chain_mut_idx] + exclude_cur)
+                )
+                mut_aa = jax.random.choice(aa_key, aa_count, p=mut_probs)
+                mut_oh = jax.nn.one_hot(mut_aa, aa_count).astype(seq_dtype)
+                prop_seq_t = next_best_seq_t.at[chain_mut_idx].set(mut_oh)
+                next_mut_key_t = jnp.where(active_t, prop_key, mut_key_t)
+                next_cand_seq_t = jnp.where(active_t, prop_seq_t, cand_binder_seq_t)
+                next_seqs_t = seqs_t.at[binder_padded_offset : binder_padded_offset + binder_len].set(next_cand_seq_t)
+            else:
+                next_mut_key_t = mut_key_t
+                next_seqs_t = seqs_t
+
+            if extract_scalars:
+                scalars_t = {
+                    f"{state_name}.{mk}": metrics_t[mk]
+                    for mk in scalar_metric_names
+                    if getattr(metrics_t[mk], "ndim", 0) == 0
+                }
+            else:
+                scalars_t = {}
+
+            return next_seqs_t, next_best_loss_t, next_best_seq_t, new_plddt_t, new_iface_w_t, next_mut_key_t, scalars_t
+
+        in_axes = (0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, None, None, None)
+        compiled_fn = jax.jit(jax.vmap(_single_slot_post, in_axes=in_axes))
+        with self._lock:
+            compiled_fn = _lru_set(self._mutate_post_cache, cache_key, compiled_fn, _max_runner_cache_entries())
+        return compiled_fn
 
     def _resolve_stage_models(
         self,
@@ -1090,6 +2320,7 @@ class BatchedGradientDesignRunner:
         shadow_checkpoints_list: list[dict[int, float | None]] | None = None,
         nonfinite_skips: list[int] | None = None,
         step_hook: Callable[[int, str, dict[str, Array], Array], None] | None = None,
+        _stage_state_sink: dict[str, Any] | None = None,
     ) -> tuple[list[ProteinStates], list[StructurePredictions | None], Array, list[bool], list[str | None]]:
         """Execute one gradient design stage across all ``T`` slots simultaneously.
 
@@ -1202,104 +2433,337 @@ class BatchedGradientDesignRunner:
                         if steps:
                             max_shadow_step = max(max_shadow_step, max(steps))
 
+            # Validate pure-template chain sequences match across slots before sharing static_embeds.
+            shared_template_seqs_ok = self._metal_optimizations
+            if shared_template_seqs_ok and bs > 1:
+                for sn, s_chains, s_lens in complex_shapes:
+                    tmpl = state_templates[sn]
+                    flags_np = np.asarray(tmpl["flags"])
+                    tmpl_mask = (flags_np & int(ResidueFlags.TEMPLATE)) != 0
+                    if not bool(np.any(tmpl_mask)):
+                        continue
+                    design_mask = (flags_np & int(ResidueFlags.DESIGN)) != 0
+                    if bool(np.any(tmpl_mask & design_mask)):
+                        shared_template_seqs_ok = False
+                        break
+                    offset = 0
+                    for canon, clen in zip(s_chains, s_lens):
+                        c_tmpl = tmpl_mask[offset : offset + clen]
+                        if bool(np.any(c_tmpl)):
+                            src = chain_source_names[canon]
+                            seq0_np = np.asarray(orig_shared_0[src].sequence)
+                            for st_t in slot_states_list[1:]:
+                                seq_t_np = np.asarray(collect_shared_chains(st_t)[1][src].sequence)
+                                if seq_t_np.shape != seq0_np.shape or not bool(np.array_equal(seq_t_np, seq0_np)):
+                                    shared_template_seqs_ok = False
+                                    break
+                        if not shared_template_seqs_ok:
+                            break
+                        offset += clen
+                    if not shared_template_seqs_ok:
+                        break
+            use_fused_step = self._metal_optimizations and batched_fused_step_enabled()
+            strip_best_dist = self._metal_optimizations and strip_best_distogram_enabled()
+            step_sync_window = async_step_window_size() if self._metal_optimizations else 1
+            init_best_true_arr = jnp.asarray(True)
+            init_best_false_arr = jnp.asarray(False)
+            scalar_arr_cache: dict[str, tuple[Any, Array]] = {}
+
+            def _cached_weak_scalar(slot_name: str, py_val: Any) -> Array:
+                if not isinstance(py_val, (bool, int, float, np.generic)):
+                    return py_val if isinstance(py_val, jax.Array) else jnp.asarray(py_val)
+                cached = scalar_arr_cache.get(slot_name)
+                if cached is not None and type(cached[0]) is type(py_val) and cached[0] == py_val:
+                    return cached[1]
+                arr = jnp.asarray(py_val)
+                scalar_arr_cache[slot_name] = (py_val, arr)
+                return arr
+
+            has_async_recorder = False
+            has_full_recorder = False
+            if recorders is not None:
+                fast_on = accel.fast_kernels_enabled()
+                for t in range(bs):
+                    rec = recorders[t] if t < len(recorders) else None
+                    if rec is None or not cur_active[t]:
+                        continue
+                    if getattr(rec, "is_async_scalar_only", False) and fast_on:
+                        has_async_recorder = True
+                    else:
+                        has_full_recorder = True
+            opt_state_arg = batched_opt_state if batched_opt is not None else ()
+            design_masks_arg = design_masks if batched_opt is not None else ()
             for step_idx, round_model in enumerate(stage_models):
                 if not any(cur_active):
                     break
                 update_num = step_idx + 1
                 softmax_w, one_hot_w, temperature, logit_scale = sequence_optimizer.sequence_parameters()
-                if self.split_key_per_round:
-                    round_keys, slot_keys = _split_batched_keys(slot_keys)
-                else:
-                    round_keys = slot_keys
-                vmapped_grad = self._get_vmapped_grad_fn(
+                # Preserve weak_type=True on Python/schedule scalars.
+                sw_arr = _cached_weak_scalar("sw", softmax_w)
+                oh_arr = _cached_weak_scalar("oh", one_hot_w)
+                temp_arr = _cached_weak_scalar("temp", temperature)
+                ls_arr = _cached_weak_scalar("ls", logit_scale)
+                # Delegate directly to af2.py's identity-verified L0/L1/L2 cache so weight
+                # mutations or replacements between rounds never reuse stale embeddings.
+                state_static_embeds = (
+                    _maybe_static_embeds_for_grad(
+                        model,
+                        round_model,
+                        complex_shapes,
+                        _seqs_0,
+                        state_templates,
+                        target_flexibility,
+                    )
+                    if shared_template_seqs_ok
+                    else {}
+                )
+                has_static_embeds = bool(state_static_embeds)
+                trunk_slabs = _maybe_trunk_slabs(
+                    model,
                     round_model,
-                    complex_shapes,
-                    reference_shapes,
-                    renamed_losses,
+                    is_validation=False,
                     num_recycle=num_recycle,
-                    target_flexibility=target_flexibility,
-                    large_complex_initialization=large_complex_initialization,
-                    key_dtype=round_keys.dtype,
-                    key_shape=tuple(round_keys.shape[1:]),
-                )
+                    batched=True,
+                ) if self._metal_optimizations else None
+                has_trunk_slabs = trunk_slabs is not None
                 params = model.model_parameters[round_model]
-                (losses_b, pred_arrays_b), shared_grads_b = vmapped_grad(
-                    params,
-                    round_keys,
-                    padded_seqs_b,
-                    state_templates,
-                    reference_templates,
-                    weights,
-                    frozen_interfaces,
-                    dropout_arr,
-                    jnp.asarray(softmax_w),
-                    jnp.asarray(one_hot_w),
-                    jnp.asarray(temperature),
-                    jnp.asarray(logit_scale),
+                grad_extra = ((state_static_embeds,) if has_static_embeds else ()) + (
+                    (trunk_slabs,) if has_trunk_slabs else ()
                 )
-                losses_f32_b = losses_b.astype(jnp.float32)
 
                 # Snapshot current unpadded designed sequences BEFORE optimizer step (for best-round selection).
                 pre_step_seqs_b = unpadded_designed_b
-
-                if batched_opt is not None:
-                    needed_src = set(designed_src_names)
-                    for group in multi_chain_binders:
-                        needed_src.update(group)
-                    unpadded_grads_b = {
-                        src: shared_grads_b[chain_names[src]][:, : orig_lengths[src]]
-                        for src in sorted(needed_src)
-                        if chain_names[src] in shared_grads_b
-                    }
-                    updated_unpadded_b, batched_opt_state, slot_valid_b, _grad_finite_b = batched_opt.update(
-                        unpadded_designed_b,
-                        unpadded_grads_b,
-                        design_masks,
-                        batched_opt_state,
-                        losses_f32_b,
-                        active_arr,
-                        softmax_w,
-                        temperature,
+                if use_fused_step:
+                    scalar_avals_sig = (
+                        bool(getattr(sw_arr.aval, "weak_type", False)),
+                        str(sw_arr.dtype),
+                        bool(getattr(oh_arr.aval, "weak_type", False)),
+                        str(oh_arr.dtype),
+                        bool(getattr(temp_arr.aval, "weak_type", False)),
+                        str(temp_arr.dtype),
+                        bool(getattr(ls_arr.aval, "weak_type", False)),
+                        str(ls_arr.dtype),
                     )
-                    if nonfinite_skips is not None:
-                        stage_skip_counts_b = stage_skip_counts_b + (active_arr & ~slot_valid_b).astype(jnp.int32)
-                    unpadded_designed_b = updated_unpadded_b
-                    next_padded_seqs_b = dict(padded_seqs_b)
-                    for src in designed_src_names:
-                        canon = chain_names[src]
-                        pad_amt = padded_lengths[canon] - orig_lengths[src]
-                        next_padded_seqs_b[canon] = (
-                            jnp.pad(updated_unpadded_b[src], ((0, 0), (0, pad_amt), (0, 0)))
-                            if pad_amt > 0
-                            else updated_unpadded_b[src]
+                    fused_step_fn, fused_cache_key, pred_struct = self._get_fused_step_entry(
+                        model_name=round_model,
+                        complex_shapes=complex_shapes,
+                        reference_shapes=reference_shapes,
+                        renamed_losses=renamed_losses,
+                        state_source_names=state_source_names,
+                        metric_source_names=metric_source_names,
+                        chain_names=chain_names,
+                        orig_lengths=orig_lengths,
+                        padded_lengths=padded_lengths,
+                        designed_src_names=designed_src_names,
+                        designed_chain_lengths=designed_chain_lengths,
+                        designed_seq_dtypes=designed_seq_dtypes,
+                        multi_chain_binders=multi_chain_binders,
+                        sequence_optimizer=sequence_optimizer,
+                        batched_opt=batched_opt,
+                        num_recycle=num_recycle,
+                        target_flexibility=target_flexibility,
+                        large_complex_initialization=large_complex_initialization,
+                        key_dtype=slot_keys.dtype,
+                        key_shape=tuple(slot_keys.shape[1:]),
+                        has_static_embeds=has_static_embeds,
+                        extract_scalars=has_async_recorder,
+                        return_pred_arrays=has_full_recorder,
+                        dropout_dtype=dropout_arr.dtype,
+                        scalar_avals_sig=scalar_avals_sig,
+                        has_trunk_slabs=has_trunk_slabs,
+                        strip_best_distogram=strip_best_dist,
+                    )
+                    init_best = best_preds_b is None
+                    if init_best:
+                        best_seqs_arg = pre_step_seqs_b
+                        if pred_struct is None:
+                            vmapped_grad = self._get_vmapped_grad_fn(
+                                round_model,
+                                complex_shapes,
+                                reference_shapes,
+                                renamed_losses,
+                                num_recycle=num_recycle,
+                                target_flexibility=target_flexibility,
+                                large_complex_initialization=large_complex_initialization,
+                                key_dtype=slot_keys.dtype,
+                                key_shape=tuple(slot_keys.shape[1:]),
+                                has_static_embeds=has_static_embeds,
+                                has_trunk_slabs=has_trunk_slabs,
+                            )
+                            (_l_struct, pred_struct), _g_struct = jax.eval_shape(
+                                vmapped_grad,
+                                params,
+                                slot_keys,
+                                padded_seqs_b,
+                                state_templates,
+                                reference_templates,
+                                weights,
+                                frozen_interfaces,
+                                dropout_arr,
+                                sw_arr,
+                                oh_arr,
+                                temp_arr,
+                                ls_arr,
+                                *grad_extra,
+                            )
+                            if fused_cache_key is not None:
+                                with self._lock:
+                                    cached_e = self._fused_step_cache.get(fused_cache_key)
+                                    if cached_e is not None:
+                                        self._fused_step_cache[fused_cache_key] = (
+                                            cached_e[0],
+                                            pred_struct,
+                                            cached_e[2],
+                                            cached_e[3],
+                                        )
+                        best_pred_struct = _strip_best_distogram(pred_struct) if strip_best_dist else pred_struct
+                        best_preds_arg = jax.tree_util.tree_map(
+                            lambda a: jnp.zeros(a.shape, a.dtype), best_pred_struct
                         )
-                    padded_seqs_b = next_padded_seqs_b
-                else:
-                    slot_valid_b = active_arr & jnp.isfinite(losses_f32_b)
-
-                if step_hook is not None:
-                    step_hook(step_idx, round_model, pre_step_seqs_b, losses_f32_b)
-
-                if best_preds_b is None:
-                    # Initialize best buffers cleanly on step 0 without letting invalid slots poison values.
-                    best_seqs_b = pre_step_seqs_b
-                    best_preds_b = pred_arrays_b
-                    best_losses_b = jnp.where(slot_valid_b, losses_f32_b, jnp.full((bs,), jnp.inf, dtype=jnp.float32))
-                    has_finite_b = slot_valid_b
-                else:
-                    best_losses_b, best_seqs_b, best_preds_b, has_finite_b = self._update_best_fn(
-                        slot_valid_b,
-                        losses_f32_b,
-                        pre_step_seqs_b,
-                        pred_arrays_b,
+                    else:
+                        best_seqs_arg = best_seqs_b
+                        best_preds_arg = best_preds_b
+                    (
+                        slot_keys,
+                        padded_seqs_b,
+                        unpadded_designed_b,
+                        opt_state_arg,
                         best_losses_b,
                         best_seqs_b,
                         best_preds_b,
                         has_finite_b,
+                        stage_skip_counts_b,
+                        losses_f32_b,
+                        iptm_vec,
+                        scalar_metrics_per_slot,
+                        pred_arrays_b,
+                    ) = fused_step_fn(
+                        params,
+                        slot_keys,
+                        padded_seqs_b,
+                        unpadded_designed_b,
+                        opt_state_arg,
+                        design_masks_arg,
+                        state_templates,
+                        reference_templates,
+                        weights,
+                        frozen_interfaces,
+                        best_losses_b,
+                        best_seqs_arg,
+                        best_preds_arg,
+                        has_finite_b,
+                        stage_skip_counts_b,
+                        active_arr,
+                        dropout_arr,
+                        sw_arr,
+                        oh_arr,
+                        temp_arr,
+                        ls_arr,
+                        init_best_true_arr if init_best else init_best_false_arr,
+                        *grad_extra,
                     )
+                    if batched_opt is not None:
+                        batched_opt_state = opt_state_arg
+                    if step_hook is not None:
+                        step_hook(step_idx, round_model, pre_step_seqs_b, losses_f32_b)
+                else:
+                    if self.split_key_per_round:
+                        round_keys, slot_keys = _split_batched_keys(slot_keys)
+                    else:
+                        round_keys = slot_keys
+                    vmapped_grad = self._get_vmapped_grad_fn(
+                        round_model,
+                        complex_shapes,
+                        reference_shapes,
+                        renamed_losses,
+                        num_recycle=num_recycle,
+                        target_flexibility=target_flexibility,
+                        large_complex_initialization=large_complex_initialization,
+                        key_dtype=round_keys.dtype,
+                        key_shape=tuple(round_keys.shape[1:]),
+                        **(dict(has_static_embeds=has_static_embeds, has_trunk_slabs=has_trunk_slabs)
+                           if self._metal_optimizations else {}),
+                    )
+                    (losses_b, pred_arrays_b), shared_grads_b = vmapped_grad(
+                        params,
+                        round_keys,
+                        padded_seqs_b,
+                        state_templates,
+                        reference_templates,
+                        weights,
+                        frozen_interfaces,
+                        dropout_arr,
+                        sw_arr,
+                        oh_arr,
+                        temp_arr,
+                        ls_arr,
+                        *grad_extra,
+                    )
+                    losses_f32_b = losses_b.astype(jnp.float32)
+
+                    if batched_opt is not None:
+                        needed_src = set(designed_src_names)
+                        for group in multi_chain_binders:
+                            needed_src.update(group)
+                        unpadded_grads_b = {
+                            src: shared_grads_b[chain_names[src]][:, : orig_lengths[src]]
+                            for src in sorted(needed_src)
+                            if chain_names[src] in shared_grads_b
+                        }
+                        updated_unpadded_b, batched_opt_state, slot_valid_b, _grad_finite_b = batched_opt.update(
+                            unpadded_designed_b,
+                            unpadded_grads_b,
+                            design_masks,
+                            batched_opt_state,
+                            losses_f32_b,
+                            active_arr,
+                            softmax_w,
+                            temperature,
+                        )
+                        if nonfinite_skips is not None:
+                            stage_skip_counts_b = stage_skip_counts_b + (active_arr & ~slot_valid_b).astype(jnp.int32)
+                        unpadded_designed_b = updated_unpadded_b
+                        next_padded_seqs_b = dict(padded_seqs_b)
+                        for src in designed_src_names:
+                            canon = chain_names[src]
+                            pad_amt = padded_lengths[canon] - orig_lengths[src]
+                            next_padded_seqs_b[canon] = (
+                                jnp.pad(updated_unpadded_b[src], ((0, 0), (0, pad_amt), (0, 0)))
+                                if pad_amt > 0
+                                else updated_unpadded_b[src]
+                            )
+                        padded_seqs_b = next_padded_seqs_b
+                    else:
+                        slot_valid_b = active_arr & jnp.isfinite(losses_f32_b)
+
+                    if step_hook is not None:
+                        step_hook(step_idx, round_model, pre_step_seqs_b, losses_f32_b)
+
+                    best_src_preds_b = _strip_best_distogram(pred_arrays_b) if strip_best_dist else pred_arrays_b
+                    if best_preds_b is None:
+                        # Initialize best buffers cleanly on step 0 without letting invalid slots poison values.
+                        best_seqs_b = pre_step_seqs_b
+                        best_preds_b = best_src_preds_b
+                        best_losses_b = jnp.where(slot_valid_b, losses_f32_b, jnp.full((bs,), jnp.inf, dtype=jnp.float32))
+                        has_finite_b = slot_valid_b
+                    else:
+                        best_losses_b, best_seqs_b, best_preds_b, has_finite_b = self._update_best_fn(
+                            slot_valid_b,
+                            losses_f32_b,
+                            pre_step_seqs_b,
+                            best_src_preds_b,
+                            best_losses_b,
+                            best_seqs_b,
+                            best_preds_b,
+                            has_finite_b,
+                        )
+                    scalar_metrics_per_slot = None
+                    iptm_vec = _extract_state_iptm_vec(pred_arrays_b) if (max_ee_step or max_shadow_step) else None
 
                 if hasattr(sequence_optimizer, "sequence_update_count"):
                     sequence_optimizer.sequence_update_count += 1
+                if step_sync_window == 1:
+                    jax.block_until_ready(losses_f32_b)
 
                 # Per-slot recording (async scalar-only path avoids per-step host sync).
                 if recorders is not None:
@@ -1308,9 +2772,12 @@ class BatchedGradientDesignRunner:
                         if rec is None or not cur_active[t]:
                             continue
                         if getattr(rec, "is_async_scalar_only", False) and accel.fast_kernels_enabled():
-                            scalars = _slice_scalar_metrics_for_recorder(
-                                complex_shapes, state_source_names, metric_source_names, pred_arrays_b, t
-                            )
+                            if scalar_metrics_per_slot is not None:
+                                scalars = scalar_metrics_per_slot[t]
+                            else:
+                                scalars = _slice_scalar_metrics_for_recorder(
+                                    complex_shapes, state_source_names, metric_source_names, pred_arrays_b, t
+                                )
                             rec._pending_metric_rows.append((rec.design_stage, update_num, scalars))
                         else:
                             slot_states_t = slot_states_list[t]
@@ -1334,7 +2801,6 @@ class BatchedGradientDesignRunner:
 
                 # Early-exit checkpoint / shadow scalar capture (single batched transfer at due step).
                 if max_ee_step or max_shadow_step:
-                    iptm_vec = _extract_state_iptm_vec(pred_arrays_b)
                     if max_ee_step and update_num <= max_ee_step and iptm_vec is not None:
                         ee_pending_refs.append((update_num, iptm_vec))
                     if max_shadow_step and update_num <= max_shadow_step and iptm_vec is not None:
@@ -1470,6 +2936,12 @@ class BatchedGradientDesignRunner:
                     t,
                     fast_kernels=bool(model.fast_kernels),
                 )
+            if _stage_state_sink is not None:
+                _stage_state_sink["best_losses_b"] = best_losses_b
+                _stage_state_sink["best_seqs_b"] = best_seqs_b
+                _stage_state_sink["opt_state"] = batched_opt_state
+                _stage_state_sink["final_seqs_b"] = unpadded_designed_b
+                _stage_state_sink["has_finite_b"] = has_finite_b
             return winning_states, winning_predictions, slot_keys, cur_active, fail_reasons
 
     def run_mutation_stage(
@@ -1526,11 +2998,26 @@ class BatchedGradientDesignRunner:
             cur_states = list(slot_states_list)
             slot_preds: list[StructurePredictions | None] = [None] * bs
 
-            def _batched_predict(
+            # Hoist static-input equality & pure-template checks across mutate steps + gate draws.
+            # Keyed by exact object identity (strong refs retained) ONLY for immutable concrete
+            # jax.Arrays or read-only NumPy arrays so in-place mutation never reuses stale results.
+            def _is_immutable_array(arr: Any) -> bool:
+                if isinstance(arr, jax.Array):
+                    return True
+                if isinstance(arr, np.ndarray):
+                    return not bool(arr.flags.writeable)
+                return False
+
+            _static_shared_cache: dict[str, Any] = {
+                "key": None,
+                "static_shared": False,
+                "pure_tmpl_ok": False,
+            }
+
+            def _prepare_batch_predict_context(
                 states_batch: list[ProteinStates],
                 round_model: str,
-                keys_b: Array,
-            ) -> list[StructurePredictions]:
+            ):
                 packed_all = [
                     model._pack_prediction_inputs(st[state_name], round_model, bucket_size)
                     for st in states_batch
@@ -1563,24 +3050,95 @@ class BatchedGradientDesignRunner:
                             f"Incompatible mutation batch shapes at slot {t}: {packed_all[t][:5]} != {packed_all[0][:5]}"
                         )
                 seqs_b = jnp.stack([p[5] for p in packed_all], axis=0)
-                static_indices = (6, 7, 8, 9, 10, 11, 12, 13)
-                static_shared = all(
-                    _array_content_equal(packed_all[t][i], packed_all[0][i])
-                    for t in range(1, bs)
-                    for i in static_indices
+                model_family = getattr(model, "model_families", {}).get(round_model, round_model)
+                static_refs = tuple(
+                    (
+                        st[state_name][cn].atoms,
+                        st[state_name][cn].atom_mask,
+                        st[state_name][cn].flags,
+                        st[state_name][cn].residue_index,
+                    )
+                    for st in states_batch
+                    for cn in chain_names
                 )
-                vmapped_pred = self._get_vmapped_predict_fn(
-                    round_model,
-                    padded_residue_count,
-                    num_recycle=num_recycle,
-                    target_flexibility=target_flexibility,
-                    large_complex_initialization=large_complex_initialization,
-                    static_no_dropout=static_no_dropout,
-                    key_dtype=keys_b.dtype,
-                    key_shape=tuple(keys_b.shape[1:]),
-                    batch_static_inputs=not static_shared,
+                all_static_immutable = all(
+                    _is_immutable_array(a) for tup in static_refs for a in tup
                 )
-                params = model.model_parameters[round_model]
+                cache_key_ref = (model_family, packed_all[0][:5], static_refs)
+                prev_key = _static_shared_cache["key"]
+                key_matches = (
+                    all_static_immutable
+                    and prev_key is not None
+                    and prev_key[0] == cache_key_ref[0]
+                    and prev_key[1] == cache_key_ref[1]
+                    and len(prev_key[2]) == len(static_refs)
+                    and all(
+                        a is b
+                        for p_tup, c_tup in zip(prev_key[2], static_refs)
+                        for a, b in zip(p_tup, c_tup)
+                    )
+                )
+                if key_matches:
+                    tmpl_chains = _static_shared_cache["tmpl_chains"]
+                    tmpl_seq_refs = tuple(
+                        st[state_name][cn].sequence
+                        for st in states_batch
+                        for cn in tmpl_chains
+                    )
+                    prev_tmpl_refs = _static_shared_cache["tmpl_seq_refs"]
+                    tmpl_refs_match = (
+                        all(_is_immutable_array(a) for a in tmpl_seq_refs)
+                        and len(tmpl_seq_refs) == len(prev_tmpl_refs)
+                        and all(a is b for a, b in zip(tmpl_seq_refs, prev_tmpl_refs))
+                    )
+                    static_shared = bool(_static_shared_cache["static_shared"])
+                    if tmpl_refs_match:
+                        pure_tmpl_ok = bool(_static_shared_cache["pure_tmpl_ok"])
+                    else:
+                        pure_tmpl_ok = (
+                            _pure_template_seqs_match_batch(packed_all, flags0, chain_names, chain_lengths)
+                            if static_shared
+                            else False
+                        )
+                        if all(_is_immutable_array(a) for a in tmpl_seq_refs):
+                            _static_shared_cache["tmpl_seq_refs"] = tmpl_seq_refs
+                            _static_shared_cache["pure_tmpl_ok"] = pure_tmpl_ok
+                else:
+                    static_indices = (6, 7, 8, 9, 10, 11, 12, 13)
+                    static_shared = all(
+                        _array_content_equal(packed_all[t][i], packed_all[0][i])
+                        for t in range(1, bs)
+                        for i in static_indices
+                    )
+                    pure_tmpl_ok = (
+                        _pure_template_seqs_match_batch(packed_all, flags0, chain_names, chain_lengths)
+                        if static_shared
+                        else False
+                    )
+                    if all_static_immutable:
+                        tmpl_chains = tuple(
+                            cn
+                            for cn in chain_names
+                            if bool(
+                                np.any((np.asarray(states_batch[0][state_name][cn].flags) & int(ResidueFlags.TEMPLATE)) != 0)
+                            )
+                        )
+                        tmpl_seq_refs = tuple(
+                            st[state_name][cn].sequence
+                            for st in states_batch
+                            for cn in tmpl_chains
+                        )
+                        _static_shared_cache["key"] = cache_key_ref
+                        _static_shared_cache["tmpl_chains"] = tmpl_chains
+                        _static_shared_cache["tmpl_seq_refs"] = (
+                            tmpl_seq_refs
+                            if all(_is_immutable_array(a) for a in tmpl_seq_refs)
+                            else ()
+                        )
+                        _static_shared_cache["static_shared"] = static_shared
+                        _static_shared_cache["pure_tmpl_ok"] = pure_tmpl_ok
+                    else:
+                        _static_shared_cache["key"] = None
                 if static_shared:
                     atoms_arg = atoms0
                     atom_mask_arg = atom_mask0
@@ -1599,7 +3157,92 @@ class BatchedGradientDesignRunner:
                     entity_id_arg = jnp.stack([p[11] for p in packed_all], axis=0)
                     interface_asym_id_arg = jnp.stack([p[12] for p in packed_all], axis=0)
                     seq_mask_arg = jnp.stack([p[13] for p in packed_all], axis=0)
-                pos_b, mask_b, metrics_b = vmapped_pred(
+                return (
+                    packed_all,
+                    seqs_b,
+                    static_shared,
+                    pure_tmpl_ok,
+                    (
+                        atoms_arg,
+                        atom_mask_arg,
+                        residue_index_arg,
+                        asym_id_arg,
+                        entity_id_arg,
+                        interface_asym_id_arg,
+                        seq_mask_arg,
+                        flags_arg,
+                    ),
+                )
+
+            def _call_vmapped_predict_raw(
+                states_batch: list[ProteinStates],
+                round_model: str,
+                keys_b: Array,
+                seqs_b: Array,
+                packed_all: list[tuple],
+                static_shared: bool,
+                pure_tmpl_ok: bool,
+                static_args: tuple,
+            ):
+                chain_names, true_lengths, chain_lengths, residue_count, padded_residue_count = packed_all[0][:5]
+                _seq0, atoms0, atom_mask0, flags0, residue_index0, asym_id0, entity_id0, _iface0, seq_mask0 = packed_all[0][5:]
+                static_embeds = (
+                    _maybe_static_embeds_for_predict(
+                        model,
+                        round_model,
+                        states_batch[0][state_name],
+                        chain_names,
+                        chain_lengths,
+                        _seq0,
+                        atoms0,
+                        atom_mask0,
+                        flags0,
+                        residue_index0,
+                        asym_id0,
+                        entity_id0,
+                        seq_mask0,
+                        target_flexibility,
+                    )
+                    if self._metal_optimizations and static_shared and pure_tmpl_ok
+                    else None
+                )
+                has_static_embeds = static_embeds is not None
+                trunk_slabs = _maybe_trunk_slabs(
+                    model,
+                    round_model,
+                    is_validation=bool(getattr(model, "is_validation", False)),
+                    num_recycle=num_recycle,
+                    batched=True,
+                ) if self._metal_optimizations else None
+                has_trunk_slabs = trunk_slabs is not None
+                vmapped_pred = self._get_vmapped_predict_fn(
+                    round_model,
+                    padded_residue_count,
+                    num_recycle=num_recycle,
+                    target_flexibility=target_flexibility,
+                    large_complex_initialization=large_complex_initialization,
+                    static_no_dropout=static_no_dropout,
+                    key_dtype=keys_b.dtype,
+                    key_shape=tuple(keys_b.shape[1:]),
+                    batch_static_inputs=not static_shared,
+                    **(dict(has_static_embeds=has_static_embeds, has_trunk_slabs=has_trunk_slabs)
+                       if self._metal_optimizations else {}),
+                )
+                params = model.model_parameters[round_model]
+                (
+                    atoms_arg,
+                    atom_mask_arg,
+                    residue_index_arg,
+                    asym_id_arg,
+                    entity_id_arg,
+                    interface_asym_id_arg,
+                    seq_mask_arg,
+                    flags_arg,
+                ) = static_args
+                pred_extra = ((static_embeds,) if has_static_embeds else ()) + (
+                    (trunk_slabs,) if has_trunk_slabs else ()
+                )
+                return vmapped_pred(
                     params,
                     keys_b,
                     seqs_b,
@@ -1616,6 +3259,20 @@ class BatchedGradientDesignRunner:
                     oh_arr,
                     temp_arr,
                     ls_arr,
+                    *pred_extra,
+                )
+
+            def _batched_predict(
+                states_batch: list[ProteinStates],
+                round_model: str,
+                keys_b: Array,
+            ) -> list[StructurePredictions]:
+                packed_all, seqs_b, static_shared, pure_tmpl_ok, static_args = _prepare_batch_predict_context(
+                    states_batch, round_model
+                )
+                chain_names, true_lengths, chain_lengths, residue_count, _padded_residue_count = packed_all[0][:5]
+                pos_b, mask_b, metrics_b = _call_vmapped_predict_raw(
+                    states_batch, round_model, keys_b, seqs_b, packed_all, static_shared, pure_tmpl_ok, static_args
                 )
                 out: list[StructurePredictions] = []
                 for t in range(bs):
@@ -1659,14 +3316,49 @@ class BatchedGradientDesignRunner:
                     seq_mask_t,
                 ) = model._pack_prediction_inputs(slot_states[state_name], round_model, bucket_size)
                 subbatch = _resolve_model_subbatch(model, padded_residue_count, is_inference=True)
-                single_pred = model._compiled_complex_prediction(
+                static_embeds = _maybe_static_embeds_for_predict(
+                    model,
                     round_model,
-                    padded_residue_count,
+                    slot_states[state_name],
+                    chain_names,
+                    chain_lengths,
+                    seq_t,
+                    atoms_t,
+                    atom_mask_t,
+                    flags_t,
+                    residue_index_t,
+                    asym_id_t,
+                    entity_id_t,
+                    seq_mask_t,
+                    target_flexibility,
+                ) if self._metal_optimizations else None
+                has_static_embeds = static_embeds is not None
+                trunk_slabs = _maybe_trunk_slabs(
+                    model,
+                    round_model,
+                    is_validation=bool(getattr(model, "is_validation", False)),
+                    num_recycle=num_recycle,
+                    batched=False,
+                ) if self._metal_optimizations else None
+                has_trunk_slabs = trunk_slabs is not None
+                single_pred_kwargs: dict[str, Any] = dict(
                     num_recycle=num_recycle,
                     target_flexibility=target_flexibility,
                     large_complex_initialization=large_complex_initialization,
                     static_no_dropout=static_no_dropout,
                     subbatch_size=subbatch,
+                )
+                if has_static_embeds:
+                    single_pred_kwargs["has_static_embeds"] = True
+                if has_trunk_slabs:
+                    single_pred_kwargs["has_trunk_slabs"] = True
+                single_pred = model._compiled_complex_prediction(
+                    round_model,
+                    padded_residue_count,
+                    **single_pred_kwargs,
+                )
+                pred_extra = ((static_embeds,) if has_static_embeds else ()) + (
+                    (trunk_slabs,) if has_trunk_slabs else ()
                 )
                 pos_t, mask_t, metrics_t = single_pred(
                     model.model_parameters[round_model],
@@ -1685,6 +3377,7 @@ class BatchedGradientDesignRunner:
                     oh_arr,
                     temp_arr,
                     ls_arr,
+                    *pred_extra,
                 )
                 pred_t = _slice_predict_output(
                     slot_states[state_name],
@@ -1702,33 +3395,239 @@ class BatchedGradientDesignRunner:
                 )
                 return {state_name: pred_t}
 
-            for step_idx, round_model in enumerate(mutate_models):
-                candidate_states = list(cur_states)
-                if step_idx > 0:
-                    for t in range(bs):
-                        if active_mask[t]:
-                            candidate_states[t] = samplers[t].propose_sequence_mutation(cur_states[t])
-                if self.split_key_per_round:
-                    round_keys, slot_keys = _split_batched_keys(slot_keys)
-                else:
-                    round_keys = slot_keys
-                preds_list = _batched_predict(candidate_states, round_model, round_keys)
+            # Check eligibility for zero-sync on-device T=B mutate loop:
+            # exact PRNG/proposal/selection parity with SemigreedySequenceSampler,
+            # zero host syncs across all mutate steps, distogram never copied to host.
+            has_full_recorder = False
+            has_async_recorder = False
+            if recorders is not None:
+                fast_on = accel.fast_kernels_enabled()
                 for t in range(bs):
-                    if not active_mask[t]:
+                    rec = recorders[t] if t < len(recorders) else None
+                    if rec is None or not active_mask[t]:
                         continue
-                    pred_t = preds_list[t]
-                    slot_preds[t] = pred_t
-                    loss_t = compiled_weighted_design_loss(losses_ref, candidate_states[t], pred_t)
-                    best_t = samplers[t].select_best_sequence(loss_t, pred_t)
-                    if best_t is not None:
-                        cur_states[t] = transfer_binder_sequences(orig_states[t], best_t)
-                    if recorders is not None and t < len(recorders) and recorders[t] is not None:
-                        recorders[t](step_idx + 1, pred_t)
+                    if getattr(rec, "is_async_scalar_only", False) and fast_on:
+                        has_async_recorder = True
+                    else:
+                        has_full_recorder = True
 
-            # Ensure final winning sequences sit on immutable original target templates.
-            for t in range(bs):
-                if active_mask[t]:
-                    cur_states[t] = transfer_binder_sequences(orig_states[t], cur_states[t])
+            can_fuse_mutate = (
+                self._metal_optimizations and batched_mutate_enabled()
+                and compiled_weighted_design_loss is _ORIG_COMPILED_WEIGHTED_DESIGN_LOSS
+                and not multi_chain_binders
+                and not has_full_recorder
+                and all(len(st) == 1 and state_name in st for st in cur_states)
+                and all(_prng_supports_key_vmap(_normalize_device_key(mutation_keys[t])) for t in range(bs))
+            )
+            binder_chain_idx = -1
+            binder_chain_name = ""
+            if can_fuse_mutate:
+                ref_cnames = tuple(sorted(cur_states[0][state_name]))
+                ref_tlens = tuple(len(cur_states[0][state_name][cn]) for cn in ref_cnames)
+                designed_0 = [
+                    idx
+                    for idx, cn in enumerate(ref_cnames)
+                    if bool(has_residue_flag(cur_states[0][state_name][cn].flags, ResidueFlags.DESIGN).any())
+                ]
+                if len(designed_0) != 1:
+                    can_fuse_mutate = False
+                else:
+                    binder_chain_idx = designed_0[0]
+                    binder_chain_name = ref_cnames[binder_chain_idx]
+                    ref_seq_dtype = cur_states[0][state_name][binder_chain_name].sequence.dtype
+                    ref_aa_count = int(cur_states[0][state_name][binder_chain_name].sequence.shape[-1])
+                    for t in range(1, bs):
+                        comp_t = cur_states[t][state_name]
+                        cnames_t = tuple(sorted(comp_t))
+                        tlens_t = tuple(len(comp_t[cn]) for cn in cnames_t)
+                        if cnames_t != ref_cnames or tlens_t != ref_tlens:
+                            can_fuse_mutate = False
+                            break
+                        if (
+                            comp_t[binder_chain_name].sequence.dtype != ref_seq_dtype
+                            or int(comp_t[binder_chain_name].sequence.shape[-1]) != ref_aa_count
+                        ):
+                            can_fuse_mutate = False
+                            break
+                        designed_t = [
+                            idx
+                            for idx, cn in enumerate(cnames_t)
+                            if bool(has_residue_flag(comp_t[cn].flags, ResidueFlags.DESIGN).any())
+                        ]
+                        if designed_t != designed_0:
+                            can_fuse_mutate = False
+                            break
+
+            if can_fuse_mutate:
+                # Pack static inputs ONCE for the entire mutate stage; sequences evolve on-device.
+                packed_0, seqs_b, static_shared_0, pure_tmpl_ok_0, static_args_0 = _prepare_batch_predict_context(
+                    cur_states, mutate_models[0]
+                )
+                chain_names_m, true_lengths_m, chain_lengths_m, residue_count_m, _padded_rc_m = packed_0[0][:5]
+                total_real_len = sum(true_lengths_m)
+                atoms_pad_b = jnp.stack([p[6] for p in packed_0], axis=0)
+                atom_mask_pad_b = jnp.stack([p[7] for p in packed_0], axis=0)
+                flags_pad_b = jnp.stack([p[8] for p in packed_0], axis=0)
+                res_idx_pad_b = jnp.stack([p[9] for p in packed_0], axis=0)
+                active_loss_names = tuple(
+                    name for name, entry in losses_ref.items() if entry.required_states <= {state_name}
+                )
+                weights_arr = tuple(jnp.asarray(losses_ref[n].weight, dtype=jnp.float32) for n in active_loss_names)
+                iface_mask_names = tuple(n for n in active_loss_names if losses_ref[n].interface_mask is not None)
+                iface_masks_arr = tuple(losses_ref[n].interface_mask for n in iface_mask_names)
+                active_arr_m = jnp.asarray(active_mask, dtype=bool)
+                best_loss_b = jnp.full((bs,), jnp.inf, dtype=jnp.float32)
+                best_seq_b = jnp.stack([st[state_name][binder_chain_name].sequence for st in cur_states], axis=0)
+                plddt_b = jnp.zeros((bs, total_real_len), dtype=jnp.float32)
+                iface_w_b = jnp.ones((bs, total_real_len), dtype=jnp.float32)
+                mut_keys_b = jnp.stack([_normalize_device_key(mutation_keys[t]) for t in range(bs)], axis=0)
+                omitted_mask_b = jnp.stack(
+                    [omitted_amino_acid_mask(st[state_name][binder_chain_name].sequence).any(0) for st in cur_states],
+                    axis=0,
+                )
+                seq_dtype_m = best_seq_b.dtype
+                aa_count_m = int(best_seq_b.shape[-1])
+                init_true_arr = jnp.asarray(True)
+                init_false_arr = jnp.asarray(False)
+                # Ensure model family packing stays valid across mutate_models; only re-pack if family changes.
+                cur_family_0 = getattr(model, "model_families", {}).get(mutate_models[0], mutate_models[0])
+                post_fn_cache: dict[tuple, Callable] = {}
+                for step_idx, round_model in enumerate(mutate_models):
+                    round_family = getattr(model, "model_families", {}).get(round_model, round_model)
+                    if round_family != cur_family_0:
+                        # Repack static inputs for a different model family (e.g. multimer vs monomer).
+                        cur_family_0 = round_family
+                        packed_0, _seqs_tmp, static_shared_0, pure_tmpl_ok_0, static_args_0 = _prepare_batch_predict_context(
+                            cur_states, round_model
+                        )
+                        chain_names_m, true_lengths_m, chain_lengths_m, residue_count_m, _padded_rc_m = packed_0[0][:5]
+                        atoms_pad_b = jnp.stack([p[6] for p in packed_0], axis=0)
+                        atom_mask_pad_b = jnp.stack([p[7] for p in packed_0], axis=0)
+                        flags_pad_b = jnp.stack([p[8] for p in packed_0], axis=0)
+                        res_idx_pad_b = jnp.stack([p[9] for p in packed_0], axis=0)
+                    if self.split_key_per_round:
+                        round_keys, slot_keys = _split_batched_keys(slot_keys)
+                    else:
+                        round_keys = slot_keys
+                    pos_b, mask_b, metrics_b = _call_vmapped_predict_raw(
+                        cur_states,
+                        round_model,
+                        round_keys,
+                        seqs_b,
+                        packed_0,
+                        static_shared_0,
+                        pure_tmpl_ok_0,
+                        static_args_0,
+                    )
+                    metric_names_m = tuple(metrics_b.keys())
+                    do_propose = step_idx < mutate_steps - 1
+                    post_local_key = (metric_names_m, do_propose)
+                    post_fn = post_fn_cache.get(post_local_key)
+                    if post_fn is None:
+                        leaf_dtypes = tuple(
+                            str(getattr(v, "dtype", type(v)))
+                            for v in jax.tree_util.tree_leaves(
+                                (
+                                    seqs_b[0],
+                                    atoms_pad_b[0],
+                                    atom_mask_pad_b[0],
+                                    flags_pad_b[0],
+                                    res_idx_pad_b[0],
+                                    pos_b[0],
+                                    mask_b[0],
+                                    jax.tree_util.tree_map(lambda x: x[0], metrics_b),
+                                    weights_arr,
+                                    iface_masks_arr,
+                                )
+                            )
+                        )
+                        post_fn = self._get_mutate_post_fn(
+                            state_name=state_name,
+                            chain_names=chain_names_m,
+                            chain_lengths=chain_lengths_m,
+                            true_lengths=true_lengths_m,
+                            residue_count=residue_count_m,
+                            binder_chain_idx=binder_chain_idx,
+                            losses_ref=losses_ref,
+                            active_loss_names=active_loss_names,
+                            iface_mask_names=iface_mask_names,
+                            metric_names=metric_names_m,
+                            leaf_dtypes=leaf_dtypes,
+                            fast_kernels=bool(model.fast_kernels),
+                            do_propose=do_propose,
+                            extract_scalars=has_async_recorder,
+                            seq_dtype=seq_dtype_m,
+                            aa_count=aa_count_m,
+                        )
+                        post_fn_cache[post_local_key] = post_fn
+                    seqs_b, best_loss_b, best_seq_b, plddt_b, iface_w_b, mut_keys_b, scalars_b = post_fn(
+                        seqs_b,
+                        atoms_pad_b,
+                        atom_mask_pad_b,
+                        flags_pad_b,
+                        res_idx_pad_b,
+                        pos_b,
+                        mask_b,
+                        metrics_b,
+                        best_loss_b,
+                        best_seq_b,
+                        plddt_b,
+                        iface_w_b,
+                        mut_keys_b,
+                        omitted_mask_b,
+                        active_arr_m,
+                        init_true_arr if step_idx == 0 else init_false_arr,
+                        weights_arr,
+                        iface_masks_arr,
+                    )
+                    # Release large [B, N, N, 64] distogram & raw predict buffers before next step.
+                    pos_b = None
+                    mask_b = None
+                    metrics_b = None
+                    if has_async_recorder and recorders is not None:
+                        for t in range(bs):
+                            rec = recorders[t] if t < len(recorders) else None
+                            if rec is not None and active_mask[t]:
+                                scalars_t = {mk: val[t] for mk, val in scalars_b.items()}
+                                rec._pending_metric_rows.append((rec.design_stage, step_idx + 1, scalars_t))
+                # Rebuild winning sequences onto immutable original target templates once at stage end.
+                for t in range(bs):
+                    if active_mask[t]:
+                        orig_comp = orig_states[t][state_name]
+                        cur_states[t] = {
+                            state_name: {
+                                **orig_comp,
+                                binder_chain_name: orig_comp[binder_chain_name].replace(sequence=best_seq_b[t]),
+                            }
+                        }
+            else:
+                for step_idx, round_model in enumerate(mutate_models):
+                    candidate_states = list(cur_states)
+                    if step_idx > 0:
+                        for t in range(bs):
+                            if active_mask[t]:
+                                candidate_states[t] = samplers[t].propose_sequence_mutation(cur_states[t])
+                    if self.split_key_per_round:
+                        round_keys, slot_keys = _split_batched_keys(slot_keys)
+                    else:
+                        round_keys = slot_keys
+                    preds_list = _batched_predict(candidate_states, round_model, round_keys)
+                    for t in range(bs):
+                        if not active_mask[t]:
+                            continue
+                        pred_t = preds_list[t]
+                        slot_preds[t] = pred_t
+                        loss_t = compiled_weighted_design_loss(losses_ref, candidate_states[t], pred_t)
+                        best_t = samplers[t].select_best_sequence(loss_t, pred_t)
+                        if best_t is not None:
+                            cur_states[t] = transfer_binder_sequences(orig_states[t], best_t)
+                        if recorders is not None and t < len(recorders) and recorders[t] is not None:
+                            recorders[t](step_idx + 1, pred_t)
+
+                # Ensure final winning sequences sit on immutable original target templates.
+                for t in range(bs):
+                    if active_mask[t]:
+                        cur_states[t] = transfer_binder_sequences(orig_states[t], cur_states[t])
 
             # Gate predictions (mutate_gate_draws >= 1): draw gate models independently
             # per slot & draw from model.models (matching serial gate_predictions) instead
@@ -1739,24 +3638,183 @@ class BatchedGradientDesignRunner:
             best_gate_loss: list[float | None] = [None] * bs
             gate_preds: list[StructurePredictions | None] = [None] * bs
             model_pool = tuple(model.models)
+            use_grouped_gate = self._metal_optimizations and grouped_gate_draws_enabled()
+            pad_singleton = self._metal_optimizations and pad_singleton_gate_enabled()
+            strip_gate_dist = self._metal_optimizations and strip_best_distogram_enabled()
             for draw_idx in range(draws):
                 if gate_models is not None:
                     chosen_gate_models = [gate_models[draw_idx]] * bs
                 else:
                     gate_model_keys, slot_keys = _split_batched_keys(slot_keys)
-                    chosen_gate_models = [
-                        model_pool[int(jax.random.randint(gate_model_keys[t], (), 0, len(model_pool)))]
-                        for t in range(bs)
-                    ]
+                    if self._metal_optimizations and grouped_gate_draws_enabled() and bs > 1 and _prng_supports_key_vmap(gate_model_keys[0]):
+                        drawn_idxs = jax.device_get(
+                            jax.vmap(lambda k: jax.random.randint(k, (), 0, len(model_pool)))(gate_model_keys)
+                        )
+                        chosen_gate_models = [model_pool[int(drawn_idxs[t])] for t in range(bs)]
+                    else:
+                        chosen_gate_models = [
+                            model_pool[int(jax.random.randint(gate_model_keys[t], (), 0, len(model_pool)))]
+                            for t in range(bs)
+                        ]
                 if self.split_key_per_round:
                     round_keys, slot_keys = _split_batched_keys(slot_keys)
                 else:
                     round_keys = slot_keys
-                active_models = {chosen_gate_models[t] for t in range(bs) if active_mask[t]}
-                if len(active_models) == 1:
-                    gate_model = next(iter(active_models))
+                groups: dict[str, list[int]] = {}
+                for t in range(bs):
+                    if active_mask[t]:
+                        groups.setdefault(chosen_gate_models[t], []).append(t)
+                if len(groups) == 1:
+                    gate_model = next(iter(groups))
                     preds_list = _batched_predict(cur_states, gate_model, round_keys)
                     preds_by_slot = {t: preds_list[t] for t in range(bs) if active_mask[t]}
+                elif use_grouped_gate:
+                    preds_by_slot = {}
+                    for gate_model, group_slots in groups.items():
+                        g_len = len(group_slots)
+                        if g_len == bs:
+                            preds_list = _batched_predict(cur_states, gate_model, round_keys)
+                            for slot_t in group_slots:
+                                preds_by_slot[slot_t] = preds_list[slot_t]
+                            continue
+                        if g_len >= 2 and g_len in SUPPORTED_BATCH_SIZES and not pad_singleton:
+                            with self._lock:
+                                compact_r = self._compact_runners.get(g_len)
+                            if compact_r is not None:
+                                g_states = [cur_states[i] for i in group_slots]
+                                g_keys = round_keys[jnp.asarray(group_slots, dtype=jnp.int32)]
+                                g_packed = [
+                                    model._pack_prediction_inputs(st[state_name], gate_model, bucket_size)
+                                    for st in g_states
+                                ]
+                                g_cn, g_tl, g_cl, g_rc, g_prc = g_packed[0][:5]
+                                g_shared = all(
+                                    _array_content_equal(g_packed[i][j], g_packed[0][j])
+                                    for i in range(1, g_len)
+                                    for j in range(6, 14)
+                                )
+                                g_pure = (
+                                    _pure_template_seqs_match_batch(g_packed, g_packed[0][8], g_cn, g_cl)
+                                    if g_shared
+                                    else False
+                                )
+                                g_se = (
+                                    _maybe_static_embeds_for_predict(
+                                        model, gate_model, g_states[0][state_name],
+                                        g_cn, g_cl, g_packed[0][5], g_packed[0][6], g_packed[0][7],
+                                        g_packed[0][8], g_packed[0][9], g_packed[0][10], g_packed[0][11],
+                                        g_packed[0][13], target_flexibility,
+                                    )
+                                    if (g_shared and g_pure)
+                                    else None
+                                )
+                                g_ts = _maybe_trunk_slabs(
+                                    model, gate_model,
+                                    is_validation=bool(getattr(model, "is_validation", False)),
+                                    num_recycle=num_recycle,
+                                    batched=True,
+                                )
+                                if compact_r._has_cached_vmapped_predict(
+                                    gate_model, g_prc,
+                                    num_recycle=num_recycle,
+                                    target_flexibility=target_flexibility,
+                                    large_complex_initialization=large_complex_initialization,
+                                    static_no_dropout=static_no_dropout,
+                                    key_dtype=g_keys.dtype,
+                                    key_shape=tuple(g_keys.shape[1:]),
+                                    batch_static_inputs=not g_shared,
+                                    has_static_embeds=g_se is not None,
+                                    has_trunk_slabs=g_ts is not None,
+                                ):
+                                    g_vmapped = compact_r._get_vmapped_predict_fn(
+                                        gate_model, g_prc,
+                                        num_recycle=num_recycle,
+                                        target_flexibility=target_flexibility,
+                                        large_complex_initialization=large_complex_initialization,
+                                        static_no_dropout=static_no_dropout,
+                                        key_dtype=g_keys.dtype,
+                                        key_shape=tuple(g_keys.shape[1:]),
+                                        batch_static_inputs=not g_shared,
+                                        has_static_embeds=g_se is not None,
+                                        has_trunk_slabs=g_ts is not None,
+                                    )
+                                    g_seqs = jnp.stack([p[5] for p in g_packed], axis=0)
+                                    if g_shared:
+                                        g_a, g_am, g_fl, g_ri, g_ay, g_en, g_if, g_sm = g_packed[0][6:14]
+                                    else:
+                                        g_a = jnp.stack([p[6] for p in g_packed], axis=0)
+                                        g_am = jnp.stack([p[7] for p in g_packed], axis=0)
+                                        g_fl = jnp.stack([p[8] for p in g_packed], axis=0)
+                                        g_ri = jnp.stack([p[9] for p in g_packed], axis=0)
+                                        g_ay = jnp.stack([p[10] for p in g_packed], axis=0)
+                                        g_en = jnp.stack([p[11] for p in g_packed], axis=0)
+                                        g_if = jnp.stack([p[12] for p in g_packed], axis=0)
+                                        g_sm = jnp.stack([p[13] for p in g_packed], axis=0)
+                                    g_extra = ((g_se,) if g_se is not None else ()) + ((g_ts,) if g_ts is not None else ())
+                                    g_pos, g_msk, g_met = g_vmapped(
+                                        model.model_parameters[gate_model], g_keys, g_seqs,
+                                        g_a, g_am, g_ri, g_ay, g_en, g_if, g_sm, g_fl,
+                                        dropout_arr, sw_arr, oh_arr, temp_arr, ls_arr, *g_extra,
+                                    )
+                                    for local_i, slot_t in enumerate(group_slots):
+                                        met_i = jax.tree_util.tree_map(lambda x, idx=local_i: x[idx], g_met)
+                                        pred_i = _slice_predict_output(
+                                            g_states[local_i][state_name], g_cn, g_cl, g_tl, g_rc,
+                                            g_pos[local_i], g_msk[local_i], met_i,
+                                            fast_kernels=bool(model.fast_kernels),
+                                            atoms=g_packed[local_i][6],
+                                            atom_mask=g_packed[local_i][7],
+                                            flags=g_packed[local_i][8],
+                                        )
+                                        preds_by_slot[slot_t] = {state_name: pred_i}
+                                    continue
+                        if pad_singleton and bs > 1:
+                            reuse_tb = False
+                            p0 = model._pack_prediction_inputs(cur_states[group_slots[0]][state_name], gate_model, bucket_size)
+                            padded_rc_g = p0[4]
+                            has_se_g = (
+                                _maybe_static_embeds_for_predict(
+                                    model,
+                                    gate_model,
+                                    cur_states[group_slots[0]][state_name],
+                                    p0[0], p0[2], p0[5], p0[6], p0[7], p0[8], p0[9], p0[10], p0[11], p0[13],
+                                    target_flexibility,
+                                )
+                                is not None
+                            )
+                            has_ts_g = (
+                                _maybe_trunk_slabs(
+                                    model,
+                                    gate_model,
+                                    is_validation=bool(getattr(model, "is_validation", False)),
+                                    num_recycle=num_recycle,
+                                    batched=True,
+                                )
+                                is not None
+                            )
+                            reuse_tb = self._has_cached_vmapped_predict(
+                                gate_model,
+                                padded_rc_g,
+                                num_recycle=num_recycle,
+                                target_flexibility=target_flexibility,
+                                large_complex_initialization=large_complex_initialization,
+                                static_no_dropout=static_no_dropout,
+                                key_dtype=round_keys.dtype,
+                                key_shape=tuple(round_keys.shape[1:]),
+                                batch_static_inputs=False,
+                                has_static_embeds=has_se_g,
+                                has_trunk_slabs=has_ts_g,
+                            )
+                            if reuse_tb:
+                                padded_idx = group_slots + [group_slots[0]] * (bs - g_len)
+                                g_states = [cur_states[i] for i in padded_idx]
+                                g_keys = round_keys[jnp.asarray(padded_idx, dtype=jnp.int32)]
+                                g_preds = _batched_predict(g_states, gate_model, g_keys)
+                                for local_i, slot_t in enumerate(group_slots):
+                                    preds_by_slot[slot_t] = g_preds[local_i]
+                                continue
+                        for slot_t in group_slots:
+                            preds_by_slot[slot_t] = _single_predict(cur_states[slot_t], gate_model, round_keys[slot_t])
                 else:
                     preds_by_slot = {
                         t: _single_predict(cur_states[t], chosen_gate_models[t], round_keys[t])
@@ -1765,12 +3823,20 @@ class BatchedGradientDesignRunner:
                     }
                 for t, pred_t in preds_by_slot.items():
                     if draws <= 1:
-                        gate_preds[t] = pred_t
+                        gate_preds[t] = (
+                            {sn: StructurePrediction(pr.protein_complex, {k: v for k, v in pr.metrics.items() if k != "distogram"}) for sn, pr in pred_t.items()}
+                            if strip_gate_dist
+                            else pred_t
+                        )
                     else:
                         g_loss = float(compiled_weighted_design_loss(losses_ref, cur_states[t], pred_t))
                         if best_gate_loss[t] is None or g_loss < best_gate_loss[t]:
                             best_gate_loss[t] = g_loss
-                            gate_preds[t] = pred_t
+                            gate_preds[t] = (
+                                {sn: StructurePrediction(pr.protein_complex, {k: v for k, v in pr.metrics.items() if k != "distogram"}) for sn, pr in pred_t.items()}
+                                if strip_gate_dist
+                                else pred_t
+                            )
 
             return cur_states, gate_preds, slot_keys
 
@@ -1865,19 +3931,27 @@ class BatchedGradientDesignRunner:
 
         round_cursor = 0
         design_dropout = bool(settings.get("design_dropout", DEFAULT_SETTINGS["design_dropout"]))
+        compact_enabled = self._metal_optimizations and design_slot_compact_enabled()
+        compacted_stage_widths: dict[str, int] = {}
+        post_screen_slot_rounds = 0
         for stage_name in STAGE_NAMES:
             n_steps = int(stage_rounds[stage_name])
             stage_models = full_schedule[round_cursor : round_cursor + n_steps]
             round_cursor += n_steps
-            if not any(active_mask) or n_steps <= 0:
+            active_idx = [t for t in range(bs) if active_mask[t]]
+            if not active_idx or n_steps <= 0:
                 continue
+            stage_bs = canonical_compact_batch_size(len(active_idx), bs) if compact_enabled else bs
+            compacted_stage_widths[stage_name] = stage_bs
+            if stage_name != "screen":
+                post_screen_slot_rounds += stage_bs * n_steps
             stage_t0 = time.perf_counter()
             seq_opt = _stage_sequence_optimizer(
                 stage_name, n_steps, ref_item.multi_chain_binders, self.optimizer_factory
             )
             stage_dropout = (stage_name != "harden") and design_dropout
-            for t in range(bs):
-                if active_mask[t] and recorders[t] is not None:
+            for t in active_idx:
+                if recorders[t] is not None:
                     recorders[t].design_stage = stage_name
                     recorders[t].sequence_parameters = seq_opt.sequence_parameters
             hook_for_stage = (
@@ -1885,23 +3959,76 @@ class BatchedGradientDesignRunner:
                 if step_hook is not None
                 else None
             )
-            winning_states, winning_preds, slot_keys, active_after, fail_reasons = self.run_gradient_stage(
-                stage_name,
-                slot_states_list,
-                slot_keys,
-                ref_item.losses,
-                ref_item.multi_chain_binders,
-                seq_opt,
-                stage_models,
-                active_mask=active_mask,
-                dropout=stage_dropout,
-                recorders=recorders,
-                early_exit_plans=ee_plans,
-                early_exit_outcomes=ee_triggers,
-                shadow_checkpoints_list=shadow_checkpoints,
-                nonfinite_skips=nonfinite_skips,
-                step_hook=hook_for_stage,
-            )
+            if stage_bs < bs:
+                pad_needed = stage_bs - len(active_idx)
+                padded_idx = active_idx + ([active_idx[0]] * pad_needed)
+                idx_arr = jnp.asarray(padded_idx, dtype=jnp.int32)
+                sub_active_mask = [True] * len(active_idx) + [False] * pad_needed
+                sub_states_in = [slot_states_list[t] for t in padded_idx]
+                sub_keys_in = slot_keys[idx_arr]
+                sub_recorders = [recorders[t] if sub_active_mask[i] else None for i, t in enumerate(padded_idx)]
+                sub_ee_plans = [ee_plans[t] if sub_active_mask[i] else None for i, t in enumerate(padded_idx)]
+                sub_ee_triggers: list[dict | None] = [None] * stage_bs
+                sub_shadow: list[dict[int, float | None]] = [{} for _ in range(stage_bs)]
+                sub_skips = [0] * stage_bs
+                stage_runner = self._get_compact_runner(stage_bs)
+                (
+                    sub_win_states,
+                    sub_win_preds,
+                    sub_next_keys,
+                    sub_active_after,
+                    sub_fail_reasons,
+                ) = stage_runner.run_gradient_stage(
+                    stage_name,
+                    sub_states_in,
+                    sub_keys_in,
+                    ref_item.losses,
+                    ref_item.multi_chain_binders,
+                    seq_opt,
+                    stage_models,
+                    active_mask=sub_active_mask,
+                    dropout=stage_dropout,
+                    recorders=sub_recorders,
+                    early_exit_plans=sub_ee_plans,
+                    early_exit_outcomes=sub_ee_triggers,
+                    shadow_checkpoints_list=sub_shadow,
+                    nonfinite_skips=sub_skips,
+                    step_hook=hook_for_stage,
+                )
+                winning_states = list(slot_states_list)
+                winning_preds: list[StructurePredictions | None] = [None] * bs
+                active_after = list(active_mask)
+                fail_reasons: list[str | None] = [None] * bs
+                active_pos_arr = jnp.asarray(active_idx, dtype=jnp.int32)
+                slot_keys = slot_keys.at[active_pos_arr].set(sub_next_keys[: len(active_idx)])
+                for local_i, orig_t in enumerate(active_idx):
+                    winning_states[orig_t] = sub_win_states[local_i]
+                    winning_preds[orig_t] = sub_win_preds[local_i]
+                    active_after[orig_t] = sub_active_after[local_i]
+                    fail_reasons[orig_t] = sub_fail_reasons[local_i]
+                    if sub_ee_triggers[local_i] is not None:
+                        ee_triggers[orig_t] = sub_ee_triggers[local_i]
+                    if sub_shadow[local_i]:
+                        shadow_checkpoints[orig_t] = sub_shadow[local_i]
+                    nonfinite_skips[orig_t] += sub_skips[local_i]
+            else:
+                winning_states, winning_preds, slot_keys, active_after, fail_reasons = self.run_gradient_stage(
+                    stage_name,
+                    slot_states_list,
+                    slot_keys,
+                    ref_item.losses,
+                    ref_item.multi_chain_binders,
+                    seq_opt,
+                    stage_models,
+                    active_mask=active_mask,
+                    dropout=stage_dropout,
+                    recorders=recorders,
+                    early_exit_plans=ee_plans,
+                    early_exit_outcomes=ee_triggers,
+                    shadow_checkpoints_list=shadow_checkpoints,
+                    nonfinite_skips=nonfinite_skips,
+                    step_hook=hook_for_stage,
+                )
             stage_dt = time.perf_counter() - stage_t0
             for t in range(bs):
                 if not active_mask[t]:
@@ -1981,22 +4108,55 @@ class BatchedGradientDesignRunner:
 
         # Batched forward-only mutate polish stage.
         mutate_models = full_schedule[round_cursor : round_cursor + mutate_steps]
-        if any(active_mask) and mutate_steps > 0:
+        mut_active_idx = [t for t in range(bs) if active_mask[t]]
+        if mut_active_idx and mutate_steps > 0:
+            mut_stage_bs = canonical_compact_batch_size(len(mut_active_idx), bs) if compact_enabled else bs
+            compacted_stage_widths["mutate"] = mut_stage_bs
+            post_screen_slot_rounds += mut_stage_bs * mutate_steps
             mut_t0 = time.perf_counter()
-            for t in range(bs):
-                if active_mask[t] and recorders[t] is not None:
+            for t in mut_active_idx:
+                if recorders[t] is not None:
                     recorders[t].design_stage = "mutate"
-            mut_states, mut_preds, slot_keys = self.run_mutation_stage(
-                slot_states_list,
-                slot_keys,
-                mutation_keys,
-                ref_item.losses,
-                ref_item.multi_chain_binders,
-                mutate_models,
-                active_mask=active_mask,
-                gate_draws=int(settings.get("mutate_gate_draws") or 1),
-                recorders=recorders,
-            )
+            if mut_stage_bs < bs:
+                pad_needed = mut_stage_bs - len(mut_active_idx)
+                padded_idx = mut_active_idx + ([mut_active_idx[0]] * pad_needed)
+                idx_arr = jnp.asarray(padded_idx, dtype=jnp.int32)
+                sub_active_mask = [True] * len(mut_active_idx) + [False] * pad_needed
+                sub_states_in = [slot_states_list[t] for t in padded_idx]
+                sub_keys_in = slot_keys[idx_arr]
+                sub_mut_keys = [mutation_keys[t] for t in padded_idx]
+                sub_recorders = [recorders[t] if sub_active_mask[i] else None for i, t in enumerate(padded_idx)]
+                mut_runner = self._get_compact_runner(mut_stage_bs)
+                sub_mut_states, sub_mut_preds, sub_next_keys = mut_runner.run_mutation_stage(
+                    sub_states_in,
+                    sub_keys_in,
+                    sub_mut_keys,
+                    ref_item.losses,
+                    ref_item.multi_chain_binders,
+                    mutate_models,
+                    active_mask=sub_active_mask,
+                    gate_draws=int(settings.get("mutate_gate_draws") or 1),
+                    recorders=sub_recorders,
+                )
+                mut_states = list(slot_states_list)
+                mut_preds: list[StructurePredictions | None] = [None] * bs
+                active_pos_arr = jnp.asarray(mut_active_idx, dtype=jnp.int32)
+                slot_keys = slot_keys.at[active_pos_arr].set(sub_next_keys[: len(mut_active_idx)])
+                for local_i, orig_t in enumerate(mut_active_idx):
+                    mut_states[orig_t] = sub_mut_states[local_i]
+                    mut_preds[orig_t] = sub_mut_preds[local_i]
+            else:
+                mut_states, mut_preds, slot_keys = self.run_mutation_stage(
+                    slot_states_list,
+                    slot_keys,
+                    mutation_keys,
+                    ref_item.losses,
+                    ref_item.multi_chain_binders,
+                    mutate_models,
+                    active_mask=active_mask,
+                    gate_draws=int(settings.get("mutate_gate_draws") or 1),
+                    recorders=recorders,
+                )
             mut_dt = time.perf_counter() - mut_t0
             from bindcraft.filters import design_stage_filters, evaluate_design_filters
 
@@ -2065,6 +4225,8 @@ class BatchedGradientDesignRunner:
                 "stage_durations_s": stage_durations[t],
                 "design_batch_size": bs,
                 "design_batch_active": n_real,
+                "compacted_stage_widths": dict(compacted_stage_widths),
+                "post_screen_slot_rounds": post_screen_slot_rounds,
                 "nonfinite_skips": nonfinite_skips[t],
             }
             if plan_t.effective_mode == "shadow":

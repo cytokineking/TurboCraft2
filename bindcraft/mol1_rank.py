@@ -1,6 +1,6 @@
 # Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.0
-# Governed by the Ariax Bio Source-Available License 1.0 (see LICENSE).
+# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
+# Governed by the Ariax Bio Source-Available License 1.1 (see LICENSE).
 
 """Standalone JAX-free Mol-1 co-folding validation and ranking CLI (`turbocraft2 mol1-rank`)."""
 from __future__ import annotations
@@ -94,14 +94,14 @@ def _count_row_statuses(rows: list[dict]) -> dict[str, int]:
 def _parse_gpu_devices(gpus_arg: str = "") -> list[str | None]:
     raw = (gpus_arg or "").strip()
     if is_tpu_mol1_target():
-        from bindcraft import _tpu
+        from bindcraft._engine import tpu as tpu_platform
 
         parent_chips = [tok.strip() for tok in os.environ.get("BINDCRAFT_TPU_PARENT_CHIPS", "").split(",") if tok.strip()]
-        chips = parent_chips or _tpu.discover_tpu_chips()
+        chips = parent_chips or tpu_platform.discover_tpu_chips()
         if not chips:
             return [None]
         selector = raw or os.environ.get("BINDCRAFT_TPU_IDS", os.environ.get("BINDCRAFT_GPU_IDS", ""))
-        selected, missing = _tpu.resolve_tpu_chip_selection(chips, selector)
+        selected, missing = tpu_platform.resolve_tpu_chip_selection(chips, selector)
         if missing:
             raise ValueError(f"requested TPU chips {missing} are not visible to this process")
         return list(selected) or [None]

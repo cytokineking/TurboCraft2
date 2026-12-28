@@ -1,6 +1,6 @@
 # Portions Copyright (c) 2026 Martin Pacesa, University of Zurich, and the BindCraft2 contributors (see LICENSES/BindCraft2-SAL.txt).
 # Modifications and additions Copyright (c) 2026 Ariax Bio, LLC (see LICENSE).
-# SPDX-License-Identifier: LicenseRef-BindCraft2-SAL AND LicenseRef-AriaxBio-SAL-1.0
+# SPDX-License-Identifier: LicenseRef-BindCraft2-SAL AND LicenseRef-AriaxBio-SAL-1.1
 import json
 import copy
 import os
@@ -42,7 +42,8 @@ FINAL_CONFIDENCE_FILTERS = {'min_monomer_plddt_final': 'Unbound_Binder_pLDDT', '
 TARGET_SETTING_NAMES = frozenset({'name', 'target_path', 'chains', 'hotspots', 'coldspots', 'weight', 'objective'})
 METRIC_ENTRY_NAMES = frozenset({'params', 'prediction_state'})
 FILTER_ENTRY_NAMES = METRIC_ENTRY_NAMES | {'threshold', 'higher', 'mandatory'}
-CORE_DEFAULTS = json.loads((Path(__file__).parent.parent / 'settings' / 'core' / 'default.json').read_text())
+from bindcraft._engine import bundled_dir
+CORE_DEFAULTS = json.loads((bundled_dir('settings') / 'core' / 'default.json').read_text())
 DEFAULT_LOSSES = CORE_DEFAULTS['losses']
 DEFAULT_FILTERS = CORE_DEFAULTS['filters']
 DEFAULT_SETTINGS = CORE_DEFAULTS
@@ -90,10 +91,9 @@ def resolve_omitted_amino_acids(settings: dict) -> str:
 CYCLIC_OFFSET_MODES = 'distance', 'direction', 'neighbours'
 
 def resolve_fast_kernels(settings: dict) -> bool:
-    env_val = os.environ.get('BC2_FAST_KERNELS')
-    if env_val is not None and env_val.strip().lower() in ('0', 'false', 'f', 'no', 'n', 'off'):
-        return False
-    return bool(settings.get('fast_kernels', True))
+    from bindcraft._engine import fast_kernels_allowed
+    return fast_kernels_allowed(settings.get('fast_kernels', True))
+
 
 def resolve_cyclic_offset_mode(settings: dict) -> str:
     named_mode = settings.get('cyclic_offset_mode', 'direction')
@@ -361,7 +361,7 @@ def configure_campaign_features(settings: dict, request: ConfigurationRequest) -
         install_modality_check(settings, check)
     add_design_property_records(settings)
 
-CAMPAIGN_PRESETS = Path(__file__).parent.parent / 'settings'
+CAMPAIGN_PRESETS = bundled_dir('settings')
 PRESET_TIERS = 'modality', 'property', 'target'
 BINDER_FORMATS = 'binder', 'large_binder', 'peptide', 'cyclic_peptide', 'homo_oligomer', 'multidomain', 'VHH', 'scFv', 'Fab', 'ARP'
 

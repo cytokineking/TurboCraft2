@@ -13,18 +13,21 @@
 # limitations under the License.
 #
 # Modifications Copyright (c) 2026 Ariax Bio, LLC.
-# SPDX-License-Identifier: Apache-2.0 AND LicenseRef-AriaxBio-SAL-1.0
+# SPDX-License-Identifier: Apache-2.0 AND LicenseRef-AriaxBio-SAL-1.1
 # Modified for TurboCraft2 (hoisted IPA pair bias and final-iteration sidechain
 # computation); Ariax Bio, LLC modifications are governed by LICENSE; underlying
 # AlphaFold 2 code remains governed by Apache-2.0 (see LICENSES/Apache-2.0.txt).
 
 """Modules and utilities for the structure module in the multimer system."""
 
+from bindcraft._engine import cuda as cuda_engine
+from bindcraft._engine import metal as metal_engine
 import functools
 import numbers
 import os
 from typing import Any, Dict, Iterable, Mapping, Optional, Tuple, Union
 
+from bindcraft.af import accel
 from bindcraft.af.alphafold.common import residue_constants
 from bindcraft.af.alphafold.model import all_atom_multimer
 from bindcraft.af.alphafold.model import common_modules
@@ -35,6 +38,7 @@ from bindcraft.af.alphafold.model import utils
 from bindcraft.af.alphafold.model.geometry import utils as geometry_utils
 import haiku as hk
 import jax
+from bindcraft._engine import tpu
 import jax.numpy as jnp
 import ml_collections
 import numpy as np
@@ -241,11 +245,12 @@ class InvariantPointAttention(hk.Module):
   def __call__(
       self,
       inputs_1d: Optional[jnp.ndarray],
-      inputs_2d: jnp.ndarray,
+      inputs_2d: Optional[jnp.ndarray],
       mask: Optional[jnp.ndarray],
       rigid: Optional[geometry.Rigid3Array],
       attention_2d_bias: Optional[jnp.ndarray] = None,
       only_attention_2d_bias: bool = False,
+      pair_ln_bundle: Optional[Tuple[jnp.ndarray, ...]] = None,
       ) -> jnp.ndarray:
     """Compute geometric aware attention.
 
@@ -276,22 +281,48 @@ class InvariantPointAttention(hk.Module):
 
     num_head = self.config.num_head
     if only_attention_2d_bias:
+      bias_prec = None
+      if bool(self.global_config.get('fast_kernels', True)):
+        if tpu.tpu_fast_ipa_enabled(self.global_config):
+          bias_prec = jax.lax.Precision.HIGHEST
+      if pair_ln_bundle is not None:
+        raw_p, ln_mu, ln_rs, p_scale, p_offset = pair_ln_bundle
+        c_in_2d = int(raw_p.shape[-1])
+        with hk.experimental.name_scope('attention_2d'):
+          w_init = common_modules.get_initializer_scale('linear', (c_in_2d,))
+          w_2d = hk.get_parameter('weights', (c_in_2d, num_head), jnp.float32, init=w_init)
+          b_2d = hk.get_parameter('bias', (num_head,), jnp.float32, init=hk.initializers.Constant(0.0))
+        if ln_mu is None and ln_rs is None:
+          return metal_engine.ipa.metal_flash_ipa_pair_ln_bias(raw_p, p_scale, p_offset, w_2d, b_2d)
+        return metal_engine.ipa.remat_pair_ln_linear(raw_p, p_scale, p_offset, w_2d, b_2d)
       return common_modules.Linear(
-          num_head, name='attention_2d')(
+          num_head, precision=bias_prec, name='attention_2d')(
               utils.ensure_fp32_head_input(inputs_2d, self.global_config))
 
-    inputs_2d = utils.ensure_fp32_head_input(inputs_2d, self.global_config)
-    attn_logits = 0.
-
-    if (
+    use_fast_ipa = (
         not hk.running_init()
         and bool(self.global_config.get('fast_kernels', True))
-    ):
-      from bindcraft import _accel_cuda
-      if _accel_cuda.fast_ipa_enabled():
-        return self._fast_ipa_call(
-            inputs_1d, inputs_2d, mask, rigid,
-            attention_2d_bias=attention_2d_bias)
+    )
+    tpu_mode = 'off'
+    if use_fast_ipa and tpu.is_tpu_backend():
+      tpu_mode = tpu.tpu_ipa_mode(self.global_config)
+    use_fast_ipa = use_fast_ipa and (tpu_mode != 'off' or accel.fast_ipa_enabled())
+    use_fused_ln_ipa = (
+        use_fast_ipa
+        and pair_ln_bundle is not None
+        and metal_engine.flash_ipa_fused_ln_enabled()
+    )
+    use_flash_ipa = use_fast_ipa and (use_fused_ln_ipa or metal_engine.flash_ipa_enabled())
+    if not use_flash_ipa and inputs_2d is not None:
+      inputs_2d = utils.ensure_fp32_head_input(inputs_2d, self.global_config)
+    attn_logits = 0.
+
+    if use_fast_ipa:
+      return self._fast_ipa_call(
+          inputs_1d, inputs_2d, mask, rigid,
+          attention_2d_bias=attention_2d_bias,
+          tpu_ipa_mode=tpu_mode,
+          pair_ln_bundle=pair_ln_bundle if use_fused_ln_ipa else None)
 
     num_point_qk = self.config.num_point_qk
     # Each point pair (q, k) contributes Var [0.5 ||q||^2 - <q, k>] = 9 / 2
@@ -413,25 +444,30 @@ class InvariantPointAttention(hk.Module):
   def _fast_ipa_call(
       self,
       inputs_1d: jnp.ndarray,
-      inputs_2d: jnp.ndarray,
+      inputs_2d: Optional[jnp.ndarray],
       mask: jnp.ndarray,
       rigid: geometry.Rigid3Array,
       *,
       attention_2d_bias: Optional[jnp.ndarray] = None,
+      tpu_ipa_mode: str = 'off',
+      pair_ln_bundle: Optional[Tuple[jnp.ndarray, ...]] = None,
   ) -> jnp.ndarray:
     """Exact algebraic IPA avoiding [N, N, H, P, 3] dist2 and v_point broadcasts.
 
     Uses:
-      - -0.5 * w_h * ||q_i - k_j||^2 = -0.5 * w_h * ||q_i||^2 - 0.5 * w_h * ||k_j||^2 + w_h * <q_i, k_j>
-        and drops -0.5 * w_h * ||q_i||^2 which is constant across keys j and cancels
-        identically in softmax(..., axis=-2).
+      - CUDA: -0.5 * w_h * ||q_i - k_j||^2 dropping row-constant -0.5 * w_h * ||q_i||^2
+        (cancels identically in softmax).
+      - TPU (``tpu_ipa_mode`` in ``{'centered', 'mosaic'}``): exact IEEE-FP32
+        (``Precision.HIGHEST``) on every dot/matmul/einsum in padding-free
+        ``[H, N, N]`` layout, via coordinate-centered norm expansion (``'centered'``)
+        or tiled FP32 Mosaic kernel (``'mosaic'``).
       - Fused q/k/v scalar projection (3 -> 1 GEMM) and fused q/k/v point projection
         (3 -> 1 GEMM + single rigid.apply_to_point), preserving exact AF2 Haiku
         parameter scopes and precision=HIGHEST for point projections.
-      - Single fused dot product for scalar + point QK logits.
       - Matrix-multiply contraction for result_point_global (no [N, N, H, P_v, 3] tensor).
     """
-    from bindcraft import _accel_cuda
+    use_tpu = tpu_ipa_mode != 'off'
+    dot_prec = jax.lax.Precision.HIGHEST if use_tpu else None
 
     num_head = self.config.num_head
     num_point_qk = self.config.num_point_qk
@@ -510,42 +546,160 @@ class InvariantPointAttention(hk.Module):
         wk_s.reshape((c_in, s_qk)),
         wv_s.reshape((c_in, s_v)),
     ], axis=1)
-    s_all = jnp.matmul(inputs_1d, w_s_all)
+    s_all = jnp.matmul(inputs_1d, w_s_all, precision=dot_prec)
     q_scalar = s_all[:, :s_qk].reshape((num_query_residues, num_head, num_scalar_qk)) * scalar_weights
     k_scalar = s_all[:, s_qk:2 * s_qk].reshape((num_query_residues, num_head, num_scalar_qk))
     v_scalar = s_all[:, 2 * s_qk:].reshape((num_query_residues, num_head, num_scalar_v))
 
-    # Exact point distance expansion: drop row-constant -0.5 * w_h * ||q_i||^2 (cancels in softmax).
-    k_norm2 = jnp.sum(kx * kx + ky * ky + kz * kz, axis=-1)  # [N, H]
-    k_bias = (-0.5 * point_weights[None, :] * k_norm2)[None, :, :]  # [1, N, H]
+    # Exact IEEE-FP32 native Metal Flash-IPA path (caps 0x10000 / fused-LN 0x100000).
+    if pair_ln_bundle is not None or metal_engine.flash_ipa_enabled():
+      if attention_2d_bias is None:
+        if pair_ln_bundle is not None:
+          raw_p, _, _, p_scale, p_offset = pair_ln_bundle
+          c_in_2d = int(raw_p.shape[-1])
+          with hk.experimental.name_scope('attention_2d'):
+            w_init = common_modules.get_initializer_scale('linear', (c_in_2d,))
+            w_2d = hk.get_parameter('weights', (c_in_2d, num_head), jnp.float32, init=w_init)
+            b_2d = hk.get_parameter('bias', (num_head,), jnp.float32, init=hk.initializers.Constant(0.0))
+          attention_2d_bias = metal_engine.ipa.remat_pair_ln_linear(raw_p, p_scale, p_offset, w_2d, b_2d)
+        else:
+          attention_2d_bias = common_modules.Linear(
+              num_head, name='attention_2d')(
+                  utils.ensure_fp32_head_input(inputs_2d, self.global_config))
+      mask_2d = mask * jnp.swapaxes(mask, -1, -2)
+      w_c = float(np.sqrt(1.0 / point_variance))
+      w_l = float(np.sqrt(1.0 / 3))
+      pw = softplus(raw_point_weights)
+      q_pt_vec = jnp.stack([qx, qy, qz], axis=-1)
+      k_pt_vec = jnp.stack([kx, ky, kz], axis=-1)
+      v_pt_vec = jnp.stack([vx, vy, vz], axis=-1)
+      if pair_ln_bundle is not None:
+        raw_p, ln_mean, ln_rstd, p_scale, p_offset = pair_ln_bundle
+        result_scalar, res_pt, result_attention_over_2d = metal_engine.backend.structure_module(
+            q_scalar,
+            k_scalar,
+            v_scalar,
+            q_pt_vec,
+            k_pt_vec,
+            v_pt_vec,
+            raw_p,
+            attention_2d_bias,
+            mask_2d,
+            pw,
+            pair_ln_mean=ln_mean, pair_ln_rstd=ln_rstd,
+            pair_ln_scale=p_scale, pair_ln_offset=p_offset,
+            w_c=w_c,
+            w_l=w_l,
+        )
+      else:
+        result_scalar, res_pt, result_attention_over_2d = metal_engine.backend.structure_module(
+            q_scalar,
+            k_scalar,
+            v_scalar,
+            q_pt_vec,
+            k_pt_vec,
+            v_pt_vec,
+            inputs_2d,
+            attention_2d_bias,
+            mask_2d,
+            pw,
+            w_c=w_c,
+            w_l=w_l,
+        )
+      flat_shape = [num_query_residues, -1]
+      result_point_global = geometry.Vec3Array(
+          res_pt[..., 0].reshape(flat_shape),
+          res_pt[..., 1].reshape(flat_shape),
+          res_pt[..., 2].reshape(flat_shape),
+      )
+      output_features = [jnp.reshape(result_scalar, flat_shape)]
+      result_point_local = rigid[..., None].apply_inverse_to_point(result_point_global)
+      output_features.extend(
+          [result_point_local.x, result_point_local.y, result_point_local.z])
+      output_features.append(result_point_local.norm(self._dist_epsilon))
+      output_features.append(jnp.reshape(result_attention_over_2d, flat_shape))
+      final_init = 'zeros' if self._zero_initialize_last else 'linear'
+      final_act = jnp.concatenate(output_features, axis=-1)
+      return common_modules.Linear(
+          self.config.num_channel,
+          initializer=final_init,
+          name='output_projection')(final_act)
 
-    pw_b = point_weights[None, :, None]
-    q_pt = jnp.concatenate([qx, qy, qz], axis=-1) * pw_b  # [N, H, 3*P_qk]
-    k_pt = jnp.concatenate([kx, ky, kz], axis=-1)  # [N, H, 3*P_qk]
-
-    # Single fused QK logit contraction over (scalar_qk + 3*point_qk) with exact FP32 dot for points.
-    attn_logits = (
-        jnp.einsum('qhc,khc->qkh', q_scalar, k_scalar)
-        + jnp.einsum('qhp,khp->qkh', q_pt, k_pt, precision=jax.lax.Precision.HIGHEST)
-        + k_bias
-    )
-
-    if attention_2d_bias is None:
-      attention_2d_bias = common_modules.Linear(
-          num_head, name='attention_2d')(inputs_2d)
-    attn_logits = attn_logits + attention_2d_bias
-
-    mask_2d = mask * jnp.swapaxes(mask, -1, -2)
-    attn_logits = attn_logits - 1e5 * (1. - mask_2d[..., None])
-    attn_logits = attn_logits * np.sqrt(1. / 3)
-    attn = jax.nn.softmax(attn_logits, axis=-2)  # [Q, K, H]
-
-    # Scalar + point value aggregations via matrix multiplies (zero [N, N, H, P_v, 3] tensor).
-    result_scalar = jnp.einsum('qkh,khc->qhc', attn, v_scalar)
-    v_xyz = jnp.concatenate([vx, vy, vz], axis=-1)  # [K, H, 3*P_v]
-    res_xyz = jnp.einsum('qkh,khp->qhp', attn, v_xyz, precision=jax.lax.Precision.HIGHEST)
-    p_v = num_point_v
     flat_shape = [num_query_residues, -1]
+    p_v = num_point_v
+    v_xyz = jnp.concatenate([vx, vy, vz], axis=-1)  # [K, H, 3*P_v]
+
+    if use_tpu:
+      attn_qk_point_hqk = tpu.compute_ipa_attn_qk_point_hqk(
+          qx, qy, qz, kx, ky, kz, point_weights, mask=mask, mode=tpu_ipa_mode)
+      attn_qk_scalar_hqk = jnp.matmul(
+          jnp.swapaxes(q_scalar, 0, 1),
+          jnp.transpose(k_scalar, (1, 2, 0)),
+          precision=jax.lax.Precision.HIGHEST,
+      )
+      attn_logits = attn_qk_scalar_hqk + attn_qk_point_hqk
+      if attention_2d_bias is None:
+        attention_2d_bias = common_modules.Linear(
+            num_head, precision=jax.lax.Precision.HIGHEST, name='attention_2d')(inputs_2d)
+      attn_logits = attn_logits + jnp.transpose(attention_2d_bias, (2, 0, 1))
+      mask_2d = mask * jnp.swapaxes(mask, -1, -2)
+      attn_logits = attn_logits - 1e5 * (1. - mask_2d[None, :, :])
+      attn_logits = attn_logits * np.sqrt(1. / 3)
+      attn_hqk = jax.nn.softmax(attn_logits, axis=-1)  # [H, Q, K]
+
+      result_scalar = jnp.swapaxes(
+          jnp.matmul(attn_hqk, jnp.swapaxes(v_scalar, 0, 1), precision=jax.lax.Precision.HIGHEST),
+          0, 1)
+      res_xyz = jnp.swapaxes(
+          jnp.matmul(attn_hqk, jnp.swapaxes(v_xyz, 0, 1), precision=jax.lax.Precision.HIGHEST),
+          0, 1)
+      result_attention_over_2d = jnp.matmul(
+          jnp.swapaxes(attn_hqk, 0, 1), inputs_2d, precision=jax.lax.Precision.HIGHEST)
+    else:
+      # Exact point distance expansion: drop row-constant -0.5 * w_h * ||q_i||^2 (cancels in softmax).
+      k_norm2 = jnp.sum(kx * kx + ky * ky + kz * kz, axis=-1)  # [N, H]
+      k_bias = (-0.5 * point_weights[None, :] * k_norm2)[None, :, :]  # [1, N, H]
+
+      pw_b = point_weights[None, :, None]
+      q_pt = jnp.concatenate([qx, qy, qz], axis=-1) * pw_b  # [N, H, 3*P_qk]
+      k_pt = jnp.concatenate([kx, ky, kz], axis=-1)  # [N, H, 3*P_qk]
+
+      # Single fused QK logit contraction over (scalar_qk + 3*point_qk) with exact FP32 dot for points.
+      attn_logits = (
+          jnp.einsum('qhc,khc->qkh', q_scalar, k_scalar)
+          + jnp.einsum('qhp,khp->qkh', q_pt, k_pt, precision=jax.lax.Precision.HIGHEST)
+          + k_bias
+      )
+
+      if attention_2d_bias is None:
+        attention_2d_bias = common_modules.Linear(
+            num_head, name='attention_2d')(inputs_2d)
+      attn_logits = attn_logits + attention_2d_bias
+
+      mask_2d = mask * jnp.swapaxes(mask, -1, -2)
+      attn_logits = attn_logits - 1e5 * (1. - mask_2d[..., None])
+      attn_logits = attn_logits * np.sqrt(1. / 3)
+      attn = jax.nn.softmax(attn_logits, axis=-2)  # [Q, K, H]
+
+      # Scalar + point value aggregations via matrix multiplies (zero [N, N, H, P_v, 3] tensor).
+      result_scalar = jnp.einsum('qkh,khc->qhc', attn, v_scalar)
+      res_xyz = jnp.einsum('qkh,khp->qhp', attn, v_xyz, precision=jax.lax.Precision.HIGHEST)
+
+      ijh_mode = accel.fast_ipa_ijh_mode()
+      if ijh_mode == 'matmul':
+        result_attention_over_2d = jnp.matmul(
+            jnp.swapaxes(attn, -1, -2), inputs_2d)  # [N, H, C_2d]
+      elif (
+          ijh_mode == 'bf16_matmul'
+          and not metal_engine.is_metal_backend()
+          and not metal_engine.is_metal_device_active()
+      ):
+        result_attention_over_2d = jnp.matmul(
+            jnp.swapaxes(attn, -1, -2).astype(jnp.bfloat16),
+            inputs_2d.astype(jnp.bfloat16)).astype(inputs_2d.dtype)
+      else:
+        result_attention_over_2d = jnp.einsum('ijh,ijc->ihc', attn, inputs_2d)
+
     result_point_global = geometry.Vec3Array(
         res_xyz[:, :, :p_v].reshape(flat_shape),
         res_xyz[:, :, p_v:2 * p_v].reshape(flat_shape),
@@ -557,17 +711,6 @@ class InvariantPointAttention(hk.Module):
     output_features.extend(
         [result_point_local.x, result_point_local.y, result_point_local.z])
     output_features.append(result_point_local.norm(self._dist_epsilon))
-
-    ijh_mode = _accel_cuda.fast_ipa_ijh_mode()
-    if ijh_mode == 'matmul':
-      result_attention_over_2d = jnp.matmul(
-          jnp.swapaxes(attn, -1, -2), inputs_2d)  # [N, H, C_2d]
-    elif ijh_mode == 'bf16_matmul':
-      result_attention_over_2d = jnp.matmul(
-          jnp.swapaxes(attn, -1, -2).astype(jnp.bfloat16),
-          inputs_2d.astype(jnp.bfloat16)).astype(inputs_2d.dtype)
-    else:
-      result_attention_over_2d = jnp.einsum('ijh,ijc->ihc', attn, inputs_2d)
     output_features.append(jnp.reshape(result_attention_over_2d, flat_shape))
 
     final_init = 'zeros' if self._zero_initialize_last else 'linear'
@@ -575,6 +718,7 @@ class InvariantPointAttention(hk.Module):
     return common_modules.Linear(
         self.config.num_channel,
         initializer=final_init,
+        precision=dot_prec,
         name='output_projection')(final_act)
 
 
@@ -610,6 +754,7 @@ class FoldIteration(hk.Module):
       attention_2d_bias: Optional[jnp.ndarray] = None,
       only_attention_2d_bias: bool = False,
       compute_sidechain: bool = True,
+      pair_ln_bundle: Optional[Tuple[jnp.ndarray, ...]] = None,
   ) -> Any:
 
     c = self.config
@@ -622,7 +767,8 @@ class FoldIteration(hk.Module):
           inputs_2d=static_feat_2d,
           mask=None,
           rigid=None,
-          only_attention_2d_bias=True)
+          only_attention_2d_bias=True,
+          pair_ln_bundle=pair_ln_bundle)
 
     skip_all_dropout = (
         prng.should_skip_dropout(getattr(c, 'dropout', 0.0), self.global_config, use_dropout)
@@ -649,7 +795,8 @@ class FoldIteration(hk.Module):
         inputs_2d=static_feat_2d,
         mask=sequence_mask,
         rigid=rigid,
-        attention_2d_bias=attention_2d_bias)
+        attention_2d_bias=attention_2d_bias,
+        pair_ln_bundle=pair_ln_bundle)
 
     safe_key, *sub_keys = prng.safe_split(safe_key, 3, skip=skip_all_dropout)
     sub_keys = iter(sub_keys)
@@ -758,13 +905,7 @@ def generate_monomer_rigids(representations: Mapping[str, jnp.ndarray],
           rigid
   }
 
-  act_2d = common_modules.LayerNorm(
-      axis=-1,
-      create_scale=True,
-      create_offset=True,
-      name='pair_layer_norm')(
-          utils.ensure_fp32_head_input(representations['pair'], global_config))
-
+  raw_pair = representations['pair']
   use_dropout = batch.get('use_dropout', False)
   skip_all_dropout = (
       prng.should_skip_dropout(getattr(c, 'dropout', 0.0), global_config, use_dropout)
@@ -784,22 +925,90 @@ def generate_monomer_rigids(representations: Mapping[str, jnp.ndarray],
       else bool(hoist_bias_cfg)
   ) and not hk.running_init()
 
+  use_fused_ln_ipa = (
+      not hk.running_init()
+      and bool(global_config.get('fast_kernels', True))
+      and not bool(global_config.get('bfloat16_output', False))
+      and raw_pair.dtype == jnp.bfloat16
+      and accel.fast_ipa_enabled()
+      and metal_engine.flash_ipa_fused_ln_enabled()
+  )
+  use_pair_ln_bias = (
+      use_fused_ln_ipa
+      and hoist_ipa_pair_bias
+      and metal_engine.ipa.ipa_pair_ln_bias_enabled()
+  )
+  if use_fused_ln_ipa:
+    c_z = int(raw_pair.shape[-1])
+    with hk.experimental.name_scope('pair_layer_norm'):
+      pair_ln_scale = hk.get_parameter(
+          'scale', (c_z,), jnp.float32, init=hk.initializers.Constant(1.0))
+      pair_ln_offset = hk.get_parameter(
+          'offset', (c_z,), jnp.float32, init=hk.initializers.Constant(0.0))
+    if use_pair_ln_bias:
+      pair_ln_bundle = (
+          raw_pair,
+          None,
+          None,
+          pair_ln_scale,
+          pair_ln_offset,
+      )
+    else:
+      ln_mean, ln_rstd = metal_engine.ipa.compute_pair_ln_stats(raw_pair)
+      pair_ln_bundle = (
+          raw_pair,
+          jax.lax.stop_gradient(ln_mean),
+          jax.lax.stop_gradient(ln_rstd),
+          pair_ln_scale,
+          pair_ln_offset,
+      )
+    act_2d = None
+  else:
+    pair_ln_bundle = None
+    act_2d = common_modules.LayerNorm(
+        axis=-1,
+        create_scale=True,
+        create_offset=True,
+        name='pair_layer_norm')(
+            utils.ensure_fp32_head_input(raw_pair, global_config))
+
   # Hoist loop-invariant IPA pair bias projection outside the fold_iteration scan
   # via self._ipa_module to preserve exact Haiku checkpoint parameter paths.
-  attention_2d_bias = (
-      fold_iteration(
-          None,
-          aatype=None,
-          sequence_mask=None,
-          update_rigid=False,
-          initial_act=None,
-          use_dropout=use_dropout,
-          safe_key=None,
-          static_feat_2d=act_2d,
-          only_attention_2d_bias=True)
-      if hoist_ipa_pair_bias
-      else None
-  )
+  if use_pair_ln_bias:
+    ln_mean, ln_rstd, attention_2d_bias = fold_iteration(
+        None,
+        aatype=None,
+        sequence_mask=None,
+        update_rigid=False,
+        initial_act=None,
+        use_dropout=use_dropout,
+        safe_key=None,
+        static_feat_2d=act_2d,
+        only_attention_2d_bias=True,
+        pair_ln_bundle=pair_ln_bundle)
+    pair_ln_bundle = (
+        raw_pair,
+        jax.lax.stop_gradient(ln_mean),
+        jax.lax.stop_gradient(ln_rstd),
+        pair_ln_scale,
+        pair_ln_offset,
+    )
+  else:
+    attention_2d_bias = (
+        fold_iteration(
+            None,
+            aatype=None,
+            sequence_mask=None,
+            update_rigid=False,
+            initial_act=None,
+            use_dropout=use_dropout,
+            safe_key=None,
+            static_feat_2d=act_2d,
+            only_attention_2d_bias=True,
+            pair_ln_bundle=pair_ln_bundle)
+        if hoist_ipa_pair_bias
+        else None
+    )
 
   def _run_iter(act, key, *, compute_sidechain: bool):
     return fold_iteration(
@@ -812,7 +1021,8 @@ def generate_monomer_rigids(representations: Mapping[str, jnp.ndarray],
         update_rigid=True,
         use_dropout=use_dropout,
         attention_2d_bias=attention_2d_bias,
-        compute_sidechain=compute_sidechain)
+        compute_sidechain=compute_sidechain,
+        pair_ln_bundle=pair_ln_bundle)
 
   def _scan_fn(fn, init_carry, xs, length: int):
     if skip_all_dropout:
@@ -832,8 +1042,7 @@ def generate_monomer_rigids(representations: Mapping[str, jnp.ndarray],
       and bool(global_config.get('fast_kernels', False))
       and not hk.running_init()
   ):
-    from bindcraft import _accel_cuda
-    skip_sc_rec0 = _accel_cuda.rec0_bb_only_enabled()
+    skip_sc_rec0 = accel.rec0_bb_only_enabled()
 
   if final_iter_sidechain_only or skip_sc_rec0:
     num_head_layers = c.num_layer - 1
@@ -893,6 +1102,8 @@ class StructureModule(hk.Module):
                representations: Mapping[str, jnp.ndarray],
                batch: Mapping[str, Any],
                safe_key: Optional[prng.SafeKey] = None,
+               prepacked_keep_sm: Optional[jnp.ndarray] = None,
+               prepacked_sm_kr: Optional[jnp.ndarray] = None,
                ) -> Dict[str, Any]:
     c = self.config
     ret = {}
@@ -906,6 +1117,50 @@ class StructureModule(hk.Module):
     )
     if safe_key is None:
       safe_key = None if skip_all_dropout else prng.SafeKey(hk.next_rng_key())
+
+    skip_sc_rec0 = False
+    if (
+        bool(self.global_config.get('intermediate_recycle', False))
+        and bool(self.global_config.get('fast_kernels', False))
+        and not hk.running_init()
+    ):
+      skip_sc_rec0 = accel.rec0_bb_only_enabled()
+
+    # Native reduced-output SM path emits traj, final_atom14_positions/mask, final_atom_positions/mask,
+    # final_rigids, and act (no sidechains dict; BindCraft2 consumes none). Guarded to initial_atom_pos is None
+    # so gradients through differentiable initial_atom_pos are never silently dropped.
+    if (not hk.running_init()
+        and 'initial_atom_pos' not in batch
+        and batch.get('_tc2_sm_slab') is not None):
+      if cuda_engine.native_trunk_enabled() and cuda_engine.native_sm_enabled():
+        _nat_sm = cuda_engine.api.try_run_native_structure_module(
+            representations['single'],
+            utils.ensure_fp32_head_input(representations['pair'], self.global_config),
+            batch['aatype'],
+            batch['seq_mask'],
+            sm_config=c,
+            global_config=self.global_config,
+            safe_key=safe_key,
+            use_dropout=batch.get('use_dropout', False),
+            skip_all_dropout=skip_all_dropout,
+            rec0_bb_only=skip_sc_rec0,
+            init_rigid_in=None,
+            prepacked_slab=batch.get('_tc2_sm_slab'),
+            prepacked_keep_sm=prepacked_keep_sm,
+            prepacked_sm_kr=prepacked_sm_kr,
+        )
+        if _nat_sm is not None:
+          traj, atom14_pos, atom37_pos, _angles, act_out = _nat_sm
+          aatype = batch['aatype']
+          seq_mask = batch['seq_mask']
+          ret['traj'] = traj
+          ret['final_atom14_positions'] = atom14_pos
+          ret['final_atom14_mask'] = all_atom_multimer.get_atom14_mask(aatype) * seq_mask[:, None]
+          ret['final_atom_positions'] = atom37_pos
+          ret['final_atom_mask'] = all_atom_multimer.get_atom37_mask(aatype) * seq_mask[:, None]
+          ret['final_rigids'] = traj[-1]
+          ret['act'] = act_out
+          return ret
 
     output = generate_monomer_rigids(
         representations=representations,

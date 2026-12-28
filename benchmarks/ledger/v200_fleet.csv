@@ -1,0 +1,285 @@
+record_type,platform,sku_tag,hardware_label,workload,residues,version,rate_basis,traj_per_hr,traj_per_hr_safe,traj_per_hr_bal,t_warm_s,ttfd_s,wall_s,step_ms,val_ms,padded_len,max_unchunked_aa,plddt_mae,ptm_diff,iptm_diff,ca_rmsd_A,grad_plddt_mae,vs_b972681_pure,vs_b972681_bal,vs_v140,vs_b972681_h100,notes
+campaign,cuda,rtx_pro_6000,NVIDIA RTX PRO 6000 (96 GB),pdl1_fixed,179,b972681,warm_in_run,64.641,,,,,,,,,,,,,,,,,,0.951,
+campaign,cuda,rtx_pro_6000,NVIDIA RTX PRO 6000 (96 GB),pdl1_fixed,179,v1.4.0,warm_cached,170.642,178.37,192.13,,,,,,,,,,,,,2.64,2.972,,2.509,
+campaign,cuda,rtx_pro_6000,NVIDIA RTX PRO 6000 (96 GB),pdl1_fixed,179,v2.0.0,warm_cached,257.652,269.32,290.09,13.972,26.704,55.978,,,,,,,,,,3.986,4.488,1.51,3.789,exact 16-bit zero env overrides
+campaign,cuda,rtx_pro_6000,NVIDIA RTX PRO 6000 (96 GB),pdl1_vhh,244,b972681,warm_in_run,18.959,,,,,,,,,,,,,,,,,,0.889,
+campaign,cuda,rtx_pro_6000,NVIDIA RTX PRO 6000 (96 GB),pdl1_vhh,244,v1.4.0,warm_cached,115.1,134.21,141.96,,,,,,,,,,,,,6.071,7.488,,5.4,
+campaign,cuda,rtx_pro_6000,NVIDIA RTX PRO 6000 (96 GB),pdl1_vhh,244,v2.0.0,warm_cached,149.344,174.14,184.2,24.105,32.736,58.006,,,,,,,,,,7.877,9.716,1.298,7.006,exact 16-bit zero env overrides
+campaign,cuda,rtx_pro_6000,NVIDIA RTX PRO 6000 (96 GB),il2r_medium,457,b972681,warm_in_run,8.118,,,,,,,,,,,,,,,,,,0.703,
+campaign,cuda,rtx_pro_6000,NVIDIA RTX PRO 6000 (96 GB),il2r_medium,457,v1.4.0,warm_in_run,34.482,36.04,38.82,,,,,,,,,,,,,4.248,4.782,,2.988,
+campaign,cuda,rtx_pro_6000,NVIDIA RTX PRO 6000 (96 GB),il2r_medium,457,v2.0.0,warm_in_run,51.699,54.04,58.21,69.634,174.728,246.274,,,,,,,,,,6.368,7.17,1.499,4.479,exact 16-bit zero env overrides
+campaign,cuda,h100_sxm,"NVIDIA H100 SXM5 (80 GB, 700W)",pdl1_fixed,179,b972681,warm_in_run,68.0,,,,,,,,,,,,,,,,,,1.0,
+campaign,cuda,h100_sxm,"NVIDIA H100 SXM5 (80 GB, 700W)",pdl1_fixed,179,v1.4.0,warm_cached,135.17,141.29,152.19,,,,,,,,,,,,,1.988,2.238,,1.988,
+campaign,cuda,h100_sxm,"NVIDIA H100 SXM5 (80 GB, 700W)",pdl1_fixed,179,v2.0.0,warm_cached,229.911,240.33,258.86,15.658,36.289,69.468,,,,,,,,,,3.381,3.807,1.701,3.381,exact 16-bit zero env overrides
+campaign,cuda,h100_sxm,"NVIDIA H100 SXM5 (80 GB, 700W)",pdl1_vhh,244,b972681,warm_in_run,21.316,,,,,,,,,,,,,,,,,,1.0,
+campaign,cuda,h100_sxm,"NVIDIA H100 SXM5 (80 GB, 700W)",pdl1_vhh,244,v1.4.0,warm_cached,87.0,101.44,107.31,,,,,,,,,,,,,4.081,5.034,,4.081,
+campaign,cuda,h100_sxm,"NVIDIA H100 SXM5 (80 GB, 700W)",pdl1_vhh,244,v2.0.0,warm_cached,114.599,133.62,141.35,31.414,,,,,,,,,,,,5.376,6.631,1.317,5.376,exact 16-bit zero env overrides
+campaign,cuda,h100_sxm,"NVIDIA H100 SXM5 (80 GB, 700W)",il2r_medium,457,b972681,warm_in_run,11.542,,,,,,,,,,,,,,,,,,1.0,
+campaign,cuda,h100_sxm,"NVIDIA H100 SXM5 (80 GB, 700W)",il2r_medium,457,v1.4.0,warm_in_run,35.052,36.64,39.47,,,,,,,,,,,,,3.037,3.419,,3.037,
+campaign,cuda,h100_sxm,"NVIDIA H100 SXM5 (80 GB, 700W)",il2r_medium,457,v2.0.0,warm_in_run,54.659,57.14,61.54,65.863,443.245,512.951,,,,,,,,,,4.736,5.332,1.559,4.736,exact 16-bit zero env overrides
+campaign,cuda,rtx_5090,NVIDIA RTX 5090 (32 GB),pdl1_fixed,179,b972681,warm_in_run,59.124,,,,,,,,,,,,,,,,,,0.869,
+campaign,cuda,rtx_5090,NVIDIA RTX 5090 (32 GB),pdl1_fixed,179,v1.4.0,warm_cached,157.9,165.05,177.78,,,,,,,,,,,,,2.671,3.007,,2.322,
+campaign,cuda,rtx_5090,NVIDIA RTX 5090 (32 GB),pdl1_fixed,179,v2.0.0,warm_cached,247.249,258.45,278.38,14.56,28.378,58.407,,,,,,,,,,4.182,4.708,1.566,3.636,same-host paired b972681
+campaign,cuda,rtx_5090,NVIDIA RTX 5090 (32 GB),pdl1_vhh,244,b972681,warm_in_run,22.744,,,,,,,,,,,,,,,,,,1.067,
+campaign,cuda,rtx_5090,NVIDIA RTX 5090 (32 GB),pdl1_vhh,244,v1.4.0,warm_cached,91.86,107.11,113.3,,,,,,,,,,,,,4.039,4.982,,4.309,
+campaign,cuda,rtx_5090,NVIDIA RTX 5090 (32 GB),pdl1_vhh,244,v2.0.0,warm_cached,138.251,161.2,170.52,26.04,34.6,61.482,,,,,,,,,,6.079,7.497,1.505,6.486,same-host paired b972681; v1.4.0 was cold 2t
+campaign,cuda,rtx_5090,NVIDIA RTX 5090 (32 GB),il2r_medium,457,b972681,oom,,,,,,,,,,,,,,,,,,,,OOM on 32 GB
+campaign,cuda,rtx_5090,NVIDIA RTX 5090 (32 GB),il2r_medium,457,v2.0.0,warm_in_run,37.218,38.9,41.9,96.728,214.732,312.801,,,,,,,,,,,,,3.225,b972681 OOM on 32 GB -> PASS in v2.0.0
+campaign,cuda,l40s,NVIDIA L40S (48 GB),pdl1_fixed,179,b972681,warm_in_run,35.506,,,,,,,,,,,,,,,,,,0.522,
+campaign,cuda,l40s,NVIDIA L40S (48 GB),pdl1_fixed,179,v1.4.0,warm_in_run,66.055,69.05,74.37,,,,,,,,,,,,,1.86,2.095,,0.971,v1.3.0 carried forward in v1.4.0
+campaign,cuda,l40s,NVIDIA L40S (48 GB),pdl1_fixed,179,v2.0.0,warm_cached,172.799,180.63,194.55,20.833,36.751,79.483,,,,,,,,,,4.867,5.479,2.616,2.541,exact 16-bit zero env overrides
+campaign,cuda,l40s,NVIDIA L40S (48 GB),pdl1_vhh,244,b972681,warm_in_run,10.56,,,,,,,,,,,,,,,,,,0.495,
+campaign,cuda,l40s,NVIDIA L40S (48 GB),pdl1_vhh,244,v1.4.0,warm_in_run,33.081,38.57,40.8,,,,,,,,,,,,,3.133,3.864,,1.552,v1.3.0 carried forward in v1.4.0
+campaign,cuda,l40s,NVIDIA L40S (48 GB),pdl1_vhh,244,v2.0.0,warm_cached,90.506,105.53,111.63,39.777,48.21,88.955,,,,,,,,,,8.571,10.571,2.736,4.246,exact 16-bit zero env overrides
+campaign,cuda,l40s,NVIDIA L40S (48 GB),il2r_medium,457,b972681,warm_in_run,3.615,,,,,,,,,,,,,,,,,,0.313,
+campaign,cuda,l40s,NVIDIA L40S (48 GB),il2r_medium,457,v1.4.0,warm_in_run,8.07,8.44,9.09,,,,,,,,,,,,,2.232,2.513,,0.699,v1.3.0 carried forward in v1.4.0
+campaign,cuda,l40s,NVIDIA L40S (48 GB),il2r_medium,457,v2.0.0,warm_in_run,20.984,21.93,23.63,171.558,380.626,554.941,,,,,,,,,,5.805,6.536,2.6,1.818,exact 16-bit zero env overrides
+campaign,cuda,a100_80gb,NVIDIA A100 PCIe (80 GB),pdl1_fixed,179,b972681,warm_in_run,39.487,,,,,,,,,,,,,,,,,,0.581,
+campaign,cuda,a100_80gb,NVIDIA A100 PCIe (80 GB),pdl1_fixed,179,v1.4.0,warm_in_run,62.515,65.35,70.39,,,,,,,,,,,,,1.583,1.783,,0.919,v1.3.0 carried forward in v1.4.0
+campaign,cuda,a100_80gb,NVIDIA A100 PCIe (80 GB),pdl1_fixed,179,v2.0.0,warm_cached,120.189,125.63,135.32,29.953,60.875,123.075,,,,,,,,,,3.044,3.427,1.923,1.767,exact 16-bit zero env overrides
+campaign,cuda,a100_80gb,NVIDIA A100 PCIe (80 GB),pdl1_vhh,244,b972681,warm_in_run,12.395,,,,,,,,,,,,,,,,,,0.581,
+campaign,cuda,a100_80gb,NVIDIA A100 PCIe (80 GB),pdl1_vhh,244,v1.4.0,warm_in_run,35.815,41.76,44.17,,,,,,,,,,,,,2.889,3.564,,1.68,v1.3.0 carried forward in v1.4.0
+campaign,cuda,a100_80gb,NVIDIA A100 PCIe (80 GB),pdl1_vhh,244,v2.0.0,warm_cached,68.519,79.89,84.51,52.54,69.831,124.585,,,,,,,,,,5.528,6.818,1.913,3.214,exact 16-bit zero env overrides
+campaign,cuda,a100_80gb,NVIDIA A100 PCIe (80 GB),il2r_medium,457,b972681,warm_in_run,5.488,,,,,,,,,,,,,,,,,,0.475,
+campaign,cuda,a100_80gb,NVIDIA A100 PCIe (80 GB),il2r_medium,457,v1.4.0,warm_in_run,11.246,11.76,12.66,,,,,,,,,,,,,2.049,2.307,,0.974,v1.3.0 carried forward in v1.4.0
+campaign,cuda,a100_80gb,NVIDIA A100 PCIe (80 GB),il2r_medium,457,v2.0.0,warm_in_run,20.565,21.5,23.15,175.056,386.431,564.497,,,,,,,,,,3.747,4.219,1.829,1.782,exact 16-bit zero env overrides
+campaign,tpu,tpu_v6e_1,"Cloud TPU v6e-1 (1 chip, 32 GB)",pdl1_fixed,179,v1.4.0,warm_in_run,85.088,88.94,95.8,,,,,,,,,,,,,,,,1.251,v1.3.0 carried forward in v1.4.0
+campaign,tpu,tpu_v6e_1,"Cloud TPU v6e-1 (1 chip, 32 GB)",pdl1_fixed,179,v2.0.0,warm_in_run,140.132,146.48,157.77,25.69,215.683,271.072,,,,,,,,,,,,1.647,2.061,Pallas Mosaic + AriaxFormers TPU
+campaign,tpu,tpu_v6e_1,"Cloud TPU v6e-1 (1 chip, 32 GB)",pdl1_vhh,244,v1.4.0,warm_in_run,52.839,61.61,65.17,,,,,,,,,,,,,,,,2.479,v1.3.0 carried forward in v1.4.0
+campaign,tpu,tpu_v6e_1,"Cloud TPU v6e-1 (1 chip, 32 GB)",pdl1_vhh,244,v2.0.0,warm_in_run,68.217,79.54,84.14,52.773,213.831,270.598,,,,,,,,,,,,1.291,3.2,Pallas Mosaic + AriaxFormers TPU
+campaign,tpu,tpu_v6e_1,"Cloud TPU v6e-1 (1 chip, 32 GB)",il2r_medium,457,v1.4.0,warm_in_run,14.872,15.55,16.74,,,,,,,,,,,,,,,,1.289,v1.3.0 carried forward in v1.4.0
+campaign,tpu,tpu_v6e_1,"Cloud TPU v6e-1 (1 chip, 32 GB)",il2r_medium,457,v2.0.0,warm_in_run,24.909,26.04,28.05,144.529,314.769,462.923,,,,,,,,,,,,1.675,2.158,Pallas Mosaic + AriaxFormers TPU
+campaign,tpu,tpu_v5p_1,"Cloud TPU v5p-1 (1 chip, 96 GB)",pdl1_vhh,244,v1.4.0,warm_in_run,49.227,57.4,60.72,,,,,,,,,,,,,,,,2.309,v1.3.0 carried forward in v1.4.0
+campaign,tpu,tpu_v5p_1,"Cloud TPU v5p-1 (1 chip, 96 GB)",pdl1_vhh,244,v2.0.0,warm_in_run,80.966,94.41,99.86,44.463,195.966,243.878,,,,,,,,,,,,1.645,3.798,Megacore 1-chip
+campaign,tpu,tpu_v5p_8,"Cloud TPU v5p-8 (4 chips, 384 GB)",pdl1_fixed,179,v1.4.0,warm_4chip,255.3,266.87,287.44,,,,,,,,,,,,,,,,3.754,v1.3.0 carried forward in v1.4.0
+campaign,tpu,tpu_v5p_8,"Cloud TPU v5p-8 (4 chips, 384 GB)",pdl1_fixed,179,v2.0.0,e2e_4chip_incl_t2_compile,151.66,158.53,170.75,,,284.839,,,,,,,,,,,,,2.23,4-chip end-to-end incl Megacore T=2 compile (12 trajs)
+campaign,tpu,tpu_v5p_8,"Cloud TPU v5p-8 (4 chips, 384 GB)",pdl1_vhh,244,v1.4.0,warm_4chip,165.9,193.44,204.62,,,,,,,,,,,,,,,,7.783,v1.3.0 carried forward in v1.4.0
+campaign,tpu,tpu_v5p_8,"Cloud TPU v5p-8 (4 chips, 384 GB)",pdl1_vhh,244,v2.0.0,e2e_4chip_incl_t2_compile,166.55,194.2,205.42,,,172.926,,,,,,,,,,,,,7.813,4-chip end-to-end incl Megacore T=2 compile (8 trajs)
+campaign,tpu,tpu_v5p_8,"Cloud TPU v5p-8 (4 chips, 384 GB)",il2r_medium,457,v1.4.0,warm_4chip,75.5,78.92,85.01,,,,,,,,,,,,,,,,6.541,v1.3.0 carried forward in v1.4.0
+campaign,tpu,tpu_v5p_8,"Cloud TPU v5p-8 (4 chips, 384 GB)",il2r_medium,457,v2.0.0,e2e_4chip_incl_t2_compile,67.18,70.22,75.64,,,428.671,,,,,,,,,,,,,5.82,4-chip end-to-end incl Megacore T=2 compile (8 trajs)
+campaign,tpu,tpu_v5e_1,"Cloud TPU v5e-1 (1 chip, 16 GB)",pdl1_fixed,179,v1.4.0,warm_in_run,64.207,67.12,72.29,,,,,,,,,,,,,,,,0.944,v1.3.0 carried forward in v1.4.0
+campaign,tpu,tpu_v5e_1,"Cloud TPU v5e-1 (1 chip, 16 GB)",pdl1_fixed,179,v2.0.0,warm_in_run,79.682,83.29,89.71,45.179,250.59,343.374,,,,,,,,,,,,1.241,1.172,Colab TPU 16 GB
+campaign,tpu,tpu_v5e_1,"Cloud TPU v5e-1 (1 chip, 16 GB)",pdl1_vhh,244,v1.4.0,warm_in_run,37.53,43.76,46.29,,,,,,,,,,,,,,,,1.761,v1.3.0 carried forward in v1.4.0
+campaign,tpu,tpu_v5e_1,"Cloud TPU v5e-1 (1 chip, 16 GB)",pdl1_vhh,244,v2.0.0,warm_in_run,44.34,51.7,54.69,81.191,264.914,348.944,,,,,,,,,,,,1.181,2.08,Colab TPU 16 GB
+campaign,tpu,tpu_v5e_1,"Cloud TPU v5e-1 (1 chip, 16 GB)",il2r_medium,457,v1.4.0,warm_in_run,7.905,8.26,8.9,,,,,,,,,,,,,,,,0.685,v1.3.0 carried forward in v1.4.0
+campaign,tpu,tpu_v5e_1,"Cloud TPU v5e-1 (1 chip, 16 GB)",il2r_medium,457,v2.0.0,warm_in_run,9.386,9.81,10.57,383.537,464.286,851.026,,,,,,,,,,,,1.187,0.813,Colab TPU 16 GB
+campaign,metal,apple_m5_max,"Apple M5 Max (128 GB, Metal)",pdl1_fixed,179,v1.4.0,warm_in_run,28.809,30.11,32.44,,,,,,,,,,,,,,,,0.424,MetalJAX 0.11.9+fbc7 (v1.3.0/v1.4.0)
+campaign,metal,apple_m5_max,"Apple M5 Max (128 GB, Metal)",pdl1_fixed,179,v2.0.0,warm_in_run,56.73,59.3,63.87,63.459,262.698,517.619,,,,,,,,,,,,1.969,0.834,"MetalJAX 0.11.9+fbc8 + AriaxFormers, 0 swap pageouts"
+campaign,metal,apple_m5_max,"Apple M5 Max (128 GB, Metal)",pdl1_vhh,244,v1.4.0,warm_in_run,17.02,19.85,20.99,,,,,,,,,,,,,,,,0.798,MetalJAX 0.11.9+fbc7 (v1.3.0/v1.4.0)
+campaign,metal,apple_m5_max,"Apple M5 Max (128 GB, Metal)",pdl1_vhh,244,v2.0.0,warm_in_run,29.247,34.1,36.07,123.09,134.954,504.579,,,,,,,,,,,,1.718,1.372,"MetalJAX 0.11.9+fbc8 + AriaxFormers, 0 swap pageouts"
+campaign,metal,apple_m5_max,"Apple M5 Max (128 GB, Metal)",il2r_medium,457,v1.4.0,warm_in_run,4.648,4.86,5.23,,,,,,,,,,,,,,,,0.403,MetalJAX 0.11.9+fbc7 (v1.3.0/v1.4.0)
+campaign,metal,apple_m5_max,"Apple M5 Max (128 GB, Metal)",il2r_medium,457,v2.0.0,warm_in_run,8.036,8.4,9.05,447.995,461.986,910.291,,,,,,,,,,,,1.729,0.696,"MetalJAX 0.11.9+fbc8 + AriaxFormers, 0 swap pageouts"
+micro_step,cuda,rtx_pro_6000,NVIDIA RTX PRO 6000 (96 GB),small_179,179,b972681,warm_median_ms,,,,,,,335.928,298.161,,,,,,,,,,,,paired BindCraft2 v1.0.4 (b972681) cuDNN ON real-PDB micro
+micro_step,cuda,rtx_pro_6000,NVIDIA RTX PRO 6000 (96 GB),small_179,179,v2.0.0,warm_median_ms,,,,,,,80.091,76.409,192,,,,,,,4.194,,,,real-PDB Tier-1 micro grad & 3-recycle val (exact 16-bit)
+micro_step,cuda,rtx_pro_6000,NVIDIA RTX PRO 6000 (96 GB),medium_457,457,b972681,warm_median_ms,,,,,,,3292.0,2097.648,,,,,,,,,,,,paired BindCraft2 v1.0.4 (b972681) cuDNN ON real-PDB micro
+micro_step,cuda,rtx_pro_6000,NVIDIA RTX PRO 6000 (96 GB),medium_457,457,v2.0.0,warm_median_ms,,,,,,,509.944,465.621,483,,,,,,,6.456,,,,real-PDB Tier-1 micro grad & 3-recycle val (exact 16-bit)
+micro_step,cuda,rtx_pro_6000,NVIDIA RTX PRO 6000 (96 GB),large_617,617,b972681,warm_median_ms,,,,,,,6549.087,4816.485,,,,,,,,,,,,paired BindCraft2 v1.0.4 (b972681) cuDNN ON real-PDB micro
+micro_step,cuda,rtx_pro_6000,NVIDIA RTX PRO 6000 (96 GB),large_617,617,v2.0.0,warm_median_ms,,,,,,,976.243,900.684,643,,,,,,,6.708,,,,real-PDB Tier-1 micro grad & 3-recycle val (exact 16-bit)
+micro_step,cuda,h100_sxm,"NVIDIA H100 SXM5 (80 GB, 700W)",small_179,179,b972681,warm_median_ms,,,,,,,315.263,251.058,,,,,,,,,,,,paired BindCraft2 v1.0.4 (b972681) cuDNN ON real-PDB micro
+micro_step,cuda,h100_sxm,"NVIDIA H100 SXM5 (80 GB, 700W)",small_179,179,v2.0.0,warm_median_ms,,,,,,,73.962,77.354,179,,,,,,,4.262,,,,real-PDB Tier-1 micro grad & 3-recycle val (exact 16-bit)
+micro_step,cuda,h100_sxm,"NVIDIA H100 SXM5 (80 GB, 700W)",medium_457,457,b972681,warm_median_ms,,,,,,,2294.819,1560.521,,,,,,,,,,,,paired BindCraft2 v1.0.4 (b972681) cuDNN ON real-PDB micro
+micro_step,cuda,h100_sxm,"NVIDIA H100 SXM5 (80 GB, 700W)",medium_457,457,v2.0.0,warm_median_ms,,,,,,,451.269,420.502,483,,,,,,,5.085,,,,real-PDB Tier-1 micro grad & 3-recycle val (exact 16-bit)
+micro_step,cuda,h100_sxm,"NVIDIA H100 SXM5 (80 GB, 700W)",large_617,617,b972681,warm_median_ms,,,,,,,4241.449,3562.192,,,,,,,,,,,,paired BindCraft2 v1.0.4 (b972681) cuDNN ON real-PDB micro
+micro_step,cuda,h100_sxm,"NVIDIA H100 SXM5 (80 GB, 700W)",large_617,617,v2.0.0,warm_median_ms,,,,,,,871.853,822.072,643,,,,,,,4.865,,,,real-PDB Tier-1 micro grad & 3-recycle val (exact 16-bit)
+micro_step,cuda,rtx_5090,NVIDIA RTX 5090 (32 GB),small_179,179,v2.0.0,warm_median_ms,,,,,,,84.068,86.102,192,,,,,,,,,,,real-PDB Tier-1 micro grad & 3-recycle val (exact 16-bit)
+micro_step,cuda,rtx_5090,NVIDIA RTX 5090 (32 GB),medium_457,457,v2.0.0,warm_median_ms,,,,,,,687.85,635.67,483,,,,,,,,,,,real-PDB Tier-1 micro grad & 3-recycle val (exact 16-bit)
+micro_step,cuda,rtx_5090,NVIDIA RTX 5090 (32 GB),large_617,617,v2.0.0,warm_median_ms,,,,,,,1366.844,1179.455,643,,,,,,,,,,,real-PDB Tier-1 micro grad & 3-recycle val (exact 16-bit)
+micro_step,cuda,l40s,NVIDIA L40S (48 GB),small_179,179,b972681,warm_median_ms,,,,,,,591.047,519.191,,,,,,,,,,,,paired BindCraft2 v1.0.4 (b972681) cuDNN ON real-PDB micro
+micro_step,cuda,l40s,NVIDIA L40S (48 GB),small_179,179,v2.0.0,warm_median_ms,,,,,,,124.585,114.882,192,,,,,,,4.744,,,,real-PDB Tier-1 micro grad & 3-recycle val (exact 16-bit)
+micro_step,cuda,l40s,NVIDIA L40S (48 GB),medium_457,457,b972681,warm_median_ms,,,,,,,7347.206,5328.089,,,,,,,,,,,,paired BindCraft2 v1.0.4 (b972681) cuDNN ON real-PDB micro
+micro_step,cuda,l40s,NVIDIA L40S (48 GB),medium_457,457,v2.0.0,warm_median_ms,,,,,,,1158.837,949.608,480,,,,,,,6.34,,,,real-PDB Tier-1 micro grad & 3-recycle val (exact 16-bit)
+micro_step,cuda,l40s,NVIDIA L40S (48 GB),large_617,617,b972681,warm_median_ms,,,,,,,14113.482,10884.366,,,,,,,,,,,,paired BindCraft2 v1.0.4 (b972681) cuDNN ON real-PDB micro
+micro_step,cuda,l40s,NVIDIA L40S (48 GB),large_617,617,v2.0.0,warm_median_ms,,,,,,,2357.621,1792.712,640,,,,,,,5.986,,,,real-PDB Tier-1 micro grad & 3-recycle val (exact 16-bit)
+micro_step,cuda,a100_80gb,NVIDIA A100 PCIe (80 GB),small_179,179,b972681,warm_median_ms,,,,,,,573.392,500.76,,,,,,,,,,,,paired BindCraft2 v1.0.4 (b972681) cuDNN ON real-PDB micro
+micro_step,cuda,a100_80gb,NVIDIA A100 PCIe (80 GB),small_179,179,v2.0.0,warm_median_ms,,,,,,,169.732,167.875,192,,,,,,,3.378,,,,real-PDB Tier-1 micro grad & 3-recycle val (exact 16-bit)
+micro_step,cuda,a100_80gb,NVIDIA A100 PCIe (80 GB),medium_457,457,b972681,warm_median_ms,,,,,,,4826.971,3207.186,,,,,,,,,,,,paired BindCraft2 v1.0.4 (b972681) cuDNN ON real-PDB micro
+micro_step,cuda,a100_80gb,NVIDIA A100 PCIe (80 GB),medium_457,457,v2.0.0,warm_median_ms,,,,,,,1264.519,1108.006,480,,,,,,,3.817,,,,real-PDB Tier-1 micro grad & 3-recycle val (exact 16-bit)
+micro_step,cuda,a100_80gb,NVIDIA A100 PCIe (80 GB),large_617,617,b972681,warm_median_ms,,,,,,,8645.794,6959.318,,,,,,,,,,,,paired BindCraft2 v1.0.4 (b972681) cuDNN ON real-PDB micro
+micro_step,cuda,a100_80gb,NVIDIA A100 PCIe (80 GB),large_617,617,v2.0.0,warm_median_ms,,,,,,,2788.215,2224.828,640,,,,,,,3.101,,,,real-PDB Tier-1 micro grad & 3-recycle val (exact 16-bit)
+micro_step,tpu,tpu_v5p_1,"Cloud TPU v5p-1 (1 chip, 96 GB)",small_179,179,v2.0.0,warm_median_ms,,,,,,,204.487,182.237,192,,,,,,,,,,,real-PDB Tier-1 micro grad & 3-recycle val (exact 16-bit)
+micro_step,tpu,tpu_v5p_1,"Cloud TPU v5p-1 (1 chip, 96 GB)",medium_457,457,v2.0.0,warm_median_ms,,,,,,,865.774,818.438,480,,,,,,,,,,,real-PDB Tier-1 micro grad & 3-recycle val (exact 16-bit)
+micro_step,tpu,tpu_v5p_1,"Cloud TPU v5p-1 (1 chip, 96 GB)",large_617,617,v2.0.0,warm_median_ms,,,,,,,1648.493,1526.087,640,,,,,,,,,,,real-PDB Tier-1 micro grad & 3-recycle val (exact 16-bit)
+micro_step,tpu,tpu_v6e_1,"Cloud TPU v6e-1 (1 chip, 32 GB)",small_179,179,v2.0.0,warm_median_ms,,,,,,,163.991,146.068,192,,,,,,,,,,,real-PDB Tier-1 micro grad & 3-recycle val (exact 16-bit)
+micro_step,tpu,tpu_v6e_1,"Cloud TPU v6e-1 (1 chip, 32 GB)",medium_457,457,v2.0.0,warm_median_ms,,,,,,,1059.645,974.802,480,,,,,,,,,,,real-PDB Tier-1 micro grad & 3-recycle val (exact 16-bit)
+micro_step,tpu,tpu_v6e_1,"Cloud TPU v6e-1 (1 chip, 32 GB)",large_617,617,v2.0.0,warm_median_ms,,,,,,,1882.517,1725.817,640,,,,,,,,,,,real-PDB Tier-1 micro grad & 3-recycle val (exact 16-bit)
+micro_step,tpu,tpu_v5e_1,"Cloud TPU v5e-1 (1 chip, 16 GB)",small_179,179,v2.0.0,warm_median_ms,,,,,,,282.176,214.776,192,,,,,,,,,,,real-PDB Tier-1 micro grad & 3-recycle val (exact 16-bit)
+micro_step,tpu,tpu_v5e_1,"Cloud TPU v5e-1 (1 chip, 16 GB)",medium_457,457,v2.0.0,warm_median_ms,,,,,,,2018.005,1888.767,480,,,,,,,,,,,real-PDB Tier-1 micro grad & 3-recycle val (exact 16-bit)
+micro_step,tpu,tpu_v5e_1,"Cloud TPU v5e-1 (1 chip, 16 GB)",large_617,617,v2.0.0,warm_median_ms,,,,,,,4163.803,3576.814,640,,,,,,,,,,,real-PDB Tier-1 micro grad & 3-recycle val (exact 16-bit)
+micro_step,metal,apple_m5_max,"Apple M5 Max (128 GB, Metal)",small_179,179,v2.0.0,warm_median_ms,,,,,,,389.222,361.65,192,,,,,,,,,,,real-PDB Tier-1 micro grad & 3-recycle val (exact 16-bit)
+micro_step,metal,apple_m5_max,"Apple M5 Max (128 GB, Metal)",medium_457,457,v2.0.0,warm_median_ms,,,,,,,3314.357,3190.292,480,,,,,,,,,,,real-PDB Tier-1 micro grad & 3-recycle val (exact 16-bit)
+micro_step,metal,apple_m5_max,"Apple M5 Max (128 GB, Metal)",large_617,617,v2.0.0,warm_median_ms,,,,,,,6940.547,6345.838,640,,,,,,,,,,,real-PDB Tier-1 micro grad & 3-recycle val (exact 16-bit)
+step_scaling,cuda,rtx_pro_6000,NVIDIA RTX PRO 6000 (96 GB),grad_L200,200,v2.0.0,warm_grad_ms,,,,,,,92.173,,208,,,,,,,,,,,"default campaign bucketing, exact 16-bit"
+step_scaling,cuda,rtx_pro_6000,NVIDIA RTX PRO 6000 (96 GB),grad_L300,300,v2.0.0,warm_grad_ms,,,,,,,210.57,,304,,,,,,,,,,,"default campaign bucketing, exact 16-bit"
+step_scaling,cuda,rtx_pro_6000,NVIDIA RTX PRO 6000 (96 GB),grad_L400,400,v2.0.0,warm_grad_ms,,,,,,,382.009,,400,,,,,,,,,,,"default campaign bucketing, exact 16-bit"
+step_scaling,cuda,rtx_pro_6000,NVIDIA RTX PRO 6000 (96 GB),grad_L500,500,v2.0.0,warm_grad_ms,,,,,,,609.681,,512,,,,,,,,,,,"default campaign bucketing, exact 16-bit"
+step_scaling,cuda,rtx_pro_6000,NVIDIA RTX PRO 6000 (96 GB),grad_L600,600,v2.0.0,warm_grad_ms,,,,,,,913.067,,608,,,,,,,,,,,"default campaign bucketing, exact 16-bit"
+step_scaling,cuda,rtx_pro_6000,NVIDIA RTX PRO 6000 (96 GB),grad_L700,700,v2.0.0,warm_grad_ms,,,,,,,1379.251,,704,,,,,,,,,,,"default campaign bucketing, exact 16-bit"
+step_scaling,cuda,rtx_pro_6000,NVIDIA RTX PRO 6000 (96 GB),grad_L800,800,v2.0.0,warm_grad_ms,,,,,,,1948.059,,800,,,,,,,,,,,"default campaign bucketing, exact 16-bit"
+step_scaling,cuda,h100_sxm,"NVIDIA H100 SXM5 (80 GB, 700W)",grad_L200,200,v2.0.0,warm_grad_ms,,,,,,,108.368,,200,,,,,,,,,,,"default campaign bucketing, exact 16-bit"
+step_scaling,cuda,h100_sxm,"NVIDIA H100 SXM5 (80 GB, 700W)",grad_L300,300,v2.0.0,warm_grad_ms,,,,,,,213.227,,304,,,,,,,,,,,"default campaign bucketing, exact 16-bit"
+step_scaling,cuda,h100_sxm,"NVIDIA H100 SXM5 (80 GB, 700W)",grad_L400,400,v2.0.0,warm_grad_ms,,,,,,,343.772,,400,,,,,,,,,,,"default campaign bucketing, exact 16-bit"
+step_scaling,cuda,h100_sxm,"NVIDIA H100 SXM5 (80 GB, 700W)",grad_L500,500,v2.0.0,warm_grad_ms,,,,,,,534.588,,504,,,,,,,,,,,"default campaign bucketing, exact 16-bit"
+step_scaling,cuda,h100_sxm,"NVIDIA H100 SXM5 (80 GB, 700W)",grad_L600,600,v2.0.0,warm_grad_ms,,,,,,,821.714,,600,,,,,,,,,,,"default campaign bucketing, exact 16-bit"
+step_scaling,cuda,h100_sxm,"NVIDIA H100 SXM5 (80 GB, 700W)",grad_L700,700,v2.0.0,warm_grad_ms,,,,,,,1160.435,,704,,,,,,,,,,,"default campaign bucketing, exact 16-bit"
+step_scaling,cuda,h100_sxm,"NVIDIA H100 SXM5 (80 GB, 700W)",grad_L800,800,v2.0.0,warm_grad_ms,,,,,,,1659.362,,800,,,,,,,,,,,"default campaign bucketing, exact 16-bit"
+step_scaling,cuda,rtx_5090,NVIDIA RTX 5090 (32 GB),grad_L200,200,v2.0.0,warm_grad_ms,,,,,,,102.984,,208,,,,,,,,,,,"default campaign bucketing, exact 16-bit"
+step_scaling,cuda,rtx_5090,NVIDIA RTX 5090 (32 GB),grad_L300,300,v2.0.0,warm_grad_ms,,,,,,,258.564,,304,,,,,,,,,,,"default campaign bucketing, exact 16-bit"
+step_scaling,cuda,rtx_5090,NVIDIA RTX 5090 (32 GB),grad_L400,400,v2.0.0,warm_grad_ms,,,,,,,489.914,,400,,,,,,,,,,,"default campaign bucketing, exact 16-bit"
+step_scaling,cuda,rtx_5090,NVIDIA RTX 5090 (32 GB),grad_L500,500,v2.0.0,warm_grad_ms,,,,,,,827.085,,512,,,,,,,,,,,"default campaign bucketing, exact 16-bit"
+step_scaling,cuda,rtx_5090,NVIDIA RTX 5090 (32 GB),grad_L600,600,v2.0.0,warm_grad_ms,,,,,,,1289.543,,608,,,,,,,,,,,"default campaign bucketing, exact 16-bit"
+step_scaling,cuda,rtx_5090,NVIDIA RTX 5090 (32 GB),grad_L700,700,v2.0.0,warm_grad_ms,,,,,,,1905.184,,704,,,,,,,,,,,"default campaign bucketing, exact 16-bit"
+step_scaling,cuda,rtx_5090,NVIDIA RTX 5090 (32 GB),grad_L800,800,v2.0.0,warm_grad_ms,,,,,,,2722.575,,800,,,,,,,,,,,"default campaign bucketing, exact 16-bit"
+step_scaling,cuda,l40s,NVIDIA L40S (48 GB),grad_L200,200,v2.0.0,warm_grad_ms,,,,,,,177.304,,224,,,,,,,,,,,"default campaign bucketing, exact 16-bit"
+step_scaling,cuda,l40s,NVIDIA L40S (48 GB),grad_L300,300,v2.0.0,warm_grad_ms,,,,,,,417.729,,320,,,,,,,,,,,"default campaign bucketing, exact 16-bit"
+step_scaling,cuda,l40s,NVIDIA L40S (48 GB),grad_L400,400,v2.0.0,warm_grad_ms,,,,,,,823.71,,416,,,,,,,,,,,"default campaign bucketing, exact 16-bit"
+step_scaling,cuda,l40s,NVIDIA L40S (48 GB),grad_L500,500,v2.0.0,warm_grad_ms,,,,,,,1372.079,,512,,,,,,,,,,,"default campaign bucketing, exact 16-bit"
+step_scaling,cuda,l40s,NVIDIA L40S (48 GB),grad_L600,600,v2.0.0,warm_grad_ms,,,,,,,2156.247,,608,,,,,,,,,,,"default campaign bucketing, exact 16-bit"
+step_scaling,cuda,l40s,NVIDIA L40S (48 GB),grad_L700,700,v2.0.0,warm_grad_ms,,,,,,,3253.759,,704,,,,,,,,,,,"default campaign bucketing, exact 16-bit"
+step_scaling,cuda,l40s,NVIDIA L40S (48 GB),grad_L800,800,v2.0.0,warm_grad_ms,,,,,,,4738.563,,800,,,,,,,,,,,"default campaign bucketing, exact 16-bit"
+step_scaling,cuda,a100_80gb,NVIDIA A100 PCIe (80 GB),grad_L200,200,v2.0.0,warm_grad_ms,,,,,,,226.384,,224,,,,,,,,,,,"default campaign bucketing, exact 16-bit"
+step_scaling,cuda,a100_80gb,NVIDIA A100 PCIe (80 GB),grad_L300,300,v2.0.0,warm_grad_ms,,,,,,,505.577,,320,,,,,,,,,,,"default campaign bucketing, exact 16-bit"
+step_scaling,cuda,a100_80gb,NVIDIA A100 PCIe (80 GB),grad_L400,400,v2.0.0,warm_grad_ms,,,,,,,971.142,,416,,,,,,,,,,,"default campaign bucketing, exact 16-bit"
+step_scaling,cuda,a100_80gb,NVIDIA A100 PCIe (80 GB),grad_L500,500,v2.0.0,warm_grad_ms,,,,,,,1475.123,,512,,,,,,,,,,,"default campaign bucketing, exact 16-bit"
+step_scaling,cuda,a100_80gb,NVIDIA A100 PCIe (80 GB),grad_L600,600,v2.0.0,warm_grad_ms,,,,,,,2514.006,,608,,,,,,,,,,,"default campaign bucketing, exact 16-bit"
+step_scaling,cuda,a100_80gb,NVIDIA A100 PCIe (80 GB),grad_L700,700,v2.0.0,warm_grad_ms,,,,,,,3846.843,,704,,,,,,,,,,,"default campaign bucketing, exact 16-bit"
+step_scaling,cuda,a100_80gb,NVIDIA A100 PCIe (80 GB),grad_L800,800,v2.0.0,warm_grad_ms,,,,,,,5338.171,,800,,,,,,,,,,,"default campaign bucketing, exact 16-bit"
+step_scaling,tpu,tpu_v6e_1,"Cloud TPU v6e-1 (1 chip, 32 GB)",grad_L200,200,v2.0.0,warm_grad_ms,,,,,,,281.741,,224,,,,,,,,,,,"default campaign bucketing, exact 16-bit"
+step_scaling,tpu,tpu_v6e_1,"Cloud TPU v6e-1 (1 chip, 32 GB)",grad_L300,300,v2.0.0,warm_grad_ms,,,,,,,505.555,,320,,,,,,,,,,,"default campaign bucketing, exact 16-bit"
+step_scaling,tpu,tpu_v6e_1,"Cloud TPU v6e-1 (1 chip, 32 GB)",grad_L400,400,v2.0.0,warm_grad_ms,,,,,,,829.808,,416,,,,,,,,,,,"default campaign bucketing, exact 16-bit"
+step_scaling,tpu,tpu_v6e_1,"Cloud TPU v6e-1 (1 chip, 32 GB)",grad_L500,500,v2.0.0,warm_grad_ms,,,,,,,1164.783,,512,,,,,,,,,,,"default campaign bucketing, exact 16-bit"
+step_scaling,tpu,tpu_v6e_1,"Cloud TPU v6e-1 (1 chip, 32 GB)",grad_L600,600,v2.0.0,warm_grad_ms,,,,,,,1730.138,,608,,,,,,,,,,,"default campaign bucketing, exact 16-bit"
+step_scaling,tpu,tpu_v6e_1,"Cloud TPU v6e-1 (1 chip, 32 GB)",grad_L700,700,v2.0.0,warm_grad_ms,,,,,,,2638.786,,704,,,,,,,,,,,"default campaign bucketing, exact 16-bit"
+step_scaling,tpu,tpu_v6e_1,"Cloud TPU v6e-1 (1 chip, 32 GB)",grad_L800,800,v2.0.0,warm_grad_ms,,,,,,,3745.016,,800,,,,,,,,,,,"default campaign bucketing, exact 16-bit"
+step_scaling,tpu,tpu_v5p_1,"Cloud TPU v5p-1 (1 chip, 96 GB)",grad_L200,200,v2.0.0,warm_grad_ms,,,,,,,257.285,,224,,,,,,,,,,,"default campaign bucketing, exact 16-bit"
+step_scaling,tpu,tpu_v5p_1,"Cloud TPU v5p-1 (1 chip, 96 GB)",grad_L300,300,v2.0.0,warm_grad_ms,,,,,,,430.813,,320,,,,,,,,,,,"default campaign bucketing, exact 16-bit"
+step_scaling,tpu,tpu_v5p_1,"Cloud TPU v5p-1 (1 chip, 96 GB)",grad_L400,400,v2.0.0,warm_grad_ms,,,,,,,686.218,,416,,,,,,,,,,,"default campaign bucketing, exact 16-bit"
+step_scaling,tpu,tpu_v5p_1,"Cloud TPU v5p-1 (1 chip, 96 GB)",grad_L500,500,v2.0.0,warm_grad_ms,,,,,,,956.087,,512,,,,,,,,,,,"default campaign bucketing, exact 16-bit"
+step_scaling,tpu,tpu_v5p_1,"Cloud TPU v5p-1 (1 chip, 96 GB)",grad_L600,600,v2.0.0,warm_grad_ms,,,,,,,1505.275,,608,,,,,,,,,,,"default campaign bucketing, exact 16-bit"
+step_scaling,tpu,tpu_v5p_1,"Cloud TPU v5p-1 (1 chip, 96 GB)",grad_L700,700,v2.0.0,warm_grad_ms,,,,,,,2079.392,,704,,,,,,,,,,,"default campaign bucketing, exact 16-bit"
+step_scaling,tpu,tpu_v5p_1,"Cloud TPU v5p-1 (1 chip, 96 GB)",grad_L800,800,v2.0.0,warm_grad_ms,,,,,,,3199.997,,800,,,,,,,,,,,"default campaign bucketing, exact 16-bit"
+step_scaling,metal,apple_m5_max,"Apple M5 Max (128 GB, Metal)",grad_L200,200,v2.0.0,warm_grad_ms,,,,,,,457.759,,224,,,,,,,,,,,"default campaign bucketing, exact 16-bit"
+step_scaling,metal,apple_m5_max,"Apple M5 Max (128 GB, Metal)",grad_L300,300,v2.0.0,warm_grad_ms,,,,,,,1321.292,,320,,,,,,,,,,,"default campaign bucketing, exact 16-bit"
+step_scaling,metal,apple_m5_max,"Apple M5 Max (128 GB, Metal)",grad_L400,400,v2.0.0,warm_grad_ms,,,,,,,2054.026,,416,,,,,,,,,,,"default campaign bucketing, exact 16-bit"
+step_scaling,metal,apple_m5_max,"Apple M5 Max (128 GB, Metal)",grad_L500,500,v2.0.0,warm_grad_ms,,,,,,,3972.755,,512,,,,,,,,,,,"default campaign bucketing, exact 16-bit"
+step_scaling,metal,apple_m5_max,"Apple M5 Max (128 GB, Metal)",grad_L600,600,v2.0.0,warm_grad_ms,,,,,,,6189.242,,608,,,,,,,,,,,"default campaign bucketing, exact 16-bit"
+step_scaling,metal,apple_m5_max,"Apple M5 Max (128 GB, Metal)",grad_L700,700,v2.0.0,warm_grad_ms,,,,,,,8721.306,,704,,,,,,,,,,,"default campaign bucketing, exact 16-bit"
+step_scaling,metal,apple_m5_max,"Apple M5 Max (128 GB, Metal)",grad_L800,800,v2.0.0,warm_grad_ms,,,,,,,12859.533,,800,,,,,,,,,,,"default campaign bucketing, exact 16-bit"
+step_scaling,cuda,h100_sxm,"NVIDIA H100 SXM5 (80 GB, 700W)",grad_L200,200,v2.0.0_b1,warm_grad_ms,,,,,,,88.599,,200,,,,,,,,,,,unpadded bucket=1 exact 16-bit (final_qual)
+step_scaling,cuda,h100_sxm,"NVIDIA H100 SXM5 (80 GB, 700W)",grad_L200,200,v1.0.0_auto,warm_grad_ms,,,,,,,411.728,,200,,,,,,,,,,,BindCraft2 v1.0.0 (44566fe) auto
+step_scaling,cuda,h100_sxm,"NVIDIA H100 SXM5 (80 GB, 700W)",grad_L200,200,v1.0.0_stock,warm_grad_ms,,,,,,,498.157,,200,,,,,,,,,,,BindCraft2 v1.0.0 (44566fe) stock
+step_scaling,cuda,h100_sxm,"NVIDIA H100 SXM5 (80 GB, 700W)",grad_L200,200,v1.0.4_auto,warm_grad_ms,,,,,,,423.742,,200,,,,,,,,,,,BindCraft2 v1.0.4 (b972681) cuDNN auto
+step_scaling,cuda,h100_sxm,"NVIDIA H100 SXM5 (80 GB, 700W)",grad_L200,200,v1.0.4_stock,warm_grad_ms,,,,,,,510.64,,200,,,,,,,,,,,BindCraft2 v1.0.4 (b972681) stock
+step_scaling,cuda,rtx_pro_6000,NVIDIA RTX PRO 6000 (96 GB),grad_L200,200,v2.0.0_b1,warm_grad_ms,,,,,,,87.212,,200,,,,,,,,,,,unpadded bucket=1 exact 16-bit (final_qual)
+step_scaling,cuda,rtx_pro_6000,NVIDIA RTX PRO 6000 (96 GB),grad_L200,200,v1.0.0_auto,warm_grad_ms,,,,,,,434.647,,200,,,,,,,,,,,BindCraft2 v1.0.0 (44566fe) auto
+step_scaling,cuda,rtx_pro_6000,NVIDIA RTX PRO 6000 (96 GB),grad_L200,200,v1.0.0_stock,warm_grad_ms,,,,,,,448.418,,200,,,,,,,,,,,BindCraft2 v1.0.0 (44566fe) stock
+step_scaling,cuda,rtx_pro_6000,NVIDIA RTX PRO 6000 (96 GB),grad_L200,200,v1.0.4_auto,warm_grad_ms,,,,,,,418.888,,200,,,,,,,,,,,BindCraft2 v1.0.4 (b972681) cuDNN auto
+step_scaling,cuda,rtx_pro_6000,NVIDIA RTX PRO 6000 (96 GB),grad_L200,200,v1.0.4_stock,warm_grad_ms,,,,,,,444.825,,200,,,,,,,,,,,BindCraft2 v1.0.4 (b972681) stock
+step_scaling,cuda,rtx_5090,NVIDIA RTX 5090 (32 GB),grad_L200,200,v1.0.0_auto,warm_grad_ms,,,,,,,440.334,,200,,,,,,,,,,,BindCraft2 v100_auto on RTX 5090
+step_scaling,cuda,rtx_5090,NVIDIA RTX 5090 (32 GB),grad_L200,200,v1.0.0_stock,warm_grad_ms,,,,,,,478.002,,200,,,,,,,,,,,BindCraft2 v100_stock on RTX 5090
+step_scaling,cuda,rtx_5090,NVIDIA RTX 5090 (32 GB),grad_L200,200,v1.0.4_auto,warm_grad_ms,,,,,,,434.591,,200,,,,,,,,,,,BindCraft2 v104_auto on RTX 5090
+step_scaling,cuda,rtx_5090,NVIDIA RTX 5090 (32 GB),grad_L200,200,v1.0.4_stock,warm_grad_ms,,,,,,,474.938,,200,,,,,,,,,,,BindCraft2 v104_stock on RTX 5090
+step_scaling,cuda,l40s,NVIDIA L40S (48 GB),grad_L200,200,v1.0.0_auto,warm_grad_ms,,,,,,,827.144,,200,,,,,,,,,,,BindCraft2 v100_auto on Ada L40S
+step_scaling,cuda,l40s,NVIDIA L40S (48 GB),grad_L200,200,v1.0.4_auto,warm_grad_ms,,,,,,,789.128,,200,,,,,,,,,,,BindCraft2 v104_auto on Ada L40S
+step_scaling,cuda,h100_sxm,"NVIDIA H100 SXM5 (80 GB, 700W)",grad_L300,300,v2.0.0_b1,warm_grad_ms,,,,,,,186.15,,300,,,,,,,,,,,unpadded bucket=1 exact 16-bit (final_qual)
+step_scaling,cuda,h100_sxm,"NVIDIA H100 SXM5 (80 GB, 700W)",grad_L300,300,v1.0.0_auto,warm_grad_ms,,,,,,,844.842,,300,,,,,,,,,,,BindCraft2 v1.0.0 (44566fe) auto
+step_scaling,cuda,h100_sxm,"NVIDIA H100 SXM5 (80 GB, 700W)",grad_L300,300,v1.0.0_stock,warm_grad_ms,,,,,,,1026.245,,300,,,,,,,,,,,BindCraft2 v1.0.0 (44566fe) stock
+step_scaling,cuda,h100_sxm,"NVIDIA H100 SXM5 (80 GB, 700W)",grad_L300,300,v1.0.4_auto,warm_grad_ms,,,,,,,863.047,,300,,,,,,,,,,,BindCraft2 v1.0.4 (b972681) cuDNN auto
+step_scaling,cuda,h100_sxm,"NVIDIA H100 SXM5 (80 GB, 700W)",grad_L300,300,v1.0.4_stock,warm_grad_ms,,,,,,,1027.641,,300,,,,,,,,,,,BindCraft2 v1.0.4 (b972681) stock
+step_scaling,cuda,rtx_pro_6000,NVIDIA RTX PRO 6000 (96 GB),grad_L300,300,v2.0.0_b1,warm_grad_ms,,,,,,,193.841,,300,,,,,,,,,,,unpadded bucket=1 exact 16-bit (final_qual)
+step_scaling,cuda,rtx_pro_6000,NVIDIA RTX PRO 6000 (96 GB),grad_L300,300,v1.0.0_auto,warm_grad_ms,,,,,,,935.283,,300,,,,,,,,,,,BindCraft2 v1.0.0 (44566fe) auto
+step_scaling,cuda,rtx_pro_6000,NVIDIA RTX PRO 6000 (96 GB),grad_L300,300,v1.0.0_stock,warm_grad_ms,,,,,,,1208.754,,300,,,,,,,,,,,BindCraft2 v1.0.0 (44566fe) stock
+step_scaling,cuda,rtx_pro_6000,NVIDIA RTX PRO 6000 (96 GB),grad_L300,300,v1.0.4_auto,warm_grad_ms,,,,,,,928.634,,300,,,,,,,,,,,BindCraft2 v1.0.4 (b972681) cuDNN auto
+step_scaling,cuda,rtx_pro_6000,NVIDIA RTX PRO 6000 (96 GB),grad_L300,300,v1.0.4_stock,warm_grad_ms,,,,,,,1205.613,,300,,,,,,,,,,,BindCraft2 v1.0.4 (b972681) stock
+step_scaling,cuda,rtx_5090,NVIDIA RTX 5090 (32 GB),grad_L300,300,v1.0.0_auto,warm_grad_ms,,,,,,,937.506,,300,,,,,,,,,,,BindCraft2 v100_auto on RTX 5090
+step_scaling,cuda,rtx_5090,NVIDIA RTX 5090 (32 GB),grad_L300,300,v1.0.0_stock,warm_grad_ms,,,,,,,1210.628,,300,,,,,,,,,,,BindCraft2 v100_stock on RTX 5090
+step_scaling,cuda,rtx_5090,NVIDIA RTX 5090 (32 GB),grad_L300,300,v1.0.4_auto,warm_grad_ms,,,,,,,934.515,,300,,,,,,,,,,,BindCraft2 v104_auto on RTX 5090
+step_scaling,cuda,rtx_5090,NVIDIA RTX 5090 (32 GB),grad_L300,300,v1.0.4_stock,warm_grad_ms,,,,,,,1208.581,,300,,,,,,,,,,,BindCraft2 v104_stock on RTX 5090
+step_scaling,cuda,l40s,NVIDIA L40S (48 GB),grad_L300,300,v1.0.0_auto,warm_grad_ms,,,,,,,2035.548,,300,,,,,,,,,,,BindCraft2 v100_auto on Ada L40S
+step_scaling,cuda,l40s,NVIDIA L40S (48 GB),grad_L300,300,v1.0.4_auto,warm_grad_ms,,,,,,,2000.998,,300,,,,,,,,,,,BindCraft2 v104_auto on Ada L40S
+step_scaling,cuda,h100_sxm,"NVIDIA H100 SXM5 (80 GB, 700W)",grad_L400,400,v2.0.0_b1,warm_grad_ms,,,,,,,330.092,,400,,,,,,,,,,,unpadded bucket=1 exact 16-bit (final_qual)
+step_scaling,cuda,h100_sxm,"NVIDIA H100 SXM5 (80 GB, 700W)",grad_L400,400,v1.0.0_auto,warm_grad_ms,,,,,,,4650.666,,400,,,,,,,,,,,BindCraft2 v1.0.0 (44566fe) auto
+step_scaling,cuda,h100_sxm,"NVIDIA H100 SXM5 (80 GB, 700W)",grad_L400,400,v1.0.0_stock,warm_grad_ms,,,,,,,4933.522,,400,,,,,,,,,,,BindCraft2 v1.0.0 (44566fe) stock
+step_scaling,cuda,h100_sxm,"NVIDIA H100 SXM5 (80 GB, 700W)",grad_L400,400,v1.0.4_auto,warm_grad_ms,,,,,,,1515.188,,400,,,,,,,,,,,BindCraft2 v1.0.4 (b972681) cuDNN auto
+step_scaling,cuda,h100_sxm,"NVIDIA H100 SXM5 (80 GB, 700W)",grad_L400,400,v1.0.4_stock,warm_grad_ms,,,,,,,1896.544,,400,,,,,,,,,,,BindCraft2 v1.0.4 (b972681) stock
+step_scaling,cuda,rtx_pro_6000,NVIDIA RTX PRO 6000 (96 GB),grad_L400,400,v2.0.0_b1,warm_grad_ms,,,,,,,361.499,,400,,,,,,,,,,,unpadded bucket=1 exact 16-bit (final_qual)
+step_scaling,cuda,rtx_pro_6000,NVIDIA RTX PRO 6000 (96 GB),grad_L400,400,v1.0.0_auto,warm_grad_ms,,,,,,,4088.59,,400,,,,,,,,,,,BindCraft2 v1.0.0 (44566fe) auto
+step_scaling,cuda,rtx_pro_6000,NVIDIA RTX PRO 6000 (96 GB),grad_L400,400,v1.0.0_stock,warm_grad_ms,,,,,,,4199.064,,400,,,,,,,,,,,BindCraft2 v1.0.0 (44566fe) stock
+step_scaling,cuda,rtx_pro_6000,NVIDIA RTX PRO 6000 (96 GB),grad_L400,400,v1.0.4_auto,warm_grad_ms,,,,,,,1847.838,,400,,,,,,,,,,,BindCraft2 v1.0.4 (b972681) cuDNN auto
+step_scaling,cuda,rtx_pro_6000,NVIDIA RTX PRO 6000 (96 GB),grad_L400,400,v1.0.4_stock,warm_grad_ms,,,,,,,2274.696,,400,,,,,,,,,,,BindCraft2 v1.0.4 (b972681) stock
+step_scaling,cuda,rtx_5090,NVIDIA RTX 5090 (32 GB),grad_L400,400,v1.0.0_auto,warm_grad_ms,,,,,,,3792.736,,400,,,,,,,,,,,BindCraft2 v100_auto on RTX 5090
+step_scaling,cuda,rtx_5090,NVIDIA RTX 5090 (32 GB),grad_L400,400,v1.0.0_stock,warm_grad_ms,,,,,,,4032.972,,400,,,,,,,,,,,BindCraft2 v100_stock on RTX 5090
+step_scaling,cuda,rtx_5090,NVIDIA RTX 5090 (32 GB),grad_L400,400,v1.0.4_auto,warm_grad_ms,,,,,,,1898.106,,400,,,,,,,,,,,BindCraft2 v104_auto on RTX 5090
+step_scaling,cuda,rtx_5090,NVIDIA RTX 5090 (32 GB),grad_L400,400,v1.0.4_stock,warm_grad_ms,,,,,,,2234.549,,400,,,,,,,,,,,BindCraft2 v104_stock on RTX 5090
+step_scaling,cuda,l40s,NVIDIA L40S (48 GB),grad_L400,400,v1.0.0_auto,warm_grad_ms,,,,,,,5995.655,,400,,,,,,,,,,,BindCraft2 v100_auto on Ada L40S
+step_scaling,cuda,l40s,NVIDIA L40S (48 GB),grad_L400,400,v1.0.4_auto,warm_grad_ms,,,,,,,4222.188,,400,,,,,,,,,,,BindCraft2 v104_auto on Ada L40S
+step_scaling,cuda,h100_sxm,"NVIDIA H100 SXM5 (80 GB, 700W)",grad_L500,500,v2.0.0_b1,warm_grad_ms,,,,,,,511.181,,500,,,,,,,,,,,unpadded bucket=1 exact 16-bit (final_qual)
+step_scaling,cuda,h100_sxm,"NVIDIA H100 SXM5 (80 GB, 700W)",grad_L500,500,v1.0.0_auto,warm_grad_ms,,,,,,,6467.973,,500,,,,,,,,,,,BindCraft2 v1.0.0 (44566fe) auto
+step_scaling,cuda,h100_sxm,"NVIDIA H100 SXM5 (80 GB, 700W)",grad_L500,500,v1.0.4_auto,warm_grad_ms,,,,,,,2409.656,,500,,,,,,,,,,,BindCraft2 v1.0.4 (b972681) cuDNN auto
+step_scaling,cuda,h100_sxm,"NVIDIA H100 SXM5 (80 GB, 700W)",grad_L500,500,v1.0.4_stock,warm_grad_ms,,,,,,,3148.773,,500,,,,,,,,,,,BindCraft2 v1.0.4 (b972681) stock
+step_scaling,cuda,rtx_pro_6000,NVIDIA RTX PRO 6000 (96 GB),grad_L500,500,v2.0.0_b1,warm_grad_ms,,,,,,,606.795,,500,,,,,,,,,,,unpadded bucket=1 exact 16-bit (final_qual)
+step_scaling,cuda,rtx_pro_6000,NVIDIA RTX PRO 6000 (96 GB),grad_L500,500,v1.0.0_auto,warm_grad_ms,,,,,,,5900.596,,500,,,,,,,,,,,BindCraft2 v1.0.0 (44566fe) auto
+step_scaling,cuda,rtx_pro_6000,NVIDIA RTX PRO 6000 (96 GB),grad_L500,500,v1.0.0_stock,warm_grad_ms,,,,,,,7151.2,,500,,,,,,,,,,,BindCraft2 v1.0.0 (44566fe) stock
+step_scaling,cuda,rtx_pro_6000,NVIDIA RTX PRO 6000 (96 GB),grad_L500,500,v1.0.4_auto,warm_grad_ms,,,,,,,3311.159,,500,,,,,,,,,,,BindCraft2 v1.0.4 (b972681) cuDNN auto
+step_scaling,cuda,rtx_pro_6000,NVIDIA RTX PRO 6000 (96 GB),grad_L500,500,v1.0.4_stock,warm_grad_ms,,,,,,,4626.144,,500,,,,,,,,,,,BindCraft2 v1.0.4 (b972681) stock
+step_scaling,cuda,rtx_5090,NVIDIA RTX 5090 (32 GB),grad_L500,500,v1.0.0_auto,warm_grad_ms,,,,,,,5708.901,,500,,,,,,,,,,,BindCraft2 v100_auto on RTX 5090
+step_scaling,cuda,rtx_5090,NVIDIA RTX 5090 (32 GB),grad_L500,500,v1.0.0_stock,warm_grad_ms,,,,,,,6771.597,,500,,,,,,,,,,,BindCraft2 v100_stock on RTX 5090
+step_scaling,cuda,rtx_5090,NVIDIA RTX 5090 (32 GB),grad_L500,500,v1.0.4_stock,warm_grad_ms,,,,,,,4515.943,,500,,,,,,,,,,,BindCraft2 v104_stock on RTX 5090
+step_scaling,cuda,l40s,NVIDIA L40S (48 GB),grad_L500,500,v1.0.0_auto,warm_grad_ms,,,,,,,8942.901,,500,,,,,,,,,,,BindCraft2 v100_auto on Ada L40S
+step_scaling,cuda,l40s,NVIDIA L40S (48 GB),grad_L500,500,v1.0.4_auto,warm_grad_ms,,,,,,,7333.85,,500,,,,,,,,,,,BindCraft2 v104_auto on Ada L40S
+step_scaling,cuda,h100_sxm,"NVIDIA H100 SXM5 (80 GB, 700W)",grad_L600,600,v2.0.0_b1,warm_grad_ms,,,,,,,789.705,,600,,,,,,,,,,,unpadded bucket=1 exact 16-bit (final_qual)
+step_scaling,cuda,h100_sxm,"NVIDIA H100 SXM5 (80 GB, 700W)",grad_L600,600,v1.0.0_auto,warm_grad_ms,,,,,,,8284.716,,600,,,,,,,,,,,BindCraft2 v1.0.0 (44566fe) auto
+step_scaling,cuda,h100_sxm,"NVIDIA H100 SXM5 (80 GB, 700W)",grad_L600,600,v1.0.4_auto,warm_grad_ms,,,,,,,3399.048,,600,,,,,,,,,,,BindCraft2 v1.0.4 (b972681) cuDNN auto
+step_scaling,cuda,h100_sxm,"NVIDIA H100 SXM5 (80 GB, 700W)",grad_L600,600,v1.0.4_stock,warm_grad_ms,,,,,,,4599.953,,600,,,,,,,,,,,BindCraft2 v1.0.4 (b972681) stock
+step_scaling,cuda,rtx_pro_6000,NVIDIA RTX PRO 6000 (96 GB),grad_L600,600,v2.0.0_b1,warm_grad_ms,,,,,,,985.7,,600,,,,,,,,,,,unpadded bucket=1 exact 16-bit (final_qual)
+step_scaling,cuda,rtx_pro_6000,NVIDIA RTX PRO 6000 (96 GB),grad_L600,600,v1.0.0_auto,warm_grad_ms,,,,,,,7642.231,,600,,,,,,,,,,,BindCraft2 v1.0.0 (44566fe) auto
+step_scaling,cuda,rtx_pro_6000,NVIDIA RTX PRO 6000 (96 GB),grad_L600,600,v1.0.0_stock,warm_grad_ms,,,,,,,9391.947,,600,,,,,,,,,,,BindCraft2 v1.0.0 (44566fe) stock
+step_scaling,cuda,rtx_pro_6000,NVIDIA RTX PRO 6000 (96 GB),grad_L600,600,v1.0.4_auto,warm_grad_ms,,,,,,,4832.493,,600,,,,,,,,,,,BindCraft2 v1.0.4 (b972681) cuDNN auto
+step_scaling,cuda,rtx_pro_6000,NVIDIA RTX PRO 6000 (96 GB),grad_L600,600,v1.0.4_stock,warm_grad_ms,,,,,,,6167.229,,600,,,,,,,,,,,BindCraft2 v1.0.4 (b972681) stock
+step_scaling,cuda,rtx_5090,NVIDIA RTX 5090 (32 GB),grad_L600,600,v1.0.0_auto,warm_grad_ms,,,,,,,7542.786,,600,,,,,,,,,,,BindCraft2 v100_auto on RTX 5090
+step_scaling,cuda,rtx_5090,NVIDIA RTX 5090 (32 GB),grad_L600,600,v1.0.0_stock,warm_grad_ms,,,,,,,9233.806,,600,,,,,,,,,,,BindCraft2 v100_stock on RTX 5090
+step_scaling,cuda,rtx_5090,NVIDIA RTX 5090 (32 GB),grad_L600,600,v1.0.4_auto,warm_grad_ms,,,,,,,4828.823,,600,,,,,,,,,,,BindCraft2 v104_auto on RTX 5090
+step_scaling,cuda,l40s,NVIDIA L40S (48 GB),grad_L600,600,v1.0.0_auto,warm_grad_ms,,,,,,,12758.586,,600,,,,,,,,,,,BindCraft2 v100_auto on Ada L40S
+step_scaling,cuda,l40s,NVIDIA L40S (48 GB),grad_L600,600,v1.0.4_auto,warm_grad_ms,,,,,,,10799.793,,600,,,,,,,,,,,BindCraft2 v104_auto on Ada L40S
+step_scaling,cuda,h100_sxm,"NVIDIA H100 SXM5 (80 GB, 700W)",grad_L700,700,v2.0.0_b1,warm_grad_ms,,,,,,,1098.291,,700,,,,,,,,,,,unpadded bucket=1 exact 16-bit (final_qual)
+step_scaling,cuda,h100_sxm,"NVIDIA H100 SXM5 (80 GB, 700W)",grad_L700,700,v1.0.0_auto,warm_grad_ms,,,,,,,10681.1,,700,,,,,,,,,,,BindCraft2 v1.0.0 (44566fe) auto
+step_scaling,cuda,h100_sxm,"NVIDIA H100 SXM5 (80 GB, 700W)",grad_L700,700,v1.0.4_auto,warm_grad_ms,,,,,,,4870.481,,700,,,,,,,,,,,BindCraft2 v1.0.4 (b972681) cuDNN auto
+step_scaling,cuda,h100_sxm,"NVIDIA H100 SXM5 (80 GB, 700W)",grad_L700,700,v1.0.4_stock,warm_grad_ms,,,,,,,6682.552,,700,,,,,,,,,,,BindCraft2 v1.0.4 (b972681) stock
+step_scaling,cuda,rtx_pro_6000,NVIDIA RTX PRO 6000 (96 GB),grad_L700,700,v2.0.0_b1,warm_grad_ms,,,,,,,1440.485,,700,,,,,,,,,,,unpadded bucket=1 exact 16-bit (final_qual)
+step_scaling,cuda,rtx_pro_6000,NVIDIA RTX PRO 6000 (96 GB),grad_L700,700,v1.0.0_auto,warm_grad_ms,,,,,,,10350.317,,700,,,,,,,,,,,BindCraft2 v1.0.0 (44566fe) auto
+step_scaling,cuda,rtx_pro_6000,NVIDIA RTX PRO 6000 (96 GB),grad_L700,700,v1.0.0_stock,warm_grad_ms,,,,,,,14051.355,,700,,,,,,,,,,,BindCraft2 v1.0.0 (44566fe) stock
+step_scaling,cuda,rtx_pro_6000,NVIDIA RTX PRO 6000 (96 GB),grad_L700,700,v1.0.4_auto,warm_grad_ms,,,,,,,7295.48,,700,,,,,,,,,,,BindCraft2 v1.0.4 (b972681) cuDNN auto
+step_scaling,cuda,rtx_pro_6000,NVIDIA RTX PRO 6000 (96 GB),grad_L700,700,v1.0.4_stock,warm_grad_ms,,,,,,,10651.09,,700,,,,,,,,,,,BindCraft2 v1.0.4 (b972681) stock
+step_scaling,cuda,l40s,NVIDIA L40S (48 GB),grad_L700,700,v1.0.0_auto,warm_grad_ms,,,,,,,17597.475,,700,,,,,,,,,,,BindCraft2 v100_auto on Ada L40S
+step_scaling,cuda,l40s,NVIDIA L40S (48 GB),grad_L700,700,v1.0.4_auto,warm_grad_ms,,,,,,,15866.411,,700,,,,,,,,,,,BindCraft2 v104_auto on Ada L40S
+step_scaling,cuda,h100_sxm,"NVIDIA H100 SXM5 (80 GB, 700W)",grad_L800,800,v2.0.0_b1,warm_grad_ms,,,,,,,1600.302,,800,,,,,,,,,,,unpadded bucket=1 exact 16-bit (final_qual)
+step_scaling,cuda,h100_sxm,"NVIDIA H100 SXM5 (80 GB, 700W)",grad_L800,800,v1.0.0_auto,warm_grad_ms,,,,,,,13642.415,,800,,,,,,,,,,,BindCraft2 v1.0.0 (44566fe) auto
+step_scaling,cuda,h100_sxm,"NVIDIA H100 SXM5 (80 GB, 700W)",grad_L800,800,v1.0.4_auto,warm_grad_ms,,,,,,,7154.79,,800,,,,,,,,,,,BindCraft2 v1.0.4 (b972681) cuDNN auto
+step_scaling,cuda,h100_sxm,"NVIDIA H100 SXM5 (80 GB, 700W)",grad_L800,800,v1.0.4_stock,warm_grad_ms,,,,,,,9635.578,,800,,,,,,,,,,,BindCraft2 v1.0.4 (b972681) stock
+step_scaling,cuda,rtx_pro_6000,NVIDIA RTX PRO 6000 (96 GB),grad_L800,800,v2.0.0_b1,warm_grad_ms,,,,,,,1896.247,,800,,,,,,,,,,,unpadded bucket=1 exact 16-bit (final_qual)
+step_scaling,cuda,rtx_pro_6000,NVIDIA RTX PRO 6000 (96 GB),grad_L800,800,v1.0.0_auto,warm_grad_ms,,,,,,,14027.866,,800,,,,,,,,,,,BindCraft2 v1.0.0 (44566fe) auto
+step_scaling,cuda,rtx_pro_6000,NVIDIA RTX PRO 6000 (96 GB),grad_L800,800,v1.0.0_stock,warm_grad_ms,,,,,,,19022.391,,800,,,,,,,,,,,BindCraft2 v1.0.0 (44566fe) stock
+step_scaling,cuda,rtx_pro_6000,NVIDIA RTX PRO 6000 (96 GB),grad_L800,800,v1.0.4_auto,warm_grad_ms,,,,,,,10137.526,,800,,,,,,,,,,,BindCraft2 v1.0.4 (b972681) cuDNN auto
+step_scaling,cuda,rtx_pro_6000,NVIDIA RTX PRO 6000 (96 GB),grad_L800,800,v1.0.4_stock,warm_grad_ms,,,,,,,13506.019,,800,,,,,,,,,,,BindCraft2 v1.0.4 (b972681) stock
+step_scaling,cuda,l40s,NVIDIA L40S (48 GB),grad_L800,800,v1.0.0_auto,warm_grad_ms,,,,,,,22982.586,,800,,,,,,,,,,,BindCraft2 v100_auto on Ada L40S
+step_scaling,cuda,l40s,NVIDIA L40S (48 GB),grad_L800,800,v1.0.4_auto,warm_grad_ms,,,,,,,28123.07,,800,,,,,,,,,,,BindCraft2 v104_auto on Ada L40S
+capacity,cuda,rtx_pro_6000,NVIDIA RTX PRO 6000 (96 GB),max_unchunked_aa,896,b972681,unchunked_aa,,,,,,,,,,896,,,,,,,,,,upstream b972681 ceiling
+capacity,cuda,rtx_pro_6000,NVIDIA RTX PRO 6000 (96 GB),max_unchunked_aa,1920,v2.0.0,unchunked_aa,,,,,,,,,,1920,,,,,,2.14,,,,verified live v2.0.0 (guard @ 2048)
+capacity,cuda,h100_sxm,"NVIDIA H100 SXM5 (80 GB, 700W)",max_unchunked_aa,896,b972681,unchunked_aa,,,,,,,,,,896,,,,,,,,,,upstream b972681 ceiling
+capacity,cuda,h100_sxm,"NVIDIA H100 SXM5 (80 GB, 700W)",max_unchunked_aa,1792,v2.0.0,unchunked_aa,,,,,,,,,,1792,,,,,,2.0,,,,verified unchunked via JAX remat (v1.3.0 / AFM_DISABLE=1; native v2.0.0 guard protects 80 GB)
+capacity,cuda,a100_80gb,NVIDIA A100 PCIe (80 GB),max_unchunked_aa,896,b972681,unchunked_aa,,,,,,,,,,896,,,,,,,,,,upstream b972681 ceiling
+capacity,cuda,a100_80gb,NVIDIA A100 PCIe (80 GB),max_unchunked_aa,1792,v2.0.0,unchunked_aa,,,,,,,,,,1792,,,,,,2.0,,,,verified unchunked via JAX remat (v1.3.0 / AFM_DISABLE=1; 2.00x)
+capacity,metal,apple_m5_max,"Apple M5 Max (128 GB, Metal)",max_unchunked_aa,1536,v2.0.0,unchunked_aa,,,,,,,,,,1536,,,,,,,,,,verified live v2.0.0 0 swap pageouts (1664 aa PASS)
+capacity,cuda,l40s,NVIDIA L40S (48 GB),max_unchunked_aa,617,b972681,unchunked_aa,,,,,,,,,,617,,,,,,,,,,upstream b972681 ceiling
+capacity,cuda,l40s,NVIDIA L40S (48 GB),max_unchunked_aa,1280,v2.0.0,unchunked_aa,,,,,,,,,,1280,,,,,,2.07,,,,verified live v2.0.0 (guard @ 1408)
+capacity,tpu,tpu_v5p_1,"Cloud TPU v5p-1 (1 chip, 96 GB)",max_unchunked_aa,1280,v2.0.0,unchunked_aa,,,,,,,,,,1280,,,,,,,,,,HBM-resident (1664 aa with host spill)
+capacity,cuda,rtx_5090,NVIDIA RTX 5090 (32 GB),max_unchunked_aa,600,b972681,unchunked_aa,,,,,,,,,,600,,,,,,,,,,upstream b972681 ceiling
+capacity,cuda,rtx_5090,NVIDIA RTX 5090 (32 GB),max_unchunked_aa,1024,v2.0.0,unchunked_aa,,,,,,,,,,1024,,,,,,1.71,,,,verified live v2.0.0 on 32 GB (guard @ 1152)
+capacity,tpu,tpu_v6e_1,"Cloud TPU v6e-1 (1 chip, 32 GB)",max_unchunked_aa,896,v2.0.0,unchunked_aa,,,,,,,,,,896,,,,,,,,,,HBM-resident on 32 GB Trillium
+capacity,tpu,tpu_v5e_1,"Cloud TPU v5e-1 (1 chip, 16 GB)",max_unchunked_aa,617,v2.0.0,unchunked_aa,,,,,,,,,,617,,,,,,,,,,640 aa auto on 16 GB Colab TPU
+parity,cuda,rtx_pro_6000,NVIDIA RTX PRO 6000 (96 GB),val_4rec_L179,179,v2.0.0,vs_stock_jax,,,,,,,,,,,0.001216,1.7e-05,0.000298,0.136,0.002617,,,,,all_finite=True
+parity,cuda,h100_sxm,"NVIDIA H100 SXM5 (80 GB, 700W)",val_4rec_L179,179,v2.0.0,vs_stock_jax,,,,,,,,,,,0.00094,0.000338,0.000641,0.1778,0.002479,,,,,all_finite=True
+parity,cuda,rtx_5090,NVIDIA RTX 5090 (32 GB),val_4rec_L179,179,v2.0.0,vs_stock_jax,,,,,,,,,,,0.001491,0.000109,0.000227,0.2095,0.003679,,,,,all_finite=True
+parity,cuda,l40s,NVIDIA L40S (48 GB),val_4rec_L179,179,v2.0.0,vs_stock_jax,,,,,,,,,,,0.001816,3e-06,0.001491,0.3271,0.003416,,,,,all_finite=True
+parity,cuda,a100_80gb,NVIDIA A100 PCIe (80 GB),val_4rec_L179,179,v2.0.0,vs_stock_jax,,,,,,,,,,,0.002881,0.000112,0.000828,0.2505,0.004973,,,,,all_finite=True
+parity,tpu,tpu_v6e_1,"Cloud TPU v6e-1 (1 chip, 32 GB)",val_4rec_L179,179,v2.0.0,vs_stock_jax,,,,,,,,,,,0.001527,0.000627,0.001633,0.2496,0.00181,,,,,all_finite=True
+parity,metal,apple_m5_max,"Apple M5 Max (128 GB, Metal)",val_4rec_L179,179,v2.0.0,vs_stock_jax,,,,,,,,,,,0.002106,4e-06,0.00037,0.4306,0.00204,,,,,all_finite=True

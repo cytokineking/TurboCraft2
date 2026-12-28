@@ -1,14 +1,50 @@
 # Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.0
+# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
 """Shared lightweight helpers for the TurboCraft2 test suite (JAX-lazy at import time)."""
 from __future__ import annotations
 
+import importlib.util
 import inspect
 import math
 from pathlib import Path
 from typing import Any, Callable
 
 import numpy as np
+import pytest
+
+
+HAS_ENGINE = importlib.util.find_spec("ariax_formers") is not None
+requires_engine = pytest.mark.skipif(not HAS_ENGINE, reason="requires the optional AriaxFormers engine")
+
+
+@pytest.fixture
+def simulated_acceleration(monkeypatch):
+    """Exercise application fast paths with synthetic devices and CPU arrays.
+
+    Real CPU construction selects the reference runtime. Keep the application's
+    own opt-outs and context manager active when simulating device eligibility.
+    """
+    from bindcraft.af import accel
+    from bindcraft._engine import cuda
+
+    if not HAS_ENGINE:
+        # A simulated GPU cannot query device properties or load a native trunk.
+        monkeypatch.setattr(cuda, "cuda_compute_capability", lambda: (0, 0))
+        monkeypatch.setattr(cuda, "native_trunk_enabled", lambda: False)
+        monkeypatch.setattr(cuda, "monomer_native_trunk_enabled", lambda: False)
+
+
+@pytest.fixture
+def tpu_model_bindings(monkeypatch):
+    """Share simulated TPU probes with ariax_formers.tpu._accel_tpu."""
+    from bindcraft._engine import tpu
+    from ariax_formers.tpu import _accel_tpu
+
+    # Resolve lazy attributes on tpu before patching _accel_tpu to avoid self-recursion.
+    _ = tpu.effective_tpu_hbm_gib
+    monkeypatch.setattr(_accel_tpu, "is_tpu_backend", lambda: tpu.is_tpu_backend())
+    monkeypatch.setattr(_accel_tpu, "effective_tpu_hbm_gib", lambda: tpu.effective_tpu_hbm_gib())
+    yield
 
 
 def cos_sim(a: np.ndarray, b: np.ndarray) -> float:

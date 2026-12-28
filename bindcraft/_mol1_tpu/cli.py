@@ -1,6 +1,6 @@
 # Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.0
-# Governed by the Ariax Bio Source-Available License 1.0 (see LICENSE).
+# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
+# Governed by the Ariax Bio Source-Available License 1.1 (see LICENSE).
 
 """Drop-in ``cf-af3 --model=mol1`` CLI backed by vendored JAX + Pallas Mosaic on TPU.
 
@@ -254,13 +254,14 @@ class _Mol1TpuRunner:
     def __init__(self, weights_dir: str | None = None, *, f32: bool = False) -> None:
         import jax
         import jax.numpy as jnp
-        from bindcraft import _pallas_tpu as pallas_tpu
+        from bindcraft._engine import tpu as pallas_tpu
         from .model import pack_mol1_params, prepare_mol1_inputs, run_mol1_full
 
         # Eagerly initialize Pallas TPU info outside jax.jit so lazy import of
         # jax.experimental.pallas.tpu never mutates JAX's tracing context mid-trace
         # (which otherwise triggers a spurious Call-2 recompile in --batch mode).
-        pallas_tpu._get_tpu_hw()
+        if pallas_tpu.tpu_native_available():
+            pallas_tpu.get_tpu_hw()
 
         self._jax = jax
         self._jnp = jnp

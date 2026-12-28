@@ -1,6 +1,8 @@
 # Portions Copyright (c) 2026 Martin Pacesa, University of Zurich, and the BindCraft2 contributors (see LICENSES/BindCraft2-SAL.txt).
 # Modifications and additions Copyright (c) 2026 Ariax Bio, LLC (see LICENSE).
-# SPDX-License-Identifier: LicenseRef-BindCraft2-SAL AND LicenseRef-AriaxBio-SAL-1.0
+# SPDX-License-Identifier: LicenseRef-BindCraft2-SAL AND LicenseRef-AriaxBio-SAL-1.1
+from bindcraft import _engine
+from bindcraft._engine import metal as metal_engine
 import hashlib
 import importlib.metadata
 import math
@@ -65,23 +67,107 @@ def target_conformation_fingerprint(target: Protein, precision: int=1, length: i
     distances = np.linalg.norm(coordinates[:, None] - coordinates[None, :], axis=-1)
     return hashlib.sha256(np.sort(np.round(distances[np.triu_indices(len(coordinates), k=1)], precision)).astype(np.float32).tobytes()).hexdigest()[:length]
 
-RUNTIME_BC2_ENV_ALLOWLIST = frozenset({
-    'BC2_FAST_KERNELS',
-    'BC2_ALLOW_CUDA_CHUNKED_ATTENTION',
-    'BC2_CUDA_MAX_UNCHUNKED_LEN',
-    'BC2_TPU_FLASH_ATTN',
-    'BC2_TPU_TRI_ATTN_IMPL',
-    'BC2_TPU_TRI_ATTN_SMALL_THRESHOLD',
-    'BC2_TPU_TRI_ATTN_BLOCK_SIZE',
-    'BC2_TPU_TRI_ATTN_BCHUNK_BLOCK_B',
-    'BC2_TPU_ROLE_POLICY',
-    'BC2_TPU_REMAT_POLICY',
-    'BC2_TPU_LN_IMPL',
-    'BC2_TPU_LN_FAST_VARIANCE',
-    'BC2_TPU_MAX_UNCHUNKED_LEN',
-    'BC2_TPU_V5P_PREV_LN_BARRIER',
-    'BC2_SUBBATCH_FLAT_THRESHOLD',
+RUNTIME_ENV_PREFIXES = ('AFM_', 'TC2_', 'BC2_', 'METALJAX_')
+_EXCLUDED_RUNTIME_ENV = frozenset({
+    'BC2_CUDA_TRIATTN_LAYOUT',
+    'BC2_CUDA_FUSED_TRANSITION',
+    'BC2_CUDA_FUSED_TRANSITION_MIN_N',
+    'BC2_CUDA_MSAROW_FUSED_BIAS',
+    'BC2_CUDA_LN_IMPL',
+    'BC2_TPU_ASYNC_POST_COMPILE',
+    'TC2_METAL_FAST_KERNELS',
+    'BC2_CUDA_REUSE_COMPILED_EXEC',
+    'BC2_TPU_REUSE_COMPILED_EXEC',
+    'BC2_TPU_ASYNC_STEP',
+    'BC2_CUDA_STEP_CHUNK_K',
+    'TC2_PREPARED_CLOSURE',
+    'BC2_CUDA_PREPARED_CLOSURE',
+    'BC2_CUDA_T1_ZERO_SYNC',
+    'TC2_CUDA_MONOMER_SM_HOIST_BIAS',
+    'TC2_CUDA_MONOMER_SM_FUSE_QKV',
+    'TC2_METAL_FORCE_UNSAFE_WIDTH',
+    'BC2_TPU_ALLOW_PREINIT_JAX',
+    'BC2_TPU_ALLOW_OVER_BUDGET',
+    'BC2_CUDA_REMAT_POLICY',
+    'BC2_CUDA_SINGLE_SEQ_OPT',
+    'BC2_MSACOL2_OPT',
+    'BC2_CIF_WRITE_WORKERS',
+    'BC2_CUDA_PREPARED_CALL',
+    'BC2_CUDA_KEY_ON_DEVICE',
+    'BC2_CUDA_STATIC_EMBED_CACHE',
 })
+
+METAL_RUNTIME_ENV_PREFIXES = ('METALJAX_', 'TC2_METAL_')
+METAL_RUNTIME_ENV_EXACT = frozenset({
+    'MLX_ENABLE_TF32',
+    'MLX_METAL_GPU_ARCH',
+    'MLX_MAX_OPS_PER_BUFFER',
+    'MLX_MAX_MB_PER_BUFFER',
+})
+METAL_RUNTIME_TAPE_ENV_ALLOWLIST = frozenset({
+    'TC2_METAL_M6_FLUSH_UNLOCK',
+})
+
+
+def _file_sha256_or_none(path: str | None) -> str | None:
+    if not path or not os.path.isfile(path):
+        return None
+    try:
+        with open(path, 'rb') as fh:
+            return hashlib.file_digest(fh, 'sha256').hexdigest()
+    except OSError:
+        return None
+
+
+def _metal_plugin_runtime_info() -> dict[str, str | None]:
+    """Query active Metal plugin path, SHA-256, version, caps, and caps_v2 without crashing on non-Metal hosts."""
+    info: dict[str, str | None] = {
+        'path': None,
+        'sha256': None,
+        'version': None,
+        'caps': None,
+        'caps_v2': None,
+    }
+    try:
+        ident = metal_engine.kernels.metal_plugin_identity()
+        if isinstance(ident, Mapping):
+            info['path'] = str(ident['path']).strip() if ident.get('path') else None
+            info['sha256'] = str(ident['sha256']).strip() if ident.get('sha256') else None
+            info['version'] = str(ident['version']).strip() if ident.get('version') else None
+            info['caps'] = str(ident['caps']).strip() if ident.get('caps') is not None else None
+        caps_v2_fn = getattr(metal_engine.kernels, 'metal_plugin_capabilities_v2', None)
+        if callable(caps_v2_fn):
+            info['caps_v2'] = hex(int(caps_v2_fn()))
+    except Exception:
+        pass
+    if not info['path']:
+        env_path = os.environ.get('METALJAX_PLUGIN_PATH', '').strip()
+        if env_path:
+            info['path'] = env_path
+    if info['path'] and not info['sha256']:
+        info['sha256'] = _file_sha256_or_none(info['path'])
+    return info
+
+
+def _collect_metal_runtime_env(mapping: Mapping[str, str]) -> tuple[dict[str, str | None], dict[str, str]]:
+    metal_env: dict[str, str | None] = {
+        k: str(mapping[k]).strip()
+        for k in sorted(mapping)
+        if (k.startswith(METAL_RUNTIME_ENV_PREFIXES) or k in METAL_RUNTIME_ENV_EXACT)
+        and str(mapping[k]).strip() != ''
+    }
+    raw_tf32 = str(mapping.get('MLX_ENABLE_TF32', '')).strip()
+    metal_env['MLX_ENABLE_TF32'] = raw_tf32 if raw_tf32 != '' else None
+    tape_overrides: dict[str, str] = {
+        k: str(mapping[k]).strip()
+        for k in sorted(mapping)
+        if (
+            k in METAL_RUNTIME_TAPE_ENV_ALLOWLIST
+            or (k.startswith(METAL_RUNTIME_ENV_PREFIXES) and 'TAPE' in k)
+        )
+        and str(mapping[k]).strip() != ''
+    }
+    return metal_env, tape_overrides
 
 
 def _installed_pkg_version(name: str) -> str | None:
@@ -130,24 +216,31 @@ def runtime_fingerprint(
     jax_version: str | None = None,
     libtpu_version: str | None = None,
     env: Mapping[str, str] | None = None,
+    metal_plugin_info: Mapping[str, str | None] | None = None,
     extra: dict | None = None,
     length: int = 16,
 ) -> tuple[str, dict]:
     """Fingerprint numerical/runtime execution settings separately from input ``design_hash``.
 
     Preserves ``design_hash`` for paired A/B comparisons while preventing runs with
-    different backends, accelerator kinds, JAX/libtpu versions, ``fast_kernels``,
-    ``attention_backend``, ``use_remat``, or allowlisted ``BC2_*``/XLA flags from
-    being mistaken for identical numerical configurations.
+    different backends, accelerator kinds, JAX/libtpu versions, Metal plugin builds
+    (path, SHA-256, ``caps_v2``), numerical flags (``MLX_ENABLE_TF32``, ``METALJAX_*``),
+    tape-policy overrides, ``fast_kernels``, ``attention_backend``, ``use_remat``, or
+    allowlisted ``BC2_*``/XLA flags from being mistaken for identical numerical
+    configurations.
     """
     norm_backend = str(backend or 'unknown').strip().lower()
     mapping = os.environ if env is None else env
     bc2_env = {
         k: str(mapping[k])
-        for k in sorted(RUNTIME_BC2_ENV_ALLOWLIST)
-        if k in mapping and str(mapping[k]).strip() != ''
+        for k in sorted(mapping)
+        if k.startswith(RUNTIME_ENV_PREFIXES)
+        and k not in _EXCLUDED_RUNTIME_ENV
+        and str(mapping[k]).strip() != ''
     }
     xla_env = {k: str(mapping.get(k, '') or '').strip() for k in ('LIBTPU_INIT_ARGS', 'XLA_FLAGS')}
+    if bc2_env.get('BC2_TPU_DESIGN_BATCH_SIZE', '').strip().lower() in ('0', '1', 'false', 'off', 'no', 'n', 'f'):
+        bc2_env.pop('BC2_TPU_DESIGN_BATCH_SIZE', None)
     eff_device_kind = (
         str(device_kind).strip() if device_kind is not None and str(device_kind).strip()
         else (_active_device_kind_if_loaded(norm_backend) if env is None else None)
@@ -169,6 +262,41 @@ def runtime_fingerprint(
         'env_bc2': bc2_env,
         'env_xla': xla_env,
     }
+    if norm_backend == 'metal' or metal_plugin_info is not None:
+        if metal_plugin_info is not None:
+            mp_info = dict(metal_plugin_info)
+        elif env is None:
+            mp_info = _metal_plugin_runtime_info()
+        else:
+            env_path = str(mapping.get('METALJAX_PLUGIN_PATH', '')).strip() or None
+            mp_info = {
+                'path': env_path,
+                'sha256': _file_sha256_or_none(env_path),
+                'version': None,
+                'caps': None,
+                'caps_v2': None,
+            }
+        metal_env, tape_overrides = _collect_metal_runtime_env(mapping)
+        basis['metal_plugin'] = {
+            'path': str(mp_info['path']).strip() if mp_info.get('path') else None,
+            'sha256': str(mp_info['sha256']).strip() if mp_info.get('sha256') else None,
+            'version': str(mp_info['version']).strip() if mp_info.get('version') else None,
+            'caps': str(mp_info['caps']).strip() if mp_info.get('caps') is not None else None,
+            'caps_v2': str(mp_info['caps_v2']).strip() if mp_info.get('caps_v2') is not None else None,
+        }
+        basis['env_metal'] = metal_env
+        basis['metal_tape_overrides'] = tape_overrides
+    if env is None and 'jax' in sys.modules and _engine.ariax_formers_available():
+        try:
+            rt_backend = 'cuda' if norm_backend == 'gpu' else (norm_backend if norm_backend in ('cuda', 'metal', 'tpu') else None)
+            afm_fp = _engine.engine_fingerprint(
+                backend=rt_backend,
+                reference=not bool(settings.get('fast_kernels', True)),
+            )
+            if isinstance(afm_fp, Mapping) and afm_fp.get('sha256'):
+                basis['engine_sha256'] = str(afm_fp['sha256'])
+        except Exception:
+            pass
     if extra:
         basis.update(extra)
     return hash_values(basis, length=length), basis

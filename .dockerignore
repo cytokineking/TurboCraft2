@@ -4,8 +4,6 @@ venv/
 env/
 .pytest_cache/
 .bindcraft-tools/
-.worktrees/
-.licenses/
 __pycache__/
 *.py[cod]
 *.egg-info/

@@ -13,7 +13,7 @@
 # limitations under the License.
 #
 # Modifications Copyright (c) 2026 Ariax Bio, LLC.
-# SPDX-License-Identifier: Apache-2.0 AND LicenseRef-AriaxBio-SAL-1.0
+# SPDX-License-Identifier: Apache-2.0 AND LicenseRef-AriaxBio-SAL-1.1
 # Modified for TurboCraft2 (CPU-side BF16 parameter preparation and selective
 # BF16 pair output controls); Ariax Bio, LLC modifications are governed by
 # LICENSE; underlying AlphaFold 2 code remains governed by Apache-2.0
@@ -21,6 +21,7 @@
 
 """A collection of JAX utility functions for use in protein folding."""
 
+from bindcraft._engine import metal as metal_engine
 import collections
 import contextlib
 import functools
@@ -36,10 +37,9 @@ import numpy as np
 
 logger = logging.getLogger(__name__)
 
-BF16_WEIGHT_RESIDENCY_ENV = 'BC2_BF16_WEIGHT_RESIDENCY'
-BF16_PAIR_OUTPUT_ENV = 'BC2_CUDA_BF16_PAIR_OUTPUT'
 _FALSE_VALUES = frozenset({'0', 'false', 'f', 'no', 'n', 'off'})
 _TRUE_VALUES = frozenset({'1', 'true', 't', 'yes', 'y', 'on'})
+BF16_PAIR_OUTPUT_ENV = 'BC2_CUDA_BF16_PAIR_OUTPUT'
 
 _PAIR_STACK_BF16_LEAVES = frozenset({
     ('pair_transition/transition1', 'weights'),
@@ -130,14 +130,23 @@ def _gc_get(global_config, key: str, default=False):
   return getattr(global_config, key, default)
 
 def bf16_pair_output_env_enabled() -> bool:
-  """Return True iff ``BC2_CUDA_BF16_PAIR_OUTPUT`` is explicitly opted in."""
-  return os.environ.get(BF16_PAIR_OUTPUT_ENV, '0').strip().lower() in _TRUE_VALUES
+  """Honor the explicit override, defaulting on only for Metal fused-LN Flash-IPA."""
+  raw = os.environ.get(BF16_PAIR_OUTPUT_ENV, '').strip()
+  if raw:
+    return raw.lower() in _TRUE_VALUES
+  try:
+    from bindcraft.af import accel
+    if not accel.fast_kernels_enabled() or not metal_engine.is_metal_backend():
+      return False
+    return metal_engine.flash_ipa_fused_ln_enabled()
+  except Exception:
+    return False
 
 def bf16_pair_output_enabled(global_config=None) -> bool:
   """Return True when selective BF16 Evoformer pair output is enabled.
 
-  Defaults strictly to False unless ``global_config.bf16_pair_output`` is True
-  or ``BC2_CUDA_BF16_PAIR_OUTPUT`` is set to a truthy value. Disabled whenever
+  Enabled by ``global_config.bf16_pair_output`` or the environment and backend
+  policy in ``bf16_pair_output_env_enabled``. Disabled whenever
   ``global_config.bfloat16`` is False or full ``global_config.bfloat16_output``
   is already True.
   """
@@ -159,15 +168,12 @@ def ensure_fp32_head_input(x, global_config):
 def bf16_weight_residency_enabled() -> bool:
   """Return True when BF16 residency for verified Evoformer weight matrices is enabled.
 
-  Defaults to enabled on NVIDIA CUDA backends unless ``BC2_BF16_WEIGHT_RESIDENCY`` is set
-  to a false value (e.g. ``0``). Non-CUDA backends default to False unless callers pass
-  ``bf16_residency=True`` explicitly.
+  Defaults to enabled on Metal and NVIDIA CUDA backends unless disabled via
+  ``TC2_METAL_BF16_WEIGHT_RESIDENCY=0`` (Metal) or ``BC2_BF16_WEIGHT_RESIDENCY=0``.
+  TPU honors BC2_TPU_BF16_WEIGHTS. CPU defaults to False.
   """
-  raw = os.environ.get(BF16_WEIGHT_RESIDENCY_ENV, '1').strip().lower()
-  if raw in _FALSE_VALUES:
-    return False
-  from bindcraft import _accel_cuda
-  return bool(_accel_cuda.is_cuda_backend())
+  from bindcraft.af import accel
+  return accel.bf16_weight_residency_enabled()
 
 def is_bf16_resident_param(scope: str, name: str, value=None) -> bool:
   """Return True iff ``(scope, name)`` is a verified BF16-only Evoformer stack weight matrix."""
@@ -181,38 +187,6 @@ def is_bf16_resident_param(scope: str, name: str, value=None) -> bool:
           return False
       return True
   return False
-
-def convert_evoformer_weights_to_bfloat16(params):
-  """Downcast verified BF16-only Evoformer stack FP32 weight matrices to jnp.bfloat16.
-
-  Mutates leaf entries in ``params`` in place using ``value.astype(jnp.bfloat16)`` so
-  rounding is identical to ``bfloat16_getter``. Returns ``(params, bytes_saved)``.
-  """
-  bytes_saved = 0
-  for scope, leaf_map in params.items():
-    if not isinstance(leaf_map, dict):
-      continue
-    for name, value in leaf_map.items():
-      if is_bf16_resident_param(scope, name, value):
-        converted = value.astype(jnp.bfloat16)
-        bytes_saved += int(value.nbytes) - int(converted.nbytes)
-        leaf_map[name] = converted
-  return params, bytes_saved
-
-def bf16_resident_bfloat16_bytes(params) -> int:
-  """Return total bytes currently held by BF16-resident Evoformer stack weight matrices."""
-  total = 0
-  for scope, leaf_map in params.items():
-    if not isinstance(leaf_map, dict):
-      continue
-    for name, value in leaf_map.items():
-      if (
-          getattr(value, 'dtype', None) == jnp.bfloat16
-          and getattr(value, 'ndim', 0) >= 2
-          and is_bf16_resident_param(scope, name)
-      ):
-        total += int(value.nbytes)
-  return total
 
 def bfloat16_creator(next_creator, shape, dtype, init, context):
   """Creates float32 variables when bfloat16 is requested."""

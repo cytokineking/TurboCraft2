@@ -1,5 +1,5 @@
 # Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.0
+# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
 """Core AlphaFold2 numerical parity, chain-break indexing, recycle, and sharding invariants."""
 from __future__ import annotations
 
@@ -390,9 +390,12 @@ def test_scan_recycles_and_zero_jvp_tracers_in_intermediate_recycles(use_bf16, b
     np.testing.assert_allclose(np.asarray(gs, np.float32), np.asarray(gu, np.float32), rtol=1e-2 if use_bf16 else 1e-5, atol=2e-2 if use_bf16 else 1e-5)
 
 
-def test_structure_module_final_sidechain_and_ipa_hoist_parity():
+@pytest.mark.slow
+def test_structure_module_final_sidechain_and_ipa_hoist_parity(monkeypatch):
     from bindcraft.af.alphafold.model import folding_multimer
 
+    # Isolate hoisting from fast IPA's separately tested FP32 reassociation on Metal.
+    monkeypatch.setenv("TC2_METAL_FAST_IPA", "0")
     N, C_s, C_z = 8, 32, 16
     sm_cfg = ml_collections.ConfigDict({
         "num_layer": 3, "num_channel": C_s, "num_head": 4, "num_scalar_qk": 4, "num_point_qk": 2,

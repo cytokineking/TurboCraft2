@@ -1,5 +1,5 @@
 # Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.0
+# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
 """Unit tests for the vendored Mol-1 TPU JAX + Pallas Mosaic backend and runtime wiring."""
 from __future__ import annotations
 
@@ -14,7 +14,8 @@ from unittest import mock
 
 import numpy as np
 
-from bindcraft import _mol1, _mol1_inputs, _tpu, cli as bc_cli, design_workers, mol1_rank
+from bindcraft import _mol1, _mol1_inputs, cli as bc_cli, design_workers, mol1_rank
+from bindcraft._engine import tpu as tpu_platform
 from bindcraft._mol1_tpu import cli as mol1_cli
 from bindcraft._mol1_tpu import scoring as mol1_scoring
 from bindcraft._mol1_tpu import weights as mol1_weights
@@ -160,15 +161,15 @@ class TestMol1TpuRuntimeWiring(unittest.TestCase):
             seen_args.append(env)
             return env is None
 
-        with mock.patch.dict(os.environ, {}, clear=True), mock.patch.object(_tpu, "tpu_requested", side_effect=_fake_tpu_requested):
+        with mock.patch.dict(os.environ, {}, clear=True), mock.patch.object(tpu_platform, "tpu_requested", side_effect=_fake_tpu_requested):
             self.assertTrue(_mol1.is_tpu_mol1_target())
             self.assertFalse(_mol1.is_tpu_mol1_target({}))
             self.assertEqual(seen_args, [None, {}])
 
-        # End-to-end through real _tpu.tpu_requested on a VFIO-only TPU host (no TPU_* env vars).
+        # Simulate device-only discovery without environment markers.
         with (
             mock.patch.dict(os.environ, {"CUDA_VISIBLE_DEVICES": "0"}, clear=True),
-            mock.patch.object(_tpu, "_has_tpu_device_files", return_value=True),
+            mock.patch.object(tpu_platform, "tpu_requested", side_effect=lambda env=None: env is None),
         ):
             self.assertTrue(_mol1.is_tpu_mol1_target())
             self.assertFalse(_mol1.is_tpu_mol1_target({}))
@@ -178,7 +179,7 @@ class TestMol1TpuRuntimeWiring(unittest.TestCase):
 
         with (
             mock.patch.dict(os.environ, {"JAX_PLATFORMS": "cpu", "CUDA_VISIBLE_DEVICES": "0"}, clear=True),
-            mock.patch.object(_tpu, "tpu_requested", side_effect=lambda env=None: env is None),
+            mock.patch.object(tpu_platform, "tpu_requested", side_effect=lambda env=None: env is None),
         ):
             env = _mol1._prepare_mol1_subprocess_env("2")
         self.assertNotIn("CUDA_VISIBLE_DEVICES", env)
@@ -189,11 +190,12 @@ class TestMol1TpuRuntimeWiring(unittest.TestCase):
         parent = {"JAX_PLATFORMS": "cpu", "CUDA_VISIBLE_DEVICES": "0"}
         with (
             mock.patch.dict(os.environ, parent, clear=True),
-            mock.patch.object(_tpu, "_vfio_tpu_chip_indices", return_value=["4", "5", "6", "7"]),
+            mock.patch.object(tpu_platform, "discover_tpu_chips", return_value=["4", "5", "6", "7"]),
+            mock.patch.object(tpu_platform, "tpu_present", side_effect=lambda env=None: env is None),
         ):
             self.assertTrue(_mol1.is_tpu_mol1_target())
             self.assertFalse(_mol1.is_tpu_mol1_target(parent))
-            self.assertEqual(_tpu.visible_tpu_chips(), [])
+            self.assertEqual(tpu_platform.visible_tpu_chips(), [])
             self.assertEqual(mol1_rank._parse_gpu_devices(), ["4", "5", "6", "7"])
             self.assertEqual(mol1_rank._parse_gpu_devices("1,3"), ["5", "7"])
             child = _mol1._prepare_mol1_subprocess_env("5")
@@ -209,7 +211,7 @@ class TestMol1TpuRuntimeWiring(unittest.TestCase):
             with (
                 self.subTest(key=key),
                 mock.patch.dict(os.environ, parent, clear=True),
-                mock.patch.object(_tpu, "_local_tpu_chip_indices", return_value=[]),
+                mock.patch.object(tpu_platform, "discover_tpu_chips", return_value=["0", "1", "2", "3"]),
             ):
                 self.assertTrue(_mol1.is_tpu_mol1_target(parent))
                 self.assertEqual(mol1_rank._parse_gpu_devices(), ["0", "1", "2", "3"])
@@ -232,8 +234,8 @@ class TestMol1TpuRuntimeWiring(unittest.TestCase):
         settings_no_auto = {"mol1": True, "auto_multi_gpu": False}
         with (
             mock.patch.dict(os.environ, {"JAX_PLATFORMS": "tpu"}, clear=False),
-            mock.patch.object(_tpu, "tpu_requested", return_value=True),
-            mock.patch.object(_tpu, "visible_tpu_chips", return_value=["0", "1"]),
+            mock.patch.object(tpu_platform, "tpu_requested", return_value=True),
+            mock.patch.object(tpu_platform, "visible_tpu_chips", return_value=["0", "1"]),
             mock.patch.object(bc_cli, "_resolve_cli_settings", return_value=settings_no_auto),
         ):
             os.environ.pop("BINDCRAFT_WORKER_ID", None)

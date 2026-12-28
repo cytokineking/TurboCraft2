@@ -1,5 +1,5 @@
 # Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.0
+# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
 """Campaign lifecycle, crash-safe resume, metadata precedence, and compile-cache identity tests."""
 from __future__ import annotations
 
@@ -291,7 +291,7 @@ def test_unified_grad_identity_lock_digest_and_lru_fence(tmp_path, monkeypatch):
     from bindcraft.loss import DesignLoss, plddt_loss
     from bindcraft.protein import ATOM_INDEX, Protein, ResidueFlags
 
-    for k in ("BC2_REMAT_POLICY", "BC2_CUDA_REMAT_POLICY", "BC2_CUDA_REMAT_MODE", "BC2_CUDA_REMAT_TAIL_BLOCKS"):
+    for k in ("BC2_REMAT_POLICY", "BC2_CUDA_REMAT_MODE", "BC2_CUDA_REMAT_TAIL_BLOCKS"):
         monkeypatch.delenv(k, raising=False)
     model = _make_stub_af2_model()
     loss_a = {"l1": DesignLoss(lambda *a, **kw: jnp.asarray(0.0), 1.0, frozenset({"state_0"}))}
@@ -377,3 +377,135 @@ def test_unified_grad_identity_lock_digest_and_lru_fence(tmp_path, monkeypatch):
     assert not errs and len(fences) == 2 and len(dm.executed_lengths) == 0
     dm.sequence_gradients(states, la, model="model_1_multimer_v3")
     assert len(fences) == 3 and len(dm.executed_lengths) == 1
+
+
+def test_cli_propagates_runtime_value_and_os_errors_but_refuses_preflight(tmp_path, monkeypatch, capsys):
+    from bindcraft import campaign, cli
+    from bindcraft.preflight import CampaignPreflightError
+
+    sf = tmp_path / "req.json"
+    sf.write_text("{}")
+    monkeypatch.setattr(cli, "use_campaign_compile_cache", lambda *a, **kw: None)
+    monkeypatch.setattr(cli, "_cli_tpu_chip_plan", lambda *a, **kw: ([], None))
+
+    def _boom_val(*a, **kw):
+        raise ValueError("too many values to unpack (expected 2)")
+
+    monkeypatch.setattr(campaign, "launch_campaign", _boom_val)
+    with pytest.raises(ValueError, match="too many values to unpack"):
+        cli.design(str(sf))
+    assert "campaign refused:" not in capsys.readouterr().err
+
+    def _boom_os(*a, **kw):
+        raise OSError("unexpected runtime io error")
+
+    monkeypatch.setattr(campaign, "warmup_campaign", _boom_os)
+    with pytest.raises(OSError, match="unexpected runtime io error"):
+        cli.warmup(str(sf))
+    assert "warmup refused:" not in capsys.readouterr().err
+
+    def _refuse(*a, **kw):
+        raise CampaignPreflightError("bad setting")
+
+    monkeypatch.setattr(campaign, "launch_campaign", _refuse)
+    with pytest.raises(SystemExit) as exc:
+        cli.design(str(sf))
+    assert exc.value.code == 2
+    assert "campaign refused:\nbad setting" in capsys.readouterr().err
+
+
+def test_design_gpu_note_reports_metal_and_tpu_without_false_cpu_warning(monkeypatch):
+    import importlib.util
+    from bindcraft import _engine, design_workers
+
+    spec = importlib.util.spec_from_file_location("tc2_root_launcher", Path(__file__).resolve().parents[1] / "bindcraft.py")
+    launcher = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(launcher)
+
+    monkeypatch.setattr(design_workers, "visible_design_gpus", lambda: [])
+    monkeypatch.setattr(_engine, "metal_requested", lambda: True)
+    monkeypatch.setattr(_engine, "tpu_requested", lambda *a, **kw: False)
+    monkeypatch.setattr(launcher, "_apple_silicon_chip_name", lambda: "Apple M5 Max")
+    note_metal = launcher.design_gpu_note()
+    assert "Apple Silicon Metal GPU visible (Apple M5 Max)" in note_metal
+    assert "no GPU visible" not in note_metal
+
+    monkeypatch.setattr(_engine, "metal_requested", lambda: False)
+    monkeypatch.setattr(_engine, "tpu_requested", lambda *a, **kw: True)
+    monkeypatch.setattr(design_workers, "visible_design_tpus", lambda: ["0", "1", "2", "3"])
+    note_tpu = launcher.design_gpu_note()
+    assert "4 Cloud TPU chips visible" in note_tpu
+    assert "no GPU visible" not in note_tpu
+
+
+def test_lazy_matplotlib_and_metal_experimental_log_filter(monkeypatch):
+    import ast
+    import logging
+    import subprocess
+    import sys
+    from bindcraft import _engine
+
+    root = Path(__file__).resolve().parents[1]
+    tree = ast.parse((root / "bindcraft" / "trajectory_output.py").read_text())
+    top_level_imports = [
+        node for node in tree.body
+        if isinstance(node, (ast.Import, ast.ImportFrom))
+        and (
+            (isinstance(node, ast.Import) and any(a.name.startswith("matplotlib") for a in node.names))
+            or (isinstance(node, ast.ImportFrom) and (node.module or "").startswith("matplotlib"))
+        )
+    ]
+    assert not top_level_imports, "trajectory_output.py must not import matplotlib at module top level"
+    code = (
+        "import sys; "
+        "import bindcraft.campaign, bindcraft.trajectory_output; "
+        "assert 'matplotlib.pyplot' not in sys.modules, 'matplotlib.pyplot eagerly imported'"
+    )
+    subprocess.run([sys.executable, "-c", code], cwd=root, env=dict(os.environ, JAX_PLATFORMS="cpu", PYTHONPATH=str(root)), check=True)
+
+    logger = logging.getLogger("jax._src.xla_bridge")
+    saved_filters = list(logger.filters)
+    try:
+        logger.filters[:] = [f for f in logger.filters if not isinstance(f, _engine._MetalExperimentalLogFilter)]
+        monkeypatch.delenv("TC2_VERBOSE_JAX", raising=False)
+        monkeypatch.delenv("AFM_VERBOSE", raising=False)
+        monkeypatch.setattr(_engine, "metal_requested", lambda: True)
+        _engine._install_metal_experimental_log_filter()
+        metal_filters = [f for f in logger.filters if isinstance(f, _engine._MetalExperimentalLogFilter)]
+        assert len(metal_filters) == 1
+        rec_exp = logging.LogRecord("jax._src.xla_bridge", logging.WARNING, __file__, 1, "Platform 'metal' is experimental and not all JAX functionality may be correctly supported!", (), None)
+        rec_real = logging.LogRecord("jax._src.xla_bridge", logging.WARNING, __file__, 1, "Real PJRT failure", (), None)
+        assert metal_filters[0].filter(rec_exp) is False
+        assert metal_filters[0].filter(rec_real) is True
+        # Verbose opt-out skips installing filter
+        logger.filters[:] = [f for f in logger.filters if not isinstance(f, _engine._MetalExperimentalLogFilter)]
+        monkeypatch.setenv("TC2_VERBOSE_JAX", "1")
+        _engine._install_metal_experimental_log_filter()
+        assert not any(isinstance(f, _engine._MetalExperimentalLogFilter) for f in logger.filters)
+    finally:
+        logger.filters[:] = saved_filters
+
+
+def test_startup_log_dedup_and_implicit_early_exit_bypass(tmp_path):
+    from bindcraft.campaign_log import VERSION, campaign_header, campaign_metadata_written
+
+    meta_line = campaign_metadata_written(VERSION, "/tmp/req.json", str(tmp_path / "campaign_metadata.json"))
+    assert VERSION not in meta_line
+    assert str(tmp_path) not in meta_line
+    assert "campaign_metadata.json" in meta_line
+
+    # Implicit default early_exit ('safe') bypassed due to relaxed min_iptm_final=0.6 should stay quiet
+    settings = {
+        "project_folder": str(tmp_path),
+        "modality": "VHH",
+        "early_exit": "safe",
+        "min_iptm_final": 0.6,
+        "filters": {"i_pTM": {"threshold": 0.6, "higher": True}},
+    }
+    chain_residues = {"PDL1": {"target_A": 115, "binder_B": 120}}
+    lines_implicit = campaign_header("pdl1_vhh", settings, chain_residues, {"plddt": 0.1})
+    assert lines_implicit[0] == VERSION
+    assert not any(line.startswith("early_exit ") for line in lines_implicit)
+
+    lines_explicit = campaign_header("pdl1_vhh", settings, chain_residues, {"plddt": 0.1}, early_exit_explicit=True)
+    assert any(line.startswith("early_exit safe requested, bypassed") for line in lines_explicit)

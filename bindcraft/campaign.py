@@ -1,39 +1,55 @@
 # Portions Copyright (c) 2026 Martin Pacesa, University of Zurich, and the BindCraft2 contributors (see LICENSES/BindCraft2-SAL.txt).
 # Modifications and additions Copyright (c) 2026 Ariax Bio, LLC (see LICENSE).
-# SPDX-License-Identifier: LicenseRef-BindCraft2-SAL AND LicenseRef-AriaxBio-SAL-1.0
+# SPDX-License-Identifier: LicenseRef-BindCraft2-SAL AND LicenseRef-AriaxBio-SAL-1.1
+from bindcraft._engine import kernel_env
+from bindcraft._engine import cuda as cuda_engine
+from bindcraft import _gpu_memory
+from bindcraft._engine import metal as metal_engine
 from collections import deque
 import concurrent.futures
+import contextlib
 import contextvars
 import gc
 import json
 import os
+from pathlib import Path
 import threading
 import time
 from dataclasses import dataclass
 import jax
 import jax.numpy as jnp
 import numpy as np
-from bindcraft import _apple, protein_preparation as _protein_preparation
-from bindcraft._tpu_tuning import is_v6e_or_newer
+from bindcraft import protein_preparation as _protein_preparation
+from bindcraft._engine.tpu import is_v6e_or_newer
 from bindcraft.af2 import AlphaFoldDesignModel, MONOMER_POOL, MULTIMER_POOL, _settings_variable_length, af2_length_bucket, campaign_length_bucket, pad_design_chains, padded_prediction_length
 from bindcraft.campaign_output import CAMPAIGN_METADATA_NAME, SUMMARY_FILENAME, trajectory_output_path, CampaignProgress, DEFAULT_PROJECT_FOLDER, RANKING_METRIC, RANK_STAGE, REFOLD_STAGE, TRAJECTORY_STAGE, accepted_state_suffixes, accepted_table, append_accepted_design, append_campaign_metrics, archive_trajectory_folder, campaign_folders, claimed_trajectory_directory, designed_span_stamp, discard_trajectory_structures, drawn_weight_stamp, model_score_stamp, rank_accepted_designs, read_metric_rows, reprediction_facts, structure_metadata, stage_folder, stage_table, target_ordered_row, timing_stamp, update_accepted_design_metrics, weighted_target_order, write_campaign_metadata, write_campaign_summary
 from bindcraft.campaign_log import binder_optimization, campaign_budget_exhausted, campaign_closed, campaign_header, campaign_label, design_worker_index, speaks_for_the_campaign, trajectory_already_designed, trajectory_design_label, trajectory_header
 from bindcraft.design_identity import design_hash, design_name, output_hash, runtime_fingerprint
 from bindcraft.parameter_sweep import arm_trajectory_budget, autotuned_settings, autotuned_stamp, parameter_sweep_arms, parameter_sweep_options, sweep_block_budgets, write_sweep_record
-from bindcraft.MPNN_stage import redesign_and_validate_binders, select_batched_validation_backend
+from bindcraft.MPNN_stage import (
+    ENV_METAL_ASYNC_WAVE_FINALIZE as ENV_METAL_ASYNC_WAVE_FINALIZE,
+    ENV_METAL_POOLED_POSTDESIGN as ENV_METAL_POOLED_POSTDESIGN,
+    async_wave_finalize_enabled,
+    pooled_postdesign_enabled,
+    redesign_and_validate_binders,
+    select_batched_validation_backend,
+)
 from bindcraft.filters import INTERFACE_PDAE_METRICS, all_atom_clashes_metric, backbone_clashes_metric, binder_chain_sequences, design_sequence_report, design_stage_filters, evaluate_design_filters, residue_confidence_tracks, validates_unbound_binder
 from bindcraft.design_workers import dispatch_design_workers, report_campaign_close, running_as_design_worker, selected_design_gpus
 from bindcraft.desperation import desperate_settings_with_rung
 from bindcraft.loss import DISTOGRAM_DEPENDENT_LOSSES
 from bindcraft.model_weights import model_weights
-from bindcraft.preflight import cleaned_campaign_settings, preflight_campaign
+from bindcraft.preflight import CampaignPreflightError, cleaned_campaign_settings, preflight_campaign
 from bindcraft.protein import BINDER_ALONE, Protein, ResidueFlags, StructurePrediction, has_residue_flag, relax_protein_complex, superposed_on_binder, write_structure
 from bindcraft.proteinmpnn import ProteinMPNNSequenceModel, compile_logging_enabled, expected_mpnn_sequence_dtype, expected_predicted_atoms_dtype, expected_validation_dtypes
 from bindcraft.settings import DEFAULT_SETTINGS, PRESET_TIERS, build_design_settings, design_seeds_from_given_coordinates, parse_setting_overrides, read_campaign_metadata, read_settings, requested_core_profiles, requested_preset_names, resolve_cyclic_offset_mode, resolve_fast_kernels, resolve_validation_crop_flank, resolve_validation_model, select_design_and_validation_models, target_state_names, validation_seeds_from_given_coordinates
 from bindcraft.protein_preparation import crops_a_disordered_target, receptor_chain_layouts, design_residue_count, frame_holding_target, initialize_design_trajectory, prepare_targets, states_holding_the_frame, target_frame_report, sampled_trajectory_values, sampled_trajectory_values_with_binder, validation_target_states
 from bindcraft.target_schedule import losses_for_active_states
-from bindcraft.trajectory import primary_target_state, run_trajectory
-from bindcraft.trajectory_output import copy_trajectory_animation
+from bindcraft.trajectory import _strip_predictions_distogram, primary_target_state, run_trajectory
+
+def _copy_trajectory_animation(trajectory_directory: str, animation_path: str) -> str | None:
+    from bindcraft.trajectory_output import copy_trajectory_animation
+    return copy_trajectory_animation(trajectory_directory, animation_path)
 
 DEFAULT_TRAJECTORY_ONLY_BUDGET = 100
 
@@ -258,10 +274,6 @@ def resolved_attention_route(design_settings, alphafold_model, key: jax.Array) -
     # state is recorded in campaign_metadata.json.
     return alphafold_model.attention_backend
 
-def _bg_compile_forced() -> bool:
-    return os.environ.get('BC2_BG_COMPILE', '').strip().lower() == 'force'
-
-
 def _model_compile_config(model) -> tuple:
     lock = getattr(model, '_state_lock', None)
     if lock is not None:
@@ -284,27 +296,32 @@ def _single_state_gradient_slices(protein_states: dict, losses: dict) -> list[tu
 
 
 def _background_compile_allowed(max_state_residues: int = 0, *, include_next_bucket: bool = False) -> bool:
-    if _apple.is_metal_backend():
+    if metal_engine.is_metal_backend():
         return False
     if os.environ.get('BC2_BG_COMPILE', '1').strip().lower() in ('0', 'false', 'f', 'no', 'n', 'off'):
         return False
-    from bindcraft import _accel_cuda, _accel_tpu
-    if _accel_tpu.is_tpu_backend():
+    from bindcraft._engine import tpu
+    if tpu.is_tpu_backend():
         if os.environ.get('BC2_TPU_BG_COMPILE', '1').strip().lower() in ('0', 'false', 'f', 'no', 'n', 'off'):
             return False
-        hbm_gib = _accel_tpu.effective_tpu_hbm_gib()
+        hbm_gib = tpu.effective_tpu_hbm_gib()
         if hbm_gib <= 0.0:
-            return _bg_compile_forced()
+            return False
         if max_state_residues > 640:
             return hbm_gib >= 32.0
         if include_next_bucket:
             return hbm_gib >= (14.5 if max_state_residues <= 320 else 28.0)
         return hbm_gib >= (12.0 if max_state_residues <= 320 else 15.0)
-    if not _accel_cuda.is_cuda_backend():
+    if not cuda_engine.is_cuda_backend():
         return False
-    vram_gib = _accel_cuda.effective_cuda_vram_gib()
+    # Concurrent background XLA compiles collide with CUDA Graph child-node updates
+    # (CUDA_ERROR_GRAPH_EXEC_UPDATE_FAILURE) across sm_89/sm_90a/sm_120a when XLA
+    # command buffers are active (BC2_CUDA_FOLDJET_CMDBUF != 0).
+    if cuda_engine.cmdbuf_enabled():
+        return False
+    vram_gib = _gpu_memory.effective_cuda_vram_gib()
     if vram_gib <= 0.0:
-        return _bg_compile_forced()
+        return False
     if max_state_residues > 640:
         return vram_gib >= 40.0
     if include_next_bucket:
@@ -316,8 +333,8 @@ def _background_compile_allowed(max_state_residues: int = 0, *, include_next_buc
 
 def _bg_compile_workers() -> int:
     """Return bounded background compiler worker count (1..3 on TPU; defaults to 2 on v6e+, 1 elsewhere)."""
-    from bindcraft import _accel_tpu
-    if not _accel_tpu.is_tpu_backend():
+    from bindcraft._engine import tpu
+    if not tpu.is_tpu_backend():
         return 1
     raw = os.environ.get('BC2_TPU_BG_COMPILE_WORKERS', '').strip()
     if not raw:
@@ -330,8 +347,8 @@ def _bg_compile_workers() -> int:
 
 def _early_bg_compile_enabled() -> bool:
     """Return True when early TPU background warmup (before first grad) is enabled (default on v6e+, off on v5e)."""
-    from bindcraft import _accel_tpu
-    if not _accel_tpu.is_tpu_backend():
+    from bindcraft._engine import tpu
+    if not tpu.is_tpu_backend():
         return False
     raw = os.environ.get('BC2_TPU_EARLY_BG_COMPILE', '').strip().lower()
     if not raw:
@@ -550,8 +567,9 @@ class _CampaignBackgroundCompiler:
 
     def submit_once(self, task_key: tuple, fn) -> None:
         ctx = contextvars.copy_context()
+        from bindcraft import _engine
         from bindcraft.af import accel
-        fast_override = accel._FAST_KERNELS_CTX.get()
+        fast_override = _engine._FAST_KERNELS_CTX.get()
         def _wrapped() -> None:
             t0 = time.perf_counter()
             ready = None
@@ -722,7 +740,6 @@ def _make_bg_scheduler(
         for t_name, p in sorted(trajectory_targets.items())
     )
     val_predict_lens = val_complex_lens + ((unbound_val_len,) if needs_unbound_val else ())
-    force_bg = _bg_compile_forced()
 
     design_max_res = max(predict_complex_lens, default=unbound_val_len)
     val_max_res = max(val_predict_lens, default=design_max_res)
@@ -765,7 +782,7 @@ def _make_bg_scheduler(
                             for clen in predict_complex_lens
                         )
                     )
-                if not force_bg and design_ready:
+                if design_ready:
                     continue
                 if submitted_skip_keys is not None and d_skip_key in submitted_skip_keys:
                     continue
@@ -924,7 +941,7 @@ def _make_bg_scheduler(
                 )
                 if submitted_skip_keys is not None and v_skip_key in submitted_skip_keys:
                     continue
-                if not force_bg and not has_val_crop_flank and val_cfg is not None and serial_ready and batched_ready:
+                if not has_val_crop_flank and val_cfg is not None and serial_ready and batched_ready:
                     continue
                 def _compile_val(rep_name=val_rep) -> bool:
                     v_t0 = time.perf_counter()
@@ -1019,6 +1036,262 @@ def _prefetch_campaign_mol1_msas(project_folder: str, settings: dict) -> None:
     )
 
 
+ENV_TPU_CROSS_WAVE_FINALIZE = 'BC2_TPU_CROSS_WAVE_FINALIZE'
+_FALSE_ENV_VALUES = frozenset({'0', 'false', 'f', 'no', 'n', 'off'})
+
+
+def tpu_cross_wave_finalize_enabled() -> bool:
+    """Overlap Wave w pure-CPU finalization behind Wave w+1 TPU execution (default-on on TPU)."""
+    raw = os.environ.get(ENV_TPU_CROSS_WAVE_FINALIZE, '').strip().lower()
+    if raw:
+        return raw not in _FALSE_ENV_VALUES
+    try:
+        from bindcraft._engine import tpu
+        return bool(tpu.is_tpu_backend())
+    except Exception:
+        return False
+
+
+ENV_METAL_POSTDESIGN_OVERLAP = 'TC2_METAL_POSTDESIGN_OVERLAP'
+
+
+def postdesign_overlap_enabled() -> bool:
+    """Return True when pure-CPU post-design overlap is enabled (default-ON; =0 opts out)."""
+    raw = os.environ.get(ENV_METAL_POSTDESIGN_OVERLAP, '').strip().lower()
+    if not raw:
+        return True
+    return raw not in {'0', 'false', 'f', 'no', 'n', 'off'}
+
+
+_POSTDESIGN_DRAIN_CB: contextvars.ContextVar = contextvars.ContextVar('tc2_postdesign_drain_cb', default=None)
+_MPNN_DRAIN_WRAP_LOCK = threading.Lock()
+_MPNN_DRAIN_WRAP_REFCOUNT = 0
+_MPNN_ORIG_APPEND_METRICS = None
+_MPNN_ORIG_RECORD_SEQ = None
+
+
+@contextlib.contextmanager
+def _drain_before_mpnn_durable_writes(overlap: '_BatchedPostDesignOverlap'):
+    """Defer joining the prior slot's commit until slot t+1's first durable candidate write.
+
+    Lets slot t+1's GPU AF2 refold overlap with slot t's pure-CPU commit while
+    guaranteeing a failed slot t commit never leaves slot t+1 rows stranded in
+    ``candidates_csv`` or the sequence-deduplication ledger.
+    """
+    if not overlap.has_pending():
+        yield
+        return
+    from bindcraft import MPNN_stage
+
+    global _MPNN_DRAIN_WRAP_REFCOUNT, _MPNN_ORIG_APPEND_METRICS, _MPNN_ORIG_RECORD_SEQ
+    with _MPNN_DRAIN_WRAP_LOCK:
+        if _MPNN_DRAIN_WRAP_REFCOUNT == 0:
+            orig_append = MPNN_stage.append_campaign_metrics
+            orig_record = MPNN_stage.record_redesigned_sequence
+            _MPNN_ORIG_APPEND_METRICS = orig_append
+            _MPNN_ORIG_RECORD_SEQ = orig_record
+
+            def _wrapped_append(*args, **kwargs):
+                cb = _POSTDESIGN_DRAIN_CB.get()
+                if cb is not None:
+                    cb()
+                return orig_append(*args, **kwargs)
+
+            def _wrapped_record(*args, **kwargs):
+                cb = _POSTDESIGN_DRAIN_CB.get()
+                if cb is not None:
+                    cb()
+                return orig_record(*args, **kwargs)
+
+            MPNN_stage.append_campaign_metrics = _wrapped_append
+            MPNN_stage.record_redesigned_sequence = _wrapped_record
+        _MPNN_DRAIN_WRAP_REFCOUNT += 1
+
+    token = _POSTDESIGN_DRAIN_CB.set(overlap.drain_previous)
+    try:
+        yield
+    finally:
+        _POSTDESIGN_DRAIN_CB.reset(token)
+        with _MPNN_DRAIN_WRAP_LOCK:
+            _MPNN_DRAIN_WRAP_REFCOUNT -= 1
+            if _MPNN_DRAIN_WRAP_REFCOUNT == 0:
+                if _MPNN_ORIG_APPEND_METRICS is not None:
+                    MPNN_stage.append_campaign_metrics = _MPNN_ORIG_APPEND_METRICS
+                if _MPNN_ORIG_RECORD_SEQ is not None:
+                    MPNN_stage.record_redesigned_sequence = _MPNN_ORIG_RECORD_SEQ
+                _MPNN_ORIG_APPEND_METRICS = None
+                _MPNN_ORIG_RECORD_SEQ = None
+
+
+class _BatchedPostDesignOverlap:
+    """Single-thread FIFO executor overlapping pure-CPU post-design I/O with next-slot GPU refold.
+
+    Strictly ZERO JAX or Metal calls may run inside submitted tasks; callers must
+    materialize/snapshot JAX arrays and run any JAX-touching helpers on the main
+    thread before calling ``submit(...)``.
+    """
+
+    def __init__(self, enabled: bool) -> None:
+        self.enabled = bool(enabled)
+        self._executor: concurrent.futures.ThreadPoolExecutor | None = (
+            concurrent.futures.ThreadPoolExecutor(max_workers=1, thread_name_prefix='tc2_post')
+            if self.enabled
+            else None
+        )
+        self._prev_slot: dict | None = None
+        self._prev_fut: concurrent.futures.Future | None = None
+
+    def has_pending(self) -> bool:
+        return self._prev_fut is not None
+
+    def drain_previous(self) -> None:
+        """Join the previous slot's pure-CPU commit before starting the next durable write."""
+        if self._prev_fut is None:
+            return
+        prev_slot, prev_fut = self._prev_slot, self._prev_fut
+        try:
+            prev_fut.result()
+        finally:
+            if prev_fut.done():
+                if (
+                    prev_slot is not None
+                    and not prev_fut.cancelled()
+                    and prev_fut.exception() is None
+                ):
+                    prev_slot['committed'] = True
+                if self._prev_fut is prev_fut:
+                    self._prev_slot = None
+                    self._prev_fut = None
+
+    def submit(self, slot: dict, fn, *args, **kwargs) -> None:
+        """Ensure prior slot committed in FIFO order, then execute pure-CPU ``fn``."""
+        self.drain_previous()
+        if self._executor is None:
+            fn(*args, **kwargs)
+            slot['committed'] = True
+            return
+        self._prev_slot = slot
+        self._prev_fut = self._executor.submit(fn, *args, **kwargs)
+
+    def close(self, *, drain: bool = True) -> None:
+        prev_slot = self._prev_slot
+        prev_fut = self._prev_fut
+        try:
+            if drain:
+                self.drain_previous()
+            else:
+                self._prev_slot = None
+                self._prev_fut = None
+        finally:
+            if self._executor is not None:
+                self._executor.shutdown(wait=True)
+                self._executor = None
+            if (
+                not drain
+                and prev_fut is not None
+                and prev_slot is not None
+                and prev_fut.done()
+                and not prev_fut.cancelled()
+                and prev_fut.exception() is None
+            ):
+                prev_slot['committed'] = True
+
+
+def can_overlap_wave_finalize(
+    *,
+    enabled: bool,
+    batch_size: int,
+    use_pooled_wave: bool,
+    accepted_now: int,
+    wave_max_possible: int,
+    requested_designs: int,
+    has_remaining_budget: bool,
+    all_survivors_pooled: bool = True,
+    is_shared_campaign: bool = False,
+    use_mol1: bool = False,
+    relax_accepted: bool = False,
+    autotune_might_trigger: bool = False,
+    desperation_might_trigger: bool = False,
+) -> bool:
+    """Return True iff Wave w CPU finalization can safely overlap Wave w+1 GPU design.
+
+    Strictly preserves ``number_of_final_designs`` early-stop semantics, deterministic
+    CSV/dedup ordering, serial 1-survivor redesign, and autotune/desperation review
+    visibility by overlapping ONLY when every survivor already has pooled results,
+    the campaign is single-worker, and Wave w+1 is guaranteed to be needed even if
+    every kept candidate in Wave w commits.
+    """
+    if not enabled or batch_size <= 1 or not use_pooled_wave or not all_survivors_pooled:
+        return False
+    if is_shared_campaign or not has_remaining_budget or use_mol1 or relax_accepted:
+        return False
+    if autotune_might_trigger or desperation_might_trigger:
+        return False
+    return (int(accepted_now) + int(wave_max_possible)) < int(requested_designs)
+
+
+class _CrossWaveFinalizer:
+    """Single-thread FIFO executor overlapping Wave w CPU finalization with Wave w+1 GPU design."""
+
+    def __init__(self, enabled: bool, cpu_device=None) -> None:
+        self.enabled = bool(enabled)
+        self.cpu_device = _background_cpu_device() if (self.enabled and cpu_device is None) else cpu_device
+        self._executor: concurrent.futures.ThreadPoolExecutor | None = (
+            concurrent.futures.ThreadPoolExecutor(max_workers=1, thread_name_prefix='tc2_wave_fin')
+            if self.enabled
+            else None
+        )
+        self._pending_fut: concurrent.futures.Future | None = None
+
+    def has_pending(self) -> bool:
+        return self._pending_fut is not None
+
+    def drain(self) -> None:
+        fut = self._pending_fut
+        if fut is None:
+            return
+        self._pending_fut = None
+        fut.result()
+
+    def submit(self, fn) -> None:
+        """Wait for any prior wave to finish committing, then run pure-CPU ``fn`` in background."""
+        self.drain()
+        if self._executor is None:
+            fn()
+            return
+        ctx = contextvars.copy_context()
+
+        def _invoke():
+            if self.cpu_device is not None:
+                with jax.default_device(self.cpu_device):
+                    return ctx.run(fn)
+            return ctx.run(fn)
+
+        self._pending_fut = self._executor.submit(_invoke)
+
+    def close(self, *, drain: bool = True) -> None:
+        first_error: BaseException | None = None
+        if drain:
+            try:
+                self.drain()
+            except BaseException as exc:
+                first_error = exc
+        elif self._pending_fut is not None:
+            fut = self._pending_fut
+            self._pending_fut = None
+            try:
+                fut.result()
+            except BaseException:
+                pass
+        if self._executor is not None:
+            self._executor.shutdown(wait=True)
+            self._executor = None
+        if first_error is not None:
+            raise first_error
+
+
+
+
 def _background_cpu_postprocess_workers() -> int:
     from bindcraft.MPNN_stage import _candidate_postprocess_workers
     return _candidate_postprocess_workers()
@@ -1032,32 +1305,110 @@ def _background_cpu_device():
         return None
 
 
+def _parallel_write_structures(cif_writes, receptor_chains, max_workers: int | None = None) -> None:
+    """Stage CIF writes in parallel under CPU default_device, then publish atomically or roll back."""
+    if not cif_writes:
+        return
+    if max_workers is None:
+        raw = os.environ.get('TC2_CIF_WRITE_WORKERS', '').strip()
+        if raw:
+            max_workers = max(1, int(raw))
+        else:
+            max_workers = min(4, max(1, os.cpu_count() or 1))
+    cpu_dev = _background_cpu_device()
+    if len(cif_writes) < 2 or max_workers <= 1:
+        ctx = jax.default_device(cpu_dev) if cpu_dev is not None else contextlib.nullcontext()
+        with ctx:
+            for c_complex, c_path, c_plddt, c_meta, c_res_metrics in cif_writes:
+                resolved_complex = c_complex() if callable(c_complex) else c_complex
+                resolved_metrics = c_res_metrics() if callable(c_res_metrics) else c_res_metrics
+                write_structure(resolved_complex, c_path, plddt=c_plddt, metadata=c_meta, residue_metrics=resolved_metrics, receptor_chains=receptor_chains)
+        return
+    workers = min(max_workers, len(cif_writes))
+
+    pid = os.getpid()
+    tid = threading.get_ident()
+    stage_paths = [f'{c_path}.stage.{pid}.{tid}.{idx}.tmp' for idx, (_cc, c_path, _cp, _cm, _cr) in enumerate(cif_writes)]
+
+    def _stage_write(tmp_path: str, c_complex, c_path, c_plddt, c_meta, c_res_metrics) -> tuple[str, str]:
+        ctx = jax.default_device(cpu_dev) if cpu_dev is not None else contextlib.nullcontext()
+        with ctx:
+            write_structure(
+                c_complex() if callable(c_complex) else c_complex,
+                tmp_path,
+                plddt=c_plddt,
+                metadata=c_meta,
+                residue_metrics=c_res_metrics() if callable(c_res_metrics) else c_res_metrics,
+                receptor_chains=receptor_chains,
+            )
+        return tmp_path, c_path
+
+    staged: list[tuple[str, str]] = []
+    remaining_staged: list[str] = list(stage_paths)
+    replaced: list[tuple[str, str | None]] = []
+    backups: list[str] = []
+    first_error: BaseException | None = None
+    committed = False
+    try:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=workers, thread_name_prefix='tc2_cif_write') as pool:
+            futs = [
+                pool.submit(_stage_write, tmp_path, c_complex, c_path, c_plddt, c_meta, c_res_metrics)
+                for tmp_path, (c_complex, c_path, c_plddt, c_meta, c_res_metrics) in zip(stage_paths, cif_writes)
+            ]
+            for fut in futs:
+                try:
+                    staged.append(fut.result())
+                except BaseException as exc:
+                    if first_error is None:
+                        first_error = exc
+        if first_error is not None:
+            raise first_error
+        for idx, (tmp_path, final_path) in enumerate(staged):
+            backup_path: str | None = None
+            if os.path.lexists(final_path):
+                backup_path = f'{final_path}.bak.{pid}.{tid}.{idx}'
+                os.replace(final_path, backup_path)
+                backups.append(backup_path)
+                # Record before moving staged file so rollback restores backup if replace fails.
+                replaced.append((final_path, backup_path))
+                os.replace(tmp_path, final_path)
+            else:
+                os.replace(tmp_path, final_path)
+                replaced.append((final_path, None))
+            remaining_staged.remove(tmp_path)
+        committed = True
+    finally:
+        if not committed:
+            for final_path, backup_path in reversed(replaced):
+                try:
+                    if backup_path is not None:
+                        if os.path.lexists(backup_path):
+                            os.replace(backup_path, final_path)
+                    else:
+                        os.unlink(final_path)
+                except OSError:
+                    pass
+            for tmp_path in remaining_staged:
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
+        for backup_path in backups:
+            try:
+                os.unlink(backup_path)
+            except OSError:
+                pass
+
+
+def _snapshot_to_numpy_many(*values):
+    """Copy JAX/array leaves inside trees to immutable host NumPy arrays via one batched ``device_get``."""
+    from bindcraft.MPNN_stage import _snapshot_immutable_numpy_many
+    return _snapshot_immutable_numpy_many(*values)
+
+
 def _snapshot_to_numpy(value):
     """Copy JAX/array leaves inside Protein/StructurePrediction trees to host NumPy arrays."""
-    if isinstance(value, Protein):
-        return value.replace(
-            sequence=np.asarray(jax.device_get(value.sequence)),
-            atoms=np.asarray(jax.device_get(value.atoms)),
-            atom_mask=np.asarray(jax.device_get(value.atom_mask)),
-            flags=np.asarray(jax.device_get(value.flags)),
-            residue_index=np.asarray(jax.device_get(value.residue_index)),
-        )
-    if isinstance(value, StructurePrediction):
-        metrics = {
-            k: np.asarray(jax.device_get(v)) if hasattr(v, 'shape') and hasattr(v, 'dtype') else v
-            for k, v in value.metrics.items()
-            if k != 'distogram'
-        }
-        return StructurePrediction(protein_complex=_snapshot_to_numpy(value.protein_complex), metrics=metrics)
-    if isinstance(value, dict):
-        return {k: _snapshot_to_numpy(v) for k, v in value.items()}
-    if isinstance(value, tuple):
-        return tuple(_snapshot_to_numpy(v) for v in value)
-    if isinstance(value, list):
-        return [_snapshot_to_numpy(v) for v in value]
-    if hasattr(value, 'shape') and hasattr(value, 'dtype'):
-        return np.asarray(jax.device_get(value))
-    return value
+    return _snapshot_to_numpy_many(value)[0]
 
 
 class _BackgroundCpuPostProcessor:
@@ -1115,8 +1466,8 @@ class _BackgroundCpuPostProcessor:
         """Submit CPU-only analysis (e.g. filters/CIF snapshot) without stalling prior ordered commits."""
         self._wait_for_capacity()
         ctx = contextvars.copy_context()
-        from bindcraft.af import accel
-        fast_override = accel._FAST_KERNELS_CTX.get()
+        from bindcraft import _engine
+        fast_override = _engine._FAST_KERNELS_CTX.get()
         with self._lock:
             if self._closed:
                 raise RuntimeError('background CPU post-processor is closed')
@@ -1128,8 +1479,8 @@ class _BackgroundCpuPostProcessor:
         """Submit a task whose execution and commit preserve strict FIFO submission order."""
         self._wait_for_capacity()
         ctx = contextvars.copy_context()
-        from bindcraft.af import accel
-        fast_override = accel._FAST_KERNELS_CTX.get()
+        from bindcraft import _engine
+        fast_override = _engine._FAST_KERNELS_CTX.get()
         with self._lock:
             if self._closed:
                 raise RuntimeError('background CPU post-processor is closed')
@@ -1181,7 +1532,7 @@ class _BackgroundCpuPostProcessor:
 def _is_gpu_shared() -> bool:
     if os.environ.get('BINDCRAFT_GPU_SHARED') == '1':
         return True
-    raw_metal_workers = os.environ.get('TC2_METAL_WORKER_COUNT', '').strip()
+    raw_metal_workers = kernel_env('TC2_METAL_WORKER_COUNT', '').strip()
     try:
         return bool(raw_metal_workers) and int(raw_metal_workers) > 1
     except ValueError:
@@ -1190,12 +1541,11 @@ def _is_gpu_shared() -> bool:
 
 def _flush_active_backend_cache() -> None:
     gc.collect()
-    if _apple.is_metal_backend():
-        _apple.maybe_clear_metal_cache(force=True)
+    if metal_engine.is_metal_backend():
+        metal_engine.maybe_clear_metal_cache(force=True)
     else:
-        from bindcraft import _accel_cuda
-        if _accel_cuda.is_cuda_backend():
-            _accel_cuda.trim_cuda_async_mempool()
+        if cuda_engine.is_cuda_backend():
+            _gpu_memory.trim_cuda_async_mempool()
 
 
 def _drain_mol1_catchup_queue(project_folder: str, settings: dict, catchup_queue, bg_compiler=None, *, force: bool=False) -> None:
@@ -1203,7 +1553,7 @@ def _drain_mol1_catchup_queue(project_folder: str, settings: dict, catchup_queue
         return
     if bg_compiler is not None:
         bg_compiler.wait_idle()
-    is_metal = _apple.is_metal_backend()
+    is_metal = metal_engine.is_metal_backend()
     gpu_shared = _is_gpu_shared()
     from bindcraft._mol1 import inline_mol1_memory_cap_gb, live_cuda_free_gib, live_metal_headroom_gib
     from bindcraft._mol1_inputs import DEFAULT_MSA_INLINE_TIMEOUT_SECONDS
@@ -1248,10 +1598,11 @@ def _score_newly_accepted_mol1(project_folder: str, accepted_names: list[str], s
     """Run optional inline Mol-1 validation on newly committed accepted designs without blocking BC2 acceptance."""
     if not accepted_names or not settings.get('mol1'):
         return
-    from bindcraft import _accel_tpu, _tpu
+    from bindcraft._engine import tpu
+    tpu_platform = tpu
     from bindcraft._mol1 import inline_mol1_memory_cap_gb, live_cuda_free_gib, live_metal_headroom_gib, resolve_mol1_inline_mode, should_run_inline_mol1
     from bindcraft._mol1_inputs import DEFAULT_MSA_INLINE_TIMEOUT_SECONDS
-    is_tpu = bool(_accel_tpu.is_tpu_backend() or os.environ.get('BINDCRAFT_TPU_PARENT_CHIPS', '').strip() or _tpu.tpu_requested())
+    is_tpu = bool(tpu.is_tpu_backend() or os.environ.get('BINDCRAFT_TPU_PARENT_CHIPS', '').strip() or tpu_platform.tpu_requested())
     if is_tpu:
         _allow_tpu, reason = should_run_inline_mol1(settings, is_tpu=True)
         print(f'mol1 inline deferred for {len(accepted_names)} accepted design(s) ({reason})', flush=True)
@@ -1268,13 +1619,12 @@ def _score_newly_accepted_mol1(project_folder: str, accepted_names: list[str], s
         return
     if bg_compiler is not None:
         bg_compiler.wait_idle()
-    is_metal = _apple.is_metal_backend()
+    is_metal = metal_engine.is_metal_backend()
     if is_metal:
-        _apple.maybe_clear_metal_cache(force=True)
+        metal_engine.maybe_clear_metal_cache(force=True)
     else:
-        from bindcraft import _accel_cuda
-        if _accel_cuda.is_cuda_backend():
-            _accel_cuda.trim_cuda_async_mempool()
+        if cuda_engine.is_cuda_backend():
+            _gpu_memory.trim_cuda_async_mempool()
     free_gib = live_metal_headroom_gib() if is_metal else live_cuda_free_gib()
     allow_inline, reason = should_run_inline_mol1(
         settings,
@@ -1316,10 +1666,10 @@ def _finalize_campaign_mol1(project_folder: str, settings: dict, *, workers_exit
     """Catch up any deferred Mol-1 designs at campaign close, refresh summary.csv, and print a coverage summary."""
     if not settings.get('mol1'):
         return
-    from bindcraft import _tpu
+    from bindcraft._engine import tpu as tpu_platform
     from bindcraft.mol1_rank import _count_row_statuses, score_campaign_mol1
     parent_tpu_chips = [tok.strip() for tok in os.environ.get('BINDCRAFT_TPU_PARENT_CHIPS', '').split(',') if tok.strip()]
-    is_tpu = bool(parent_tpu_chips or _tpu.tpu_requested())
+    is_tpu = bool(parent_tpu_chips or tpu_platform.tpu_requested())
     if not workers_exited:
         try:
             jax.clear_caches()
@@ -1328,24 +1678,23 @@ def _finalize_campaign_mol1(project_folder: str, settings: dict, *, workers_exit
         gc.collect()
         if is_tpu:
             pass
-        elif _apple.is_metal_backend():
-            _apple.maybe_clear_metal_cache(force=True)
+        elif metal_engine.is_metal_backend():
+            metal_engine.maybe_clear_metal_cache(force=True)
         else:
-            from bindcraft import _accel_cuda
-            if _accel_cuda.is_cuda_backend():
-                _accel_cuda.trim_cuda_async_mempool()
+            if cuda_engine.is_cuda_backend():
+                _gpu_memory.trim_cuda_async_mempool()
     if is_tpu:
-        chips = parent_tpu_chips or _tpu.visible_tpu_chips()
+        chips = parent_tpu_chips or tpu_platform.visible_tpu_chips()
         if parent_tpu_chips and os.environ.get('BINDCRAFT_TPU_PARENT_RESOLVED', '').strip() == '1':
             allowed_gpus: list[str | None] = list(parent_tpu_chips)
         else:
             selector = os.environ.get('BINDCRAFT_TPU_IDS', os.environ.get('BINDCRAFT_GPU_IDS', settings.get('gpu_ids')))
             try:
-                selected, _missing = _tpu.resolve_tpu_chip_selection(chips, selector) if chips else ([], [])
+                selected, _missing = tpu_platform.resolve_tpu_chip_selection(chips, selector) if chips else ([], [])
                 allowed_gpus = list(selected) if selected else (list(chips) or [None])
             except ValueError:
                 allowed_gpus = list(chips) or [None]
-    elif _apple.is_metal_backend():
+    elif metal_engine.is_metal_backend():
         allowed_gpus = [None]
     else:
         try:
@@ -1554,17 +1903,22 @@ def run_campaign_arm(settings: dict, project_folder: str, alphafold_model, valid
     compiled_length_buckets: set = set()
     compiled_buckets_lock = threading.Lock()
     fast_kernels_on = bool(getattr(alphafold_model, 'fast_kernels', False))
-    bg_compiler = _CampaignBackgroundCompiler() if (fast_kernels_on and not _apple.is_metal_backend()) else None
+    bg_compiler = _CampaignBackgroundCompiler() if (fast_kernels_on and not metal_engine.is_metal_backend()) else None
     post_workers = _background_cpu_postprocess_workers()
     cpu_post = _BackgroundCpuPostProcessor(post_workers) if post_workers > 0 else None
+    from bindcraft._engine import tpu
+    wave_finalizer = _CrossWaveFinalizer(
+        tpu_cross_wave_finalize_enabled() if tpu.is_tpu_backend() else async_wave_finalize_enabled()
+    )
     mol1_catchup_queue = None
-    if settings.get('mol1') and _apple.is_metal_backend():
+    if settings.get('mol1') and metal_engine.is_metal_backend():
         from bindcraft._mol1 import Mol1CatchUpQueue
         mol1_catchup_queue = Mol1CatchUpQueue()
     worker_label = f" | worker {os.environ['BINDCRAFT_WORKER_ID']}" if 'BINDCRAFT_WORKER_ID' in os.environ else ''
     primary_exception = False
     pending_batch_claims: deque = deque()
     batched_runners: dict[int, object] = {}
+    last_metal_batch_size: int | None = None
     if speaks_for_the_campaign() and len(design_settings.prepared_states) > 1:
         print(target_frame_report(prepare_targets(design_settings), frame_holding_target(design_settings)), flush=True)
     if mpnn_model is None and speaks_for_the_campaign():
@@ -1588,7 +1942,13 @@ def run_campaign_arm(settings: dict, project_folder: str, alphafold_model, valid
             trajectory_committed = False
             traj_exc_active = False
             batch_slots: list[dict] = []
+            batch_slots_handed_off = False
             try:
+                if wave_finalizer.has_pending():
+                    # Drain before autotune/desperation reads durable CSVs when a review could fire.
+                    _need_pre_drain = bool(autotune) or bool(settings.get('desperation', DEFAULT_SETTINGS['desperation']))
+                    if _need_pre_drain:
+                        wave_finalizer.drain()
                 if preprepared_slot is not None:
                     autotuned_only_settings = preprepared_slot['tuned_settings']
                     active_autotune = preprepared_slot['active_autotune']
@@ -1663,10 +2023,12 @@ def run_campaign_arm(settings: dict, project_folder: str, alphafold_model, valid
                     compiled_fresh = grad_bucket_key not in compiled_length_buckets
                     compiled_length_buckets.add(grad_bucket_key)
                 from bindcraft import _metal_batched_design as _mbd
-                metal_batch_size = 1
+                from bindcraft._engine import tpu
+                tpu_batching = fast_kernels_on and tpu.is_tpu_backend()
+                batch_size = 1
+                runner_cls = _mbd.BatchedGradientDesignRunner
                 if (
-                    bg_compiler is None
-                    and _mbd.parse_design_batch_size_env() != 1
+                    (tpu_batching or (bg_compiler is None and _mbd.parse_design_batch_size_env() != 1))
                     and _mbd.can_batch_campaign_settings(tuned_settings, design_settings)
                     and hasattr(alphafold_model, '_compiled_sequence_gradients')
                     and hasattr(alphafold_model, '_compiled_complex_prediction')
@@ -1679,13 +2041,25 @@ def run_campaign_arm(settings: dict, project_folder: str, alphafold_model, valid
                             - (int(campaign_progress._last_completed) + int(campaign_progress._last_in_flight)),
                         )
                         remaining_trajectories = 1 + len(pending_batch_claims) + unclaimed_rem
-                    metal_batch_size = _mbd.resolve_metal_design_batch_size(
-                        _bucket_key_max_residues(grad_bucket_key),
+                    batch_options = dict(
                         variable_length=_settings_variable_length(tuned_settings),
                         fast_kernels=bool(getattr(alphafold_model, 'fast_kernels', False)),
                         remaining_trajectories=remaining_trajectories,
                     )
-                if metal_batch_size > 1:
+                    padded_len = _bucket_key_max_residues(grad_bucket_key)
+                    if tpu_batching:
+                        from bindcraft import _tpu_batched_design
+                        batch_size = _tpu_batched_design.resolve_tpu_design_batch_size(
+                            padded_len, key=trajectory_random_key, **batch_options)
+                        runner_cls = _tpu_batched_design.TpuBatchedGradientDesignRunner
+                    else:
+                        batch_size = _mbd.resolve_metal_design_batch_size(padded_len, **batch_options)
+                        if last_metal_batch_size is not None and batch_size < last_metal_batch_size:
+                            print(f'batched design backoff: T={last_metal_batch_size} -> T={batch_size}', flush=True)
+                        last_metal_batch_size = batch_size
+                if batch_size > 1:
+                    if bg_compiler is not None:
+                        bg_compiler.wait_idle()
                     if preprepared_slot is not None and 'batch_item' in preprepared_slot:
                         first_item = preprepared_slot['batch_item']
                     else:
@@ -1717,7 +2091,7 @@ def run_campaign_arm(settings: dict, project_folder: str, alphafold_model, valid
                     }
                     batch_slots, batch_items = _claim_metal_batched_slots(
                         first_slot=first_slot,
-                        target_batch_size=metal_batch_size,
+                        target_batch_size=batch_size,
                         campaign_progress=campaign_progress,
                         pending_claims=pending_batch_claims,
                         settings=settings,
@@ -1732,31 +2106,41 @@ def run_campaign_arm(settings: dict, project_folder: str, alphafold_model, valid
                     for extra_slot in batch_slots[1:]:
                         extra_slot['committed'] = False
                         print(trajectory_header(extra_slot['trajectory_number'], extra_slot['name'], extra_slot['accepted_design_count'], requested_designs, worker_label, autotuned), flush=True)
-                    runner = batched_runners.get(metal_batch_size)
+                    runner = batched_runners.get(batch_size)
                     if runner is None:
-                        runner = _mbd.BatchedGradientDesignRunner(
-                            alphafold_model,
-                            metal_batch_size,
-                            seed=int(tuned_settings.get('campaign_seed') or 0),
-                        )
-                        batched_runners[metal_batch_size] = runner
+                        runner_kwargs = dict(seed=int(tuned_settings.get('campaign_seed') or 0))
+                        if tpu_batching:
+                            runner_kwargs['admitted_compact_widths'] = tuple(
+                                w for w in batched_runners if w < batch_size
+                            )
+                        runner = runner_cls(alphafold_model, batch_size, **runner_kwargs)
+                        batched_runners[batch_size] = runner
+                        if tpu_batching:
+                            for existing_bs, existing_runner in batched_runners.items():
+                                if existing_bs > batch_size and hasattr(existing_runner, 'admit_compact_width'):
+                                    existing_runner.admit_compact_width(batch_size)
+                    elif tpu_batching and hasattr(runner, 'admit_compact_width'):
+                        for existing_bs in batched_runners:
+                            if existing_bs < batch_size:
+                                runner.admit_compact_width(existing_bs)
                     batch_traj_ids_csv = ','.join(str(s['trajectory_number']) for s in batch_slots)
-                    print(f'batched design start: T={metal_batch_size} active={len(batch_slots)} trajectories={batch_traj_ids_csv}', flush=True)
+                    print(f'batched design start: T={batch_size} active={len(batch_slots)} trajectories={batch_traj_ids_csv}', flush=True)
                     batch_started = time.time()
                     batch_results = runner.run_batch(batch_items)
                     batch_wall_s = time.time() - batch_started
                     per_traj_s = batch_wall_s / max(1, len(batch_slots))
-                    print(f'batched design: T={metal_batch_size} active={len(batch_slots)} wall={batch_wall_s:.1f}s ({per_traj_s:.1f}s/traj) trajectories={batch_traj_ids_csv}', flush=True)
+                    print(f'batched design: T={batch_size} active={len(batch_slots)} wall={batch_wall_s:.1f}s ({per_traj_s:.1f}s/traj) trajectories={batch_traj_ids_csv}', flush=True)
                     for slot, b_res in zip(batch_slots, batch_results):
                         slot['design_started'] = batch_started
                         slot['design_elapsed_s'] = per_traj_s
-                        slot['result'] = (b_res.protein_states, b_res.predictions, b_res.failed_stage, b_res.early_exit_info)
+                        stripped_preds = _strip_predictions_distogram(b_res.predictions) if tpu_batching else b_res.predictions
+                        slot['result'] = (b_res.protein_states, stripped_preds, b_res.failed_stage, b_res.early_exit_info)
                 else:
                     has_multiple_lengths = bool(design_settings.binder.scaffold) or len(set(design_settings.binder.lengths)) > 1
                     more_trajectories_expected = campaign_progress.has_remaining_budget()
                     allow_lookahead = (
                         tuned_settings.get('compile_next_length', True)
-                        and not _apple.is_metal_backend()
+                        and not metal_engine.is_metal_backend()
                         and design_worker_index() is None
                         and has_multiple_lengths
                         and more_trajectories_expected
@@ -1830,215 +2214,1189 @@ def run_campaign_arm(settings: dict, project_folder: str, alphafold_model, valid
                         'design_started': design_started, 'design_elapsed_s': time.time() - design_started,
                         'result': (protein_states, predictions, failed_stage, ee_info),
                     }]
-                for slot in batch_slots:
-                    trajectory_number = slot['trajectory_number']
-                    design_settings = slot['design_settings']
-                    drawn = slot['drawn']
-                    identity = slot['identity']
-                    name = slot['name']
-                    trajectory_directory = slot['trajectory_directory']
-                    compiled_fresh = slot['compiled_fresh']
-                    desperation_rung = slot['desperation_rung']
-                    active_autotune = slot['active_autotune']
-                    design_started = slot['design_started']
-                    design_elapsed_s = slot['design_elapsed_s']
-                    protein_states, predictions, failed_stage, ee_info = slot['result']
-                    if 'batch_item' in slot:
-                        # Restore each batched trajectory's independent RNG key before
-                        # serial MPNN redesign and AF2 validation (matches serial T=1).
-                        slot_key = slot['trajectory_random_key']
-                        for prediction_model in (alphafold_model, validation_model, mpnn_model):
-                            if prediction_model is not None:
-                                prediction_model.key = slot_key
-                    target_order = weighted_target_order(design_settings.prepared_states)
-                    traj_metrics_future = None
-                    save_design_traj = bool(settings.get('save_design_trajectory') and predictions)
-                    if (
-                        cpu_post is not None
-                        and cpu_post.cpu_device is not None
-                        and failed_stage is None
+                # TPU results are indexed by slot. Metal also owns deferred writes
+                # and must drain them before recording the next candidate.
+                if not tpu_batching and (metal_engine.is_metal_backend() or len(batch_slots) > 1):
+                    postdesign_overlap = _BatchedPostDesignOverlap(
+                        len(batch_slots) > 1 and postdesign_overlap_enabled()
+                    )
+                    pooled_reqs_by_idx: dict[int, object] = {}
+                    pooled_results_by_idx: dict[int, object] = {}
+                    pooled_consumed: set[int] = set()
+                    pre_traj_metrics_futures: dict[int, concurrent.futures.Future] = {}
+                    snapped_slots: dict[int, tuple] = {}
+                    use_pooled_wave = (
+                        len(batch_slots) > 1
+                        and pooled_postdesign_enabled()
                         and mpnn_model is not None
-                    ):
-                        np_states = _snapshot_to_numpy(protein_states)
-                        np_preds = _snapshot_to_numpy(predictions)
-                        ds_snap, tdir_snap, rchains_snap = design_settings, trajectory_directory, receptor_chains
+                        and validation_model is not None
+                        and campaign_progress.campaign_status()[0] < requested_designs
+                    )
+                    try:
+                      if use_pooled_wave:
+                          wave_finalizer.drain()
+                          from bindcraft import MPNN_stage as _mpnn_stage
+                          survivor_idxs = [
+                              s_idx for s_idx, p_slot in enumerate(batch_slots)
+                              if p_slot['result'][2] is None
+                          ]
+                          if len(survivor_idxs) >= 2 or (
+                              survivor_idxs and cpu_post is not None and cpu_post.cpu_device is not None
+                          ):
+                              snap_flat = _mpnn_stage._snapshot_immutable_numpy_many(
+                                  *[
+                                      tree
+                                      for s_idx in survivor_idxs
+                                      for tree in batch_slots[s_idx]['result'][:2]
+                                  ]
+                              )
+                              for k, s_idx in enumerate(survivor_idxs):
+                                  snapped_slots[s_idx] = (snap_flat[2 * k], snap_flat[2 * k + 1])
+                          for s_idx, p_slot in enumerate(batch_slots):
+                              p_states, p_preds, p_failed, _p_ee = p_slot['result']
+                              if p_failed is not None:
+                                  continue
+                              p_ds = p_slot['design_settings']
+                              p_tdir = p_slot['trajectory_directory']
+                              p_drawn = p_slot['drawn']
+                              p_name = p_slot['name']
+                              p_id = p_slot['identity']
+                              p_settings = p_ds.settings
+                              if (
+                                  cpu_post is not None
+                                  and cpu_post.cpu_device is not None
+                              ):
+                                  _save_dt = bool(p_settings.get('save_design_trajectory') and p_preds)
+                                  _np_st, _np_pr = snapped_slots[s_idx]
+                                  _ds_sn, _td_sn, _rc_sn = p_ds, p_tdir, receptor_chains
 
-                        def _score_and_write_trajectory():
-                            scored = scored_trajectory_metrics(ds_snap, np_states, np_preds)
+                                  def _score_and_write_pooled_traj(
+                                      _ds_=_ds_sn, _nst_=_np_st, _npr_=_np_pr, _td_=_td_sn, _rc_=_rc_sn, _sd_=_save_dt
+                                  ):
+                                      scored = scored_trajectory_metrics(_ds_, _nst_, _npr_)
+                                      if _sd_:
+                                          write_trajectory_design(_ds_, _nst_, _npr_, _td_, _rc_)
+                                      return scored
+
+                                  pre_traj_metrics_futures[s_idx] = cpu_post.submit_compute(_score_and_write_pooled_traj)
+                              p_primary = next((name_ for name_ in target_state_names(p_ds) if name_ in p_preds), primary_target_state(p_states))
+                              p_b_alone = p_preds[BINDER_ALONE].protein_complex if BINDER_ALONE in p_preds else None
+                              p_mcb = p_ds.binder_chains if p_ds.binder.copies > 1 and p_ds.oligomer_tie == 'symmetric' else ()
+                              pooled_reqs_by_idx[s_idx] = _mpnn_stage.PooledRedesignRequest(
+                                  protein_complex=p_preds[p_primary].protein_complex,
+                                  design_settings=p_ds,
+                                  binder=p_ds.designed_binder_chain,
+                                  target=f'{target_chain_prefix}_{p_primary}',
+                                  prediction_state=p_primary,
+                                  target_states=validation_target_states(p_ds, {name_: pc for name_, pc in p_states.items() if name_ != BINDER_ALONE}, p_drawn['trajectory_seed']),
+                                  predicted_states={name_: pred.protein_complex for name_, pred in p_preds.items() if name_ != BINDER_ALONE},
+                                  multi_chain_binder=p_mcb,
+                                  binder_alone_complex=p_b_alone,
+                                  design_pae=p_preds[p_primary].metrics.get('pae'),
+                                  trajectory_seed=p_drawn['trajectory_seed'],
+                                  design=p_name,
+                                  design_hash=p_id,
+                                  candidates_csv=candidates_csv,
+                                  project_folder=project_folder,
+                                  random_key=p_slot.get('trajectory_random_key'),
+                              )
+                          if len(pooled_reqs_by_idx) >= 2:
+                              if metal_engine.is_metal_backend():
+                                  metal_engine.maybe_clear_metal_cache(force=False)
+                              elig_order = sorted(pooled_reqs_by_idx)
+                              pooled_res_list = _mpnn_stage.redesign_and_validate_binders_pooled(
+                                  [pooled_reqs_by_idx[i] for i in elig_order],
+                                  validation_model,
+                                  mpnn_model,
+                                  validation_models,
+                                  commit_inline=False,
+                              )
+                              for i, p_res in zip(elig_order, pooled_res_list):
+                                  pooled_results_by_idx[i] = p_res
+                              if metal_engine.is_metal_backend():
+                                  metal_engine.maybe_clear_metal_cache(force=False)
+                          else:
+                              pooled_reqs_by_idx.clear()
+                      else:
+                          wave_finalizer.drain()
+                      _wf_accepted_now = 0
+                      _wf_completed_now = 0
+                      _wf_in_flight_now = 0
+                      _wf_reviewed = 0
+                      if use_pooled_wave and wave_finalizer.enabled and len(batch_slots) > 1:
+                          with campaign_progress.locked_progress() as _wf_state:
+                              _wf_accepted_now = int(_wf_state['accepted'])
+                              _wf_completed_now = int(_wf_state['completed'])
+                              _wf_in_flight_now = len(_wf_state['active'])
+                              _wf_reviewed = int((_wf_state.get('autotune') or {}).get('reviewed', 0))
+                      _wf_surviving_idxs = [
+                          _i for _i, _sl in enumerate(batch_slots)
+                          if _sl['result'][2] is None and mpnn_model is not None
+                      ]
+                      _wf_all_survivors_pooled = all(_i in pooled_results_by_idx for _i in _wf_surviving_idxs)
+                      _wf_is_shared = _is_gpu_shared() or (design_worker_index() is not None)
+                      _wf_wave_max = sum(len(getattr(r, 'kept', ())) for r in pooled_results_by_idx.values())
+                      _wf_desp_thr = int(settings.get('desperation_trajectories', 750))
+                      _defer_wave = can_overlap_wave_finalize(
+                          enabled=wave_finalizer.enabled,
+                          batch_size=len(batch_slots),
+                          use_pooled_wave=use_pooled_wave,
+                          accepted_now=_wf_accepted_now,
+                          wave_max_possible=_wf_wave_max,
+                          requested_designs=requested_designs,
+                          has_remaining_budget=campaign_progress.has_remaining_budget(),
+                          all_survivors_pooled=_wf_all_survivors_pooled,
+                          is_shared_campaign=_wf_is_shared,
+                          use_mol1=bool(settings.get('mol1')),
+                          relax_accepted=bool(settings.get('relax_accepted_designs')),
+                          autotune_might_trigger=bool(autotune) and ((_wf_completed_now + len(batch_slots) - _wf_reviewed) >= 10),
+                          desperation_might_trigger=bool(settings.get('desperation', DEFAULT_SETTINGS['desperation'])) and not bool(settings.get('trajectory_only')) and ((_wf_completed_now + _wf_in_flight_now) >= _wf_desp_thr),
+                      )
+                      if _defer_wave:
+                          # Reuse already-snapped host arrays and batch-snapshot any remaining JAX trees
+                          # on the main thread so wave_finalizer runs pure CPU with zero redundant syncs.
+                          _wf_slots = list(batch_slots)
+                          _unsnapped_idxs = [_wi for _wi in range(len(_wf_slots)) if _wi not in snapped_slots]
+                          if _unsnapped_idxs:
+                              _wf_flat = _mpnn_stage._snapshot_immutable_numpy_many(
+                                  *[
+                                      tree
+                                      for _wi in _unsnapped_idxs
+                                      for tree in _wf_slots[_wi]['result'][:2]
+                                  ]
+                              )
+                              for _wk, _wi in enumerate(_unsnapped_idxs):
+                                  snapped_slots[_wi] = (_wf_flat[2 * _wk], _wf_flat[2 * _wk + 1])
+                          for _wi, _ws in enumerate(_wf_slots):
+                              _wst, _wpr, _wfs, _wee = _ws['result']
+                              _np_st, _np_pr = snapped_slots[_wi]
+                              _ws['result'] = (_np_st, _np_pr, _wfs, dict(_wee))
+                          _wf_pooled_reqs = dict(pooled_reqs_by_idx)
+                          _wf_pooled_res = dict(pooled_results_by_idx)
+                          _wf_traj_futs = dict(pre_traj_metrics_futures)
+                          _wf_meta = dict(metadata) if metadata else {}
+                          _wf_settings = dict(settings)
+                          _wf_rt_fp = rt_fp
+                          _wf_rchains = receptor_chains
+                          _wf_tprefix = target_chain_prefix
+                          _wf_accepted_dir = accepted_dir
+                          _wf_trajectories_csv = trajectories_csv
+                          _wf_project_folder = project_folder
+                          _wf_validation_models = tuple(validation_models)
+                          _wf_validation_model = validation_model
+                          _wf_mpnn_model = mpnn_model
+                          _wf_requested_designs = requested_designs
+
+                          def _finalize_wave_bg(
+                              _wf_slots=_wf_slots,
+                              _wf_pooled_reqs=_wf_pooled_reqs,
+                              _wf_pooled_res=_wf_pooled_res,
+                              _wf_traj_futs=_wf_traj_futs,
+                              _wf_meta=_wf_meta,
+                              _wf_settings=_wf_settings,
+                              _wf_rt_fp=_wf_rt_fp,
+                              _wf_rchains=_wf_rchains,
+                              _wf_tprefix=_wf_tprefix,
+                              _wf_accepted_dir=_wf_accepted_dir,
+                              _wf_trajectories_csv=_wf_trajectories_csv,
+                              _wf_project_folder=_wf_project_folder,
+                              _wf_validation_models=_wf_validation_models,
+                              _wf_validation_model=_wf_validation_model,
+                              _wf_mpnn_model=_wf_mpnn_model,
+                              _wf_requested_designs=_wf_requested_designs,
+                          ):
+                              from bindcraft import MPNN_stage as _mpnn_stage_bg
+                              _consumed_bg: set[int] = set()
+                              _bg_accepted_count = 0
+                              try:
+                                  for _s_idx, _slot in enumerate(_wf_slots):
+                                      _t_num = _slot['trajectory_number']
+                                      _ds = _slot['design_settings']
+                                      _dr = _slot['drawn']
+                                      _id = _slot['identity']
+                                      _nm = _slot['name']
+                                      _td = _slot['trajectory_directory']
+                                      _cf = _slot['compiled_fresh']
+                                      _drung = _slot['desperation_rung']
+                                      _aaut = _slot['active_autotune']
+                                      _dstart = _slot['design_started']
+                                      _delap = _slot['design_elapsed_s']
+                                      _p_st, _p_pr, _f_st, _ee = _slot['result']
+                                      _t_ord = weighted_target_order(_ds.prepared_states)
+                                      _t_fut = _wf_traj_futs.pop(_s_idx, None)
+                                      _metrics = {}
+                                      if _t_fut is None:
+                                          _metrics = scored_trajectory_metrics(_ds, _p_st, _p_pr) if _f_st is None else {}
+                                          if _wf_settings.get('save_design_trajectory') and _p_pr:
+                                              write_trajectory_design(_ds, _p_st, _p_pr, _td, _wf_rchains)
+                                      _ee_req = _ee.get('requested_mode', 'off')
+                                      _ee_rf = {}
+                                      if _ee_req != 'off':
+                                          _ev, _et = _ee.get('value'), _ee.get('threshold')
+                                          _ee_rf = {
+                                              'early_exit_requested': _ee_req,
+                                              'early_exit_effective': _ee.get('effective_mode', ''),
+                                              'early_exit_bypass_reason': _ee.get('bypass_reason', ''),
+                                              'early_exit_gate': _ee.get('gate', ''),
+                                              'early_exit_value': '' if _ev is None else f'{_ev:.6f}',
+                                              'early_exit_threshold': '' if _et is None else f'{_et:g}',
+                                          }
+                                      _refold_s = 0.0
+                                      _cands_bg: list[dict] = []
+                                      _extract_sh = None
+                                      _quota_met_bg = campaign_progress.campaign_status()[0] >= _wf_requested_designs
+                                      if _s_idx in _wf_pooled_res:
+                                          _prq = _wf_pooled_reqs[_s_idx]
+                                          _prs = _wf_pooled_res[_s_idx]
+                                          _consumed_bg.add(_s_idx)
+                                          if _quota_met_bg:
+                                              _mpnn_stage_bg.commit_pooled_redesign_result(_prq, _prs, allow_writes=False)
+                                              _vb = []
+                                          else:
+                                              _vb = _mpnn_stage_bg.commit_pooled_redesign_result(_prq, _prs, allow_writes=True)
+                                              _refold_s = _prs.refold_elapsed_s
+                                          _pt = _prq.prediction_state
+                                          _bc = _prq.binder
+                                          _ba = _prq.binder_alone_complex
+                                          _fs = states_holding_the_frame({k_: v_ for k_, v_ in _p_st.items() if k_ != BINDER_ALONE}, frame_holding_target(_ds), _wf_tprefix)
+                                          if _t_fut is not None:
+                                              _metrics = _t_fut.result()
+                                              _t_fut = None
+                                          if _ee_req == 'shadow':
+                                              from bindcraft.early_exit import extract_single_target_iptm as _extract_sh
+                                          for _ci, _vbi in enumerate(_vb):
+                                              _cn = f'{_nm}_seq{_ci}'
+                                              _pc = _vbi.predictions[_pt].protein_complex
+                                              _cm = structure_metadata(campaign_label(_wf_settings), {**_vbi.metrics, **model_score_stamp(_vbi.model_metrics)}, _ds, **{**designed_span_stamp(_pc, _wf_rchains), **_wf_meta, 'design': _cn, 'design_hash': _id, 'validation_models': ' '.join(_wf_validation_models), **reprediction_facts(_wf_mpnn_model, _wf_validation_model), **drawn_weight_stamp(_dr)})
+                                              _ss = accepted_state_suffixes(_ds.prepared_states, _vbi.predictions)
+                                              _cw = [(_snapshot_to_numpy(_pc), os.path.join(_wf_accepted_dir, f'{_cn}{_ss[_pt]}.cif'), _snapshot_to_numpy(_vbi.predictions[_pt].metrics.get('plddt')), {**_cm, 'state': _pt}, _snapshot_to_numpy(residue_confidence_tracks(_vbi.predictions, _pt, _bc, f'{_wf_tprefix}_{_pt}')))]
+                                              for _ts in _vbi.predictions:
+                                                  if _ts in (_pt, BINDER_ALONE):
+                                                      continue
+                                                  _sc = _vbi.predictions[_ts].protein_complex
+                                                  _al = _sc if _ts in _fs else superposed_on_binder(_sc, _pc)
+                                                  _cw.append((_snapshot_to_numpy(_al), os.path.join(_wf_accepted_dir, f'{_cn}{_ss[_ts]}.cif'), _snapshot_to_numpy(_vbi.predictions[_ts].metrics.get('plddt')), {**_cm, 'state': _ts}, _snapshot_to_numpy(residue_confidence_tracks(_vbi.predictions, _ts, _bc, f'{_wf_tprefix}_{_ts}'))))
+                                              if _ba is not None and _wf_settings.get('save_binder_monomers', True):
+                                                  _cw.append((_snapshot_to_numpy(superposed_on_binder(_vbi.predictions[BINDER_ALONE].protein_complex, _pc)), os.path.join(_wf_accepted_dir, f'{_cn}_monomer.cif'), _snapshot_to_numpy(_vbi.predictions[BINDER_ALONE].metrics.get('plddt')), _cm, _snapshot_to_numpy(residue_confidence_tracks(_vbi.predictions, BINDER_ALONE, _bc))))
+                                              _cands_bg.append({
+                                                  'candidate_name': _cn,
+                                                  'length': binder_protomer_length(_pc, _bc),
+                                                  'metrics': _snapshot_to_numpy(dict(_vbi.metrics)),
+                                                  'seq_report': design_sequence_report(_vbi.predictions, prediction_state=_pt, binder=_bc, target=f'{_wf_tprefix}_{_pt}', receptor_chains=_wf_rchains),
+                                                  'cif_writes': _cw,
+                                              })
+                                      if _t_fut is not None:
+                                          _metrics = _t_fut.result()
+                                      _m_snap = _snapshot_to_numpy(_metrics) if _metrics else {}
+                                      _acc_from = 0
+                                      _acc_iptms: list[float] = []
+                                      for _cand in _cands_bg:
+                                          _cname = _cand['candidate_name']
+                                          _written: list[str] = []
+                                          _parallel_write_structures(_cand['cif_writes'], _wf_rchains)
+                                          _written = [_cp for _, _cp, _, _, _ in _cand['cif_writes']]
+                                          _anim = _copy_trajectory_animation(_td, os.path.join(_wf_accepted_dir, f'{_cname}.html'))
+                                          if _anim:
+                                              _written.append(_anim)
+                                          _sr = _cand['seq_report']
+                                          _ar = target_ordered_row({'design': _cname, 'length': _cand['length'], 'hash': _id, 'runtime_fingerprint': _wf_rt_fp, 'output_hash': output_hash(_sr.get('Binder_Sequence', ''), _cand['metrics']), **_cand['metrics'], **_sr, **_wf_meta}, _t_ord)
+                                          _nac = campaign_progress.commit_accepted_design(_ar)
+                                          if _nac is None:
+                                              for _ep in _written:
+                                                  try:
+                                                      os.unlink(_ep)
+                                                  except OSError:
+                                                      pass
+                                              if campaign_progress.last_commit_reject_reason == 'quota':
+                                                  break
+                                              continue
+                                          _bg_accepted_count = _nac
+                                          _acc_from += 1
+                                          if _extract_sh is not None:
+                                              _rip = _extract_sh(_cand['metrics'])
+                                              if _rip is not None:
+                                                  _acc_iptms.append(_rip)
+                                          if _bg_accepted_count >= _wf_requested_designs:
+                                              break
+                                      _tr = target_ordered_row({'design': _nm, 'trajectory': _t_num, 'length': _dr['binder_length'], 'hash': _id, 'runtime_fingerprint': _wf_rt_fp, 'output_hash': output_hash(_m_snap.get('Binder_Sequence', ''), _m_snap, terminated=_f_st or ''), 'terminated': _f_st or '', 'autotuned': autotuned_stamp(_wf_settings, _slot['tuned_settings']), **_ee_rf, **drawn_weight_stamp(_dr), **_m_snap, 'Timing': timing_stamp(worker=os.environ.get('BINDCRAFT_WORKER_ID', '0'), start=_dstart, design=_delap, compiled=int(_cf)), **_wf_meta}, _t_ord)
+                                      append_campaign_metrics(_wf_trajectories_csv, _tr)
+                                      _slot['committed'] = True
+                                      print(f'batched slot done: trajectory={_t_num} design_s={_delap:.3f} refold_s={_refold_s:.3f}', flush=True)
+                                      _discard = not _acc_from and not bool(_wf_settings.get('save_failed_trajectories', True))
+                                      if _ee_req == 'shadow':
+                                          from bindcraft.early_exit import EARLY_EXIT_POLICY_VERSION, append_shadow_record, extract_single_target_iptm as _ei
+                                          append_shadow_record(_wf_project_folder, {
+                                              'policy_version': EARLY_EXIT_POLICY_VERSION, 'design': _nm, 'hash': _id, 'trajectory': _t_num, 'length': int(_dr['binder_length']),
+                                              'modality_family': _ee.get('modality_family', ''), 'early_exit_requested': _ee_req, 'early_exit_effective': _ee.get('effective_mode', ''), 'early_exit_bypass_reason': _ee.get('bypass_reason', ''),
+                                              'desperation_rung': _drung, 'active_autotune': _aaut, 'terminated': _f_st or '', 'trajectory_iptm': _ei(_m_snap),
+                                              'accepted_count': _acc_from, 'accepted_iptms': _acc_iptms, 'best_accepted_iptm': max(_acc_iptms) if _acc_iptms else None,
+                                              'design_s': _delap, 'refold_s': _refold_s, 'compiled': bool(_cf), 'stage_durations_s': _ee.get('stage_durations_s', {}), 'shadow': _ee.get('shadow'),
+                                          })
+                                      if _discard:
+                                          discard_trajectory_structures(_td)
+                                      if _wf_settings.get('archive_trajectories'):
+                                          archive_trajectory_folder(_td)
+                              except BaseException:
+                                  for _ri, _rr in _wf_pooled_res.items():
+                                      if _ri not in _consumed_bg:
+                                          try:
+                                              _mpnn_stage_bg.commit_pooled_redesign_result(_wf_pooled_reqs[_ri], _rr, allow_writes=False)
+                                          except Exception:
+                                              pass
+                                  raise
+                              finally:
+                                  for _tf in _wf_traj_futs.values():
+                                      try:
+                                          _tf.result()
+                                      except Exception:
+                                          pass
+                                  for _s in _wf_slots:
+                                      campaign_progress.finish_trajectory(_s['trajectory_number'], committed=bool(_s.get('committed', False)))
+
+                          postdesign_overlap.close(drain=True)
+                          # Transfer ownership only after submit() succeeds so any submit failure
+                          # or KeyboardInterrupt releases unsubmitted claims cleanly exactly once.
+                          wave_finalizer.submit(_finalize_wave_bg)
+                          batch_slots_handed_off = True
+                          pooled_consumed.update(_wf_pooled_res.keys())
+                          continue
+                      for slot_idx, slot in enumerate(batch_slots):
+                        trajectory_number = slot['trajectory_number']
+                        design_settings = slot['design_settings']
+                        drawn = slot['drawn']
+                        identity = slot['identity']
+                        name = slot['name']
+                        trajectory_directory = slot['trajectory_directory']
+                        compiled_fresh = slot['compiled_fresh']
+                        desperation_rung = slot['desperation_rung']
+                        active_autotune = slot['active_autotune']
+                        design_started = slot['design_started']
+                        design_elapsed_s = slot['design_elapsed_s']
+                        protein_states, predictions, failed_stage, ee_info = slot['result']
+                        if 'batch_item' in slot:
+                            # Restore each batched trajectory's independent RNG key before
+                            # serial MPNN redesign and AF2 validation (matches serial T=1).
+                            slot_key = slot['trajectory_random_key']
+                            for prediction_model in (alphafold_model, validation_model, mpnn_model):
+                                if prediction_model is not None:
+                                    prediction_model.key = slot_key
+                        target_order = weighted_target_order(design_settings.prepared_states)
+                        traj_metrics_future = pre_traj_metrics_futures.pop(slot_idx, None)
+                        save_design_traj = bool(settings.get('save_design_trajectory') and predictions)
+                        if traj_metrics_future is not None:
+                            metrics = {}
+                        elif (
+                            cpu_post is not None
+                            and cpu_post.cpu_device is not None
+                            and failed_stage is None
+                            and mpnn_model is not None
+                        ):
+                            np_states, np_preds = snapped_slots.get(slot_idx) or _snapshot_to_numpy_many(protein_states, predictions)
+                            ds_snap, tdir_snap, rchains_snap = design_settings, trajectory_directory, receptor_chains
+
+                            def _score_and_write_trajectory():
+                                scored = scored_trajectory_metrics(ds_snap, np_states, np_preds)
+                                if save_design_traj:
+                                    write_trajectory_design(ds_snap, np_states, np_preds, tdir_snap, rchains_snap)
+                                return scored
+
+                            traj_metrics_future = cpu_post.submit_compute(_score_and_write_trajectory)
+                            metrics = {}
+                        else:
+                            metrics = scored_trajectory_metrics(design_settings, protein_states, predictions) if failed_stage is None else {}
                             if save_design_traj:
-                                write_trajectory_design(ds_snap, np_states, np_preds, tdir_snap, rchains_snap)
-                            return scored
-
-                        traj_metrics_future = cpu_post.submit_compute(_score_and_write_trajectory)
-                        metrics = {}
-                    else:
-                        metrics = scored_trajectory_metrics(design_settings, protein_states, predictions) if failed_stage is None else {}
-                        if save_design_traj:
-                            write_trajectory_design(design_settings, protein_states, predictions, trajectory_directory, receptor_chains)
-                    ee_requested = ee_info.get('requested_mode', 'off')
-                    ee_row_fields = {}
-                    if ee_requested != 'off':
-                        ee_val = ee_info.get('value')
-                        ee_thr = ee_info.get('threshold')
-                        ee_row_fields = {
-                            'early_exit_requested': ee_requested,
-                            'early_exit_effective': ee_info.get('effective_mode', ''),
-                            'early_exit_bypass_reason': ee_info.get('bypass_reason', ''),
-                            'early_exit_gate': ee_info.get('gate', ''),
-                            'early_exit_value': '' if ee_val is None else f'{ee_val:.6f}',
-                            'early_exit_threshold': '' if ee_thr is None else f'{ee_thr:g}',
-                        }
-                    accepted_from_trajectory = 0
-                    refold_elapsed_s = 0.0
-                    accepted_raw_iptms: list[float] = []
-                    accepted_names: list[str] = []
-                    quota_met = len(batch_slots) > 1 and campaign_progress.campaign_status()[0] >= requested_designs
-                    if failed_stage is None and mpnn_model is not None and not quota_met:
-                        if _apple.is_metal_backend():
-                            _apple.maybe_clear_metal_cache(force=False)
-                        refold_started = time.time()
-                        print(binder_optimization(settings.get('sequence_candidates', DEFAULT_SETTINGS['sequence_candidates'])), flush=True)
-                        primary_target = next((name_ for name_ in target_state_names(design_settings) if name_ in predictions), primary_target_state(protein_states))
-                        binder_chains = design_settings.binder_chains
-                        binder_chain = design_settings.designed_binder_chain
-                        binder_alone_complex = predictions[BINDER_ALONE].protein_complex if BINDER_ALONE in predictions else None
-                        framed_states = states_holding_the_frame({name_: complex_ for name_, complex_ in protein_states.items() if name_ != BINDER_ALONE}, frame_holding_target(design_settings), target_chain_prefix)
-                        validated_binders = redesign_and_validate_binders(predictions[primary_target].protein_complex, validation_model, mpnn_model, design_settings, validation_models, binder=binder_chain, target=f'{target_chain_prefix}_{primary_target}', prediction_state=primary_target, target_states=validation_target_states(design_settings, {name_: protein_complex for name_, protein_complex in protein_states.items() if name_ != BINDER_ALONE}, drawn['trajectory_seed']), predicted_states={name_: prediction.protein_complex for name_, prediction in predictions.items() if name_ != BINDER_ALONE}, multi_chain_binder=binder_chains if design_settings.binder.copies > 1 and design_settings.oligomer_tie == 'symmetric' else (), binder_alone_complex=binder_alone_complex, design_pae=predictions[primary_target].metrics.get('pae'), trajectory_seed=drawn['trajectory_seed'], design=name, design_hash=identity, candidates_csv=candidates_csv, project_folder=project_folder)
-                        refold_elapsed_s = time.time() - refold_started
-                        if _apple.is_metal_backend():
-                            _apple.maybe_clear_metal_cache(force=False)
-                        # Resolve background trajectory scoring/CIF write AFTER MPNN+AF2 validation
-                        # (preserving full CPU/GPU overlap) and BEFORE committing accepted candidates
-                        # so a background metric/CIF error can never leave accepted rows orphaned.
+                                write_trajectory_design(design_settings, protein_states, predictions, trajectory_directory, receptor_chains)
+                        ee_requested = ee_info.get('requested_mode', 'off')
+                        ee_row_fields = {}
+                        if ee_requested != 'off':
+                            ee_val = ee_info.get('value')
+                            ee_thr = ee_info.get('threshold')
+                            ee_row_fields = {
+                                'early_exit_requested': ee_requested,
+                                'early_exit_effective': ee_info.get('effective_mode', ''),
+                                'early_exit_bypass_reason': ee_info.get('bypass_reason', ''),
+                                'early_exit_gate': ee_info.get('gate', ''),
+                                'early_exit_value': '' if ee_val is None else f'{ee_val:.6f}',
+                                'early_exit_threshold': '' if ee_thr is None else f'{ee_thr:g}',
+                            }
+                        refold_elapsed_s = 0.0
+                        prepared_candidates: list[dict] = []
+                        primary_target = None
+                        extract_shadow_iptm = None
+                        quota_met = len(batch_slots) > 1 and campaign_progress.campaign_status()[0] >= requested_designs
+                        if slot_idx in pooled_results_by_idx:
+                            from bindcraft import MPNN_stage as _mpnn_stage
+                            postdesign_overlap.drain_previous()
+                            quota_met = len(batch_slots) > 1 and campaign_progress.campaign_status()[0] >= requested_designs
+                            p_req = pooled_reqs_by_idx[slot_idx]
+                            p_res = pooled_results_by_idx[slot_idx]
+                            pooled_consumed.add(slot_idx)
+                            if quota_met:
+                                _mpnn_stage.commit_pooled_redesign_result(p_req, p_res, allow_writes=False)
+                                validated_binders = []
+                            else:
+                                validated_binders = _mpnn_stage.commit_pooled_redesign_result(p_req, p_res, allow_writes=True)
+                                refold_elapsed_s = p_res.refold_elapsed_s
+                            primary_target = p_req.prediction_state
+                            binder_chain = p_req.binder
+                            binder_alone_complex = p_req.binder_alone_complex
+                            framed_states = states_holding_the_frame({name_: complex_ for name_, complex_ in protein_states.items() if name_ != BINDER_ALONE}, frame_holding_target(design_settings), target_chain_prefix)
+                            if not quota_met:
+                                if traj_metrics_future is not None:
+                                    metrics = traj_metrics_future.result()
+                                    traj_metrics_future = None
+                                if ee_requested == 'shadow':
+                                    from bindcraft.early_exit import extract_single_target_iptm as extract_shadow_iptm
+                        elif failed_stage is None and mpnn_model is not None and not quota_met:
+                            if metal_engine.is_metal_backend():
+                                metal_engine.maybe_clear_metal_cache(force=False)
+                            refold_started = time.time()
+                            print(binder_optimization(settings.get('sequence_candidates', DEFAULT_SETTINGS['sequence_candidates'])), flush=True)
+                            primary_target = next((name_ for name_ in target_state_names(design_settings) if name_ in predictions), primary_target_state(protein_states))
+                            binder_chains = design_settings.binder_chains
+                            binder_chain = design_settings.designed_binder_chain
+                            binder_alone_complex = predictions[BINDER_ALONE].protein_complex if BINDER_ALONE in predictions else None
+                            framed_states = states_holding_the_frame({name_: complex_ for name_, complex_ in protein_states.items() if name_ != BINDER_ALONE}, frame_holding_target(design_settings), target_chain_prefix)
+                            with _drain_before_mpnn_durable_writes(postdesign_overlap):
+                                validated_binders = redesign_and_validate_binders(predictions[primary_target].protein_complex, validation_model, mpnn_model, design_settings, validation_models, binder=binder_chain, target=f'{target_chain_prefix}_{primary_target}', prediction_state=primary_target, target_states=validation_target_states(design_settings, {name_: protein_complex for name_, protein_complex in protein_states.items() if name_ != BINDER_ALONE}, drawn['trajectory_seed']), predicted_states={name_: prediction.protein_complex for name_, prediction in predictions.items() if name_ != BINDER_ALONE}, multi_chain_binder=binder_chains if design_settings.binder.copies > 1 and design_settings.oligomer_tie == 'symmetric' else (), binder_alone_complex=binder_alone_complex, design_pae=predictions[primary_target].metrics.get('pae'), trajectory_seed=drawn['trajectory_seed'], design=name, design_hash=identity, candidates_csv=candidates_csv, project_folder=project_folder)
+                            refold_elapsed_s = time.time() - refold_started
+                            if metal_engine.is_metal_backend():
+                                metal_engine.maybe_clear_metal_cache(force=False)
+                            # Resolve background trajectory scoring/CIF write AFTER MPNN+AF2 validation
+                            # (preserving full CPU/GPU overlap) and BEFORE committing accepted candidates
+                            # so a background metric/CIF error can never leave accepted rows orphaned.
+                            if traj_metrics_future is not None:
+                                metrics = traj_metrics_future.result()
+                                traj_metrics_future = None
+                            if ee_requested == 'shadow':
+                                from bindcraft.early_exit import extract_single_target_iptm as extract_shadow_iptm
+                        else:
+                            validated_binders = []
+                        if (slot_idx in pooled_results_by_idx or (failed_stage is None and mpnn_model is not None)) and not quota_met:
+                            # Compute all JAX-touching helpers and snapshot arrays to NumPy on the main
+                            # thread so the background overlap executor performs strictly pure-CPU I/O.
+                            for candidate_index, validated_binder in enumerate(validated_binders):
+                                candidate_name = f'{name}_seq{candidate_index}'
+                                relaxed_complex = relaxed_accepted_design(validated_binder, primary_target, candidate_name, settings) if settings.get('relax_accepted_designs') else None
+                                primary_complex = validated_binder.predictions[primary_target].protein_complex
+                                candidate_metadata = structure_metadata(campaign_label(settings), {**validated_binder.metrics, **model_score_stamp(validated_binder.model_metrics)}, design_settings, **{**designed_span_stamp(primary_complex, receptor_chains), **(metadata or {}), 'design': candidate_name, 'design_hash': identity, 'validation_models': ' '.join(validation_models), **reprediction_facts(mpnn_model, validation_model), **drawn_weight_stamp(drawn)})
+                                state_suffixes = accepted_state_suffixes(design_settings.prepared_states, validated_binder.predictions)
+                                cif_writes: list[tuple] = []
+                                primary_cif = os.path.join(accepted_dir, f'{candidate_name}{state_suffixes[primary_target]}.cif')
+                                cif_writes.append((
+                                    _snapshot_to_numpy(primary_complex),
+                                    primary_cif,
+                                    _snapshot_to_numpy(validated_binder.predictions[primary_target].metrics.get('plddt')),
+                                    {**candidate_metadata, 'state': primary_target},
+                                    _snapshot_to_numpy(residue_confidence_tracks(validated_binder.predictions, primary_target, binder_chain, f'{target_chain_prefix}_{primary_target}')),
+                                ))
+                                #for multitargeting and detargeting
+                                for target_state in validated_binder.predictions:
+                                    if target_state in (primary_target, BINDER_ALONE):
+                                        continue
+                                    state_complex = validated_binder.predictions[target_state].protein_complex
+                                    state_cif = os.path.join(accepted_dir, f'{candidate_name}{state_suffixes[target_state]}.cif')
+                                    aligned_state = state_complex if target_state in framed_states else superposed_on_binder(state_complex, primary_complex)
+                                    cif_writes.append((
+                                        _snapshot_to_numpy(aligned_state),
+                                        state_cif,
+                                        _snapshot_to_numpy(validated_binder.predictions[target_state].metrics.get('plddt')),
+                                        {**candidate_metadata, 'state': target_state},
+                                        _snapshot_to_numpy(residue_confidence_tracks(validated_binder.predictions, target_state, binder_chain, f'{target_chain_prefix}_{target_state}')),
+                                    ))
+                                #conformational switching case
+                                if binder_alone_complex is not None and settings.get('save_binder_monomers', True):
+                                    monomer_cif = os.path.join(accepted_dir, f'{candidate_name}_monomer.cif')
+                                    cif_writes.append((
+                                        _snapshot_to_numpy(superposed_on_binder(validated_binder.predictions[BINDER_ALONE].protein_complex, primary_complex)),
+                                        monomer_cif,
+                                        _snapshot_to_numpy(validated_binder.predictions[BINDER_ALONE].metrics.get('plddt')),
+                                        candidate_metadata,
+                                        _snapshot_to_numpy(residue_confidence_tracks(validated_binder.predictions, BINDER_ALONE, binder_chain)),
+                                    ))
+                                #relaxation case
+                                if relaxed_complex is not None:
+                                    relaxed_cif = os.path.join(relaxed_dir, f'{candidate_name}{state_suffixes[primary_target]}.cif')
+                                    cif_writes.append((
+                                        _snapshot_to_numpy(relaxed_complex),
+                                        relaxed_cif,
+                                        _snapshot_to_numpy(validated_binder.predictions[primary_target].metrics.get('plddt')),
+                                        {**candidate_metadata, 'state': primary_target},
+                                        _snapshot_to_numpy(residue_confidence_tracks(validated_binder.predictions, primary_target, binder_chain, f'{target_chain_prefix}_{primary_target}')),
+                                    ))
+                                accepted_seq_report = design_sequence_report(validated_binder.predictions, prediction_state=primary_target, binder=binder_chain, target=f'{target_chain_prefix}_{primary_target}', receptor_chains=receptor_chains)
+                                cand_len = binder_protomer_length(primary_complex, binder_chain)
+                                cand_metrics = _snapshot_to_numpy(dict(validated_binder.metrics))
+                                prepared_candidates.append({
+                                    'candidate_name': candidate_name,
+                                    'length': cand_len,
+                                    'metrics': cand_metrics,
+                                    'seq_report': accepted_seq_report,
+                                    'cif_writes': cif_writes,
+                                })
                         if traj_metrics_future is not None:
                             metrics = traj_metrics_future.result()
                             traj_metrics_future = None
-                        extract_shadow_iptm = None
-                        if ee_requested == 'shadow':
-                            from bindcraft.early_exit import extract_single_target_iptm as extract_shadow_iptm
-                        for candidate_index, validated_binder in enumerate(validated_binders):
-                            candidate_name = f'{name}_seq{candidate_index}'
-                            relaxed_complex = relaxed_accepted_design(validated_binder, primary_target, candidate_name, settings) if settings.get('relax_accepted_designs') else None
-                            primary_complex = validated_binder.predictions[primary_target].protein_complex
-                            candidate_metadata = structure_metadata(campaign_label(settings), {**validated_binder.metrics, **model_score_stamp(validated_binder.model_metrics)}, design_settings, **{**designed_span_stamp(primary_complex, receptor_chains), **(metadata or {}), 'design': candidate_name, 'design_hash': identity, 'validation_models': ' '.join(validation_models), **reprediction_facts(mpnn_model, validation_model), **drawn_weight_stamp(drawn)})
-                            state_suffixes = accepted_state_suffixes(design_settings.prepared_states, validated_binder.predictions)
-                            written_files: list[str] = []
-                            primary_cif = os.path.join(accepted_dir, f'{candidate_name}{state_suffixes[primary_target]}.cif')
-                            write_structure(primary_complex, primary_cif, plddt=validated_binder.predictions[primary_target].metrics.get('plddt'), metadata={**candidate_metadata, 'state': primary_target}, residue_metrics=residue_confidence_tracks(validated_binder.predictions, primary_target, binder_chain, f'{target_chain_prefix}_{primary_target}'), receptor_chains=receptor_chains)
-                            written_files.append(primary_cif)
-                            #for multitargeting and detargeting
-                            for target_state in validated_binder.predictions:
-                                if target_state in (primary_target, BINDER_ALONE):
+                        slot_metrics_snap = _snapshot_to_numpy(metrics) if metrics else {}
+                        slot_ee_info = dict(ee_info)
+                        slot_ee_row_fields = dict(ee_row_fields)
+                        slot_meta = dict(metadata) if metadata else {}
+                        slot_target_order = target_order
+                        slot_is_batched = 'batch_item' in slot
+                        slot_save_failed = bool(settings.get('save_failed_trajectories', True))
+                        slot_archive = bool(settings.get('archive_trajectories'))
+                        slot_use_mol1 = bool(settings.get('mol1'))
+                        slot_accepted_names: list[str] = []
+
+                        def _commit_slot_pure_cpu(
+                            _slot=slot,
+                            _name=name,
+                            _traj_num=trajectory_number,
+                            _drawn_len=drawn['binder_length'],
+                            _identity=identity,
+                            _rt_fp=rt_fp,
+                            _failed_stage=failed_stage,
+                            _autotuned=autotuned,
+                            _ee_requested=ee_requested,
+                            _ee_row_fields=slot_ee_row_fields,
+                            _ee_info=slot_ee_info,
+                            _drawn=dict(drawn),
+                            _metrics=slot_metrics_snap,
+                            _design_started=design_started,
+                            _design_elapsed_s=design_elapsed_s,
+                            _refold_elapsed_s=refold_elapsed_s,
+                            _compiled_fresh=compiled_fresh,
+                            _meta=slot_meta,
+                            _target_order=slot_target_order,
+                            _tdir=trajectory_directory,
+                            _accepted_dir=accepted_dir,
+                            _rchains=receptor_chains,
+                            _cands=prepared_candidates,
+                            _extract_shadow_iptm=extract_shadow_iptm,
+                            _is_batched=slot_is_batched,
+                            _desperation_rung=desperation_rung,
+                            _active_autotune=active_autotune,
+                            _save_failed=slot_save_failed,
+                            _archive=slot_archive,
+                            _out_accepted=slot_accepted_names,
+                        ):
+                            nonlocal accepted_design_count
+                            accepted_from_trajectory = 0
+                            accepted_raw_iptms: list[float] = []
+                            for cand in _cands:
+                                candidate_name = cand['candidate_name']
+                                written_files: list[str] = []
+                                _parallel_write_structures(cand['cif_writes'], _rchains)
+                                written_files = [c_path for _, c_path, _, _, _ in cand['cif_writes']]
+                                copied_anim = _copy_trajectory_animation(_tdir, os.path.join(_accepted_dir, f'{candidate_name}.html'))
+                                if copied_anim:
+                                    written_files.append(copied_anim)
+                                accepted_seq_report = cand['seq_report']
+                                accepted_out_hash = output_hash(accepted_seq_report.get('Binder_Sequence', ''), cand['metrics'])
+                                accepted_row = target_ordered_row({'design': candidate_name, 'length': cand['length'], 'hash': _identity, 'runtime_fingerprint': _rt_fp, 'output_hash': accepted_out_hash, **cand['metrics'], **accepted_seq_report, **_meta}, _target_order)
+                                new_accepted_count = campaign_progress.commit_accepted_design(accepted_row)
+                                if new_accepted_count is None:
+                                    for extra_path in written_files:
+                                        try:
+                                            os.unlink(extra_path)
+                                        except OSError:
+                                            pass
+                                    if campaign_progress.last_commit_reject_reason == 'quota':
+                                        break
                                     continue
-                                state_complex = validated_binder.predictions[target_state].protein_complex
-                                state_cif = os.path.join(accepted_dir, f'{candidate_name}{state_suffixes[target_state]}.cif')
-                                write_structure(state_complex if target_state in framed_states else superposed_on_binder(state_complex, primary_complex), state_cif, plddt=validated_binder.predictions[target_state].metrics.get('plddt'), metadata={**candidate_metadata, 'state': target_state}, residue_metrics=residue_confidence_tracks(validated_binder.predictions, target_state, binder_chain, f'{target_chain_prefix}_{target_state}'), receptor_chains=receptor_chains)
-                                written_files.append(state_cif)
-                            #conformational switching case
-                            if binder_alone_complex is not None and settings.get('save_binder_monomers', True):
-                                monomer_cif = os.path.join(accepted_dir, f'{candidate_name}_monomer.cif')
-                                write_structure(superposed_on_binder(validated_binder.predictions[BINDER_ALONE].protein_complex, primary_complex), monomer_cif, plddt=validated_binder.predictions[BINDER_ALONE].metrics.get('plddt'), metadata=candidate_metadata, residue_metrics=residue_confidence_tracks(validated_binder.predictions, BINDER_ALONE, binder_chain), receptor_chains=receptor_chains)
-                                written_files.append(monomer_cif)
-                            #relaxation case
-                            if relaxed_complex is not None:
-                                relaxed_cif = os.path.join(relaxed_dir, f'{candidate_name}{state_suffixes[primary_target]}.cif')
-                                write_structure(relaxed_complex, relaxed_cif, plddt=validated_binder.predictions[primary_target].metrics.get('plddt'), metadata={**candidate_metadata, 'state': primary_target}, residue_metrics=residue_confidence_tracks(validated_binder.predictions, primary_target, binder_chain, f'{target_chain_prefix}_{primary_target}'), receptor_chains=receptor_chains)
-                                written_files.append(relaxed_cif)
-                            copied_anim = copy_trajectory_animation(trajectory_directory, os.path.join(accepted_dir, f'{candidate_name}.html'))
-                            if copied_anim:
-                                written_files.append(copied_anim)
-                            accepted_seq_report = design_sequence_report(validated_binder.predictions, prediction_state=primary_target, binder=binder_chain, target=f'{target_chain_prefix}_{primary_target}', receptor_chains=receptor_chains)
-                            accepted_out_hash = output_hash(accepted_seq_report.get('Binder_Sequence', ''), validated_binder.metrics)
-                            accepted_row = target_ordered_row({'design': candidate_name, 'length': binder_protomer_length(primary_complex, binder_chain), 'hash': identity, 'runtime_fingerprint': rt_fp, 'output_hash': accepted_out_hash, **validated_binder.metrics, **accepted_seq_report, **(metadata or {})}, weighted_target_order(design_settings.prepared_states))
-                            new_accepted_count = campaign_progress.commit_accepted_design(accepted_row)
-                            if new_accepted_count is None:
-                                for extra_path in written_files:
-                                    try:
-                                        os.unlink(extra_path)
-                                    except OSError:
-                                        pass
-                                if campaign_progress.last_commit_reject_reason == 'quota':
+                                accepted_design_count = new_accepted_count
+                                accepted_from_trajectory += 1
+                                if _extract_shadow_iptm is not None:
+                                    raw_ip = _extract_shadow_iptm(cand['metrics'])
+                                    if raw_ip is not None:
+                                        accepted_raw_iptms.append(raw_ip)
+                                _out_accepted.append(candidate_name)
+                                if accepted_design_count >= requested_designs:
                                     break
-                                continue
-                            accepted_design_count = new_accepted_count
-                            accepted_from_trajectory += 1
-                            if extract_shadow_iptm is not None:
-                                raw_ip = extract_shadow_iptm(validated_binder.metrics)
-                                if raw_ip is not None:
-                                    accepted_raw_iptms.append(raw_ip)
-                            accepted_names.append(candidate_name)
-                            if accepted_design_count >= requested_designs:
-                                break
-                    if traj_metrics_future is not None:
-                        metrics = traj_metrics_future.result()
+                            trajectory_row = target_ordered_row({'design': _name, 'trajectory': _traj_num, 'length': _drawn_len, 'hash': _identity, 'runtime_fingerprint': _rt_fp, 'output_hash': output_hash(_metrics.get('Binder_Sequence', ''), _metrics, terminated=_failed_stage or ''), 'terminated': _failed_stage or '', 'autotuned': _autotuned, **_ee_row_fields, **drawn_weight_stamp(_drawn), **_metrics, 'Timing': timing_stamp(worker=os.environ.get('BINDCRAFT_WORKER_ID', '0'), start=_design_started, design=_design_elapsed_s, compiled=int(_compiled_fresh)), **_meta}, _target_order)
+                            # Commit the trajectory row AFTER redesign & accepted promotion finish so a crash during
+                            # redesign reclaims the trajectory budget instead of falsely marking the trajectory complete.
+                            append_campaign_metrics(trajectories_csv, trajectory_row)
+                            # Mark committed immediately after the durable trajectory CSV write so a later
+                            # shadow/discard/archive error cannot cause finish_trajectory to double-reclaim it.
+                            _slot['committed'] = True
+                            if _is_batched:
+                                print(f'batched slot done: trajectory={_traj_num} design_s={_design_elapsed_s:.3f} refold_s={_refold_elapsed_s:.3f}', flush=True)
+                            should_discard = not accepted_from_trajectory and not _save_failed
+                            shadow_payload = None
+                            if _ee_requested == 'shadow':
+                                from bindcraft.early_exit import EARLY_EXIT_POLICY_VERSION, extract_single_target_iptm as _extract_iptm
+                                shadow_payload = {
+                                    'policy_version': EARLY_EXIT_POLICY_VERSION,
+                                    'design': _name,
+                                    'hash': _identity,
+                                    'trajectory': _traj_num,
+                                    'length': int(_drawn_len),
+                                    'modality_family': _ee_info.get('modality_family', ''),
+                                    'early_exit_requested': _ee_requested,
+                                    'early_exit_effective': _ee_info.get('effective_mode', ''),
+                                    'early_exit_bypass_reason': _ee_info.get('bypass_reason', ''),
+                                    'desperation_rung': _desperation_rung,
+                                    'active_autotune': _active_autotune,
+                                    'terminated': _failed_stage or '',
+                                    'trajectory_iptm': _extract_iptm(_metrics),
+                                    'accepted_count': accepted_from_trajectory,
+                                    'accepted_iptms': accepted_raw_iptms,
+                                    'best_accepted_iptm': max(accepted_raw_iptms) if accepted_raw_iptms else None,
+                                    'design_s': _design_elapsed_s,
+                                    'refold_s': _refold_elapsed_s,
+                                    'compiled': bool(_compiled_fresh),
+                                    'stage_durations_s': _ee_info.get('stage_durations_s', {}),
+                                    'shadow': _ee_info.get('shadow'),
+                                }
+                            if shadow_payload is not None or should_discard or _archive:
+                                if shadow_payload is not None:
+                                    from bindcraft.early_exit import append_shadow_record
+                                    append_shadow_record(project_folder, shadow_payload)
+                                if should_discard:
+                                    discard_trajectory_structures(_tdir)
+                                if _archive:
+                                    archive_trajectory_folder(_tdir)
+
+                        postdesign_overlap.submit(slot, _commit_slot_pure_cpu)
+                        if not postdesign_overlap.enabled or slot_use_mol1:
+                            postdesign_overlap.drain_previous()
+                            trajectory_committed = bool(slot.get('committed', False))
+                            if slot_accepted_names and slot_use_mol1:
+                                _score_newly_accepted_mol1(project_folder, slot_accepted_names, settings, bg_compiler, catchup_queue=mol1_catchup_queue)
+                      postdesign_overlap.close(drain=True)
+                      if batch_slots:
+                          trajectory_committed = bool(batch_slots[-1].get('committed', False))
+                    except BaseException:
+                        traj_exc_active = True
+                        postdesign_overlap.close(drain=False)
+                        if pooled_results_by_idx:
+                            from bindcraft import MPNN_stage as _mpnn_stage
+                            for rem_idx, rem_res in pooled_results_by_idx.items():
+                                if rem_idx not in pooled_consumed:
+                                    try:
+                                        _mpnn_stage.commit_pooled_redesign_result(pooled_reqs_by_idx[rem_idx], rem_res, allow_writes=False)
+                                    except Exception:
+                                        pass
+                        raise
+                else:
+                    pooled_post_results = None
+                    use_pooled_tpu_wave = False
+                    if (
+                        len(batch_slots) > 1
+                        and mpnn_model is not None
+                        and fast_kernels_on
+                        and campaign_progress.campaign_status()[0] < requested_designs
+                    ):
+                        from bindcraft import _tpu_batched_design as _tbd_pv
+                        from bindcraft._engine import tpu as _atpu_pv
+                        if _atpu_pv.is_tpu_backend() and _tbd_pv.pooled_post_val_enabled():
+                            use_pooled_tpu_wave = True
+                            wave_finalizer.drain()
+                            pooled_specs = []
+                            save_design_traj_pv = bool(settings.get('save_design_trajectory'))
+                            for s_idx, pv_slot in enumerate(batch_slots):
+                                pv_ps, pv_pr, pv_fail, _pv_ee = pv_slot['result']
+                                if pv_fail is not None:
+                                    continue
+                                pv_ds = pv_slot['design_settings']
+                                pv_drawn = pv_slot['drawn']
+                                pv_tdir = pv_slot['trajectory_directory']
+                                if cpu_post is not None and cpu_post.cpu_device is not None:
+                                    pv_np_s, pv_np_p = _snapshot_to_numpy(pv_ps), _snapshot_to_numpy(pv_pr)
+                                    def _pv_score_write(_ds=pv_ds, _s=pv_np_s, _p=pv_np_p, _td=pv_tdir, _rc=receptor_chains, _sd=save_design_traj_pv and bool(pv_pr)):
+                                        sc_m = scored_trajectory_metrics(_ds, _s, _p)
+                                        if _sd:
+                                            write_trajectory_design(_ds, _s, _p, _td, _rc)
+                                        return sc_m
+                                    pv_slot['_pre_scored'] = (cpu_post.submit_compute(_pv_score_write), {})
+                                else:
+                                    pv_m = scored_trajectory_metrics(pv_ds, pv_ps, pv_pr)
+                                    if save_design_traj_pv and pv_pr:
+                                        write_trajectory_design(pv_ds, pv_ps, pv_pr, pv_tdir, receptor_chains)
+                                    pv_slot['_pre_scored'] = (None, pv_m)
+                                pv_primary = next((nm for nm in target_state_names(pv_ds) if nm in pv_pr), primary_target_state(pv_ps))
+                                pv_ba = pv_pr[BINDER_ALONE].protein_complex if BINDER_ALONE in pv_pr else None
+                                pv_bcs = pv_ds.binder_chains
+                                pooled_specs.append(_tbd_pv.PooledSlotSpec(
+                                    slot_index=s_idx,
+                                    protein_complex=pv_pr[pv_primary].protein_complex,
+                                    design_settings=pv_ds,
+                                    validation_models=tuple(validation_models),
+                                    trajectory_random_key=pv_slot['trajectory_random_key'],
+                                    binder=pv_ds.designed_binder_chain,
+                                    target=f'{target_chain_prefix}_{pv_primary}',
+                                    prediction_state=pv_primary,
+                                    target_states=validation_target_states(pv_ds, {nm: c for nm, c in pv_ps.items() if nm != BINDER_ALONE}, pv_drawn['trajectory_seed']),
+                                    predicted_states={nm: p.protein_complex for nm, p in pv_pr.items() if nm != BINDER_ALONE},
+                                    multi_chain_binder=pv_bcs if pv_ds.binder.copies > 1 and pv_ds.oligomer_tie == 'symmetric' else (),
+                                    binder_alone_complex=pv_ba,
+                                    design_pae=pv_pr[pv_primary].metrics.get('pae'),
+                                    trajectory_seed=pv_drawn['trajectory_seed'],
+                                    design=pv_slot['name'],
+                                    design_hash=pv_slot['identity'],
+                                    candidates_csv=candidates_csv,
+                                    project_folder=project_folder,
+                                ))
+                            if len(pooled_specs) > 1:
+                                pooled_post_results = _tbd_pv.redesign_and_validate_binder_batch(pooled_specs, validation_model, mpnn_model)
+                    else:
+                        wave_finalizer.drain()
+                    _wf_accepted_now = 0
+                    _wf_completed_now = 0
+                    _wf_in_flight_now = 0
+                    _wf_reviewed = 0
+                    if use_pooled_tpu_wave and wave_finalizer.enabled and len(batch_slots) > 1:
+                        with campaign_progress.locked_progress() as _wf_state:
+                            _wf_accepted_now = int(_wf_state['accepted'])
+                            _wf_completed_now = int(_wf_state['completed'])
+                            _wf_in_flight_now = len(_wf_state['active'])
+                            _wf_reviewed = int((_wf_state.get('autotune') or {}).get('reviewed', 0))
+                    _wf_surviving_idxs = [
+                        _i for _i, _sl in enumerate(batch_slots)
+                        if _sl['result'][2] is None and mpnn_model is not None
+                    ]
+                    _wf_all_survivors_pooled = (
+                        (not _wf_surviving_idxs)
+                        or (pooled_post_results is not None and all(_i in pooled_post_results for _i in _wf_surviving_idxs))
+                    )
+                    _wf_is_shared = _is_gpu_shared() or (design_worker_index() is not None)
+                    _wf_wave_max = sum(
+                        len(pooled_post_results[_i][0])
+                        for _i in _wf_surviving_idxs
+                        if pooled_post_results is not None and _i in pooled_post_results
+                    )
+                    _wf_desp_thr = int(settings.get('desperation_trajectories', 750))
+                    _defer_wave = can_overlap_wave_finalize(
+                        enabled=wave_finalizer.enabled,
+                        batch_size=len(batch_slots),
+                        use_pooled_wave=use_pooled_tpu_wave,
+                        accepted_now=_wf_accepted_now,
+                        wave_max_possible=_wf_wave_max,
+                        requested_designs=requested_designs,
+                        has_remaining_budget=campaign_progress.has_remaining_budget(),
+                        all_survivors_pooled=_wf_all_survivors_pooled,
+                        is_shared_campaign=_wf_is_shared,
+                        use_mol1=bool(settings.get('mol1')),
+                        relax_accepted=bool(settings.get('relax_accepted_designs')),
+                        autotune_might_trigger=bool(autotune) and ((_wf_completed_now + len(batch_slots) - _wf_reviewed) >= 10),
+                        desperation_might_trigger=bool(settings.get('desperation', DEFAULT_SETTINGS['desperation'])) and not bool(settings.get('trajectory_only')) and ((_wf_completed_now + _wf_in_flight_now) >= _wf_desp_thr),
+                    )
+                    if _defer_wave:
+                        # Snapshot all JAX arrays & compute JAX helpers on the main thread so
+                        # _CrossWaveFinalizer executes strictly pure CPU scoring/CIF/CSV/archive I/O.
+                        _wf_items: list[dict] = []
+                        _wf_meta = dict(metadata) if metadata else {}
+                        _wf_settings = dict(settings)
+                        _wf_rt_fp = rt_fp
+                        _wf_rchains = receptor_chains
+                        _wf_tprefix = target_chain_prefix
+                        _wf_accepted_dir = accepted_dir
+                        _wf_trajectories_csv = trajectories_csv
+                        _wf_project_folder = project_folder
+                        _wf_validation_models = tuple(validation_models)
+                        _wf_validation_model = validation_model
+                        _wf_mpnn_model = mpnn_model
+                        _wf_requested_designs = requested_designs
+                        _wf_save_design_traj = bool(settings.get('save_design_trajectory'))
+                        for _s_idx, _slot in enumerate(batch_slots):
+                            _ds = _slot['design_settings']
+                            _dr = _slot['drawn']
+                            _nm = _slot['name']
+                            _id = _slot['identity']
+                            _p_st, _p_pr, _f_st, _ee = _slot['result']
+                            _np_st = _snapshot_to_numpy(_p_st)
+                            _np_pr = _snapshot_to_numpy(_p_pr)
+                            _pre_fut, _pre_m = _slot.pop('_pre_scored', (None, {}))
+                            _cands_bg: list[dict] = []
+                            _refold_s = 0.0
+                            if pooled_post_results is not None and _s_idx in pooled_post_results:
+                                _vb, _refold_s = pooled_post_results[_s_idx]
+                                _pt = next((nm_ for nm_ in target_state_names(_ds) if nm_ in _p_pr), primary_target_state(_p_st))
+                                _bc = _ds.designed_binder_chain
+                                _ba = _p_pr[BINDER_ALONE].protein_complex if BINDER_ALONE in _p_pr else None
+                                _fs = states_holding_the_frame({k_: v_ for k_, v_ in _p_st.items() if k_ != BINDER_ALONE}, frame_holding_target(_ds), _wf_tprefix)
+                                for _ci, _vbi in enumerate(_vb):
+                                    _cn = f'{_nm}_seq{_ci}'
+                                    _pc = _vbi.predictions[_pt].protein_complex
+                                    _cm = structure_metadata(campaign_label(_wf_settings), {**_vbi.metrics, **model_score_stamp(_vbi.model_metrics)}, _ds, **{**designed_span_stamp(_pc, _wf_rchains), **_wf_meta, 'design': _cn, 'design_hash': _id, 'validation_models': ' '.join(_wf_validation_models), **reprediction_facts(_wf_mpnn_model, _wf_validation_model), **drawn_weight_stamp(_dr)})
+                                    _ss = accepted_state_suffixes(_ds.prepared_states, _vbi.predictions)
+                                    _cw = [(_snapshot_to_numpy(_pc), os.path.join(_wf_accepted_dir, f'{_cn}{_ss[_pt]}.cif'), _snapshot_to_numpy(_vbi.predictions[_pt].metrics.get('plddt')), {**_cm, 'state': _pt}, _snapshot_to_numpy(residue_confidence_tracks(_vbi.predictions, _pt, _bc, f'{_wf_tprefix}_{_pt}')))]
+                                    for _ts in _vbi.predictions:
+                                        if _ts in (_pt, BINDER_ALONE):
+                                            continue
+                                        _sc = _vbi.predictions[_ts].protein_complex
+                                        _al = _sc if _ts in _fs else superposed_on_binder(_sc, _pc)
+                                        _cw.append((_snapshot_to_numpy(_al), os.path.join(_wf_accepted_dir, f'{_cn}{_ss[_ts]}.cif'), _snapshot_to_numpy(_vbi.predictions[_ts].metrics.get('plddt')), {**_cm, 'state': _ts}, _snapshot_to_numpy(residue_confidence_tracks(_vbi.predictions, _ts, _bc, f'{_wf_tprefix}_{_ts}'))))
+                                    if _ba is not None and _wf_settings.get('save_binder_monomers', True):
+                                        _cw.append((_snapshot_to_numpy(superposed_on_binder(_vbi.predictions[BINDER_ALONE].protein_complex, _pc)), os.path.join(_wf_accepted_dir, f'{_cn}_monomer.cif'), _snapshot_to_numpy(_vbi.predictions[BINDER_ALONE].metrics.get('plddt')), _cm, _snapshot_to_numpy(residue_confidence_tracks(_vbi.predictions, BINDER_ALONE, _bc))))
+                                    _cands_bg.append({
+                                        'candidate_name': _cn,
+                                        'length': binder_protomer_length(_pc, _bc),
+                                        'metrics': _snapshot_to_numpy(dict(_vbi.metrics)),
+                                        'seq_report': design_sequence_report(_vbi.predictions, prediction_state=_pt, binder=_bc, target=f'{_wf_tprefix}_{_pt}', receptor_chains=_wf_rchains),
+                                        'cif_writes': _cw,
+                                    })
+                            _wf_items.append({
+                                'slot': _slot,
+                                'np_states': _np_st,
+                                'np_preds': _np_pr,
+                                'failed_stage': _f_st,
+                                'ee_info': dict(_ee),
+                                'pre_fut': _pre_fut,
+                                'pre_metrics': _snapshot_to_numpy(_pre_m) if _pre_m else {},
+                                'refold_s': _refold_s,
+                                'cands': _cands_bg,
+                            })
+
+                        def _finalize_wave_bg(_wf_items=_wf_items):
+                            _bg_accepted_count = 0
+                            try:
+                                for _item in _wf_items:
+                                    _slot = _item['slot']
+                                    _t_num = _slot['trajectory_number']
+                                    _ds = _slot['design_settings']
+                                    _dr = _slot['drawn']
+                                    _id = _slot['identity']
+                                    _nm = _slot['name']
+                                    _td = _slot['trajectory_directory']
+                                    _cf = _slot['compiled_fresh']
+                                    _drung = _slot['desperation_rung']
+                                    _aaut = _slot['active_autotune']
+                                    _dstart = _slot['design_started']
+                                    _delap = _slot['design_elapsed_s']
+                                    _p_st = _item['np_states']
+                                    _p_pr = _item['np_preds']
+                                    _f_st = _item['failed_stage']
+                                    _ee = _item['ee_info']
+                                    _t_ord = weighted_target_order(_ds.prepared_states)
+                                    _t_fut = _item['pre_fut']
+                                    _item['pre_fut'] = None
+                                    if _t_fut is not None:
+                                        _metrics = _t_fut.result()
+                                    elif _item['pre_metrics']:
+                                        _metrics = _item['pre_metrics']
+                                    else:
+                                        _metrics = scored_trajectory_metrics(_ds, _p_st, _p_pr) if _f_st is None else {}
+                                        if _wf_save_design_traj and _p_pr:
+                                            write_trajectory_design(_ds, _p_st, _p_pr, _td, _wf_rchains)
+                                    _m_snap = _snapshot_to_numpy(_metrics) if _metrics else {}
+                                    _ee_req = _ee.get('requested_mode', 'off')
+                                    _ee_rf = {}
+                                    if _ee_req != 'off':
+                                        _ev, _et = _ee.get('value'), _ee.get('threshold')
+                                        _ee_rf = {
+                                            'early_exit_requested': _ee_req,
+                                            'early_exit_effective': _ee.get('effective_mode', ''),
+                                            'early_exit_bypass_reason': _ee.get('bypass_reason', ''),
+                                            'early_exit_gate': _ee.get('gate', ''),
+                                            'early_exit_value': '' if _ev is None else f'{_ev:.6f}',
+                                            'early_exit_threshold': '' if _et is None else f'{_et:g}',
+                                        }
+                                    _extract_sh = None
+                                    if _ee_req == 'shadow':
+                                        from bindcraft.early_exit import extract_single_target_iptm as _extract_sh
+                                    _acc_from = 0
+                                    _acc_iptms: list[float] = []
+                                    for _cand in _item['cands']:
+                                        _cname = _cand['candidate_name']
+                                        _parallel_write_structures(_cand['cif_writes'], _wf_rchains)
+                                        _written = [_cp for _, _cp, _, _, _ in _cand['cif_writes']]
+                                        _anim = _copy_trajectory_animation(_td, os.path.join(_wf_accepted_dir, f'{_cname}.html'))
+                                        if _anim:
+                                            _written.append(_anim)
+                                        _sr = _cand['seq_report']
+                                        _ar = target_ordered_row({'design': _cname, 'length': _cand['length'], 'hash': _id, 'runtime_fingerprint': _wf_rt_fp, 'output_hash': output_hash(_sr.get('Binder_Sequence', ''), _cand['metrics']), **_cand['metrics'], **_sr, **_wf_meta}, _t_ord)
+                                        _nac = campaign_progress.commit_accepted_design(_ar)
+                                        if _nac is None:
+                                            for _ep in _written:
+                                                try:
+                                                    os.unlink(_ep)
+                                                except OSError:
+                                                    pass
+                                            if campaign_progress.last_commit_reject_reason == 'quota':
+                                                break
+                                            continue
+                                        _bg_accepted_count = _nac
+                                        _acc_from += 1
+                                        if _extract_sh is not None:
+                                            _rip = _extract_sh(_cand['metrics'])
+                                            if _rip is not None:
+                                                _acc_iptms.append(_rip)
+                                        if _bg_accepted_count >= _wf_requested_designs:
+                                            break
+                                    _tr = target_ordered_row({'design': _nm, 'trajectory': _t_num, 'length': _dr['binder_length'], 'hash': _id, 'runtime_fingerprint': _wf_rt_fp, 'output_hash': output_hash(_m_snap.get('Binder_Sequence', ''), _m_snap, terminated=_f_st or ''), 'terminated': _f_st or '', 'autotuned': autotuned_stamp(_wf_settings, _slot['tuned_settings']), **_ee_rf, **drawn_weight_stamp(_dr), **_m_snap, 'Timing': timing_stamp(worker=os.environ.get('BINDCRAFT_WORKER_ID', '0'), start=_dstart, design=_delap, compiled=int(_cf)), **_wf_meta}, _t_ord)
+                                    append_campaign_metrics(_wf_trajectories_csv, _tr)
+                                    _slot['committed'] = True
+                                    print(f"batched slot done: trajectory={_t_num} design_s={_delap:.3f} refold_s={_item['refold_s']:.3f}", flush=True)
+                                    _discard = not _acc_from and not bool(_wf_settings.get('save_failed_trajectories', True))
+                                    if _ee_req == 'shadow':
+                                        from bindcraft.early_exit import EARLY_EXIT_POLICY_VERSION, append_shadow_record, extract_single_target_iptm as _ei
+                                        append_shadow_record(_wf_project_folder, {
+                                            'policy_version': EARLY_EXIT_POLICY_VERSION, 'design': _nm, 'hash': _id, 'trajectory': _t_num, 'length': int(_dr['binder_length']),
+                                            'modality_family': _ee.get('modality_family', ''), 'early_exit_requested': _ee_req, 'early_exit_effective': _ee.get('effective_mode', ''), 'early_exit_bypass_reason': _ee.get('bypass_reason', ''),
+                                            'desperation_rung': _drung, 'active_autotune': _aaut, 'terminated': _f_st or '', 'trajectory_iptm': _ei(_m_snap),
+                                            'accepted_count': _acc_from, 'accepted_iptms': _acc_iptms, 'best_accepted_iptm': max(_acc_iptms) if _acc_iptms else None,
+                                            'design_s': _delap, 'refold_s': _item['refold_s'], 'compiled': bool(_cf), 'stage_durations_s': _ee.get('stage_durations_s', {}), 'shadow': _ee.get('shadow'),
+                                        })
+                                    if _discard:
+                                        discard_trajectory_structures(_td)
+                                    if _wf_settings.get('archive_trajectories'):
+                                        archive_trajectory_folder(_td)
+                            finally:
+                                for _item in _wf_items:
+                                    _tf = _item.get('pre_fut')
+                                    if _tf is not None:
+                                        try:
+                                            _tf.result()
+                                        except Exception:
+                                            pass
+                                    campaign_progress.finish_trajectory(_item['slot']['trajectory_number'], committed=bool(_item['slot'].get('committed', False)))
+
+                        wave_finalizer.submit(_finalize_wave_bg)
+                        batch_slots_handed_off = True
+                        continue
+                    for s_idx, slot in enumerate(batch_slots):
+                        trajectory_number = slot['trajectory_number']
+                        design_settings = slot['design_settings']
+                        drawn = slot['drawn']
+                        identity = slot['identity']
+                        name = slot['name']
+                        trajectory_directory = slot['trajectory_directory']
+                        compiled_fresh = slot['compiled_fresh']
+                        desperation_rung = slot['desperation_rung']
+                        active_autotune = slot['active_autotune']
+                        design_started = slot['design_started']
+                        design_elapsed_s = slot['design_elapsed_s']
+                        protein_states, predictions, failed_stage, ee_info = slot['result']
+                        if 'batch_item' in slot:
+                            # Restore each batched trajectory's independent RNG key before
+                            # serial MPNN redesign and AF2 validation (matches serial T=1).
+                            slot_key = slot['trajectory_random_key']
+                            for prediction_model in (alphafold_model, validation_model, mpnn_model):
+                                if prediction_model is not None:
+                                    prediction_model.key = slot_key
+                        target_order = weighted_target_order(design_settings.prepared_states)
                         traj_metrics_future = None
-                    trajectory_row = target_ordered_row({'design': name, 'trajectory': trajectory_number, 'length': drawn['binder_length'], 'hash': identity, 'runtime_fingerprint': rt_fp, 'output_hash': output_hash(metrics.get('Binder_Sequence', ''), metrics, terminated=failed_stage or ''), 'terminated': failed_stage or '', 'autotuned': autotuned, **ee_row_fields, **drawn_weight_stamp(drawn), **metrics, 'Timing': timing_stamp(worker=os.environ.get('BINDCRAFT_WORKER_ID', '0'), start=design_started, design=design_elapsed_s, compiled=int(compiled_fresh)), **(metadata or {})}, target_order)
-                    # Commit the trajectory row AFTER redesign & accepted promotion finish so a crash during
-                    # redesign reclaims the trajectory budget instead of falsely marking the trajectory complete.
-                    append_campaign_metrics(trajectories_csv, trajectory_row)
-                    slot['committed'] = True
-                    trajectory_committed = True
-                    if 'batch_item' in slot:
-                        print(f'batched slot done: trajectory={trajectory_number} design_s={design_elapsed_s:.3f} refold_s={refold_elapsed_s:.3f}', flush=True)
-                    if accepted_names and settings.get('mol1'):
-                        _score_newly_accepted_mol1(project_folder, accepted_names, settings, bg_compiler, catchup_queue=mol1_catchup_queue)
-                    should_discard = not accepted_from_trajectory and not settings.get('save_failed_trajectories', True)
-                    should_archive = bool(settings.get('archive_trajectories'))
-                    shadow_payload = None
-                    if ee_requested == 'shadow':
-                        from bindcraft.early_exit import EARLY_EXIT_POLICY_VERSION, extract_single_target_iptm as _extract_iptm
-                        shadow_payload = {
-                            'policy_version': EARLY_EXIT_POLICY_VERSION,
-                            'design': name,
-                            'hash': identity,
-                            'trajectory': trajectory_number,
-                            'length': int(drawn['binder_length']),
-                            'modality_family': ee_info.get('modality_family', ''),
-                            'early_exit_requested': ee_requested,
-                            'early_exit_effective': ee_info.get('effective_mode', ''),
-                            'early_exit_bypass_reason': ee_info.get('bypass_reason', ''),
-                            'desperation_rung': desperation_rung,
-                            'active_autotune': active_autotune,
-                            'terminated': failed_stage or '',
-                            'trajectory_iptm': _extract_iptm(metrics),
-                            'accepted_count': accepted_from_trajectory,
-                            'accepted_iptms': accepted_raw_iptms,
-                            'best_accepted_iptm': max(accepted_raw_iptms) if accepted_raw_iptms else None,
-                            'design_s': design_elapsed_s,
-                            'refold_s': refold_elapsed_s,
-                            'compiled': bool(compiled_fresh),
-                            'stage_durations_s': ee_info.get('stage_durations_s', {}),
-                            'shadow': ee_info.get('shadow'),
-                        }
-                    if shadow_payload is not None or should_discard or should_archive:
-                        def _finalize_io(_proj=project_folder, _shadow=shadow_payload, _tdir=trajectory_directory, _discard=should_discard, _archive=should_archive):
-                            if _shadow is not None:
-                                from bindcraft.early_exit import append_shadow_record
-                                append_shadow_record(_proj, _shadow)
-                            if _discard:
-                                discard_trajectory_structures(_tdir)
-                            if _archive:
-                                archive_trajectory_folder(_tdir)
-                        if cpu_post is not None:
-                            cpu_post.submit_ordered(_finalize_io)
+                        save_design_traj = bool(settings.get('save_design_trajectory') and predictions)
+                        if '_pre_scored' in slot:
+                            traj_metrics_future, metrics = slot.pop('_pre_scored')
+                        elif (
+                            cpu_post is not None
+                            and cpu_post.cpu_device is not None
+                            and failed_stage is None
+                            and mpnn_model is not None
+                        ):
+                            np_states = _snapshot_to_numpy(protein_states)
+                            np_preds = _snapshot_to_numpy(predictions)
+                            ds_snap, tdir_snap, rchains_snap = design_settings, trajectory_directory, receptor_chains
+
+                            def _score_and_write_trajectory():
+                                scored = scored_trajectory_metrics(ds_snap, np_states, np_preds)
+                                if save_design_traj:
+                                    write_trajectory_design(ds_snap, np_states, np_preds, tdir_snap, rchains_snap)
+                                return scored
+
+                            traj_metrics_future = cpu_post.submit_compute(_score_and_write_trajectory)
+                            metrics = {}
                         else:
-                            _finalize_io()
+                            metrics = scored_trajectory_metrics(design_settings, protein_states, predictions) if failed_stage is None else {}
+                            if save_design_traj:
+                                write_trajectory_design(design_settings, protein_states, predictions, trajectory_directory, receptor_chains)
+                        ee_requested = ee_info.get('requested_mode', 'off')
+                        ee_row_fields = {}
+                        if ee_requested != 'off':
+                            ee_val = ee_info.get('value')
+                            ee_thr = ee_info.get('threshold')
+                            ee_row_fields = {
+                                'early_exit_requested': ee_requested,
+                                'early_exit_effective': ee_info.get('effective_mode', ''),
+                                'early_exit_bypass_reason': ee_info.get('bypass_reason', ''),
+                                'early_exit_gate': ee_info.get('gate', ''),
+                                'early_exit_value': '' if ee_val is None else f'{ee_val:.6f}',
+                                'early_exit_threshold': '' if ee_thr is None else f'{ee_thr:g}',
+                            }
+                        accepted_from_trajectory = 0
+                        refold_elapsed_s = 0.0
+                        accepted_raw_iptms: list[float] = []
+                        accepted_names: list[str] = []
+                        quota_met = len(batch_slots) > 1 and campaign_progress.campaign_status()[0] >= requested_designs
+                        if failed_stage is None and mpnn_model is not None and not quota_met:
+                            if metal_engine.is_metal_backend():
+                                metal_engine.maybe_clear_metal_cache(force=False)
+                            refold_started = time.time()
+                            primary_target = next((name_ for name_ in target_state_names(design_settings) if name_ in predictions), primary_target_state(protein_states))
+                            binder_chains = design_settings.binder_chains
+                            binder_chain = design_settings.designed_binder_chain
+                            binder_alone_complex = predictions[BINDER_ALONE].protein_complex if BINDER_ALONE in predictions else None
+                            framed_states = states_holding_the_frame({name_: complex_ for name_, complex_ in protein_states.items() if name_ != BINDER_ALONE}, frame_holding_target(design_settings), target_chain_prefix)
+                            if pooled_post_results is not None and s_idx in pooled_post_results:
+                                validated_binders, refold_elapsed_s = pooled_post_results[s_idx]
+                            else:
+                                print(binder_optimization(settings.get('sequence_candidates', DEFAULT_SETTINGS['sequence_candidates'])), flush=True)
+                                validated_binders = redesign_and_validate_binders(predictions[primary_target].protein_complex, validation_model, mpnn_model, design_settings, validation_models, binder=binder_chain, target=f'{target_chain_prefix}_{primary_target}', prediction_state=primary_target, target_states=validation_target_states(design_settings, {name_: protein_complex for name_, protein_complex in protein_states.items() if name_ != BINDER_ALONE}, drawn['trajectory_seed']), predicted_states={name_: prediction.protein_complex for name_, prediction in predictions.items() if name_ != BINDER_ALONE}, multi_chain_binder=binder_chains if design_settings.binder.copies > 1 and design_settings.oligomer_tie == 'symmetric' else (), binder_alone_complex=binder_alone_complex, design_pae=predictions[primary_target].metrics.get('pae'), trajectory_seed=drawn['trajectory_seed'], design=name, design_hash=identity, candidates_csv=candidates_csv, project_folder=project_folder)
+                                refold_elapsed_s = time.time() - refold_started
+                            if metal_engine.is_metal_backend():
+                                metal_engine.maybe_clear_metal_cache(force=False)
+                            # Resolve background trajectory scoring/CIF write AFTER MPNN+AF2 validation
+                            # (preserving full CPU/GPU overlap) and BEFORE committing accepted candidates
+                            # so a background metric/CIF error can never leave accepted rows orphaned.
+                            if traj_metrics_future is not None:
+                                metrics = traj_metrics_future.result()
+                                traj_metrics_future = None
+                            extract_shadow_iptm = None
+                            if ee_requested == 'shadow':
+                                from bindcraft.early_exit import extract_single_target_iptm as extract_shadow_iptm
+                            for candidate_index, validated_binder in enumerate(validated_binders):
+                                candidate_name = f'{name}_seq{candidate_index}'
+                                relaxed_complex = relaxed_accepted_design(validated_binder, primary_target, candidate_name, settings) if settings.get('relax_accepted_designs') else None
+                                primary_complex = validated_binder.predictions[primary_target].protein_complex
+                                candidate_metadata = structure_metadata(campaign_label(settings), {**validated_binder.metrics, **model_score_stamp(validated_binder.model_metrics)}, design_settings, **{**designed_span_stamp(primary_complex, receptor_chains), **(metadata or {}), 'design': candidate_name, 'design_hash': identity, 'validation_models': ' '.join(validation_models), **reprediction_facts(mpnn_model, validation_model), **drawn_weight_stamp(drawn)})
+                                state_suffixes = accepted_state_suffixes(design_settings.prepared_states, validated_binder.predictions)
+                                primary_cif = os.path.join(accepted_dir, f'{candidate_name}{state_suffixes[primary_target]}.cif')
+                                cif_writes = [(
+                                    primary_complex,
+                                    primary_cif,
+                                    validated_binder.predictions[primary_target].metrics.get('plddt'),
+                                    {**candidate_metadata, 'state': primary_target},
+                                    lambda vb=validated_binder, pt=primary_target, bc=binder_chain, tc=f'{target_chain_prefix}_{primary_target}': residue_confidence_tracks(vb.predictions, pt, bc, tc),
+                                )]
+                                #for multitargeting and detargeting
+                                for target_state in validated_binder.predictions:
+                                    if target_state in (primary_target, BINDER_ALONE):
+                                        continue
+                                    state_complex = validated_binder.predictions[target_state].protein_complex
+                                    state_cif = os.path.join(accepted_dir, f'{candidate_name}{state_suffixes[target_state]}.cif')
+                                    state_src = (
+                                        state_complex
+                                        if target_state in framed_states
+                                        else (lambda sc=state_complex, ref=primary_complex: superposed_on_binder(sc, ref))
+                                    )
+                                    cif_writes.append((
+                                        state_src,
+                                        state_cif,
+                                        validated_binder.predictions[target_state].metrics.get('plddt'),
+                                        {**candidate_metadata, 'state': target_state},
+                                        lambda vb=validated_binder, ts=target_state, bc=binder_chain, tc=f'{target_chain_prefix}_{target_state}': residue_confidence_tracks(vb.predictions, ts, bc, tc),
+                                    ))
+                                #conformational switching case
+                                if binder_alone_complex is not None and settings.get('save_binder_monomers', True):
+                                    monomer_cif = os.path.join(accepted_dir, f'{candidate_name}_monomer.cif')
+                                    cif_writes.append((
+                                        lambda sc=validated_binder.predictions[BINDER_ALONE].protein_complex, ref=primary_complex: superposed_on_binder(sc, ref),
+                                        monomer_cif,
+                                        validated_binder.predictions[BINDER_ALONE].metrics.get('plddt'),
+                                        candidate_metadata,
+                                        lambda vb=validated_binder, bc=binder_chain: residue_confidence_tracks(vb.predictions, BINDER_ALONE, bc),
+                                    ))
+                                #relaxation case
+                                if relaxed_complex is not None:
+                                    relaxed_cif = os.path.join(relaxed_dir, f'{candidate_name}{state_suffixes[primary_target]}.cif')
+                                    cif_writes.append((
+                                        relaxed_complex,
+                                        relaxed_cif,
+                                        validated_binder.predictions[primary_target].metrics.get('plddt'),
+                                        {**candidate_metadata, 'state': primary_target},
+                                        lambda vb=validated_binder, pt=primary_target, bc=binder_chain, tc=f'{target_chain_prefix}_{primary_target}': residue_confidence_tracks(vb.predictions, pt, bc, tc),
+                                    ))
+                                _parallel_write_structures(cif_writes, receptor_chains)
+                                written_files = [c_path for _, c_path, _, _, _ in cif_writes]
+                                copied_anim = _copy_trajectory_animation(trajectory_directory, os.path.join(accepted_dir, f'{candidate_name}.html'))
+                                if copied_anim:
+                                    written_files.append(copied_anim)
+                                accepted_seq_report = design_sequence_report(validated_binder.predictions, prediction_state=primary_target, binder=binder_chain, target=f'{target_chain_prefix}_{primary_target}', receptor_chains=receptor_chains)
+                                accepted_out_hash = output_hash(accepted_seq_report.get('Binder_Sequence', ''), validated_binder.metrics)
+                                accepted_row = target_ordered_row({'design': candidate_name, 'length': binder_protomer_length(primary_complex, binder_chain), 'hash': identity, 'runtime_fingerprint': rt_fp, 'output_hash': accepted_out_hash, **validated_binder.metrics, **accepted_seq_report, **(metadata or {})}, weighted_target_order(design_settings.prepared_states))
+                                new_accepted_count = campaign_progress.commit_accepted_design(accepted_row)
+                                if new_accepted_count is None:
+                                    for extra_path in written_files:
+                                        try:
+                                            os.unlink(extra_path)
+                                        except OSError:
+                                            pass
+                                    if campaign_progress.last_commit_reject_reason == 'quota':
+                                        break
+                                    continue
+                                accepted_design_count = new_accepted_count
+                                accepted_from_trajectory += 1
+                                if extract_shadow_iptm is not None:
+                                    raw_ip = extract_shadow_iptm(validated_binder.metrics)
+                                    if raw_ip is not None:
+                                        accepted_raw_iptms.append(raw_ip)
+                                accepted_names.append(candidate_name)
+                                if accepted_design_count >= requested_designs:
+                                    break
+                        if traj_metrics_future is not None:
+                            metrics = traj_metrics_future.result()
+                            traj_metrics_future = None
+                        trajectory_row = target_ordered_row({'design': name, 'trajectory': trajectory_number, 'length': drawn['binder_length'], 'hash': identity, 'runtime_fingerprint': rt_fp, 'output_hash': output_hash(metrics.get('Binder_Sequence', ''), metrics, terminated=failed_stage or ''), 'terminated': failed_stage or '', 'autotuned': autotuned, **ee_row_fields, **drawn_weight_stamp(drawn), **metrics, 'Timing': timing_stamp(worker=os.environ.get('BINDCRAFT_WORKER_ID', '0'), start=design_started, design=design_elapsed_s, compiled=int(compiled_fresh)), **(metadata or {})}, target_order)
+                        # Commit the trajectory row AFTER redesign & accepted promotion finish so a crash during
+                        # redesign reclaims the trajectory budget instead of falsely marking the trajectory complete.
+                        append_campaign_metrics(trajectories_csv, trajectory_row)
+                        slot['committed'] = True
+                        trajectory_committed = True
+                        if 'batch_item' in slot:
+                            print(f'batched slot done: trajectory={trajectory_number} design_s={design_elapsed_s:.3f} refold_s={refold_elapsed_s:.3f}', flush=True)
+                        if accepted_names and settings.get('mol1'):
+                            _score_newly_accepted_mol1(project_folder, accepted_names, settings, bg_compiler, catchup_queue=mol1_catchup_queue)
+                        should_discard = not accepted_from_trajectory and not settings.get('save_failed_trajectories', True)
+                        should_archive = bool(settings.get('archive_trajectories'))
+                        shadow_payload = None
+                        if ee_requested == 'shadow':
+                            from bindcraft.early_exit import EARLY_EXIT_POLICY_VERSION, extract_single_target_iptm as _extract_iptm
+                            shadow_payload = {
+                                'policy_version': EARLY_EXIT_POLICY_VERSION,
+                                'design': name,
+                                'hash': identity,
+                                'trajectory': trajectory_number,
+                                'length': int(drawn['binder_length']),
+                                'modality_family': ee_info.get('modality_family', ''),
+                                'early_exit_requested': ee_requested,
+                                'early_exit_effective': ee_info.get('effective_mode', ''),
+                                'early_exit_bypass_reason': ee_info.get('bypass_reason', ''),
+                                'desperation_rung': desperation_rung,
+                                'active_autotune': active_autotune,
+                                'terminated': failed_stage or '',
+                                'trajectory_iptm': _extract_iptm(metrics),
+                                'accepted_count': accepted_from_trajectory,
+                                'accepted_iptms': accepted_raw_iptms,
+                                'best_accepted_iptm': max(accepted_raw_iptms) if accepted_raw_iptms else None,
+                                'design_s': design_elapsed_s,
+                                'refold_s': refold_elapsed_s,
+                                'compiled': bool(compiled_fresh),
+                                'stage_durations_s': ee_info.get('stage_durations_s', {}),
+                                'shadow': ee_info.get('shadow'),
+                            }
+                        if shadow_payload is not None or should_discard or should_archive:
+                            def _finalize_io(_proj=project_folder, _shadow=shadow_payload, _tdir=trajectory_directory, _discard=should_discard, _archive=should_archive):
+                                if _shadow is not None:
+                                    from bindcraft.early_exit import append_shadow_record
+                                    append_shadow_record(_proj, _shadow)
+                                if _discard:
+                                    discard_trajectory_structures(_tdir)
+                                if _archive:
+                                    archive_trajectory_folder(_tdir)
+                            if cpu_post is not None:
+                                cpu_post.submit_ordered(_finalize_io)
+                            else:
+                                _finalize_io()
             except BaseException:
                 traj_exc_active = True
                 raise
             finally:
-                any_uncommitted = (not all(s.get('committed', False) for s in batch_slots)) if batch_slots else (not trajectory_committed)
-                if any_uncommitted and cpu_post is not None:
-                    try:
-                        cpu_post.wait_all()
-                    except BaseException:
-                        if not traj_exc_active:
-                            raise
-                if batch_slots:
-                    for slot in batch_slots:
-                        campaign_progress.finish_trajectory(slot['trajectory_number'], committed=bool(slot.get('committed', False)))
-                else:
-                    campaign_progress.finish_trajectory(trajectory_number, committed=trajectory_committed)
+                if not batch_slots_handed_off:
+                    any_uncommitted = (not all(s.get('committed', False) for s in batch_slots)) if batch_slots else (not trajectory_committed)
+                    if any_uncommitted and cpu_post is not None:
+                        try:
+                            cpu_post.wait_all()
+                        except BaseException:
+                            if not traj_exc_active:
+                                raise
+                    if batch_slots:
+                        for slot in batch_slots:
+                            campaign_progress.finish_trajectory(slot['trajectory_number'], committed=bool(slot.get('committed', False)))
+                    else:
+                        campaign_progress.finish_trajectory(trajectory_number, committed=trajectory_committed)
     except BaseException:
         primary_exception = True
         raise
@@ -2047,19 +3405,25 @@ def run_campaign_arm(settings: dict, project_folder: str, alphafold_model, valid
             parked = pending_batch_claims.popleft()
             campaign_progress.finish_trajectory(parked[0], committed=False)
         try:
-            if not primary_exception and mol1_catchup_queue is not None and mol1_catchup_queue and not _is_gpu_shared():
-                _drain_mol1_catchup_queue(project_folder, settings, mol1_catchup_queue, bg_compiler=bg_compiler)
+            wave_finalizer.close(drain=not primary_exception)
+        except BaseException:
+            if not primary_exception:
+                raise
         finally:
             try:
-                if cpu_post is not None:
-                    try:
-                        cpu_post.close(wait=True)
-                    except BaseException:
-                        if not primary_exception:
-                            raise
+                if not primary_exception and mol1_catchup_queue is not None and mol1_catchup_queue and not _is_gpu_shared():
+                    _drain_mol1_catchup_queue(project_folder, settings, mol1_catchup_queue, bg_compiler=bg_compiler)
             finally:
-                if bg_compiler is not None:
-                    bg_compiler.close()
+                try:
+                    if cpu_post is not None:
+                        try:
+                            cpu_post.close(wait=True)
+                        except BaseException:
+                            if not primary_exception:
+                                raise
+                finally:
+                    if bg_compiler is not None:
+                        bg_compiler.close()
     accepted_design_count, trajectory_count = campaign_progress.campaign_status()
     if design_worker_index() is None:
         if closing and print_close and accepted_design_count < requested_designs and max_trajectories and trajectory_count >= max_trajectories:
@@ -2070,14 +3434,14 @@ def run_campaign_arm(settings: dict, project_folder: str, alphafold_model, valid
             print(campaign_closed(accepted_design_count, trajectory_count, 'Mol1_i_pTM' if settings.get('mol1') else RANKING_METRIC), flush=True)
     return trajectory_count
 
-def print_campaign_header(settings: dict, project_folder: str, design_settings) -> None:
+def print_campaign_header(settings: dict, project_folder: str, design_settings, *, early_exit_explicit: bool=False) -> None:
     protein_states, _multi_chain_binders, losses = initialize_design_trajectory(design_settings, jax.random.PRNGKey(design_settings.seed))
     chain_residues = {state: {chain: len(protein) for chain, protein in protein_complex.items()} for state, protein_complex in protein_states.items()}
     campaign = campaign_label(settings) or os.path.basename(os.path.normpath(project_folder))
-    for line in campaign_header(campaign, settings, chain_residues, {name: loss.weight for name, loss in losses.items()}, tuple(design_settings.prepared_states)):
+    for line in campaign_header(campaign, settings, chain_residues, {name: loss.weight for name, loss in losses.items()}, tuple(design_settings.prepared_states), early_exit_explicit=early_exit_explicit):
         print(line, flush=True)
 
-def run_campaign(settings: dict, project_folder: str, af2_weights: str | None=None, mpnn_weights: str | None=None, key: jax.Array | None=None, max_trajectories: int | None=None, metadata: dict[str, str] | None=None, print_close: bool=True) -> int:
+def run_campaign(settings: dict, project_folder: str, af2_weights: str | None=None, mpnn_weights: str | None=None, key: jax.Array | None=None, max_trajectories: int | None=None, metadata: dict[str, str] | None=None, print_close: bool=True, *, early_exit_explicit: bool=False) -> int:
     if max_trajectories is None:
         max_trajectories = settings.get('max_trajectories')
     if (not mpnn_weights or settings.get('trajectory_only')) and max_trajectories is None:
@@ -2102,9 +3466,8 @@ def run_campaign(settings: dict, project_folder: str, af2_weights: str | None=No
             return trajectory_count
     from bindcraft.af import accel
     fast_kernels = resolve_fast_kernels(settings)
-    if _apple.is_metal_backend():
-        from bindcraft import _accel_metal
-        _accel_metal.enable_metal_threefry(fast_kernels)
+    if metal_engine.metal_native_available():
+        metal_engine.kernels.enable_metal_threefry(fast_kernels)
     with accel.fast_kernels_context(fast_kernels):
         key = jax.random.PRNGKey(settings.get('campaign_seed') or 0) if key is None else key
         selected_models = select_design_and_validation_models(settings, MULTIMER_POOL, MONOMER_POOL)
@@ -2113,7 +3476,7 @@ def run_campaign(settings: dict, project_folder: str, af2_weights: str | None=No
         design_plan = campaign_design_plan(settings)
         design_settings = design_plan.design_settings
         if speaks_for_the_campaign():
-            print_campaign_header(settings, project_folder, design_settings)
+            print_campaign_header(settings, project_folder, design_settings, early_exit_explicit=early_exit_explicit)
         alphafold_model = design_plan.design_model(selected_models.design_models, af2_weights, settings)
         refuse_predictor_without_distogram(settings, alphafold_model)
         mpnn_model = design_plan.mpnn_model(mpnn_weights, settings)
@@ -2132,18 +3495,33 @@ def run_campaign(settings: dict, project_folder: str, af2_weights: str | None=No
                 print(f'sweep record: {write_sweep_record(project_folder, design_settings, arms)}', flush=True)
         return sum(reached.values())
 
+def _early_exit_explicitly_requested(settings_path: str, overrides: dict) -> bool:
+    if 'early_exit' in overrides:
+        return True
+    try:
+        raw = json.loads(Path(settings_path).resolve().read_text())
+    except (OSError, ValueError):
+        return False
+    return isinstance(raw, dict) and 'early_exit' in raw
+
 def launch_campaign(settings_path: str, setting_overrides: list[str] | tuple[str, ...]=(), metadata_path: str | None=None, af2_weights: str | None=None, mpnn_weights: str | None=None) -> int:
     from bindcraft.af import accel
-    settings = cleaned_campaign_settings(read_settings(settings_path, parse_setting_overrides(setting_overrides)))
-    fast_kernels = resolve_fast_kernels(settings)
-    if _apple.is_metal_backend():
-        from bindcraft import _accel_metal
-        _accel_metal.enable_metal_threefry(fast_kernels)
+    try:
+        parsed_overrides = parse_setting_overrides(setting_overrides)
+        settings = cleaned_campaign_settings(read_settings(settings_path, parsed_overrides))
+        fast_kernels = resolve_fast_kernels(settings)
+    except (ValueError, OSError) as exc:
+        if isinstance(exc, CampaignPreflightError):
+            raise
+        raise CampaignPreflightError(str(exc)) from exc
+    early_exit_explicit = _early_exit_explicitly_requested(settings_path, parsed_overrides)
+    if metal_engine.metal_native_available():
+        metal_engine.kernels.enable_metal_threefry(fast_kernels)
     with accel.fast_kernels_context(fast_kernels):
-        from bindcraft import _tpu
+        from bindcraft._engine import tpu as tpu_platform
         active_backend = jax.default_backend().lower()
         cpu_parent_mode = bool(os.environ.get('BINDCRAFT_TPU_PARENT_CHIPS', '').strip())
-        tpu_expected = _tpu.tpu_requested() or os.environ.get('BINDCRAFT_TPU_SINGLE_CHIP_RESOLVED', '').strip() == '1'
+        tpu_expected = tpu_platform.tpu_requested() or os.environ.get('BINDCRAFT_TPU_SINGLE_CHIP_RESOLVED', '').strip() == '1'
         if active_backend != 'tpu' and not cpu_parent_mode and tpu_expected:
             raise RuntimeError(
                 f"TPU execution was requested (TPU_VISIBLE_CHIPS={os.environ.get('TPU_VISIBLE_CHIPS')!r}, "
@@ -2170,13 +3548,18 @@ def launch_campaign(settings_path: str, setting_overrides: list[str] | tuple[str
                     flush=True,
                 )
         rt_fp, rt_basis = runtime_fingerprint(settings, backend=target_backend, device_kind=device_kind)
-        row_metadata = {**settings_provenance(settings, tuple(setting_overrides)), **(read_campaign_metadata(metadata_path) or {}), 'runtime_fingerprint': rt_fp}
-        file_metadata = {**row_metadata, 'runtime_config': json.dumps(rt_basis, sort_keys=True)}
-        project_folder = settings.get('project_folder', DEFAULT_PROJECT_FOLDER)
-        if af2_weights is None or mpnn_weights is None:
-            resolved_af2_weights, resolved_mpnn_weights = model_weights()
-            af2_weights = resolved_af2_weights if af2_weights is None else af2_weights
-            mpnn_weights = resolved_mpnn_weights if mpnn_weights is None else mpnn_weights
+        try:
+            row_metadata = {**settings_provenance(settings, tuple(setting_overrides)), **(read_campaign_metadata(metadata_path) or {}), 'runtime_fingerprint': rt_fp}
+            file_metadata = {**row_metadata, 'runtime_config': json.dumps(rt_basis, sort_keys=True)}
+            project_folder = settings.get('project_folder', DEFAULT_PROJECT_FOLDER)
+            if af2_weights is None or mpnn_weights is None:
+                resolved_af2_weights, resolved_mpnn_weights = model_weights()
+                af2_weights = resolved_af2_weights if af2_weights is None else af2_weights
+                mpnn_weights = resolved_mpnn_weights if mpnn_weights is None else mpnn_weights
+        except (ValueError, OSError) as exc:
+            if isinstance(exc, CampaignPreflightError):
+                raise
+            raise CampaignPreflightError(str(exc)) from exc
         loaded_checkpoints = preflight_campaign(settings, project_folder, af2_weights, mpnn_weights)
         already_complete = (
             not parameter_sweep_arms(settings)
@@ -2196,7 +3579,7 @@ def launch_campaign(settings_path: str, setting_overrides: list[str] | tuple[str
                 _finalize_campaign_mol1(project_folder, settings, workers_exited=True)
                 report_campaign_close(tuple(campaign_folders(project_folder)) or (project_folder,), int(settings.get('number_of_final_designs', 1)), settings.get('max_trajectories'), ranking_metric='Mol1_i_pTM')
             return worker_status
-        run_campaign(settings, project_folder, af2_weights=af2_weights, mpnn_weights=mpnn_weights, metadata=row_metadata, print_close=not bool(settings.get('mol1')))
+        run_campaign(settings, project_folder, af2_weights=af2_weights, mpnn_weights=mpnn_weights, metadata=row_metadata, print_close=not bool(settings.get('mol1')), early_exit_explicit=early_exit_explicit)
         if settings.get('mol1') and not running_as_design_worker():
             _finalize_campaign_mol1(project_folder, settings, workers_exited=False)
             report_campaign_close(tuple(campaign_folders(project_folder)) or (project_folder,), int(settings.get('number_of_final_designs', 1)), settings.get('max_trajectories'), ranking_metric='Mol1_i_pTM')
@@ -2205,15 +3588,30 @@ def launch_campaign(settings_path: str, setting_overrides: list[str] | tuple[str
 
 def warmup_campaign(settings_path: str, setting_overrides: list[str] | tuple[str, ...]=(), af2_weights: str | None=None, mpnn_weights: str | None=None) -> int:
     """Pre-compile a campaign's design, ProteinMPNN, and validation XLA graphs into the persistent cache."""
-    if _apple.is_metal_backend():
-        print('warmup skipped on Apple Silicon Metal: Metal backend does not use a persistent XLA disk cache', flush=True)
-        return 0
+    if metal_engine.metal_native_available():
+        cache_dir = os.environ.get('JAX_COMPILATION_CACHE_DIR', '').strip()
+        if not cache_dir:
+            print('warmup skipped on Apple Silicon Metal: JAX_COMPILATION_CACHE_DIR is not set', flush=True)
+            return 0
+        if not metal_engine.kernels.enable_metal_jax_persistent_cache():
+            print('warmup skipped on Apple Silicon Metal: plugin lacks persistent compiled-graph cache support or TC2_METAL_LOWERCACHE=0', flush=True)
+            return 0
     from bindcraft.af import accel
-    settings = cleaned_campaign_settings(read_settings(settings_path, parse_setting_overrides(setting_overrides)))
-    fast_kernels = resolve_fast_kernels(settings)
+    try:
+        settings = cleaned_campaign_settings(read_settings(settings_path, parse_setting_overrides(setting_overrides)))
+        fast_kernels = resolve_fast_kernels(settings)
+    except (ValueError, OSError) as exc:
+        if isinstance(exc, CampaignPreflightError):
+            raise
+        raise CampaignPreflightError(str(exc)) from exc
     with accel.fast_kernels_context(fast_kernels):
         if af2_weights is None or mpnn_weights is None:
-            resolved_af2_weights, resolved_mpnn_weights = model_weights()
+            try:
+                resolved_af2_weights, resolved_mpnn_weights = model_weights()
+            except (ValueError, OSError) as exc:
+                if isinstance(exc, CampaignPreflightError):
+                    raise
+                raise CampaignPreflightError(str(exc)) from exc
             af2_weights = resolved_af2_weights if af2_weights is None else af2_weights
             mpnn_weights = resolved_mpnn_weights if mpnn_weights is None else mpnn_weights
         selected_models = select_design_and_validation_models(settings, MULTIMER_POOL, MONOMER_POOL)
@@ -2269,6 +3667,7 @@ def warmup_campaign(settings_path: str, setting_overrides: list[str] | tuple[str
         val_reps = _representative_models_by_family(validation_model, selected_models.validation_models) if validation_model is not None else ()
         warmed_grad_buckets: set = set()
         warmed_pred_shapes: set = set()
+        warmed_loss_shapes: set = set()
         warmed_val_shapes: set = set()
         detarget_states = {state.name for state in design_settings.prepared_states if state.objective == 'detarget'}
         t_start = time.perf_counter()
@@ -2290,27 +3689,52 @@ def warmup_campaign(settings_path: str, setting_overrides: list[str] | tuple[str
                     alphafold_model.predict(p_states, model=d_rep, compile_only=True, compile_blocking=True)
                 warmed_pred_shapes.add(pred_key)
             t2 = time.perf_counter()
+            loss_s = 0.0
+            if fast_kernels and design_reps and losses:
+                loss_shape_key = (
+                    tuple((sn, tuple((cn, len(p)) for cn, p in sorted(comp.items()))) for sn, comp in sorted(p_states.items())),
+                    tuple(sorted(losses)),
+                )
+                if loss_shape_key not in warmed_loss_shapes:
+                    from bindcraft.loss import compiled_weighted_design_loss
+                    # Warm mutate's compiled_weighted_design_loss (_eval_loss) with exact prediction schema & dtypes
+                    # without advancing alphafold_model.key (or production key).
+                    saved_model_key = getattr(alphafold_model, 'key', None)
+                    warmup_pred_key = jax.random.split(key)[1]
+                    try:
+                        pred_sample = alphafold_model.predict(p_states, model=design_reps[0], compile_only=False, dropout=False, key=warmup_pred_key)
+                    finally:
+                        if saved_model_key is not None:
+                            alphafold_model.key = saved_model_key
+                    if pred_sample and all(sn in pred_sample and getattr(pred_sample[sn], 'metrics', None) for sn in p_states):
+                        jax.block_until_ready(compiled_weighted_design_loss(losses, p_states, pred_sample))
+                        warmed_loss_shapes.add(loss_shape_key)
+                    loss_s = time.perf_counter() - t2
+            t_val0 = time.perf_counter()
             val_s = 0.0
             if validation_model is not None:
-                from bindcraft import _cuda_batched_val
-
                 v_states = _validation_warmup_states(ds_override, key, 0)
                 val_dtype_sig = tuple(
                     (s_name, str(next(iter(s_comp.values())).atoms.dtype), str(next(iter(s_comp.values())).sequence.dtype))
                     for s_name, s_comp in sorted(v_states.items()) if s_comp
                 )
-                val_batch_cap = _validation_effective_batch_cap(ds_override, validation_model)
-                val_batch_entries = []
-                for st_name, comp in sorted(v_states.items()):
-                    vlen = _cuda_batched_val.resolved_state_padded_length(validation_model, comp)
-                    val_batch_entries.append((st_name, vlen, _validation_state_batch_width(val_batch_cap, vlen)))
-                val_key = (validation_model.prediction_state_lengths(v_states), val_dtype_sig, tuple(val_batch_entries))
+                if metal_engine.is_metal_backend():
+                    val_batch_entries = tuple((st_name, 0, 1) for st_name in sorted(v_states))
+                else:
+                    from bindcraft import _cuda_batched_val
+                    val_batch_cap = _validation_effective_batch_cap(ds_override, validation_model)
+                    val_batch_entries = []
+                    for st_name, comp in sorted(v_states.items()):
+                        vlen = _cuda_batched_val.resolved_state_padded_length(validation_model, comp)
+                        val_batch_entries.append((st_name, vlen, _validation_state_batch_width(val_batch_cap, vlen)))
+                    val_batch_entries = tuple(val_batch_entries)
+                val_key = (validation_model.prediction_state_lengths(v_states), val_dtype_sig, val_batch_entries)
                 if val_key not in warmed_val_shapes:
                     for val_rep in val_reps:
                         _log_compile('val_warmup', model=val_rep, key=val_key)
                         _compile_validation_states(validation_model, v_states, val_rep, ds_override, compile_blocking=True)
                     warmed_val_shapes.add(val_key)
-                val_s = time.perf_counter() - t2
+                val_s = time.perf_counter() - t_val0
             mpnn_s = 0.0
             if mpnn_model is not None and seq_candidates > 0:
                 decode_states = {n: c for n, c in p_states.items() if n != BINDER_ALONE and n not in detarget_states}
@@ -2328,7 +3752,7 @@ def warmup_campaign(settings_path: str, setting_overrides: list[str] | tuple[str
                                 mpnn_model.compile_candidates({state_name: decode_states[state_name]}, candidate_count=cnt, compile_blocking=True)
                     mpnn_s = time.perf_counter() - t3
             label = f'binder_len={rep_len}' if rep_len is not None else 'scaffold'
-            print(f'warmup [{label}]: design_grad={t1 - t0:.1f}s design_pred={t2 - t1:.1f}s val_pred={val_s:.1f}s mpnn={mpnn_s:.1f}s', flush=True)
+            print(f'warmup [{label}]: design_grad={t1 - t0:.1f}s design_pred={t2 - t1:.1f}s design_loss={loss_s:.1f}s val_pred={val_s:.1f}s mpnn={mpnn_s:.1f}s', flush=True)
         print(f'warmup complete in {time.perf_counter() - t_start:.1f}s', flush=True)
         return 0
 
@@ -2380,7 +3804,7 @@ class CampaignDesignPlan:
             subbatch_size=self.subbatch_size,
             attention_backend=self.attention_backend,
             use_cueq=self.use_cueq,
-            use_remat=self.use_remat,
+            use_remat=self.use_remat if 'use_remat' in settings or not self.use_remat else None,
             length_bucket_size=self._effective_af2_length_bucket(),
             dropout=False,
             multi_chain_binders=self.multi_chain_binders,

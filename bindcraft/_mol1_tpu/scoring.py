@@ -1,6 +1,6 @@
 # Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.0
-# Governed by the Ariax Bio Source-Available License 1.0 (see LICENSE).
+# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
+# Governed by the Ariax Bio Source-Available License 1.1 (see LICENSE).
 
 """Exact Protenix/Mol-1 confidence scoring, C-terminal OXT repair, and mmCIF/PDB output.
 

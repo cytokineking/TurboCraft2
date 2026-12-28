@@ -1,6 +1,6 @@
 # Portions Copyright (c) 2026 Martin Pacesa, University of Zurich, and the BindCraft2 contributors (see LICENSES/BindCraft2-SAL.txt).
 # Modifications and additions Copyright (c) 2026 Ariax Bio, LLC (see LICENSE).
-# SPDX-License-Identifier: LicenseRef-BindCraft2-SAL AND LicenseRef-AriaxBio-SAL-1.0
+# SPDX-License-Identifier: LicenseRef-BindCraft2-SAL AND LicenseRef-AriaxBio-SAL-1.1
 import contextlib
 import contextvars
 import functools
@@ -290,9 +290,18 @@ def _is_strong_fp64_scalar(value) -> bool:
     return getattr(value, 'dtype', None) == np.float64 and not getattr(value, 'weak_type', False)
 
 
+def _in_jax_trace() -> bool:
+    try:
+        from jax._src import core as _jax_core
+        return not _jax_core.trace_ctx.is_top_level()
+    except Exception:
+        return False
+
 def _use_fast_kdtree(*values) -> bool:
     from bindcraft.af import accel
     if not accel.fast_kernels_enabled():
+        return False
+    if _in_jax_trace():
         return False
     return not any(isinstance(v, jax.core.Tracer) for v in values)
 
@@ -373,11 +382,81 @@ def _interface_pdae_summary(binder_atoms: jnp.ndarray, binder_atom_mask: jnp.nda
     summary = jnp.stack([contact.any().astype(max_score.dtype), max_score])
     return summary, binder_track, target_track
 
+def _use_numpy_interface_pdae(*values) -> bool:
+    if _in_jax_trace():
+        return False
+    if any(isinstance(v, jax.core.Tracer) for v in values):
+        return False
+    return True
+
+def _device_get_many(*values) -> tuple:
+    device_leaves: list = []
+    device_pos: dict[int, int] = {}
+    for value in values:
+        if not isinstance(value, (np.ndarray, np.generic, int, float, bool)):
+            obj_id = id(value)
+            if obj_id not in device_pos:
+                device_pos[obj_id] = len(device_leaves)
+                device_leaves.append(value)
+    host_leaves = jax.device_get(device_leaves) if device_leaves else []
+    return tuple(host_leaves[device_pos[id(value)]] if id(value) in device_pos else value for value in values)
+
+def _interface_contact_matrix_numpy_host(b_atoms_h, b_mask_h, t_atoms_h, t_mask_h, cutoff_f32: np.float32, eps: float = 0.0001) -> np.ndarray:
+    ca = ATOM_INDEX['CA']
+    b_coords = np.asarray(b_atoms_h, dtype=np.float32)[:, ca]
+    b_resolved = np.asarray(b_mask_h, dtype=np.float32)[:, ca]
+    t_coords = np.asarray(t_atoms_h, dtype=np.float32)[:, ca]
+    t_resolved = np.asarray(t_mask_h, dtype=np.float32)[:, ca]
+    dx = b_coords[:, 0:1] - t_coords[None, :, 0]
+    dy = b_coords[:, 1:2] - t_coords[None, :, 1]
+    dz = b_coords[:, 2:3] - t_coords[None, :, 2]
+    # Exact left-to-right float32 sum order matching pairwise_atom_distances without 3D (B, T, 3) allocation.
+    dist = np.sqrt((dx * dx + dy * dy) + dz * dz + np.float32(eps))
+    return (dist <= cutoff_f32) & ((b_resolved[:, None] * t_resolved[None, :]) > np.float32(0.0))
+
+def _interface_contact_matrix_numpy(binder_atoms, binder_atom_mask, target_atoms, target_atom_mask, cutoff: float, eps: float = 0.0001) -> np.ndarray:
+    b_atoms_h, b_mask_h, t_atoms_h, t_mask_h, cutoff_h = _device_get_many(
+        binder_atoms, binder_atom_mask, target_atoms, target_atom_mask, cutoff
+    )
+    return _interface_contact_matrix_numpy_host(b_atoms_h, b_mask_h, t_atoms_h, t_mask_h, np.float32(cutoff_h), eps)
+
+def _anchored_interface_tm_scores_numpy(pae: np.ndarray, contact: np.ndarray) -> np.ndarray:
+    partner_counts = contact.sum(axis=-1).astype(np.float32)
+    scale = np.maximum(
+        np.float32(1.24) * np.power(
+            np.maximum(partner_counts, np.float32(19.0)) - np.float32(15.0),
+            np.float32(1.0 / 3.0),
+        ) - np.float32(1.8),
+        np.float32(1.0),
+    ).astype(np.float32)
+    pae_f32 = np.asarray(pae, dtype=np.float32)
+    with np.errstate(divide='ignore', invalid='ignore', over='ignore'):
+        tm_scores = np.float32(1.0) / (np.float32(1.0) + np.square(pae_f32 / scale[:, None]))
+    weighted = np.where(contact, tm_scores, np.float32(0.0)).sum(axis=-1, dtype=np.float32)
+    return (weighted / np.maximum(partner_counts, np.float32(1.0))).astype(np.float32)
+
+def _interface_pdae_summary_numpy_host(b_atoms_h, b_mask_h, t_atoms_h, t_mask_h, pae_np: np.ndarray, cutoff_f32: np.float32) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    contact = _interface_contact_matrix_numpy_host(b_atoms_h, b_mask_h, t_atoms_h, t_mask_h, cutoff_f32)
+    binder_scores = _anchored_interface_tm_scores_numpy(pae_np, contact)
+    target_scores = _anchored_interface_tm_scores_numpy(pae_np.T, contact.T)
+    nan_f32 = np.float32(np.nan)
+    binder_track = np.where(contact.any(axis=-1), binder_scores, nan_f32)
+    target_track = np.where(contact.any(axis=0), target_scores, nan_f32)
+    max_score = np.maximum(binder_scores.max(), target_scores.max()).astype(np.float32)
+    summary = np.stack([np.asarray(contact.any(), dtype=np.float32), max_score])
+    return summary, binder_track, target_track
+
+def _interface_pdae_summary_numpy(binder_atoms, binder_atom_mask, target_atoms, target_atom_mask, interface_pae, cutoff: float) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    b_atoms_h, b_mask_h, t_atoms_h, t_mask_h, pae_h, cutoff_h = _device_get_many(
+        binder_atoms, binder_atom_mask, target_atoms, target_atom_mask, interface_pae, cutoff
+    )
+    return _interface_pdae_summary_numpy_host(b_atoms_h, b_mask_h, t_atoms_h, t_mask_h, np.asarray(pae_h, dtype=np.float32), np.float32(cutoff_h))
+
 @functools.partial(jax.jit, static_argnums=(6, 7, 8, 9))
 def _interface_pdae_summary_sliced(binder_atoms: jnp.ndarray, binder_atom_mask: jnp.ndarray, target_atoms: jnp.ndarray, target_atom_mask: jnp.ndarray, full_pae: jnp.ndarray, cutoff: float, b_start: int, b_stop: int, t_start: int, t_stop: int) -> tuple[jnp.ndarray, jnp.ndarray, jnp.ndarray]:
     return _interface_pdae_summary(binder_atoms, binder_atom_mask, target_atoms, target_atom_mask, full_pae[b_start:b_stop, t_start:t_stop], cutoff)
 
-def _compute_interface_pdae(predictions: StructurePredictions, prediction_state: str, binder: str, target: str, cutoff: float) -> tuple[tuple[str, ...], str, jnp.ndarray, jnp.ndarray, jnp.ndarray] | None:
+def _compute_interface_pdae(predictions: StructurePredictions, prediction_state: str, binder: str, target: str, cutoff: float) -> tuple[tuple[str, ...], str, jnp.ndarray | np.ndarray, jnp.ndarray | np.ndarray, jnp.ndarray | np.ndarray] | None:
     prediction_state = resolve_prediction_state(predictions, prediction_state)
     metrics = predictions[prediction_state].metrics
     if 'pae' not in metrics:
@@ -390,6 +469,33 @@ def _compute_interface_pdae(predictions: StructurePredictions, prediction_state:
         return None
     chain_slices = chain_residue_slices(protein_complex)
     full_pae = metrics['pae']
+    raw_inputs = [target_protein.atoms, target_protein.atom_mask, full_pae, cutoff]
+    for name in binder_chains:
+        raw_inputs.append(protein_complex[name].atoms)
+        raw_inputs.append(protein_complex[name].atom_mask)
+    if _use_numpy_interface_pdae(*raw_inputs) and not _is_strong_fp64_scalar(cutoff):
+        host_vals = _device_get_many(*raw_inputs)
+        t_atoms_h, t_mask_h, full_pae_h, cutoff_h = host_vals[:4]
+        cutoff_val = float(np.asarray(cutoff_h))
+        if np.isfinite(cutoff_val):
+            b_hosts = host_vals[4:]
+            full_pae_np = np.asarray(full_pae_h, dtype=np.float32)
+            cutoff_f32 = np.float32(cutoff_val)
+            if len(binder_chains) == 1:
+                b_slice, t_slice = chain_slices[binder_chains[0]], chain_slices[target]
+                summary, binder_track, target_track = _interface_pdae_summary_numpy_host(
+                    b_hosts[0], b_hosts[1], t_atoms_h, t_mask_h,
+                    full_pae_np[b_slice.start:b_slice.stop, t_slice.start:t_slice.stop], cutoff_f32,
+                )
+            else:
+                binder_atoms = np.concatenate([np.asarray(b_hosts[2 * i]) for i in range(len(binder_chains))], axis=0)
+                binder_atom_mask = np.concatenate([np.asarray(b_hosts[2 * i + 1]) for i in range(len(binder_chains))], axis=0)
+                interface_pae = np.concatenate([full_pae_np[chain_slices[name], chain_slices[target]] for name in binder_chains], axis=0)
+                summary, binder_track, target_track = _interface_pdae_summary_numpy_host(
+                    binder_atoms, binder_atom_mask, t_atoms_h, t_mask_h,
+                    interface_pae, cutoff_f32,
+                )
+            return binder_chains, target, summary, binder_track, target_track
     if len(binder_chains) == 1:
         binder_protein = protein_complex[binder_chains[0]]
         b_slice, t_slice = chain_slices[binder_chains[0]], chain_slices[target]
@@ -409,7 +515,7 @@ def _compute_interface_pdae(predictions: StructurePredictions, prediction_state:
         )
     return binder_chains, target, summary, binder_track, target_track
 
-def interface_pae_directions(predictions: StructurePredictions, prediction_state: str, binder: str, target: str, cutoff: float) -> tuple[tuple[jnp.ndarray, jnp.ndarray], ...] | None:
+def interface_pae_directions(predictions: StructurePredictions, prediction_state: str, binder: str, target: str, cutoff: float) -> tuple[tuple[jnp.ndarray | np.ndarray, jnp.ndarray | np.ndarray], ...] | None:
     prediction_state = resolve_prediction_state(predictions, prediction_state)
     if 'pae' not in predictions[prediction_state].metrics:
         return None
@@ -417,6 +523,28 @@ def interface_pae_directions(predictions: StructurePredictions, prediction_state
     target = resolve_target_chain(protein_complex, target, prediction_state)
     binder_chains = binder_copy_chains(protein_complex, binder)
     target_protein = protein_complex[target]
+    full_pae = predictions[prediction_state].metrics['pae']
+    raw_inputs = [target_protein.atoms, target_protein.atom_mask, full_pae, cutoff]
+    for name in binder_chains:
+        raw_inputs.append(protein_complex[name].atoms)
+        raw_inputs.append(protein_complex[name].atom_mask)
+    if _use_numpy_interface_pdae(*raw_inputs) and not _is_strong_fp64_scalar(cutoff):
+        host_vals = _device_get_many(*raw_inputs)
+        t_atoms_h, t_mask_h, full_pae_h, cutoff_h = host_vals[:4]
+        if np.isfinite(float(np.asarray(cutoff_h))):
+            b_hosts = host_vals[4:]
+            if len(binder_chains) == 1:
+                binder_atoms, binder_atom_mask = b_hosts[0], b_hosts[1]
+            else:
+                binder_atoms = np.concatenate([np.asarray(b_hosts[2 * i]) for i in range(len(binder_chains))], axis=0)
+                binder_atom_mask = np.concatenate([np.asarray(b_hosts[2 * i + 1]) for i in range(len(binder_chains))], axis=0)
+            contact = _interface_contact_matrix_numpy(binder_atoms, binder_atom_mask, t_atoms_h, t_mask_h, cutoff_h)
+            if not bool(contact.any()):
+                return None
+            chain_slices = chain_residue_slices(protein_complex)
+            full_pae_np = np.asarray(full_pae_h)
+            interface_pae = full_pae_np[chain_slices[binder_chains[0]], chain_slices[target]] if len(binder_chains) == 1 else np.concatenate([full_pae_np[chain_slices[name], chain_slices[target]] for name in binder_chains], axis=0)
+            return ((interface_pae, contact), (interface_pae.T, contact.T))
     if len(binder_chains) == 1:
         binder_protein = protein_complex[binder_chains[0]]
         binder_atoms, binder_atom_mask = binder_protein.atoms, binder_protein.atom_mask
@@ -427,7 +555,6 @@ def interface_pae_directions(predictions: StructurePredictions, prediction_state
     if not bool(contact.any()):
         return None
     chain_slices = chain_residue_slices(protein_complex)
-    full_pae = predictions[prediction_state].metrics['pae']
     interface_pae = full_pae[chain_slices[binder_chains[0]], chain_slices[target]] if len(binder_chains) == 1 else jnp.concatenate([full_pae[chain_slices[name], chain_slices[target]] for name in binder_chains], axis=0)
     return ((interface_pae, contact), (interface_pae.T, contact.T))
 

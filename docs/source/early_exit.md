@@ -107,7 +107,7 @@ When a campaign falls outside the calibrated operating envelope, early exit **au
 
 ### 5.1 Per-Modality Throughput & Retention (`v1` Replay)
 
-The frozen `v1` thresholds were finalized across three waves of full per-step telemetry (`121` campaigns, `5,747` trajectories, `757` accepted designs across `21` targets, `19` productive; per-step histories recorded to ~6 significant digits in `*_losses.csv`, unrounded stage-gate JSON, and 2-decimal `!_Ranked.csv`).
+The frozen `v1` thresholds were finalized across three calibration cohorts of full per-step telemetry (`121` campaigns, `5,747` trajectories, `757` accepted designs across `21` targets, `19` productive; per-step histories recorded to ~6 significant digits in `*_losses.csv`, unrounded stage-gate JSON, and 2-decimal `!_Ranked.csv`).
 
 Across the common **active 7-modality denominator** (`114` campaigns, `5,523` trajectories, `695` accepted designs, `283` elite `i_pTM ≥ 0.80`, `127.85 h` baseline compute, respecting all `v1` eligibility bypasses):
 
@@ -119,7 +119,7 @@ Across the common **active 7-modality denominator** (`114` campaigns, `5,523` tr
 | `cyclic_peptide` | 10 | 528 | `74` (`49`) | `33.0%` · `74/74` | **`+7.7%`** (`+7.7%`) | `47.5%` · `74/74` (`49/49`) | **`+10.7%`** (`+10.7%`) |
 | `peptide` | 13 | 672 | `94` (`45`) | `27.5%` · `94/94` | **`+6.9%`** (`+6.9%`) | `36.9%` · `94/94` (`45/45`) | **`+9.7%`** (`+9.7%`) |
 | `Fab` | 9 | 288 | `83` (`35`) | `9.7%` · `83/83` | **`+3.4%`** (`+3.4%`) | `13.9%` · `83/83` (`35/35`) | **`+6.9%`** (`+6.9%`) |
-| `binder` *(full-trace W1–W3)* | 18 | 1,040 | `126` (`72`) | `4.7%` · `126/126` | **`+2.5%`** (`+2.5%`) | `10.4%` · `126/126` (`72/72`) | **`+5.3%`** (`+5.3%`) |
+| `binder` *(full-trace cohorts 1–3)* | 18 | 1,040 | `126` (`72`) | `4.7%` · `126/126` | **`+2.5%`** (`+2.5%`) | `10.4%` · `126/126` (`72/72`) | **`+5.3%`** (`+5.3%`) |
 | *`binder` (historical non-FT, §5.5)* | *—* | *17,524* | *`598`* | *`598/598`* | ***`+4.5%`*** *(`+4.5%`)* | *`595/598` (`0` elite lost)* | ***`+12.6%`*** *(**`+13.2%`**)* |
 | **Active 7 modalities (total)** | **114** | **5,523** | **`695` (`283`)** | **`21.3%` · `695/695`** | **`+9.2%`** (`+9.2%`) | **`28.3%` · `693/695`** | **`+13.9%`** (`+13.8%`) |
 | *Strictly `v1`-eligible subset (excl. 5 bypassed runs)* | *109* | *5,299* | *`650` (`253`)* | *`22.2%` · `650/650`* | *`+9.6%` (`+9.6%`)* | *`29.5%` · `648/650`* | *`+14.5%` (`+14.4%`)* |
@@ -128,9 +128,9 @@ Across the common **active 7-modality denominator** (`114` campaigns, `5,523` tr
 
 Key details on the active-7 replay:
 
-- **The two `balanced` losses:** Both occurred at `M35 < 0.40` on late-rising Wave 3 trajectories: `hIL-2Rβ` `ARP` (`M35 = 0.323`, `S = 0.642`, `R = 0.778`, accepted `i_pTM = 0.74`) and `IL-6` humanized `scFv` (`M35 = 0.332`, `S = 0.387`, `R = 0.821`, accepted `i_pTM = 0.80`).
+- **The two `balanced` losses:** Both occurred at `M35 < 0.40` on late-rising cohort-3 trajectories: `hIL-2Rβ` `ARP` (`M35 = 0.323`, `S = 0.642`, `R = 0.778`, accepted `i_pTM = 0.74`) and `IL-6` humanized `scFv` (`M35 = 0.332`, `S = 0.387`, `R = 0.821`, accepted `i_pTM = 0.80`).
 - **Rank-1 and elite retention:** Both `safe` and `balanced` keep **`97/97`** actual `rank == 1` (`i_pDAE`) designs across all productive active campaigns. At recorded acceptance `i_pTM ≥ 0.80`, `safe` keeps **`283/283`** (`100%`) and `balanced` keeps **`282/283`** (`99.6%`).
-- **Target & hardware sensitivity:** Excluding the single Wave 1 L4 campaign (`113` RTX 5090 campaigns, `5,475` attempts) gives `8.41%` safe and `12.23%` balanced savings. Excluding the zero-hit `GM-CSF` target shifts fixed-scaffold savings modestly (`VHH`: `14.24% → 13.50%` safe, `18.93% → 18.13%` balanced; `ARP`: `14.34% → 13.16%` safe, `20.70% → 19.21%` balanced) and peptides slightly more (`peptide`: `6.41% → 4.79%` safe, `8.86% → 7.35%` balanced; `cyclic_peptide`: `7.19% → 5.78%` safe, `9.70% → 8.36%` balanced).
+- **Target & hardware sensitivity:** Excluding the single cohort-1 L4 campaign (`113` RTX 5090 campaigns, `5,475` attempts) gives `8.41%` safe and `12.23%` balanced savings. Excluding the zero-hit `GM-CSF` target shifts fixed-scaffold savings modestly (`VHH`: `14.24% → 13.50%` safe, `18.93% → 18.13%` balanced; `ARP`: `14.34% → 13.16%` safe, `20.70% → 19.21%` balanced) and peptides slightly more (`peptide`: `6.41% → 4.79%` safe, `8.86% → 7.35%` balanced; `cyclic_peptide`: `7.19% → 5.78%` safe, `9.70% → 8.36%` balanced).
 
 ### 5.2 Elite (`i_pTM ≥ 0.80`) Throughput, Quality Correlation & Fixed-Budget Odds
 
@@ -151,16 +151,16 @@ Early exit improves high-confidence output through **throughput amplification** 
 
 - **Fixed-budget campaign odds (`2,000` paired draws, seed `42`, `20` average baseline attempts/campaign across `114` active campaigns):** Reinvesting saved compute under a fixed GPU-time budget lifts mean `P(≥ 1 accepted design)` from **`68.3%` (`off`) → `70.5%` (`safe`, `+2.2 pp`) → `71.4%` (`balanced`, `+3.1 pp`)**, and lifts `P(≥ 1 elite i_pTM ≥ 0.80)` from **`38.4%` → `39.6%` (`+1.3 pp`) → `40.4%` (`+2.0 pp`)**.
 
-### 5.3 Prospective Evaluation of Pre-Wave-3 Rules (Why `v1` Dropped `M20`/`M32`)
+### 5.3 Prospective Evaluation of Pre-Cohort-3 Rules (Why `v1` Dropped `M20`/`M32`)
 
-Before freezing `v1`, earlier rules calibrated on Waves 1–2 were tested prospectively on Wave 3 (`54` campaigns, `2,416` trajectories, `315` winners, including `5` unseen targets `HER2-D4`, `CTLA-4`, `IL-6`, `MDM2`, and `hIL-2Rβ` contributing `1,472` trajectories and `249` winners):
+Before freezing `v1`, earlier rules calibrated on cohorts 1–2 were tested prospectively on cohort 3 (`54` campaigns, `2,416` trajectories, `315` winners, including `5` unseen targets `HER2-D4`, `CTLA-4`, `IL-6`, `MDM2`, and `hIL-2Rβ` contributing `1,472` trajectories and `249` winners):
 
-| Prospective pre-Wave-3 test | `safe` retained | `balanced` retained | Modeled savings (Wave 3) |
+| Prospective pre-cohort-3 test | `safe` retained | `balanced` retained | Modeled savings (cohort 3) |
 | --- | ---: | ---: | ---: |
-| All Wave 3 winners (`315`) | `309/315` (`1.90%` loss) | `306/315` (`2.86%` loss) | `11.62%` safe / `14.90%` balanced |
-| Five unseen Wave 3 targets (`249`) | `243/249` (`2.41%` loss) | `240/249` (`3.61%` loss) | — |
+| All cohort-3 winners (`315`) | `309/315` (`1.90%` loss) | `306/315` (`2.86%` loss) | `11.62%` safe / `14.90%` balanced |
+| Five unseen cohort-3 targets (`249`) | `243/249` (`2.41%` loss) | `240/249` (`3.61%` loss) | — |
 
-**100% of those prospective losses occurred at early intra-screen checkpoints (`M20`/`M32`/`M35`)**, while **`0/757`** Waves 1–3 winners violated their refine gate `G`. Dropping `M20`/`M32` and waiting until `M35` (fixed scaffolds / safe peptides) or `M40` (balanced peptides) eliminated the early-pruning failure mode while preserving nearly all compute savings.
+**100% of those prospective losses occurred at early intra-screen checkpoints (`M20`/`M32`/`M35`)**, while **`0/757`** cohorts 1–3 winners violated their refine gate `G`. Dropping `M20`/`M32` and waiting until `M35` (fixed scaffolds / safe peptides) or `M40` (balanced peptides) eliminated the early-pruning failure mode while preserving nearly all compute savings.
 
 ### 5.4 Five-Fold Target-Grouped Cross-Validation (Fixed Scaffolds)
 
@@ -188,7 +188,7 @@ As an independent cross-check on **stage-boundary gates (`S`, `Ps`, `G`, `Pr`)**
 
 Notes on this cross-check:
 
-- Because `binder` uses **only boundary gates (`S`, `Ps`, `G`, `Pr`)** and no intra-screen checkpoints, this `24,594`-trajectory historical `binder` dataset exercises the complete `v1` `binder` policy. It shows why realistic lower-hit-rate `binder` campaigns (`3.4%` hit rate vs `12.1%` in Waves 1–3) realize substantially higher savings (`+4.5%` safe / `+12.6%` balanced hits/hr, with `0` elite `≥ 0.80` losses—all `3` balanced losses had accepted `i_pTM` `0.75`, `0.78`, `0.79`, and `2` of the `3` were well-folded late-dockers saved by `safe`'s `pLDDT < 0.70` guard).
+- Because `binder` uses **only boundary gates (`S`, `Ps`, `G`, `Pr`)** and no intra-screen checkpoints, this `24,594`-trajectory historical `binder` dataset exercises the complete `v1` `binder` policy. It shows why realistic lower-hit-rate `binder` campaigns (`3.4%` hit rate vs `12.1%` in cohorts 1–3) realize substantially higher savings (`+4.5%` safe / `+12.6%` balanced hits/hr, with `0` elite `≥ 0.80` losses—all `3` balanced losses had accepted `i_pTM` `0.75`, `0.78`, `0.79`, and `2` of the `3` were well-folded late-dockers saved by `safe`'s `pLDDT < 0.70` guard).
 - For fixed scaffolds and peptides, the historical records store stage-boundary metrics (`S`, `Ps`, `R`, `Pr`) without per-step histories, so they validate `G` while `M35`/`M40` rely on the `5,747`-trajectory full-trace dataset. Savings estimates use stage-cost fractions (`0.395` screen / `0.56` refine / `1.0` full).
 
 ---

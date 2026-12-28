@@ -1,6 +1,6 @@
 # Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.0
-# Governed by the Ariax Bio Source-Available License 1.0 (see LICENSE).
+# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
+# Governed by the Ariax Bio Source-Available License 1.1 (see LICENSE).
 
 """Persistent CUDA cf-af2 validation for eligible post-design complexes.
 
@@ -17,7 +17,8 @@ from __future__ import annotations
 import atexit
 from collections import OrderedDict
 import concurrent.futures
-import ctypes
+import errno
+import functools
 import hashlib
 import json
 import math
@@ -93,9 +94,9 @@ def cfaf2_enabled(model_name: str | None = None) -> bool:
         return False
     if not _auto_mode():
         return _env_truthy(ENV_ENABLE)
-    from bindcraft import _accel_cuda
+    from bindcraft._engine import cuda as cuda_engine
     return (
-        _accel_cuda.is_cuda_backend()
+        cuda_engine.is_cuda_backend()
         and find_cfaf2_binary() is not None
         and (model_name is None or find_cfaf2_weights(model_name) is not None)
     )
@@ -169,7 +170,6 @@ def find_cfaf2_weights(model_name: str) -> Path | None:
     else:
         for base in (
             Path.home() / ".cache" / "localfold",
-            Path("/home/ubuntu/.cache/localfold"),
             Path.home() / ".cache" / "colabfold-cuda",
             Path("/tmp/cf_af2_weights"),
         ):
@@ -660,23 +660,45 @@ def _cleanup_job_artifacts(out_pdb: Path, input_dir: Path | None = None) -> None
         shutil.rmtree(input_dir, ignore_errors=True)
 
 
-def _make_linux_pdeathsig_preexec(parent_pid: int):
-    """Return a ``preexec_fn`` that asks Linux to SIGTERM the child if the parent dies."""
+@functools.lru_cache(maxsize=1)
+def _linux_setpriv_path() -> str | None:
+    """Return ``setpriv`` path if Linux ``setpriv --pdeathsig TERM`` is usable, else ``None``.
+
+    Using ``setpriv`` preserves Linux parent-death SIGTERM cleanup without passing
+    ``preexec_fn`` to ``subprocess.Popen`` (which forces ``os.fork()`` inside a
+    multithreaded JAX/CUDA process and risks deadlocks + Python 3.12 fork warnings).
+    """
     if not sys.platform.startswith("linux"):
         return None
-    pr_set_pdeathsig = 1
+    setpriv = shutil.which("setpriv")
+    if not setpriv:
+        return None
     try:
-        libc = ctypes.CDLL("libc.so.6", use_errno=True)
+        probe = subprocess.run(
+            [setpriv, "--pdeathsig", "TERM", "--", sys.executable, "-c", ""],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=5.0,
+            check=False,
+        )
+        return setpriv if probe.returncode == 0 else None
     except OSError:
         return None
 
-    def _preexec() -> None:
-        libc.prctl(pr_set_pdeathsig, signal.SIGTERM, 0, 0, 0)
-        # Close the fork-before-prctl race: exit immediately if parent already exited.
-        if os.getppid() != parent_pid:
-            os._exit(1)
 
-    return _preexec
+def _validate_executable_path(binary: str) -> str:
+    """Verify ``binary`` exists and is executable before optional ``setpriv`` wrapping."""
+    if os.sep in binary or (os.altsep and os.altsep in binary):
+        if not os.path.exists(binary):
+            raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), binary)
+        if os.path.isdir(binary) or not os.access(binary, os.X_OK):
+            raise PermissionError(errno.EACCES, os.strerror(errno.EACCES), binary)
+        return binary
+    resolved = shutil.which(binary)
+    if resolved is None:
+        raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), binary)
+    return resolved
 
 
 class CfAf2Server:
@@ -711,20 +733,22 @@ class CfAf2Server:
         try:
             self.serve_dir.mkdir(parents=True, exist_ok=True)
             self.log_fh = open(self.log_path, "w", encoding="utf-8")
+            exe = _validate_executable_path(self.binary)
             cmd = [
-                self.binary,
+                exe,
                 "-",
                 f"--serve={self.serve_dir}",
                 f"--weights={self.weights_dir}",
                 *self.precision_flags,
                 *self.extra_flags,
             ]
-            preexec = _make_linux_pdeathsig_preexec(os.getpid())
+            setpriv = _linux_setpriv_path()
+            if setpriv:
+                cmd = [setpriv, "--pdeathsig", "TERM", "--", *cmd]
             self.proc = subprocess.Popen(
                 cmd,
                 stdout=self.log_fh,
                 stderr=subprocess.STDOUT,
-                preexec_fn=preexec,
             )
             _install_sigterm_handler_once()
             del startup_timeout_s
@@ -927,7 +951,7 @@ class _CfAf2ServerPool:
             with self._lock:
                 self._transient.discard(srv)
 
-    def shutdown_all(self) -> None:
+    def shutdown_all(self) -> int:
         with self._lock:
             servers = [*self._servers.values(), *self._transient]
             self._servers.clear()
@@ -935,6 +959,7 @@ class _CfAf2ServerPool:
             self._seen_weights_to_model.clear()
         for srv in servers:
             srv.close()
+        return len(servers)
 
     def terminate_all_signal_safe(self) -> None:
         # Lock-free snapshot avoids deadlocking if SIGTERM arrives while _lock is held.
@@ -1003,9 +1028,9 @@ def _install_sigterm_handler_once() -> None:
 atexit.register(_POOL.shutdown_all)
 
 
-def shutdown_all_servers() -> None:
+def shutdown_all_servers() -> int:
     """Terminate all resident ``cf-af2`` daemons and clean up temp serve directories."""
-    _POOL.shutdown_all()
+    return _POOL.shutdown_all()
 
 
 def _prediction_from_cfaf2_outputs(

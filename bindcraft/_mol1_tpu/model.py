@@ -1,6 +1,6 @@
 # Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.0
-# Governed by the Ariax Bio Source-Available License 1.0 (see LICENSE).
+# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
+# Governed by the Ariax Bio Source-Available License 1.1 (see LICENSE).
 
 """Fast Cloud TPU JAX + Pallas Mosaic forward pass for Mol-1 (``cf-af3 --model=mol1``).
 
@@ -19,7 +19,7 @@ Implements the exact Mol-1 computational graph from ``sokrypton/colabfold-cuda``
 TPU optimizations:
   - Persistent BF16 pair representation (``TRUNK_PAIR16``) with FP32 SingleTransition
     (mandatory: Mol-1 single activations reach ~3e5).
-  - Direct reuse of ``bindcraft/_pallas_tpu.py`` strict-O(N^2)-HBM Pallas Mosaic Flash
+  - Direct reuse of ``bindcraft._engine.tpu`` strict-O(N^2)-HBM Pallas Mosaic Flash
     Triangle Attention for all D=32 triangle attention blocks on TPU.
   - Full ``jax.lax.scan`` across block stacks, 20 recycles, and 200 diffusion steps,
     plus ``vmap`` across diffusion samples to saturate 128x128 / 256x256 MXUs.
@@ -34,7 +34,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-from bindcraft import _pallas_tpu as pallas_tpu
+from bindcraft._engine import tpu as pallas_tpu
 
 _SIGMA_DATA = 16.0
 _SIGMA_MIN = 0.0004
@@ -902,7 +902,7 @@ def _triangle_attention(
         dt == jnp.bfloat16
         and t_len >= 16
         and head_dim in (16, 32)
-        and pallas_tpu._is_tpu()
+        and pallas_tpu.tpu_native_available()
     )
     if use_pallas:
         out_bhds = pallas_tpu.tpu_triangle_attention_bhds(

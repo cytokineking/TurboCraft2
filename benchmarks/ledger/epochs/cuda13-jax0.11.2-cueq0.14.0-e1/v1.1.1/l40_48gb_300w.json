@@ -8,7 +8,7 @@
   "allocator_policy": "cuda_async",
   "timestamp_utc": "2026-12-16T07:24:01.011520+00:00",
   "telemetry": {
-    "hostname": "e8861a794050",
+    "hostname": "l40-host-5",
     "os": "Linux-7.0.0-44-generic-x86_64-with-glibc2.39",
     "python": "3.12.3",
     "cpu_model": "AMD EPYC 7713 64-Core Processor",
@@ -36,7 +36,7 @@
     "backend": "cuda",
     "gpu_index": 0,
     "gpu_name": "NVIDIA L40",
-    "gpu_uuid": "GPU-6cc0404b-ecd7-3779-1843-64f0d411d128",
+    "gpu_uuid": "GPU-l40-host-5",
     "pci_bus_id": "00000000:41:00.0",
     "pci_device_id": "0x26B510DE",
     "gpu_memory_total_mib": 46068.0,
@@ -51,7 +51,7 @@
     "max_sm_clock_mhz": 2490.0,
     "idle_sm_clock_mhz": 2490.0,
     "mig_mode": "[N/A]",
-    "pinned_cuda_visible_devices": "GPU-6cc0404b-ecd7-3779-1843-64f0d411d128",
+    "pinned_cuda_visible_devices": "GPU-l40-host-5",
     "hardware_sku": "l40_48gb_300w"
   },
   "preflight": {
@@ -186,7 +186,7 @@
           "fast_kernels": true,
           "backend": "gpu",
           "effective_allocator": "cuda_async",
-          "effective_jax_cache_dir": "/tmp/tc2_v111_l40_20261215_222413_06e9cb/tmp/tc2_bench_work_69clm8ss/micro_small_179_grad_cgtlxkcq/jax_cache",
+          "effective_jax_cache_dir": "<BENCH_WORK_DIR>/micro_small_179_grad_cgtlxkcq/jax_cache",
           "effective_min_compile_secs": 0.0,
           "effective_min_entry_bytes": -1,
           "process_wall_s": 50.9226,
@@ -235,7 +235,7 @@
           "fast_kernels": true,
           "backend": "gpu",
           "effective_allocator": "cuda_async",
-          "effective_jax_cache_dir": "/tmp/tc2_v111_l40_20261215_222413_06e9cb/tmp/tc2_bench_work_69clm8ss/micro_small_179_val_9lfxqkz0/jax_cache",
+          "effective_jax_cache_dir": "<BENCH_WORK_DIR>/micro_small_179_val_9lfxqkz0/jax_cache",
           "effective_min_compile_secs": 0.0,
           "effective_min_entry_bytes": -1,
           "process_wall_s": 26.2944,
@@ -290,7 +290,7 @@
           "fast_kernels": true,
           "backend": "gpu",
           "effective_allocator": "cuda_async",
-          "effective_jax_cache_dir": "/tmp/tc2_v111_l40_20261215_222413_06e9cb/tmp/tc2_bench_work_69clm8ss/micro_medium_457_grad_6pql8qmt/jax_cache",
+          "effective_jax_cache_dir": "<BENCH_WORK_DIR>/micro_medium_457_grad_6pql8qmt/jax_cache",
           "effective_min_compile_secs": 0.0,
           "effective_min_entry_bytes": -1,
           "process_wall_s": 78.4952,
@@ -337,7 +337,7 @@
           "fast_kernels": true,
           "backend": "gpu",
           "effective_allocator": "cuda_async",
-          "effective_jax_cache_dir": "/tmp/tc2_v111_l40_20261215_222413_06e9cb/tmp/tc2_bench_work_69clm8ss/micro_medium_457_val_54lmgjv_/jax_cache",
+          "effective_jax_cache_dir": "<BENCH_WORK_DIR>/micro_medium_457_val_54lmgjv_/jax_cache",
           "effective_min_compile_secs": 0.0,
           "effective_min_entry_bytes": -1,
           "process_wall_s": 47.9423,
@@ -392,7 +392,7 @@
           "fast_kernels": true,
           "backend": "gpu",
           "effective_allocator": "cuda_async",
-          "effective_jax_cache_dir": "/tmp/tc2_v111_l40_20261215_222413_06e9cb/tmp/tc2_bench_work_69clm8ss/micro_large_617_grad_7orrfuzp/jax_cache",
+          "effective_jax_cache_dir": "<BENCH_WORK_DIR>/micro_large_617_grad_7orrfuzp/jax_cache",
           "effective_min_compile_secs": 0.0,
           "effective_min_entry_bytes": -1,
           "process_wall_s": 104.1359,
@@ -439,7 +439,7 @@
           "fast_kernels": true,
           "backend": "gpu",
           "effective_allocator": "cuda_async",
-          "effective_jax_cache_dir": "/tmp/tc2_v111_l40_20261215_222413_06e9cb/tmp/tc2_bench_work_69clm8ss/micro_large_617_val_1mrunxpi/jax_cache",
+          "effective_jax_cache_dir": "<BENCH_WORK_DIR>/micro_large_617_val_1mrunxpi/jax_cache",
           "effective_min_compile_secs": 0.0,
           "effective_min_entry_bytes": -1,
           "process_wall_s": 68.4345,
@@ -607,19 +607,19 @@
         "refold_table": "2_Refolded/!_Refolded.csv",
         "campaign_metadata": {
           "checkpoints": {
-            "/tmp/tc2_v111_l40_20261215_222413_06e9cb/af2_params/params_model_1_multimer_v3.npz": "611da8fc7478928f68de12e8b226260ef1f4ce62bcc29b008572e52f4f212959",
-            "/tmp/tc2_v111_l40_20261215_222413_06e9cb/af2_params/params_model_1_ptm.npz": "5e564f79af5bcd54ccef6e2a6bb0ff01015d01650ebc41d4575e35f0de9ecc84",
-            "/tmp/tc2_v111_l40_20261215_222413_06e9cb/af2_params/params_model_2_multimer_v3.npz": "51362b0844382ae0f5720c59b81dd13a43eea40fbf9995dd2573bdab88865378",
-            "/tmp/tc2_v111_l40_20261215_222413_06e9cb/af2_params/params_model_2_ptm.npz": "23645d9a82c4af2ed54cd48a7b3c1c2575dc6aa9fe931adb4d7203ca5f0dc398",
-            "/tmp/tc2_v111_l40_20261215_222413_06e9cb/af2_params/params_model_3_multimer_v3.npz": "46d9bcad288edc7ad5a6362ee8e5f84307a69712e00e6c36b1ef9daf96ebc9ce",
-            "/tmp/tc2_v111_l40_20261215_222413_06e9cb/af2_params/params_model_4_multimer_v3.npz": "59bdabd2d69c07fe26b37882d544acbd1b9f89f196828f4220da49e0610b572c",
-            "/tmp/tc2_v111_l40_20261215_222413_06e9cb/af2_params/params_model_5_multimer_v3.npz": "917742be5a105d6b80f13f1f13f20459f27ec3fdcd34ea088b359f4502d6177f",
-            "/tmp/tc2_v111_l40_20261215_222413_06e9cb/tmp/tc2_bench_wt_7h0c98qd/wt_v1.1.1/bindcraft/weights/proteinmpnn/weights_negative/v_48_020.npz": "b166276f80a45cb3de24bceb3b47b2f47a60ff654660f09837cd775846411ad1"
+            "<BENCH_WORK_DIR>/af2_params/params_model_1_multimer_v3.npz": "611da8fc7478928f68de12e8b226260ef1f4ce62bcc29b008572e52f4f212959",
+            "<BENCH_WORK_DIR>/af2_params/params_model_1_ptm.npz": "5e564f79af5bcd54ccef6e2a6bb0ff01015d01650ebc41d4575e35f0de9ecc84",
+            "<BENCH_WORK_DIR>/af2_params/params_model_2_multimer_v3.npz": "51362b0844382ae0f5720c59b81dd13a43eea40fbf9995dd2573bdab88865378",
+            "<BENCH_WORK_DIR>/af2_params/params_model_2_ptm.npz": "23645d9a82c4af2ed54cd48a7b3c1c2575dc6aa9fe931adb4d7203ca5f0dc398",
+            "<BENCH_WORK_DIR>/af2_params/params_model_3_multimer_v3.npz": "46d9bcad288edc7ad5a6362ee8e5f84307a69712e00e6c36b1ef9daf96ebc9ce",
+            "<BENCH_WORK_DIR>/af2_params/params_model_4_multimer_v3.npz": "59bdabd2d69c07fe26b37882d544acbd1b9f89f196828f4220da49e0610b572c",
+            "<BENCH_WORK_DIR>/af2_params/params_model_5_multimer_v3.npz": "917742be5a105d6b80f13f1f13f20459f27ec3fdcd34ea088b359f4502d6177f",
+            "<BENCH_WORK_DIR>/wt_v1.1.1/bindcraft/weights/proteinmpnn/weights_negative/v_48_020.npz": "b166276f80a45cb3de24bceb3b47b2f47a60ff654660f09837cd775846411ad1"
           },
           "metadata": {
             "settings_core": "benchmark",
             "settings_modality": "binder",
-            "settings_overrides": "core=[\"benchmark\"] project_folder=/tmp/tc2_v111_l40_20261215_222413_06e9cb/tmp/tc2_bench_work_69clm8ss/camp_v1.1.1_pdl1_fixed_cold_2qsgtllz/proj_cold workers_per_gpu=1 resume=false max_trajectories=3 number_of_final_designs=40 sequence_candidates=10 enough_passing_sequences=10 binder_lengths=[64, 64] fast_kernels=true save_failed_refolds=true min_plddt_screen=0 min_plddt_refine=0 min_plddt_anneal=0 min_plddt_harden=0 min_plddt_mutate=0 min_plddt_final=0 min_iptm_anneal=0 min_iptm_harden=0 min_iptm_mutate=0 min_iptm_final=0 confidence_floor=0 min_receptor_chains_contacted_final=0 betasheet_reopt_trigger=1.0 filters.Unbound_Binder_pLDDT.threshold=0 filters.Unbound_Binder_pLDDT.higher=true filters.pTM.threshold=0 filters.pTM.higher=true filters.i_pTM.threshold=0 filters.i_pTM.higher=true filters.i_pAE.threshold=100 filters.i_pAE.higher=false filters.Backbone_Clashes.threshold=9999 filters.Backbone_Clashes.higher=false filters.Interface_Residues.threshold=0 filters.Interface_Residues.higher=true filters.Binder_RMSD.threshold=999 filters.Binder_RMSD.higher=false",
+            "settings_overrides": "core=[\"benchmark\"] project_folder=<BENCH_WORK_DIR>/camp_v1.1.1_pdl1_fixed_cold_2qsgtllz/proj_cold workers_per_gpu=1 resume=false max_trajectories=3 number_of_final_designs=40 sequence_candidates=10 enough_passing_sequences=10 binder_lengths=[64, 64] fast_kernels=true save_failed_refolds=true min_plddt_screen=0 min_plddt_refine=0 min_plddt_anneal=0 min_plddt_harden=0 min_plddt_mutate=0 min_plddt_final=0 min_iptm_anneal=0 min_iptm_harden=0 min_iptm_mutate=0 min_iptm_final=0 confidence_floor=0 min_receptor_chains_contacted_final=0 betasheet_reopt_trigger=1.0 filters.Unbound_Binder_pLDDT.threshold=0 filters.Unbound_Binder_pLDDT.higher=true filters.pTM.threshold=0 filters.pTM.higher=true filters.i_pTM.threshold=0 filters.i_pTM.higher=true filters.i_pAE.threshold=100 filters.i_pAE.higher=false filters.Backbone_Clashes.threshold=9999 filters.Backbone_Clashes.higher=false filters.Interface_Residues.threshold=0 filters.Interface_Residues.higher=true filters.Binder_RMSD.threshold=999 filters.Binder_RMSD.higher=false",
             "settings_target": "hPDL1"
           },
           "resolved": {
@@ -930,7 +930,7 @@
             "mpnn_model": "v_48_020",
             "mpnn_variant": "negative",
             "number_of_final_designs": 40,
-            "project_folder": "/tmp/tc2_v111_l40_20261215_222413_06e9cb/tmp/tc2_bench_work_69clm8ss/camp_v1.1.1_pdl1_fixed_cold_2qsgtllz/proj_cold",
+            "project_folder": "<BENCH_WORK_DIR>/camp_v1.1.1_pdl1_fixed_cold_2qsgtllz/proj_cold",
             "redesign_interface": false,
             "relax_accepted_designs": false,
             "resume": false,
@@ -950,7 +950,7 @@
                 "chains": "A",
                 "hotspots": "54,56,66,115",
                 "name": "hPDL1",
-                "target_path": "/tmp/tc2_v111_l40_20261215_222413_06e9cb/tmp/tc2_bench_wt_7h0c98qd/wt_v1.1.1/settings/target/structures/hPDL1.pdb"
+                "target_path": "<BENCH_WORK_DIR>/wt_v1.1.1/settings/target/structures/hPDL1.pdb"
               }
             ],
             "trajectory_only": false,
@@ -969,7 +969,7 @@
             "workers_per_gpu": 1
           },
           "settings_digest": "5d62ae07ea88",
-          "settings_path": "/tmp/tc2_v111_l40_20261215_222413_06e9cb/tmp/tc2_bench_wt_7h0c98qd/wt_v1.1.1/examples/pdl1.json",
+          "settings_path": "<BENCH_WORK_DIR>/wt_v1.1.1/examples/pdl1.json",
           "version": "TurboCraft2 v1.1.1 (derived from BindCraft2)"
         },
         "nvml_peak_vram_gib": 4.113,
@@ -1080,19 +1080,19 @@
           "refold_table": "2_Refolded/!_Refolded.csv",
           "campaign_metadata": {
             "checkpoints": {
-              "/tmp/tc2_v111_l40_20261215_222413_06e9cb/af2_params/params_model_1_multimer_v3.npz": "611da8fc7478928f68de12e8b226260ef1f4ce62bcc29b008572e52f4f212959",
-              "/tmp/tc2_v111_l40_20261215_222413_06e9cb/af2_params/params_model_1_ptm.npz": "5e564f79af5bcd54ccef6e2a6bb0ff01015d01650ebc41d4575e35f0de9ecc84",
-              "/tmp/tc2_v111_l40_20261215_222413_06e9cb/af2_params/params_model_2_multimer_v3.npz": "51362b0844382ae0f5720c59b81dd13a43eea40fbf9995dd2573bdab88865378",
-              "/tmp/tc2_v111_l40_20261215_222413_06e9cb/af2_params/params_model_2_ptm.npz": "23645d9a82c4af2ed54cd48a7b3c1c2575dc6aa9fe931adb4d7203ca5f0dc398",
-              "/tmp/tc2_v111_l40_20261215_222413_06e9cb/af2_params/params_model_3_multimer_v3.npz": "46d9bcad288edc7ad5a6362ee8e5f84307a69712e00e6c36b1ef9daf96ebc9ce",
-              "/tmp/tc2_v111_l40_20261215_222413_06e9cb/af2_params/params_model_4_multimer_v3.npz": "59bdabd2d69c07fe26b37882d544acbd1b9f89f196828f4220da49e0610b572c",
-              "/tmp/tc2_v111_l40_20261215_222413_06e9cb/af2_params/params_model_5_multimer_v3.npz": "917742be5a105d6b80f13f1f13f20459f27ec3fdcd34ea088b359f4502d6177f",
-              "/tmp/tc2_v111_l40_20261215_222413_06e9cb/tmp/tc2_bench_wt_7h0c98qd/wt_v1.1.1/bindcraft/weights/proteinmpnn/weights_negative/v_48_020.npz": "b166276f80a45cb3de24bceb3b47b2f47a60ff654660f09837cd775846411ad1"
+              "<BENCH_WORK_DIR>/af2_params/params_model_1_multimer_v3.npz": "611da8fc7478928f68de12e8b226260ef1f4ce62bcc29b008572e52f4f212959",
+              "<BENCH_WORK_DIR>/af2_params/params_model_1_ptm.npz": "5e564f79af5bcd54ccef6e2a6bb0ff01015d01650ebc41d4575e35f0de9ecc84",
+              "<BENCH_WORK_DIR>/af2_params/params_model_2_multimer_v3.npz": "51362b0844382ae0f5720c59b81dd13a43eea40fbf9995dd2573bdab88865378",
+              "<BENCH_WORK_DIR>/af2_params/params_model_2_ptm.npz": "23645d9a82c4af2ed54cd48a7b3c1c2575dc6aa9fe931adb4d7203ca5f0dc398",
+              "<BENCH_WORK_DIR>/af2_params/params_model_3_multimer_v3.npz": "46d9bcad288edc7ad5a6362ee8e5f84307a69712e00e6c36b1ef9daf96ebc9ce",
+              "<BENCH_WORK_DIR>/af2_params/params_model_4_multimer_v3.npz": "59bdabd2d69c07fe26b37882d544acbd1b9f89f196828f4220da49e0610b572c",
+              "<BENCH_WORK_DIR>/af2_params/params_model_5_multimer_v3.npz": "917742be5a105d6b80f13f1f13f20459f27ec3fdcd34ea088b359f4502d6177f",
+              "<BENCH_WORK_DIR>/wt_v1.1.1/bindcraft/weights/proteinmpnn/weights_negative/v_48_020.npz": "b166276f80a45cb3de24bceb3b47b2f47a60ff654660f09837cd775846411ad1"
             },
             "metadata": {
               "settings_core": "benchmark",
               "settings_modality": "binder",
-              "settings_overrides": "core=[\"benchmark\"] project_folder=/tmp/tc2_v111_l40_20261215_222413_06e9cb/tmp/tc2_bench_work_69clm8ss/camp_v1.1.1_pdl1_fixed_pw_6v5had5z/proj_prewarmed workers_per_gpu=1 resume=false max_trajectories=1 number_of_final_designs=20 sequence_candidates=10 enough_passing_sequences=10 binder_lengths=[64, 64] fast_kernels=true save_failed_refolds=true min_plddt_screen=0 min_plddt_refine=0 min_plddt_anneal=0 min_plddt_harden=0 min_plddt_mutate=0 min_plddt_final=0 min_iptm_anneal=0 min_iptm_harden=0 min_iptm_mutate=0 min_iptm_final=0 confidence_floor=0 min_receptor_chains_contacted_final=0 betasheet_reopt_trigger=1.0 filters.Unbound_Binder_pLDDT.threshold=0 filters.Unbound_Binder_pLDDT.higher=true filters.pTM.threshold=0 filters.pTM.higher=true filters.i_pTM.threshold=0 filters.i_pTM.higher=true filters.i_pAE.threshold=100 filters.i_pAE.higher=false filters.Backbone_Clashes.threshold=9999 filters.Backbone_Clashes.higher=false filters.Interface_Residues.threshold=0 filters.Interface_Residues.higher=true filters.Binder_RMSD.threshold=999 filters.Binder_RMSD.higher=false",
+              "settings_overrides": "core=[\"benchmark\"] project_folder=<BENCH_WORK_DIR>/camp_v1.1.1_pdl1_fixed_pw_6v5had5z/proj_prewarmed workers_per_gpu=1 resume=false max_trajectories=1 number_of_final_designs=20 sequence_candidates=10 enough_passing_sequences=10 binder_lengths=[64, 64] fast_kernels=true save_failed_refolds=true min_plddt_screen=0 min_plddt_refine=0 min_plddt_anneal=0 min_plddt_harden=0 min_plddt_mutate=0 min_plddt_final=0 min_iptm_anneal=0 min_iptm_harden=0 min_iptm_mutate=0 min_iptm_final=0 confidence_floor=0 min_receptor_chains_contacted_final=0 betasheet_reopt_trigger=1.0 filters.Unbound_Binder_pLDDT.threshold=0 filters.Unbound_Binder_pLDDT.higher=true filters.pTM.threshold=0 filters.pTM.higher=true filters.i_pTM.threshold=0 filters.i_pTM.higher=true filters.i_pAE.threshold=100 filters.i_pAE.higher=false filters.Backbone_Clashes.threshold=9999 filters.Backbone_Clashes.higher=false filters.Interface_Residues.threshold=0 filters.Interface_Residues.higher=true filters.Binder_RMSD.threshold=999 filters.Binder_RMSD.higher=false",
               "settings_target": "hPDL1"
             },
             "resolved": {
@@ -1403,7 +1403,7 @@
               "mpnn_model": "v_48_020",
               "mpnn_variant": "negative",
               "number_of_final_designs": 20,
-              "project_folder": "/tmp/tc2_v111_l40_20261215_222413_06e9cb/tmp/tc2_bench_work_69clm8ss/camp_v1.1.1_pdl1_fixed_pw_6v5had5z/proj_prewarmed",
+              "project_folder": "<BENCH_WORK_DIR>/camp_v1.1.1_pdl1_fixed_pw_6v5had5z/proj_prewarmed",
               "redesign_interface": false,
               "relax_accepted_designs": false,
               "resume": false,
@@ -1423,7 +1423,7 @@
                   "chains": "A",
                   "hotspots": "54,56,66,115",
                   "name": "hPDL1",
-                  "target_path": "/tmp/tc2_v111_l40_20261215_222413_06e9cb/tmp/tc2_bench_wt_7h0c98qd/wt_v1.1.1/settings/target/structures/hPDL1.pdb"
+                  "target_path": "<BENCH_WORK_DIR>/wt_v1.1.1/settings/target/structures/hPDL1.pdb"
                 }
               ],
               "trajectory_only": false,
@@ -1442,7 +1442,7 @@
               "workers_per_gpu": 1
             },
             "settings_digest": "19e47d56964d",
-            "settings_path": "/tmp/tc2_v111_l40_20261215_222413_06e9cb/tmp/tc2_bench_wt_7h0c98qd/wt_v1.1.1/examples/pdl1.json",
+            "settings_path": "<BENCH_WORK_DIR>/wt_v1.1.1/examples/pdl1.json",
             "version": "TurboCraft2 v1.1.1 (derived from BindCraft2)"
           },
           "nvml_peak_vram_gib": 3.969,
@@ -1565,19 +1565,19 @@
             "refold_table": "2_Refolded/!_Refolded.csv",
             "campaign_metadata": {
               "checkpoints": {
-                "/tmp/tc2_v111_l40_20261215_222413_06e9cb/af2_params/params_model_1_multimer_v3.npz": "611da8fc7478928f68de12e8b226260ef1f4ce62bcc29b008572e52f4f212959",
-                "/tmp/tc2_v111_l40_20261215_222413_06e9cb/af2_params/params_model_1_ptm.npz": "5e564f79af5bcd54ccef6e2a6bb0ff01015d01650ebc41d4575e35f0de9ecc84",
-                "/tmp/tc2_v111_l40_20261215_222413_06e9cb/af2_params/params_model_2_multimer_v3.npz": "51362b0844382ae0f5720c59b81dd13a43eea40fbf9995dd2573bdab88865378",
-                "/tmp/tc2_v111_l40_20261215_222413_06e9cb/af2_params/params_model_2_ptm.npz": "23645d9a82c4af2ed54cd48a7b3c1c2575dc6aa9fe931adb4d7203ca5f0dc398",
-                "/tmp/tc2_v111_l40_20261215_222413_06e9cb/af2_params/params_model_3_multimer_v3.npz": "46d9bcad288edc7ad5a6362ee8e5f84307a69712e00e6c36b1ef9daf96ebc9ce",
-                "/tmp/tc2_v111_l40_20261215_222413_06e9cb/af2_params/params_model_4_multimer_v3.npz": "59bdabd2d69c07fe26b37882d544acbd1b9f89f196828f4220da49e0610b572c",
-                "/tmp/tc2_v111_l40_20261215_222413_06e9cb/af2_params/params_model_5_multimer_v3.npz": "917742be5a105d6b80f13f1f13f20459f27ec3fdcd34ea088b359f4502d6177f",
-                "/tmp/tc2_v111_l40_20261215_222413_06e9cb/tmp/tc2_bench_wt_7h0c98qd/wt_v1.1.1/bindcraft/weights/proteinmpnn/weights_negative/v_48_020.npz": "b166276f80a45cb3de24bceb3b47b2f47a60ff654660f09837cd775846411ad1"
+                "<BENCH_WORK_DIR>/af2_params/params_model_1_multimer_v3.npz": "611da8fc7478928f68de12e8b226260ef1f4ce62bcc29b008572e52f4f212959",
+                "<BENCH_WORK_DIR>/af2_params/params_model_1_ptm.npz": "5e564f79af5bcd54ccef6e2a6bb0ff01015d01650ebc41d4575e35f0de9ecc84",
+                "<BENCH_WORK_DIR>/af2_params/params_model_2_multimer_v3.npz": "51362b0844382ae0f5720c59b81dd13a43eea40fbf9995dd2573bdab88865378",
+                "<BENCH_WORK_DIR>/af2_params/params_model_2_ptm.npz": "23645d9a82c4af2ed54cd48a7b3c1c2575dc6aa9fe931adb4d7203ca5f0dc398",
+                "<BENCH_WORK_DIR>/af2_params/params_model_3_multimer_v3.npz": "46d9bcad288edc7ad5a6362ee8e5f84307a69712e00e6c36b1ef9daf96ebc9ce",
+                "<BENCH_WORK_DIR>/af2_params/params_model_4_multimer_v3.npz": "59bdabd2d69c07fe26b37882d544acbd1b9f89f196828f4220da49e0610b572c",
+                "<BENCH_WORK_DIR>/af2_params/params_model_5_multimer_v3.npz": "917742be5a105d6b80f13f1f13f20459f27ec3fdcd34ea088b359f4502d6177f",
+                "<BENCH_WORK_DIR>/wt_v1.1.1/bindcraft/weights/proteinmpnn/weights_negative/v_48_020.npz": "b166276f80a45cb3de24bceb3b47b2f47a60ff654660f09837cd775846411ad1"
               },
               "metadata": {
                 "settings_core": "benchmark",
                 "settings_modality": "binder",
-                "settings_overrides": "core=[\"benchmark\"] project_folder=/tmp/tc2_v111_l40_20261215_222413_06e9cb/tmp/tc2_bench_work_69clm8ss/camp_v1.1.1_pdl1_fixed_afterwu_hxydvi7h/proj_after_warmup workers_per_gpu=1 resume=false max_trajectories=1 number_of_final_designs=20 sequence_candidates=10 enough_passing_sequences=10 binder_lengths=[64, 64] fast_kernels=true save_failed_refolds=true min_plddt_screen=0 min_plddt_refine=0 min_plddt_anneal=0 min_plddt_harden=0 min_plddt_mutate=0 min_plddt_final=0 min_iptm_anneal=0 min_iptm_harden=0 min_iptm_mutate=0 min_iptm_final=0 confidence_floor=0 min_receptor_chains_contacted_final=0 betasheet_reopt_trigger=1.0 filters.Unbound_Binder_pLDDT.threshold=0 filters.Unbound_Binder_pLDDT.higher=true filters.pTM.threshold=0 filters.pTM.higher=true filters.i_pTM.threshold=0 filters.i_pTM.higher=true filters.i_pAE.threshold=100 filters.i_pAE.higher=false filters.Backbone_Clashes.threshold=9999 filters.Backbone_Clashes.higher=false filters.Interface_Residues.threshold=0 filters.Interface_Residues.higher=true filters.Binder_RMSD.threshold=999 filters.Binder_RMSD.higher=false",
+                "settings_overrides": "core=[\"benchmark\"] project_folder=<BENCH_WORK_DIR>/camp_v1.1.1_pdl1_fixed_afterwu_hxydvi7h/proj_after_warmup workers_per_gpu=1 resume=false max_trajectories=1 number_of_final_designs=20 sequence_candidates=10 enough_passing_sequences=10 binder_lengths=[64, 64] fast_kernels=true save_failed_refolds=true min_plddt_screen=0 min_plddt_refine=0 min_plddt_anneal=0 min_plddt_harden=0 min_plddt_mutate=0 min_plddt_final=0 min_iptm_anneal=0 min_iptm_harden=0 min_iptm_mutate=0 min_iptm_final=0 confidence_floor=0 min_receptor_chains_contacted_final=0 betasheet_reopt_trigger=1.0 filters.Unbound_Binder_pLDDT.threshold=0 filters.Unbound_Binder_pLDDT.higher=true filters.pTM.threshold=0 filters.pTM.higher=true filters.i_pTM.threshold=0 filters.i_pTM.higher=true filters.i_pAE.threshold=100 filters.i_pAE.higher=false filters.Backbone_Clashes.threshold=9999 filters.Backbone_Clashes.higher=false filters.Interface_Residues.threshold=0 filters.Interface_Residues.higher=true filters.Binder_RMSD.threshold=999 filters.Binder_RMSD.higher=false",
                 "settings_target": "hPDL1"
               },
               "resolved": {
@@ -1888,7 +1888,7 @@
                 "mpnn_model": "v_48_020",
                 "mpnn_variant": "negative",
                 "number_of_final_designs": 20,
-                "project_folder": "/tmp/tc2_v111_l40_20261215_222413_06e9cb/tmp/tc2_bench_work_69clm8ss/camp_v1.1.1_pdl1_fixed_afterwu_hxydvi7h/proj_after_warmup",
+                "project_folder": "<BENCH_WORK_DIR>/camp_v1.1.1_pdl1_fixed_afterwu_hxydvi7h/proj_after_warmup",
                 "redesign_interface": false,
                 "relax_accepted_designs": false,
                 "resume": false,
@@ -1908,7 +1908,7 @@
                     "chains": "A",
                     "hotspots": "54,56,66,115",
                     "name": "hPDL1",
-                    "target_path": "/tmp/tc2_v111_l40_20261215_222413_06e9cb/tmp/tc2_bench_wt_7h0c98qd/wt_v1.1.1/settings/target/structures/hPDL1.pdb"
+                    "target_path": "<BENCH_WORK_DIR>/wt_v1.1.1/settings/target/structures/hPDL1.pdb"
                   }
                 ],
                 "trajectory_only": false,
@@ -1927,7 +1927,7 @@
                 "workers_per_gpu": 1
               },
               "settings_digest": "77b67ec80c6f",
-              "settings_path": "/tmp/tc2_v111_l40_20261215_222413_06e9cb/tmp/tc2_bench_wt_7h0c98qd/wt_v1.1.1/examples/pdl1.json",
+              "settings_path": "<BENCH_WORK_DIR>/wt_v1.1.1/examples/pdl1.json",
               "version": "TurboCraft2 v1.1.1 (derived from BindCraft2)"
             },
             "nvml_peak_vram_gib": 4.0,
@@ -2146,19 +2146,19 @@
         "refold_table": "2_Refolded/!_Refolded.csv",
         "campaign_metadata": {
           "checkpoints": {
-            "/tmp/tc2_v111_l40_20261215_222413_06e9cb/af2_params/params_model_1_multimer_v3.npz": "611da8fc7478928f68de12e8b226260ef1f4ce62bcc29b008572e52f4f212959",
-            "/tmp/tc2_v111_l40_20261215_222413_06e9cb/af2_params/params_model_1_ptm.npz": "5e564f79af5bcd54ccef6e2a6bb0ff01015d01650ebc41d4575e35f0de9ecc84",
-            "/tmp/tc2_v111_l40_20261215_222413_06e9cb/af2_params/params_model_2_multimer_v3.npz": "51362b0844382ae0f5720c59b81dd13a43eea40fbf9995dd2573bdab88865378",
-            "/tmp/tc2_v111_l40_20261215_222413_06e9cb/af2_params/params_model_2_ptm.npz": "23645d9a82c4af2ed54cd48a7b3c1c2575dc6aa9fe931adb4d7203ca5f0dc398",
-            "/tmp/tc2_v111_l40_20261215_222413_06e9cb/af2_params/params_model_3_multimer_v3.npz": "46d9bcad288edc7ad5a6362ee8e5f84307a69712e00e6c36b1ef9daf96ebc9ce",
-            "/tmp/tc2_v111_l40_20261215_222413_06e9cb/af2_params/params_model_4_multimer_v3.npz": "59bdabd2d69c07fe26b37882d544acbd1b9f89f196828f4220da49e0610b572c",
-            "/tmp/tc2_v111_l40_20261215_222413_06e9cb/af2_params/params_model_5_multimer_v3.npz": "917742be5a105d6b80f13f1f13f20459f27ec3fdcd34ea088b359f4502d6177f",
-            "/tmp/tc2_v111_l40_20261215_222413_06e9cb/tmp/tc2_bench_wt_7h0c98qd/wt_v1.1.1/bindcraft/weights/proteinmpnn/weights_negative/v_48_020.npz": "b166276f80a45cb3de24bceb3b47b2f47a60ff654660f09837cd775846411ad1"
+            "<BENCH_WORK_DIR>/af2_params/params_model_1_multimer_v3.npz": "611da8fc7478928f68de12e8b226260ef1f4ce62bcc29b008572e52f4f212959",
+            "<BENCH_WORK_DIR>/af2_params/params_model_1_ptm.npz": "5e564f79af5bcd54ccef6e2a6bb0ff01015d01650ebc41d4575e35f0de9ecc84",
+            "<BENCH_WORK_DIR>/af2_params/params_model_2_multimer_v3.npz": "51362b0844382ae0f5720c59b81dd13a43eea40fbf9995dd2573bdab88865378",
+            "<BENCH_WORK_DIR>/af2_params/params_model_2_ptm.npz": "23645d9a82c4af2ed54cd48a7b3c1c2575dc6aa9fe931adb4d7203ca5f0dc398",
+            "<BENCH_WORK_DIR>/af2_params/params_model_3_multimer_v3.npz": "46d9bcad288edc7ad5a6362ee8e5f84307a69712e00e6c36b1ef9daf96ebc9ce",
+            "<BENCH_WORK_DIR>/af2_params/params_model_4_multimer_v3.npz": "59bdabd2d69c07fe26b37882d544acbd1b9f89f196828f4220da49e0610b572c",
+            "<BENCH_WORK_DIR>/af2_params/params_model_5_multimer_v3.npz": "917742be5a105d6b80f13f1f13f20459f27ec3fdcd34ea088b359f4502d6177f",
+            "<BENCH_WORK_DIR>/wt_v1.1.1/bindcraft/weights/proteinmpnn/weights_negative/v_48_020.npz": "b166276f80a45cb3de24bceb3b47b2f47a60ff654660f09837cd775846411ad1"
           },
           "metadata": {
             "settings_core": "benchmark",
             "settings_modality": "binder",
-            "settings_overrides": "core=[\"benchmark\"] project_folder=/tmp/tc2_v111_l40_20261215_222413_06e9cb/tmp/tc2_bench_work_69clm8ss/camp_v1.1.1_pdl1_varlen_cold_qfr_syxz/proj_cold workers_per_gpu=1 resume=false max_trajectories=4 number_of_final_designs=18 sequence_candidates=2 enough_passing_sequences=2 binder_lengths=[60, 100] fast_kernels=true save_failed_refolds=true min_plddt_screen=0 min_plddt_refine=0 min_plddt_anneal=0 min_plddt_harden=0 min_plddt_mutate=0 min_plddt_final=0 min_iptm_anneal=0 min_iptm_harden=0 min_iptm_mutate=0 min_iptm_final=0 confidence_floor=0 min_receptor_chains_contacted_final=0 betasheet_reopt_trigger=1.0 filters.Unbound_Binder_pLDDT.threshold=0 filters.Unbound_Binder_pLDDT.higher=true filters.pTM.threshold=0 filters.pTM.higher=true filters.i_pTM.threshold=0 filters.i_pTM.higher=true filters.i_pAE.threshold=100 filters.i_pAE.higher=false filters.Backbone_Clashes.threshold=9999 filters.Backbone_Clashes.higher=false filters.Interface_Residues.threshold=0 filters.Interface_Residues.higher=true filters.Binder_RMSD.threshold=999 filters.Binder_RMSD.higher=false",
+            "settings_overrides": "core=[\"benchmark\"] project_folder=<BENCH_WORK_DIR>/camp_v1.1.1_pdl1_varlen_cold_qfr_syxz/proj_cold workers_per_gpu=1 resume=false max_trajectories=4 number_of_final_designs=18 sequence_candidates=2 enough_passing_sequences=2 binder_lengths=[60, 100] fast_kernels=true save_failed_refolds=true min_plddt_screen=0 min_plddt_refine=0 min_plddt_anneal=0 min_plddt_harden=0 min_plddt_mutate=0 min_plddt_final=0 min_iptm_anneal=0 min_iptm_harden=0 min_iptm_mutate=0 min_iptm_final=0 confidence_floor=0 min_receptor_chains_contacted_final=0 betasheet_reopt_trigger=1.0 filters.Unbound_Binder_pLDDT.threshold=0 filters.Unbound_Binder_pLDDT.higher=true filters.pTM.threshold=0 filters.pTM.higher=true filters.i_pTM.threshold=0 filters.i_pTM.higher=true filters.i_pAE.threshold=100 filters.i_pAE.higher=false filters.Backbone_Clashes.threshold=9999 filters.Backbone_Clashes.higher=false filters.Interface_Residues.threshold=0 filters.Interface_Residues.higher=true filters.Binder_RMSD.threshold=999 filters.Binder_RMSD.higher=false",
             "settings_target": "hPDL1"
           },
           "resolved": {
@@ -2469,7 +2469,7 @@
             "mpnn_model": "v_48_020",
             "mpnn_variant": "negative",
             "number_of_final_designs": 18,
-            "project_folder": "/tmp/tc2_v111_l40_20261215_222413_06e9cb/tmp/tc2_bench_work_69clm8ss/camp_v1.1.1_pdl1_varlen_cold_qfr_syxz/proj_cold",
+            "project_folder": "<BENCH_WORK_DIR>/camp_v1.1.1_pdl1_varlen_cold_qfr_syxz/proj_cold",
             "redesign_interface": false,
             "relax_accepted_designs": false,
             "resume": false,
@@ -2489,7 +2489,7 @@
                 "chains": "A",
                 "hotspots": "54,56,66,115",
                 "name": "hPDL1",
-                "target_path": "/tmp/tc2_v111_l40_20261215_222413_06e9cb/tmp/tc2_bench_wt_7h0c98qd/wt_v1.1.1/settings/target/structures/hPDL1.pdb"
+                "target_path": "<BENCH_WORK_DIR>/wt_v1.1.1/settings/target/structures/hPDL1.pdb"
               }
             ],
             "trajectory_only": false,
@@ -2508,7 +2508,7 @@
             "workers_per_gpu": 1
           },
           "settings_digest": "b3c3bbd1ec7a",
-          "settings_path": "/tmp/tc2_v111_l40_20261215_222413_06e9cb/tmp/tc2_bench_wt_7h0c98qd/wt_v1.1.1/examples/pdl1.json",
+          "settings_path": "<BENCH_WORK_DIR>/wt_v1.1.1/examples/pdl1.json",
           "version": "TurboCraft2 v1.1.1 (derived from BindCraft2)"
         },
         "nvml_peak_vram_gib": 4.498,
@@ -2655,19 +2655,19 @@
         "refold_table": "2_Refolded/!_Refolded.csv",
         "campaign_metadata": {
           "checkpoints": {
-            "/tmp/tc2_v111_l40_20261215_222413_06e9cb/af2_params/params_model_1_multimer_v3.npz": "611da8fc7478928f68de12e8b226260ef1f4ce62bcc29b008572e52f4f212959",
-            "/tmp/tc2_v111_l40_20261215_222413_06e9cb/af2_params/params_model_1_ptm.npz": "5e564f79af5bcd54ccef6e2a6bb0ff01015d01650ebc41d4575e35f0de9ecc84",
-            "/tmp/tc2_v111_l40_20261215_222413_06e9cb/af2_params/params_model_2_multimer_v3.npz": "51362b0844382ae0f5720c59b81dd13a43eea40fbf9995dd2573bdab88865378",
-            "/tmp/tc2_v111_l40_20261215_222413_06e9cb/af2_params/params_model_2_ptm.npz": "23645d9a82c4af2ed54cd48a7b3c1c2575dc6aa9fe931adb4d7203ca5f0dc398",
-            "/tmp/tc2_v111_l40_20261215_222413_06e9cb/af2_params/params_model_3_multimer_v3.npz": "46d9bcad288edc7ad5a6362ee8e5f84307a69712e00e6c36b1ef9daf96ebc9ce",
-            "/tmp/tc2_v111_l40_20261215_222413_06e9cb/af2_params/params_model_4_multimer_v3.npz": "59bdabd2d69c07fe26b37882d544acbd1b9f89f196828f4220da49e0610b572c",
-            "/tmp/tc2_v111_l40_20261215_222413_06e9cb/af2_params/params_model_5_multimer_v3.npz": "917742be5a105d6b80f13f1f13f20459f27ec3fdcd34ea088b359f4502d6177f",
-            "/tmp/tc2_v111_l40_20261215_222413_06e9cb/tmp/tc2_bench_wt_7h0c98qd/wt_v1.1.1/bindcraft/weights/proteinmpnn/weights_negative/v_48_020.npz": "b166276f80a45cb3de24bceb3b47b2f47a60ff654660f09837cd775846411ad1"
+            "<BENCH_WORK_DIR>/af2_params/params_model_1_multimer_v3.npz": "611da8fc7478928f68de12e8b226260ef1f4ce62bcc29b008572e52f4f212959",
+            "<BENCH_WORK_DIR>/af2_params/params_model_1_ptm.npz": "5e564f79af5bcd54ccef6e2a6bb0ff01015d01650ebc41d4575e35f0de9ecc84",
+            "<BENCH_WORK_DIR>/af2_params/params_model_2_multimer_v3.npz": "51362b0844382ae0f5720c59b81dd13a43eea40fbf9995dd2573bdab88865378",
+            "<BENCH_WORK_DIR>/af2_params/params_model_2_ptm.npz": "23645d9a82c4af2ed54cd48a7b3c1c2575dc6aa9fe931adb4d7203ca5f0dc398",
+            "<BENCH_WORK_DIR>/af2_params/params_model_3_multimer_v3.npz": "46d9bcad288edc7ad5a6362ee8e5f84307a69712e00e6c36b1ef9daf96ebc9ce",
+            "<BENCH_WORK_DIR>/af2_params/params_model_4_multimer_v3.npz": "59bdabd2d69c07fe26b37882d544acbd1b9f89f196828f4220da49e0610b572c",
+            "<BENCH_WORK_DIR>/af2_params/params_model_5_multimer_v3.npz": "917742be5a105d6b80f13f1f13f20459f27ec3fdcd34ea088b359f4502d6177f",
+            "<BENCH_WORK_DIR>/wt_v1.1.1/bindcraft/weights/proteinmpnn/weights_negative/v_48_020.npz": "b166276f80a45cb3de24bceb3b47b2f47a60ff654660f09837cd775846411ad1"
           },
           "metadata": {
             "settings_core": "benchmark",
             "settings_modality": "binder",
-            "settings_overrides": "core=[\"benchmark\"] project_folder=/tmp/tc2_v111_l40_20261215_222413_06e9cb/tmp/tc2_bench_work_69clm8ss/camp_v1.1.1_il2r_medium_cold_ya525mam/proj_cold workers_per_gpu=1 resume=false max_trajectories=2 number_of_final_designs=14 sequence_candidates=2 enough_passing_sequences=2 binder_lengths=[70, 70] fast_kernels=true save_failed_refolds=true min_plddt_screen=0 min_plddt_refine=0 min_plddt_anneal=0 min_plddt_harden=0 min_plddt_mutate=0 min_plddt_final=0 min_iptm_anneal=0 min_iptm_harden=0 min_iptm_mutate=0 min_iptm_final=0 confidence_floor=0 min_receptor_chains_contacted_final=0 betasheet_reopt_trigger=1.0 filters.Unbound_Binder_pLDDT.threshold=0 filters.Unbound_Binder_pLDDT.higher=true filters.pTM.threshold=0 filters.pTM.higher=true filters.i_pTM.threshold=0 filters.i_pTM.higher=true filters.i_pAE.threshold=100 filters.i_pAE.higher=false filters.Backbone_Clashes.threshold=9999 filters.Backbone_Clashes.higher=false filters.Interface_Residues.threshold=0 filters.Interface_Residues.higher=true filters.Binder_RMSD.threshold=999 filters.Binder_RMSD.higher=false",
+            "settings_overrides": "core=[\"benchmark\"] project_folder=<BENCH_WORK_DIR>/camp_v1.1.1_il2r_medium_cold_ya525mam/proj_cold workers_per_gpu=1 resume=false max_trajectories=2 number_of_final_designs=14 sequence_candidates=2 enough_passing_sequences=2 binder_lengths=[70, 70] fast_kernels=true save_failed_refolds=true min_plddt_screen=0 min_plddt_refine=0 min_plddt_anneal=0 min_plddt_harden=0 min_plddt_mutate=0 min_plddt_final=0 min_iptm_anneal=0 min_iptm_harden=0 min_iptm_mutate=0 min_iptm_final=0 confidence_floor=0 min_receptor_chains_contacted_final=0 betasheet_reopt_trigger=1.0 filters.Unbound_Binder_pLDDT.threshold=0 filters.Unbound_Binder_pLDDT.higher=true filters.pTM.threshold=0 filters.pTM.higher=true filters.i_pTM.threshold=0 filters.i_pTM.higher=true filters.i_pAE.threshold=100 filters.i_pAE.higher=false filters.Backbone_Clashes.threshold=9999 filters.Backbone_Clashes.higher=false filters.Interface_Residues.threshold=0 filters.Interface_Residues.higher=true filters.Binder_RMSD.threshold=999 filters.Binder_RMSD.higher=false",
             "settings_target": "hIL2R"
           },
           "resolved": {
@@ -2976,7 +2976,7 @@
             "mpnn_model": "v_48_020",
             "mpnn_variant": "negative",
             "number_of_final_designs": 14,
-            "project_folder": "/tmp/tc2_v111_l40_20261215_222413_06e9cb/tmp/tc2_bench_work_69clm8ss/camp_v1.1.1_il2r_medium_cold_ya525mam/proj_cold",
+            "project_folder": "<BENCH_WORK_DIR>/camp_v1.1.1_il2r_medium_cold_ya525mam/proj_cold",
             "redesign_interface": false,
             "relax_accepted_designs": false,
             "resume": false,
@@ -2996,7 +2996,7 @@
                 "chains": "A,B",
                 "hotspots": "A67,A68,A96,A99,A101,A159,A160,B125,B181,B229-231",
                 "name": "hIL2R",
-                "target_path": "/tmp/tc2_v111_l40_20261215_222413_06e9cb/tmp/tc2_bench_wt_7h0c98qd/wt_v1.1.1/settings/target/structures/hIL2R_beta_gamma.pdb"
+                "target_path": "<BENCH_WORK_DIR>/wt_v1.1.1/settings/target/structures/hIL2R_beta_gamma.pdb"
               }
             ],
             "trajectory_only": false,
@@ -3016,7 +3016,7 @@
             "workers_per_gpu": 1
           },
           "settings_digest": "2d6622ddd3cc",
-          "settings_path": "/tmp/tc2_v111_l40_20261215_222413_06e9cb/tmp/tc2_bench_wt_7h0c98qd/wt_v1.1.1/examples/il2_receptor.json",
+          "settings_path": "<BENCH_WORK_DIR>/wt_v1.1.1/examples/il2_receptor.json",
           "version": "TurboCraft2 v1.1.1 (derived from BindCraft2)"
         },
         "nvml_peak_vram_gib": 10.672,

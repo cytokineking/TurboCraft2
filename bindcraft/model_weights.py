@@ -1,8 +1,15 @@
+# Portions Copyright (c) 2026 Martin Pacesa, University of Zurich, and the BindCraft2 contributors (see LICENSES/BindCraft2-SAL.txt).
+# Modifications and additions Copyright (c) 2026 Ariax Bio, LLC (see LICENSE).
+# SPDX-License-Identifier: LicenseRef-BindCraft2-SAL AND LicenseRef-AriaxBio-SAL-1.1
+import errno
+import http.client
 import logging
 import os
+import re
 import shutil
 import sys
 import tarfile
+import time
 import traceback
 import urllib.error
 import urllib.request
@@ -21,6 +28,14 @@ DEFAULT_WEIGHT_LOAD_WORKERS = 4
 RAW_NPZ_ROLLING_WINDOW = 2
 ALPHAFOLD_PARAMETER_URL = 'https://storage.googleapis.com/alphafold/alphafold_params_2022-12-06.tar'
 ALPHAFOLD_PARAMETER_GIGABYTES = 5.3
+_ALPHAFOLD_DOWNLOAD_CHUNK_BYTES = 1 << 20
+_ALPHAFOLD_DOWNLOAD_TIMEOUT_S = 60
+_ALPHAFOLD_DOWNLOAD_MAX_ATTEMPTS = 16
+_ALPHAFOLD_DOWNLOAD_MAX_STALLS = 6
+_RETRYABLE_HTTP_STATUS = frozenset({408, 429, 500, 502, 503, 504})
+_FATAL_LOCAL_ERRNOS = frozenset({errno.ENOSPC, errno.EACCES, errno.EPERM, errno.EROFS})
+_CONTENT_RANGE_RE = re.compile(r'^bytes\s+(\d+)-(\d+)/(\d+|\*)$')
+_CONTENT_RANGE_UNSAT_RE = re.compile(r'^bytes\s+\*/(\d+)$')
 SHIPPED_WEIGHTS = Path(__file__).resolve().parent / 'weights'
 
 def weight_cache() -> Path:
@@ -66,6 +81,15 @@ def alphafold_parameters(download: bool=True) -> str:
         return str(found)
     return download_alphafold_parameters(cached) if download else ''
 
+def _parse_positive_int(raw: str | None) -> int | None:
+    if not raw:
+        return None
+    try:
+        value = int(raw.strip())
+    except ValueError:
+        return None
+    return value if value > 0 else None
+
 def download_alphafold_parameters(destination: Path) -> str:
     print(f'bindcraft: downloading AlphaFold parameters ({ALPHAFOLD_PARAMETER_GIGABYTES:.1f} GB, once) to {destination}', flush=True)
     staging = Path(f'{destination}.incoming.{os.getpid()}')
@@ -73,26 +97,144 @@ def download_alphafold_parameters(destination: Path) -> str:
     try:
         staging.mkdir(parents=True)
         archive = staging / 'alphafold_params.tar'
-        with urllib.request.urlopen(ALPHAFOLD_PARAMETER_URL, timeout=60) as response, open(archive, 'wb') as archive_file:
-            expected = int(response.headers.get('Content-Length') or 0) / 1e9 or ALPHAFOLD_PARAMETER_GIGABYTES
-            drawing = sys.stdout.isatty()
-            while chunk := response.read(1 << 22):
-                archive_file.write(chunk)
-                if drawing:
-                    print(f'\r  {archive_file.tell() / 1e9:.1f} of {expected:.1f} GB', end='', flush=True)
-        if drawing:
+        drawing = sys.stdout.isatty()
+        printed_progress = False
+        offset = 0
+        expected_total: int | None = None
+        expected_etag: str | None = None
+        stalls = 0
+        for attempt in range(1, _ALPHAFOLD_DOWNLOAD_MAX_ATTEMPTS + 1):
+            bytes_this_attempt = 0
+            retry_error: Exception | None = None
+            headers: dict[str, str] = {}
+            if offset > 0:
+                headers['Range'] = f'bytes={offset}-'
+                if expected_etag:
+                    headers['If-Range'] = expected_etag
+            request = urllib.request.Request(ALPHAFOLD_PARAMETER_URL, headers=headers)
+            try:
+                with urllib.request.urlopen(request, timeout=_ALPHAFOLD_DOWNLOAD_TIMEOUT_S) as response:
+                    status = getattr(response, 'status', None)
+                    if status is None and hasattr(response, 'getcode'):
+                        status = response.getcode()
+                    status = 200 if status is None else int(status)
+                    resp_etag = response.headers.get('ETag') or None
+                    if status == 206 and offset > 0:
+                        content_range = (response.headers.get('Content-Range') or '').strip()
+                        match = _CONTENT_RANGE_RE.match(content_range)
+                        valid_partial = False
+                        parsed_total: int | None = None
+                        if match:
+                            start = int(match.group(1))
+                            end = int(match.group(2))
+                            total_tok = match.group(3)
+                            if total_tok != '*':
+                                parsed_total = int(total_tok)
+                            etag_ok = not (expected_etag and resp_etag and resp_etag != expected_etag)
+                            total_ok = parsed_total is None or (end < parsed_total and (expected_total is None or parsed_total == expected_total))
+                            valid_partial = (start == offset and end >= start and etag_ok and total_ok)
+                        if not valid_partial:
+                            archive.write_bytes(b'')
+                            offset = 0
+                            expected_total = None
+                            expected_etag = None
+                            retry_error = http.client.HTTPException(f'invalid 206 Content-Range {content_range!r}')
+                        else:
+                            if parsed_total is not None:
+                                expected_total = parsed_total
+                            if resp_etag:
+                                expected_etag = resp_etag
+                            mode = 'r+b'
+                    elif status == 200:
+                        offset = 0
+                        expected_total = _parse_positive_int(response.headers.get('Content-Length'))
+                        expected_etag = resp_etag
+                        mode = 'wb'
+                    else:
+                        raise urllib.error.HTTPError(ALPHAFOLD_PARAMETER_URL, status, f'unexpected HTTP status {status}', response.headers, None)
+                    if retry_error is None:
+                        expected_gb = (expected_total / 1e9) if expected_total else ALPHAFOLD_PARAMETER_GIGABYTES
+                        with open(archive, mode) as archive_file:
+                            if mode == 'r+b':
+                                archive_file.seek(offset)
+                                archive_file.truncate(offset)
+                            while chunk := response.read(_ALPHAFOLD_DOWNLOAD_CHUNK_BYTES):
+                                archive_file.write(chunk)
+                                bytes_this_attempt += len(chunk)
+                                if drawing:
+                                    printed_progress = True
+                                    print(f'\r  {archive_file.tell() / 1e9:.1f} of {expected_gb:.1f} GB', end='', flush=True)
+                        actual_size = archive.stat().st_size if archive.is_file() else 0
+                        offset = actual_size
+                        if actual_size == 0:
+                            retry_error = http.client.IncompleteRead(b'', expected_total)
+                        elif expected_total is not None and actual_size < expected_total:
+                            retry_error = http.client.IncompleteRead(b'', expected_total - actual_size)
+                        elif expected_total is not None and actual_size > expected_total:
+                            archive.write_bytes(b'')
+                            offset = 0
+                            expected_total = None
+                            expected_etag = None
+                            retry_error = http.client.HTTPException(f'archive exceeded Content-Length ({actual_size} > {expected_total})')
+                        else:
+                            break
+            except urllib.error.HTTPError as err:
+                if err.code == 416 and offset > 0:
+                    unsat_hdr = (err.headers.get('Content-Range') if err.headers else '') or ''
+                    unsat_match = _CONTENT_RANGE_UNSAT_RE.match(unsat_hdr.strip())
+                    unsat_total = int(unsat_match.group(1)) if unsat_match else expected_total
+                    if unsat_total is not None and unsat_total > 0 and offset == unsat_total:
+                        break
+                    archive.write_bytes(b'')
+                    offset = 0
+                    expected_total = None
+                    expected_etag = None
+                    retry_error = err
+                elif err.code in _RETRYABLE_HTTP_STATUS:
+                    offset = archive.stat().st_size if archive.is_file() else 0
+                    retry_error = err
+                else:
+                    raise
+            except (http.client.HTTPException, TimeoutError, urllib.error.URLError, OSError) as err:
+                if isinstance(err, OSError) and getattr(err, 'errno', None) in _FATAL_LOCAL_ERRNOS:
+                    raise
+                offset = archive.stat().st_size if archive.is_file() else 0
+                retry_error = err
+
+            if bytes_this_attempt > 0:
+                stalls = 0
+                delay = 1.0
+            else:
+                stalls += 1
+                delay = min(30.0, float(2 ** (stalls - 1)))
+            if stalls >= _ALPHAFOLD_DOWNLOAD_MAX_STALLS or attempt >= _ALPHAFOLD_DOWNLOAD_MAX_ATTEMPTS:
+                assert retry_error is not None
+                raise retry_error
+            if drawing and printed_progress:
+                print()
+                printed_progress = False
+            print(f'  download interrupted at {offset / 1e9:.2f} GB ({retry_error}); retrying in {delay:.0f}s (attempt {attempt + 1}/{_ALPHAFOLD_DOWNLOAD_MAX_ATTEMPTS})', flush=True)
+            time.sleep(delay)
+        if drawing and printed_progress:
             print()
         print(f'  unpacking {archive.name}', flush=True)
         with tarfile.open(archive) as parameters:
             parameters.extractall(staging, filter='data')
         archive.unlink()
-    except (OSError, urllib.error.URLError, tarfile.TarError) as failure:
+    except (OSError, urllib.error.URLError, http.client.HTTPException, tarfile.TarError) as failure:
         shutil.rmtree(staging, ignore_errors=True)
         raise ValueError(f'AlphaFold parameters could not be downloaded from {ALPHAFOLD_PARAMETER_URL}: {failure}\nrun "bindcraft fetch-weights" where the network reaches it, or set BINDCRAFT_AF2_PARAMS to a directory holding params_<model>.npz')
-    if destination.is_dir():
+    if holds_alphafold_parameters(destination):
         shutil.rmtree(staging, ignore_errors=True)
     else:
-        staging.rename(destination)
+        try:
+            staging.rename(destination)
+        except OSError:
+            if holds_alphafold_parameters(destination):
+                shutil.rmtree(staging, ignore_errors=True)
+            else:
+                shutil.rmtree(staging, ignore_errors=True)
+                raise
     return str(destination)
 
 def _read_alphafold_npz_raw(parameters: str, model_name: str) -> dict | None:

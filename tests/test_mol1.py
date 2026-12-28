@@ -1,5 +1,5 @@
 # Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.0
+# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
 """Core unit & integration tests for Mol-1 validation, ranking, and epitope-aligned pose gating."""
 from __future__ import annotations
 
@@ -63,7 +63,8 @@ def test_mol1_settings_do_not_change_bc2_design_hash():
 
 def test_finalize_campaign_mol1_honors_parent_resolved_tpu_chips(tmp_path):
     """When BINDCRAFT_TPU_PARENT_RESOLVED=1, catch-up must keep parent-resolved chips without re-selecting."""
-    from bindcraft import _tpu, campaign, mol1_rank
+    from bindcraft._engine import tpu as tpu_platform
+    from bindcraft import campaign, mol1_rank
 
     captured: dict[str, object] = {}
 
@@ -88,7 +89,7 @@ def test_finalize_campaign_mol1_honors_parent_resolved_tpu_chips(tmp_path):
             },
             clear=False,
         ),
-        mock.patch.object(_tpu, "resolve_tpu_chip_selection", side_effect=AssertionError("must not re-resolve")),
+        mock.patch.object(tpu_platform, "resolve_tpu_chip_selection", side_effect=AssertionError("must not re-resolve")),
         mock.patch.object(mol1_rank, "score_campaign_mol1", side_effect=_fake_score),
     ):
         campaign._finalize_campaign_mol1(str(tmp_path), {"mol1": True}, workers_exited=True)

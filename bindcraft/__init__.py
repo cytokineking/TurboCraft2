@@ -1,6 +1,8 @@
 # Portions Copyright (c) 2026 Martin Pacesa, University of Zurich, and the BindCraft2 contributors (see LICENSES/BindCraft2-SAL.txt).
 # Modifications and additions Copyright (c) 2026 Ariax Bio, LLC (see LICENSE).
-# SPDX-License-Identifier: LicenseRef-BindCraft2-SAL AND LicenseRef-AriaxBio-SAL-1.0
+# SPDX-License-Identifier: LicenseRef-BindCraft2-SAL AND LicenseRef-AriaxBio-SAL-1.1
+__ariax_formers_explicit_api__ = 1
+
 import ast
 import functools
 import importlib.util
@@ -9,8 +11,10 @@ import sys
 import warnings
 import pkgutil
 
-from ._apple import configure_before_jax as _configure_before_jax, metal_requested as _metal_requested
-from ._tpu import tpu_requested as _tpu_requested
+from ._engine import (
+    configure_before_jax as _configure_before_jax, metal_requested as _metal_requested,
+    tpu_requested as _tpu_requested,
+)
 from ._gpu_env import (
     cuda_visible_devices_disabled as _cuda_visible_devices_disabled,
     private_tmp_cache_dir as _private_tmp_cache_dir,
@@ -147,10 +151,6 @@ def shadowed_names() -> dict[str, tuple[str, ...]]:
 @functools.cache
 def command_modules() -> tuple[str, ...]:
     return tuple(name for name, names in module_definitions().items() if COMMAND_ENTRY in names and name != DISPATCHER_MODULE)
-
-def reload_api() -> None:
-    for reading in (package_modules, module_definitions, public_api, shadowed_names, command_modules):
-        reading.cache_clear()
 
 def __getattr__(name: str):
     if name == '__all__':

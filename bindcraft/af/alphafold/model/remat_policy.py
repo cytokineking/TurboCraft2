@@ -1,6 +1,6 @@
 # Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.0
-# Governed by the Ariax Bio Source-Available License 1.0 (see LICENSE).
+# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
+# Governed by the Ariax Bio Source-Available License 1.1 (see LICENSE).
 
 """CUDA selective Evoformer rematerialization policies and split/alternating stacks.
 
@@ -14,19 +14,6 @@ load verbatim:
   * ``save_cueq_attn`` (alias ``split_save_cueq_attn``): wrap blocks in
     ``hk.remat(..., policy=cuda_save_cueq_attn_policy)`` saving ``triangle_attention_fwd``
     outputs (``O + LSE``). Supports ``BC2_CUDA_REMAT_TAIL_BLOCKS=M``.
-  * ``foldjet_triattn``: save FoldJet ``tc2_fj_triattn_fwd`` FFI outputs/residuals
-    so backward never replays FoldJet ``TriAttn_fwd``. Supports ``TAIL_BLOCKS=M``.
-  * ``foldjet_trimul``: save FoldJet ``tc2_fj_trimul_fwd`` FFI outputs/residuals
-    so backward never replays FoldJet ``TriMul_fwd``. Supports ``TAIL_BLOCKS=M``.
-  * ``foldjet_all``: save both FoldJet ``TriAttn_fwd`` and ``TriMul_fwd`` FFI
-    outputs/residuals so backward never replays either kernel. Supports ``TAIL_BLOCKS=M``.
-  * ``foldjet_all_pair``: ``foldjet_all`` plus the ``[N, N, 128]`` pair entry tensor
-    before ``TriMul_out`` (avoiding ``MSA+OPM`` replay just to feed ``TriMul_out_bwd``).
-  * ``foldjet_stride2``: alternating even/odd layer stack saving ``foldjet_all``
-    checkpoints on every 2nd layer (even layers ``2k``) and ``full`` on odd layers
-    (halving saved-checkpoint VRAM and FoldJet replay).
-  * ``foldjet_triattn_stride2``: alternating even/odd layer stack saving
-    ``foldjet_triattn`` checkpoints on every 2nd layer and ``full`` on odd layers.
   * ``layer_stride2``: alternating even/odd layer stack leaving even layers un-rematted
     and odd layers under full ``hk.remat``.
   * ``save_pair_only``: save only ``[N, N, 128]`` pair boundary tensors between pair
@@ -44,23 +31,23 @@ All selective/split/alternating/nested policies are strictly DISABLED when
 """
 from __future__ import annotations
 
+from bindcraft._engine import kernel_env
+from bindcraft._engine import cuda as cuda_engine
+from bindcraft import _gpu_memory
 import contextlib
 import contextvars
 from dataclasses import dataclass
 import functools
-import os
 from typing import Any, Callable, Optional, Tuple
 import warnings
 
 import haiku as hk
 import jax.numpy as jnp
 
-from bindcraft import _accel_cuda
 from bindcraft.af import accel
 from bindcraft.af.alphafold.model import layer_stack
 
 ENV_REMAT_MODE = 'BC2_CUDA_REMAT_MODE'
-ENV_REMAT_POLICY_ALIAS = 'BC2_CUDA_REMAT_POLICY'
 ENV_REMAT_TAIL_BLOCKS = 'BC2_CUDA_REMAT_TAIL_BLOCKS'
 ENV_REMAT_PREVENT_CSE = 'BC2_CUDA_REMAT_PREVENT_CSE'
 ENV_REMAT_VRAM_SAFE = 'BC2_CUDA_REMAT_VRAM_SAFE'
@@ -69,15 +56,8 @@ _TRUE_ENV_VALUES = frozenset({'1', 'true', 't', 'yes', 'y', 'on'})
 _FALSE_ENV_VALUES = frozenset({'0', 'false', 'f', 'no', 'n', 'off'})
 
 CUDA_TRI_ATTN_CHECKPOINT_NAME = 'cuda_tri_attn_out'
-CUDA_FOLDJET_TRIATTN_CHECKPOINT_NAME = 'cuda_fj_triattn_res'
-CUDA_FOLDJET_TRIMUL_CHECKPOINT_NAME = 'cuda_fj_trimul_res'
 CUDA_PAIR_BOUNDARY_CHECKPOINT_NAME = 'cuda_pair_boundary'
 
-FOLDJET_TRIATTN_FWD_TARGETS = frozenset({
-    'tc2_fj_triattn_fwd', 'tc2_fj_triattn_fwd_cmd',
-    'tc2_fj_triattn_fwd_arena', 'tc2_fj_triattn_fwd_arena_cmd',
-})
-FOLDJET_TRIMUL_FWD_TARGETS = frozenset({'tc2_fj_trimul_fwd', 'tc2_fj_trimul_fwd_cmd'})
 
 _PAIR_ENTRY_STAGES = frozenset({'pre_tm_out'})
 _PAIR_ALL_STAGES = frozenset({
@@ -91,12 +71,6 @@ _PAIR_ALL_STAGES = frozenset({
 VALID_REMAT_MODES = frozenset({
     'full',
     'save_cueq_attn',
-    'foldjet_triattn',
-    'foldjet_trimul',
-    'foldjet_all',
-    'foldjet_all_pair',
-    'foldjet_stride2',
-    'foldjet_triattn_stride2',
     'layer_stride2',
     'save_pair_only',
     'split',
@@ -109,18 +83,6 @@ _MODE_ALIASES = {
     'stock': 'full',
     'save_cueq_attn': 'save_cueq_attn',
     'split_save_cueq_attn': 'save_cueq_attn',
-    'foldjet_triattn': 'foldjet_triattn',
-    'fj_triattn': 'foldjet_triattn',
-    'foldjet_trimul': 'foldjet_trimul',
-    'fj_trimul': 'foldjet_trimul',
-    'foldjet_all': 'foldjet_all',
-    'fj_all': 'foldjet_all',
-    'foldjet_all_pair': 'foldjet_all_pair',
-    'fj_all_pair': 'foldjet_all_pair',
-    'foldjet_stride2': 'foldjet_stride2',
-    'fj_stride2': 'foldjet_stride2',
-    'foldjet_triattn_stride2': 'foldjet_triattn_stride2',
-    'fj_triattn_stride2': 'foldjet_triattn_stride2',
     'layer_stride2': 'layer_stride2',
     'save_pair_only': 'save_pair_only',
     'pair_only': 'save_pair_only',
@@ -134,10 +96,6 @@ _MODE_ALIASES = {
 
 _TAIL_SELECTIVE_MODES = frozenset({
     'save_cueq_attn',
-    'foldjet_triattn',
-    'foldjet_trimul',
-    'foldjet_all',
-    'foldjet_all_pair',
     'save_pair_only',
     'submod',
 })
@@ -146,22 +104,10 @@ _VRAM_GATED_MODES = frozenset({
     'split',
     'submod',
     'save_pair_only',
-    'foldjet_triattn',
-    'foldjet_trimul',
-    'foldjet_all',
-    'foldjet_all_pair',
-    'foldjet_stride2',
-    'foldjet_triattn_stride2',
     'layer_stride2',
 })
 
 _VRAM_FALLBACK_CHAIN: dict[str, tuple[str, ...]] = {
-    'foldjet_all_pair': ('foldjet_all', 'foldjet_stride2', 'foldjet_triattn_stride2', 'full'),
-    'foldjet_all': ('foldjet_stride2', 'foldjet_triattn_stride2', 'full'),
-    'foldjet_triattn': ('foldjet_triattn_stride2', 'full'),
-    'foldjet_trimul': ('full',),
-    'foldjet_stride2': ('foldjet_triattn_stride2', 'full'),
-    'foldjet_triattn_stride2': ('full',),
     'layer_stride2': ('full',),
 }
 
@@ -195,11 +141,6 @@ class CudaAsyncCalibrationRule:
   source: str = ''
 
 
-CUDA_ASYNC_CALIBRATION_TABLE: tuple[CudaAsyncCalibrationRule, ...] = ()
-
-_SPLIT_CTX: contextvars.ContextVar[Optional[bool]] = contextvars.ContextVar(
-    'tc2_cuda_split_remat', default=None
-)
 _INNER_REMAT_CTX: contextvars.ContextVar[Optional[str]] = contextvars.ContextVar(
     'tc2_cuda_inner_remat_mode', default=None
 )
@@ -240,32 +181,15 @@ def canonicalize_remat_mode(raw: Optional[str], *, default: str = 'full') -> str
 
 
 def default_remat_mode(compute_capability: Optional[Tuple[int, int]] = None) -> str:
-  cc = compute_capability or _accel_cuda.cuda_compute_capability()
+  cc = compute_capability or cuda_engine.cuda_compute_capability()
   return 'auto' if cc == (9, 0) else 'full'
 
 
 def read_remat_mode_env() -> Tuple[str, Optional[str]]:
-  """Read canonical ``BC2_CUDA_REMAT_MODE`` or legacy alias ``BC2_CUDA_REMAT_POLICY``.
-
-  Returns ``(raw_value, source_env_name)``. When both env vars are set and resolve
-  to different canonical modes, emits a ``RuntimeWarning`` and prefers the canonical
-  ``BC2_CUDA_REMAT_MODE``.
-  """
-  primary = os.environ.get(ENV_REMAT_MODE, '').strip()
-  alias = os.environ.get(ENV_REMAT_POLICY_ALIAS, '').strip()
+  """Read canonical ``BC2_CUDA_REMAT_MODE`` returning ``(raw_value, source_env_name)``."""
+  primary = kernel_env(ENV_REMAT_MODE, '').strip()
   if primary:
-    if alias:
-      p_canon = _MODE_ALIASES.get(primary.lower(), primary.lower())
-      a_canon = _MODE_ALIASES.get(alias.lower(), alias.lower())
-      if p_canon != a_canon:
-        warnings.warn(
-            f'Conflicting {ENV_REMAT_MODE}={primary!r} and {ENV_REMAT_POLICY_ALIAS}={alias!r}; '
-            f'preferring canonical {ENV_REMAT_MODE}.',
-            RuntimeWarning,
-        )
     return primary, ENV_REMAT_MODE
-  if alias:
-    return alias, ENV_REMAT_POLICY_ALIAS
   return '', None
 
 
@@ -280,9 +204,9 @@ def resolve_prevent_cse(
   gc_val = _gc_get(global_config, 'cuda_remat_prevent_cse', None)
   if gc_val is not None:
     return bool(gc_val)
-  raw = os.environ.get(ENV_REMAT_PREVENT_CSE, '').strip().lower()
+  raw = kernel_env(ENV_REMAT_PREVENT_CSE, '').strip().lower()
   if not raw:
-    return not _accel_cuda.is_cuda_backend()
+    return not cuda_engine.is_cuda_backend()
   if raw in _TRUE_ENV_VALUES:
     return True
   if raw in _FALSE_ENV_VALUES:
@@ -305,7 +229,7 @@ def resolve_vram_safe(
   gc_val = _gc_get(global_config, 'cuda_remat_vram_safe', None)
   if gc_val is not None:
     return bool(gc_val)
-  raw = os.environ.get(ENV_REMAT_VRAM_SAFE, '').strip().lower()
+  raw = kernel_env(ENV_REMAT_VRAM_SAFE, '').strip().lower()
   if not raw:
     return True
   if raw in _TRUE_ENV_VALUES:
@@ -321,7 +245,7 @@ def resolve_vram_safe(
 
 def parse_tail_blocks_env() -> Optional[int]:
   """Parse non-negative ``BC2_CUDA_REMAT_TAIL_BLOCKS`` integer override if set."""
-  raw = os.environ.get(ENV_REMAT_TAIL_BLOCKS, '').strip()
+  raw = kernel_env(ENV_REMAT_TAIL_BLOCKS, '').strip()
   if not raw:
     return None
   try:
@@ -340,12 +264,12 @@ def auto_select_remat_mode(
     vram_gib: Optional[float] = None,
     count: int = 48,
     compute_capability: Optional[Tuple[int, int]] = None,
-    table: tuple[CudaAsyncCalibrationRule, ...] = CUDA_ASYNC_CALIBRATION_TABLE,
+    table: tuple[CudaAsyncCalibrationRule, ...] = (),
 ) -> Tuple[str, Optional[int]]:
   """Select a candidate mode. The caller applies the checkpoint headroom gate."""
   if n_res is None or int(n_res) <= 0:
     return 'full', 0
-  gib = _accel_cuda.effective_cuda_vram_gib() if vram_gib is None else float(vram_gib)
+  gib = _gpu_memory.effective_cuda_vram_gib() if vram_gib is None else float(vram_gib)
   if gib <= 0.0:
     return 'full', 0
   n = int(n_res)
@@ -401,20 +325,17 @@ def _parse_tail_blocks_override(
   return None
 
 
-def _round_up(val: int, align: int) -> int:
-  return ((int(val) + align - 1) // align) * align
-
 
 def checkpoint_budget_gib(vram_gib: Optional[float] = None) -> float:
   """Return conservative GiB budget for saved selective-remat residuals.
 
-  Calibrated against ``_accel_cuda.effective_cuda_vram_gib()``, which already
+  Calibrated against ``_gpu_memory.effective_cuda_vram_gib()``, which already
   applies the worker fraction (typically ``0.75 * total``: ``~23.9 GiB`` on a
   32 GiB RTX 5090, ``~60.0 GiB`` on an 80 GiB H100, ``~72.0 GiB`` on a 96 GiB
   RTX PRO 6000). Reserves ``3.5 GiB + 15%`` of that worker budget for weights,
   cuBLAS/FFI workspaces, and single-layer backward replay tape.
   """
-  gib = _accel_cuda.effective_cuda_vram_gib() if vram_gib is None else float(vram_gib)
+  gib = _gpu_memory.effective_cuda_vram_gib() if vram_gib is None else float(vram_gib)
   if gib <= 0.0:
     return 0.0
   # 32 GiB RTX 5090 (eff=23.9) -> ~16.8 GiB; 80 GiB H100 (eff=60.0) -> ~47.5 GiB;
@@ -429,8 +350,6 @@ def estimate_selective_ckpt_gib(
     *,
     saved_blocks: Optional[int] = None,
     compute_capability: Optional[Tuple[int, int]] = None,
-    foldjet_trimul_active: Optional[bool] = None,
-    foldjet_triattn_active: Optional[bool] = None,
 ) -> float:
   """Estimate saved residual VRAM (GiB) across the Evoformer stack for ``mode``."""
   if n_res is None or int(n_res) <= 0 or int(count) <= 0:
@@ -440,14 +359,10 @@ def estimate_selective_ckpt_gib(
     return 0.0
 
   n = int(n_res)
-  cc = tuple(compute_capability) if compute_capability is not None else _accel_cuda.cuda_compute_capability()
-  is_sm90 = (cc == (9, 0))
-  tm_on = _accel_cuda.foldjet_trimul_enabled() if foldjet_trimul_active is None else bool(foldjet_trimul_active)
-  ta_on = _accel_cuda.foldjet_triattn_enabled() if foldjet_triattn_active is None else bool(foldjet_triattn_active)
 
   if saved_blocks is not None:
     eff_blocks = max(0, min(int(count), int(saved_blocks)))
-  elif canon in ('foldjet_stride2', 'foldjet_triattn_stride2', 'layer_stride2'):
+  elif canon == 'layer_stride2':
     eff_blocks = (int(count) + 1) // 2
   else:
     eff_blocks = int(count)
@@ -455,29 +370,10 @@ def estimate_selective_ckpt_gib(
   if eff_blocks <= 0:
     return 0.0
 
-  # Pad lengths match foldjet_ops.py alignment rules.
-  l_ta = _round_up(n, 128)
-  l_tm = _round_up(n, 64 if is_sm90 else 16)
   pair_b = 256.0 * n * n  # [N, N, 128] bf16
 
-  # Exact live saved outputs (out + backward residuals, excluding unused scratch):
-  #   SM80/SM120 TriAttn: out(256) + y(1040) + bias(8) + o(256) + lse(16) + stats(8) = 1584 * L_ta^2
-  #   SM90 TriAttn:       out(256) + q(256) + k(256) + v(256) + g(256) + sbias(8) + o(256) + lse(16) = 1560 * L_ta^2
-  #   SM80/SM120 TriMul:  out(256) + planes(512) + x(256) + st_in(8) + st_out(8) + ps(256) + gs(256) = 1552 * L_tm^2
-  #   SM90 TriMul:        out(256) + planes(512) + tri(256) + xn(256) = 1280 * L_tm^2
-  ta_call_b = (1560.0 if is_sm90 else 1584.0) * l_ta * l_ta if ta_on else 0.0
-  tm_call_b = (1280.0 if is_sm90 else 1552.0) * l_tm * l_tm if tm_on else 0.0
-
   per_block_b = 0.0
-  if canon in ('foldjet_triattn', 'foldjet_triattn_stride2'):
-    per_block_b = 2.0 * ta_call_b
-  elif canon == 'foldjet_trimul':
-    per_block_b = 2.0 * tm_call_b
-  elif canon in ('foldjet_all', 'foldjet_stride2'):
-    per_block_b = 2.0 * (ta_call_b + tm_call_b)
-  elif canon == 'foldjet_all_pair':
-    per_block_b = 2.0 * (ta_call_b + tm_call_b) + pair_b
-  elif canon == 'save_pair_only':
+  if canon == 'save_pair_only':
     per_block_b = 5.0 * pair_b
   elif canon == 'save_cueq_attn':
     per_block_b = 2.0 * 272.0 * n * n  # O + LSE approx
@@ -503,8 +399,6 @@ def apply_vram_safe_gate(
     tail_blocks_override: Optional[int] = None,
     vram_safe: bool = True,
     compute_capability: Optional[Tuple[int, int]] = None,
-    foldjet_trimul_active: Optional[bool] = None,
-    foldjet_triattn_active: Optional[bool] = None,
     warn_on_downgrade: bool = False,
 ) -> Tuple[str, bool, float, float]:
   """Downgrade VRAM-gated selective modes if estimated checkpoints exceed budget.
@@ -527,8 +421,6 @@ def apply_vram_safe_gate(
       count,
       saved_blocks=tail_blocks_override if mode in _TAIL_SELECTIVE_MODES or mode == 'split' else None,
       compute_capability=compute_capability,
-      foldjet_trimul_active=foldjet_trimul_active,
-      foldjet_triattn_active=foldjet_triattn_active,
   )
   if not vram_safe or est <= budget:
     return mode, False, est, budget
@@ -548,8 +440,6 @@ def apply_vram_safe_gate(
         count,
         saved_blocks=tail_blocks_override if cand in _TAIL_SELECTIVE_MODES else None,
         compute_capability=compute_capability,
-        foldjet_trimul_active=foldjet_trimul_active,
-        foldjet_triattn_active=foldjet_triattn_active,
     )
     if cand_est <= budget:
       if warn_on_downgrade:
@@ -575,9 +465,7 @@ def resolve_remat_mode(
     tail_blocks_override: Optional[int] = None,
     vram_safe_override: Optional[bool] = None,
     compute_capability: Optional[Tuple[int, int]] = None,
-    foldjet_trimul_active: Optional[bool] = None,
-    foldjet_triattn_active: Optional[bool] = None,
-    table: tuple[CudaAsyncCalibrationRule, ...] = CUDA_ASYNC_CALIBRATION_TABLE,
+    table: tuple[CudaAsyncCalibrationRule, ...] = (),
 ) -> str:
   """Resolve effective Evoformer remat mode with safety & VRAM gates."""
   mode, _, _, _, _, _ = _resolve_mode_full(
@@ -592,8 +480,6 @@ def resolve_remat_mode(
       vram_gib=vram_gib,
       count=count,
       compute_capability=compute_capability,
-      foldjet_trimul_active=foldjet_trimul_active,
-      foldjet_triattn_active=foldjet_triattn_active,
       table=table,
       warn_on_downgrade=False,
   )
@@ -608,7 +494,7 @@ def recommended_tail_blocks(
     vram_gib: Optional[float] = None,
     tail_blocks_override: Optional[int] = None,
     global_config: Any = None,
-    table: tuple[CudaAsyncCalibrationRule, ...] = CUDA_ASYNC_CALIBRATION_TABLE,
+    table: tuple[CudaAsyncCalibrationRule, ...] = (),
 ) -> int:
   """Select trailing Evoformer block count ``M`` in ``[0, count]`` for split/tail policies."""
   total_blocks = int(count)
@@ -618,7 +504,7 @@ def recommended_tail_blocks(
   canon = canonicalize_remat_mode(mode, default='full')
   if canon == 'none':
     return total_blocks
-  if canon in ('full', 'nested_submod', 'foldjet_stride2', 'foldjet_triattn_stride2', 'layer_stride2'):
+  if canon in ('full', 'nested_submod', 'layer_stride2'):
     return 0
 
   explicit = _parse_tail_blocks_override(total_blocks, tail_blocks_override, global_config=global_config)
@@ -702,60 +588,6 @@ def cuda_save_cueq_attn_policy(prim, *avals, **params) -> bool:
 cuda_save_cueq_attn_policy.__name__ = 'cuda_save_cueq_attn_policy'
 
 
-def cuda_save_foldjet_triattn_policy(prim, *avals, **params) -> bool:
-  """Save FoldJet ``tc2_fj_triattn_fwd`` FFI outputs/residuals (prevents TriAttn replay)."""
-  del avals
-  pname = str(getattr(prim, 'name', '') or '')
-  if pname in FOLDJET_TRIATTN_FWD_TARGETS:
-    return True
-  if _ffi_target_name(prim, params) in FOLDJET_TRIATTN_FWD_TARGETS:
-    return True
-  if pname == 'name' and params.get('name', '') == CUDA_FOLDJET_TRIATTN_CHECKPOINT_NAME:
-    return True
-  return False
-
-
-cuda_save_foldjet_triattn_policy.__name__ = 'cuda_save_foldjet_triattn_policy'
-
-
-def cuda_save_foldjet_trimul_policy(prim, *avals, **params) -> bool:
-  """Save FoldJet ``tc2_fj_trimul_fwd`` FFI outputs/residuals (prevents TriMul replay)."""
-  del avals
-  pname = str(getattr(prim, 'name', '') or '')
-  if pname in FOLDJET_TRIMUL_FWD_TARGETS:
-    return True
-  if _ffi_target_name(prim, params) in FOLDJET_TRIMUL_FWD_TARGETS:
-    return True
-  if pname == 'name' and params.get('name', '') == CUDA_FOLDJET_TRIMUL_CHECKPOINT_NAME:
-    return True
-  return False
-
-
-cuda_save_foldjet_trimul_policy.__name__ = 'cuda_save_foldjet_trimul_policy'
-
-
-def cuda_save_foldjet_all_policy(prim, *avals, **params) -> bool:
-  """Save both FoldJet ``TriAttn_fwd`` and ``TriMul_fwd`` FFI outputs/residuals."""
-  return (
-      cuda_save_foldjet_triattn_policy(prim, *avals, **params)
-      or cuda_save_foldjet_trimul_policy(prim, *avals, **params)
-  )
-
-
-cuda_save_foldjet_all_policy.__name__ = 'cuda_save_foldjet_all_policy'
-
-
-def cuda_save_foldjet_all_pair_policy(prim, *avals, **params) -> bool:
-  """Save FoldJet ``TriAttn_fwd`` + ``TriMul_fwd`` FFI outputs plus ``pair_boundary`` entry."""
-  if cuda_save_foldjet_all_policy(prim, *avals, **params):
-    return True
-  pname = str(getattr(prim, 'name', '') or '')
-  return pname == 'name' and params.get('name', '') == CUDA_PAIR_BOUNDARY_CHECKPOINT_NAME
-
-
-cuda_save_foldjet_all_pair_policy.__name__ = 'cuda_save_foldjet_all_pair_policy'
-
-
 def cuda_save_pair_only_policy(prim, *avals, **params) -> bool:
   """Save only ``[N, N, 128]`` pair boundary tensors between pair sub-blocks."""
   del avals
@@ -768,18 +600,8 @@ cuda_save_pair_only_policy.__name__ = 'cuda_save_pair_only_policy'
 
 _MODE_POLICY_MAP: dict[str, Callable[..., bool]] = {
     'save_cueq_attn': cuda_save_cueq_attn_policy,
-    'foldjet_triattn': cuda_save_foldjet_triattn_policy,
-    'foldjet_trimul': cuda_save_foldjet_trimul_policy,
-    'foldjet_all': cuda_save_foldjet_all_policy,
-    'foldjet_all_pair': cuda_save_foldjet_all_pair_policy,
     'save_pair_only': cuda_save_pair_only_policy,
 }
-
-
-def split_active() -> bool:
-  """Use the admitted stack policy, including OOM retries and VRAM downgrades."""
-  active = _SPLIT_CTX.get()
-  return active if active is not None else read_remat_mode_env()[0].lower() == 'split'
 
 
 @contextlib.contextmanager
@@ -788,7 +610,6 @@ def inner_remat_context(mode: str, *, prevent_cse: Optional[bool] = None, split:
   norm = str(mode or 'none').strip().lower()
   if norm not in ('none', 'submod', 'nested_submod'):
     norm = 'none'
-  t_split = _SPLIT_CTX.set(split)
   t_mode = _INNER_REMAT_CTX.set(norm)
   t_cse = _INNER_PREVENT_CSE_CTX.set(None if prevent_cse is None else bool(prevent_cse))
   try:
@@ -796,7 +617,6 @@ def inner_remat_context(mode: str, *, prevent_cse: Optional[bool] = None, split:
   finally:
     _INNER_PREVENT_CSE_CTX.reset(t_cse)
     _INNER_REMAT_CTX.reset(t_mode)
-    _SPLIT_CTX.reset(t_split)
 
 
 @contextlib.contextmanager
@@ -918,8 +738,6 @@ def should_tag_pair_boundary(global_config: Any = None, stage: str = 'pre_tm_out
     )
     if mode == 'save_pair_only':
       override = 'all'
-    elif mode == 'foldjet_all_pair':
-      override = 'entry'
     else:
       override = 'none'
   if override == 'all':
@@ -929,6 +747,16 @@ def should_tag_pair_boundary(global_config: Any = None, stage: str = 'pre_tm_out
   return False
 
 
+def maybe_tag_tpu_msa(value, global_config, name='tpu_msa_out'):
+  """Expose MSA residuals to the selective TPU checkpoint policies."""
+  if _gc_get(global_config, 'use_remat', False):
+    from bindcraft._engine import tpu
+    if tpu.is_tpu_backend():
+      from jax.ad_checkpoint import checkpoint_name
+      return checkpoint_name(value, name)
+  return value
+
+
 def maybe_tag_pair_boundary(pair_act: jnp.ndarray, global_config: Any, stage: str) -> jnp.ndarray:
   """Zero-overhead helper wrapping ``pair_act`` in ``checkpoint_name`` when active."""
   if not should_tag_pair_boundary(global_config, stage):
@@ -936,14 +764,6 @@ def maybe_tag_pair_boundary(pair_act: jnp.ndarray, global_config: Any, stage: st
   from jax.ad_checkpoint import checkpoint_name
 
   return checkpoint_name(pair_act, CUDA_PAIR_BOUNDARY_CHECKPOINT_NAME)
-
-
-def is_submod_remat_active(global_config: Any = None) -> bool:
-  return active_inner_remat_mode(global_config) == 'submod'
-
-
-def is_nested_submod_remat_active(global_config: Any = None) -> bool:
-  return active_inner_remat_mode(global_config) == 'nested_submod'
 
 
 def _resolve_mode_full(
@@ -959,9 +779,7 @@ def _resolve_mode_full(
     vram_gib: Optional[float],
     count: int,
     compute_capability: Optional[Tuple[int, int]] = None,
-    foldjet_trimul_active: Optional[bool] = None,
-    foldjet_triattn_active: Optional[bool] = None,
-    table: tuple[CudaAsyncCalibrationRule, ...] = CUDA_ASYNC_CALIBRATION_TABLE,
+    table: tuple[CudaAsyncCalibrationRule, ...] = (),
     warn_on_downgrade: bool = False,
 ) -> Tuple[str, Optional[int], str, bool, float, float]:
   """Resolve ``(effective_mode, tail_override, requested_mode, downgraded, est_gib, budget_gib)``."""
@@ -976,7 +794,7 @@ def _resolve_mode_full(
   if mode_override is not None:
     req_mode = canonicalize_remat_mode(mode_override, default='full')
   else:
-    if not _accel_cuda.is_cuda_backend():
+    if not cuda_engine.is_cuda_backend():
       return 'full', tail_blocks_override, 'full', False, 0.0, budget
     raw = _gc_get(global_config, 'cuda_remat_mode', None)
     if raw is None or not str(raw).strip():
@@ -1007,12 +825,10 @@ def _resolve_mode_full(
       tail_blocks_override=eff_tail,
       vram_safe=eff_vram_safe,
       compute_capability=compute_capability,
-      foldjet_trimul_active=foldjet_trimul_active,
-      foldjet_triattn_active=foldjet_triattn_active,
       warn_on_downgrade=warn_on_downgrade,
   )
   # If a tail-selective mode downgraded to a stride2 mode, drop any stale tail override.
-  if downgraded and eff_mode in ('foldjet_stride2', 'foldjet_triattn_stride2', 'layer_stride2', 'full'):
+  if downgraded and eff_mode in ('layer_stride2', 'full'):
     eff_tail = None
   return eff_mode, eff_tail, req_mode, downgraded, est_gib, budget_gib
 
@@ -1031,9 +847,7 @@ def describe_remat_policy(
     vram_safe_override: Optional[bool] = None,
     vram_gib: Optional[float] = None,
     compute_capability: Optional[Tuple[int, int]] = None,
-    foldjet_trimul_active: Optional[bool] = None,
-    foldjet_triattn_active: Optional[bool] = None,
-    table: tuple[CudaAsyncCalibrationRule, ...] = CUDA_ASYNC_CALIBRATION_TABLE,
+    table: tuple[CudaAsyncCalibrationRule, ...] = (),
 ) -> dict[str, Any]:
   """Return a structured summary of the resolved CUDA Evoformer remat policy."""
   raw_env, env_src = read_remat_mode_env()
@@ -1059,8 +873,6 @@ def describe_remat_policy(
       vram_gib=vram_gib,
       count=count,
       compute_capability=compute_capability,
-      foldjet_trimul_active=foldjet_trimul_active,
-      foldjet_triattn_active=foldjet_triattn_active,
       table=table,
       warn_on_downgrade=False,
   )
@@ -1079,9 +891,9 @@ def describe_remat_policy(
   elif mode in ('full', 'nested_submod'):
     tail_blocks = 0
     rematted_blocks = int(count)
-  elif mode in ('foldjet_stride2', 'foldjet_triattn_stride2', 'layer_stride2'):
+  elif mode == 'layer_stride2':
     tail_blocks = (int(count) + 1) // 2
-    rematted_blocks = int(count) - tail_blocks if mode == 'layer_stride2' else int(count)
+    rematted_blocks = int(count) - tail_blocks
   else:
     tail_blocks = recommended_tail_blocks(
         int(n_res) if n_res is not None else 0,
@@ -1112,15 +924,7 @@ def describe_remat_policy(
       'submod_remat': (mode == 'submod' and tail_blocks > 0),
       'nested_submod_remat': (mode == 'nested_submod'),
       'save_cueq_attn': (mode == 'save_cueq_attn' and tail_blocks > 0),
-      'save_foldjet': mode in (
-          'foldjet_triattn',
-          'foldjet_trimul',
-          'foldjet_all',
-          'foldjet_all_pair',
-          'foldjet_stride2',
-          'foldjet_triattn_stride2',
-      ),
-      'stride2': mode in ('foldjet_stride2', 'foldjet_triattn_stride2', 'layer_stride2'),
+      'stride2': mode == 'layer_stride2',
       'validation_mode': bool(validation_mode),
   }
 
@@ -1144,7 +948,7 @@ def run_evoformer_stack(
     prevent_cse_override: Optional[bool] = None,
     vram_safe_override: Optional[bool] = None,
     vram_gib: Optional[float] = None,
-    table: tuple[CudaAsyncCalibrationRule, ...] = CUDA_ASYNC_CALIBRATION_TABLE,
+    table: tuple[CudaAsyncCalibrationRule, ...] = (),
 ) -> Tuple[jnp.ndarray, jnp.ndarray, Any]:
   """Execute the Evoformer trunk stack with the active CUDA rematerialization policy."""
   eff_use_remat = bool(_gc_get(global_config, 'use_remat', False)) if use_remat is None else bool(use_remat)
@@ -1186,20 +990,9 @@ def run_evoformer_stack(
     with inner_remat_context('nested_submod', prevent_cse=eff_prevent_cse), tri_attn_tag_context(False), pair_boundary_tag_context('none'):
       stack = layer_stack.layer_stack(count, unroll=unroll, name=name, use_rng=use_rng)(remat_wrap(evoformer_iteration_fn))
       evoformer_output, safe_key = stack((evoformer_input, safe_key))
-  elif mode in ('foldjet_stride2', 'foldjet_triattn_stride2', 'layer_stride2'):
-    if mode == 'foldjet_stride2':
-      even_wrap = functools.partial(
-          hk.remat, policy=cuda_save_foldjet_all_policy, prevent_cse=eff_prevent_cse
-      )
-      odd_wrap = remat_wrap
-    elif mode == 'foldjet_triattn_stride2':
-      even_wrap = functools.partial(
-          hk.remat, policy=cuda_save_foldjet_triattn_policy, prevent_cse=eff_prevent_cse
-      )
-      odd_wrap = remat_wrap
-    else:
-      even_wrap = None
-      odd_wrap = remat_wrap
+  elif mode == 'layer_stride2':
+    even_wrap = None
+    odd_wrap = remat_wrap
 
     @contextlib.contextmanager
     def _stride_ctx():
@@ -1231,7 +1024,6 @@ def run_evoformer_stack(
     tail_remat = functools.partial(hk.remat, policy=policy_fn, prevent_cse=eff_prevent_cse)
     use_tri_tag = (mode == 'save_cueq_attn')
     pair_scope = (
-        'entry' if mode == 'foldjet_all_pair' else
         'all' if mode == 'save_pair_only' else
         'none'
     )

@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
+# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
+# Governed by the Ariax Bio Source-Available License 1.1 (see LICENSE).
 # Build the standalone native `cf-af3` binary (NVIDIA CUDA / Apple Silicon Metal) or
 # Cloud TPU JAX + Pallas Mosaic wrapper (with `colabfold-cpp` CPU `af3-featurise`).
 # Invoked by default from `install.sh` (opt out with `install.sh --no-mol1`).
@@ -85,6 +88,8 @@ mkdir -p "${TOOLS_DIR}"
 OS="$(uname -s)"
 ARCH="$(uname -m)"
 CUDA_LIB_DIR=""
+STAGE_DIR=""
+trap '[[ -n "${STAGE_DIR:-}" ]] && rm -rf "${STAGE_DIR}"' EXIT
 
 if ! command -v git >/dev/null 2>&1; then
   echo "Prerequisite missing: git is required to install cf-af3." >&2
@@ -136,10 +141,12 @@ elif [[ "${OS}" == "Linux" ]]; then
     echo "Prerequisite missing: g++ (C++ compiler) is required on Linux." >&2
     exit 1
   fi
-  # Prefer a complete CUDA toolkit (carrying libcublas.so) over a pip wheel's compiler-only
-  # `.venv/bin/nvcc` (installed by jax[cuda13]), which lacks `-lcublas` / `-lcublasLt` dev symlinks.
+  # Prefer a complete CUDA toolkit (carrying unversioned libcublas.so + headers),
+  # then accept versioned CUDA 13/12 pip wheels (e.g. jax[cuda13] nvidia/cu13) via
+  # temporary linker-only libcublas.so / libcublasLt.so shims (matching install_cf_af2.sh).
   _chosen_nvcc=""
   _nvcc_root=""
+  _cublas_suffix=""
   _nvcc_candidates=()
   [[ -n "${CUDA_HOME:-}" && -x "${CUDA_HOME}/bin/nvcc" ]] && _nvcc_candidates+=("${CUDA_HOME}/bin/nvcc")
   for _cu_bin in /usr/local/cuda/bin /usr/local/cuda-13*/bin /usr/local/cuda-12*/bin; do
@@ -148,22 +155,42 @@ elif [[ "${OS}" == "Linux" ]]; then
   if command -v nvcc >/dev/null 2>&1; then
     _nvcc_candidates+=("$(command -v nvcc)")
   fi
-  for _cand in "${_nvcc_candidates[@]}"; do
-    [[ -x "${_cand}" ]] || continue
-    _real="$(readlink -f "${_cand}" 2>/dev/null || echo "${_cand}")"
-    _root="$(cd "$(dirname "${_real}")/.." && pwd)"
-    if [[ -e "${_root}/lib64/libcublas.so" || -e "${_root}/targets/x86_64-linux/lib/libcublas.so" || -e "${_root}/targets/sbsa-linux/lib/libcublas.so" ]]; then
-      _chosen_nvcc="${_cand}"
-      _nvcc_root="${_root}"
-      break
-    fi
-    if [[ -z "${_chosen_nvcc}" ]]; then
-      _chosen_nvcc="${_cand}"
-      _nvcc_root="${_root}"
-    fi
+  for _py in "${BINDCRAFT_PYTHON:-}" "${TPU_PYTHON:-}" "${VIRTUAL_ENV:+$VIRTUAL_ENV/bin/python}" "${REPO_ROOT}/.venv/bin/python" "$(command -v python3 || true)"; do
+    [[ -n "${_py}" && -x "${_py}" ]] || continue
+    while IFS= read -r _py_nvcc; do
+      [[ -n "${_py_nvcc}" ]] && _nvcc_candidates+=("${_py_nvcc}")
+    done < <("${_py}" -c 'import pathlib
+try:
+    import nvidia
+except Exception:
+    raise SystemExit(0)
+for r in getattr(nvidia, "__path__", ()):
+    for p in sorted(pathlib.Path(r).glob("*/bin/nvcc")):
+        if p.is_file():
+            print(p)
+' 2>/dev/null || true)
+  done
+  for _suffix in "" .13 .12; do
+    for _cand in ${_nvcc_candidates[@]+"${_nvcc_candidates[@]}"}; do
+      [[ -x "${_cand}" ]] || continue
+      _real="$(readlink -f "${_cand}" 2>/dev/null || echo "${_cand}")"
+      _root="$(cd "$(dirname "${_real}")/.." && pwd)"
+      if [[ ! -f "${_root}/include/cublas_v2.h" && ! -f "${_root}/targets/x86_64-linux/include/cublas_v2.h" && ! -f "${_root}/targets/sbsa-linux/include/cublas_v2.h" ]]; then
+        continue
+      fi
+      for _dir in "${_root}/lib64" "${_root}/lib" "${_root}/targets/x86_64-linux/lib" "${_root}/targets/sbsa-linux/lib"; do
+        if [[ -e "${_dir}/libcublas.so${_suffix}" && -e "${_dir}/libcublasLt.so${_suffix}" ]]; then
+          _chosen_nvcc="${_cand}"
+          _nvcc_root="${_root}"
+          CUDA_LIB_DIR="${_dir}"
+          _cublas_suffix="${_suffix}"
+          break 3
+        fi
+      done
+    done
   done
   if [[ -z "${_chosen_nvcc}" ]]; then
-    echo "Prerequisite missing: nvcc (CUDA Toolkit) was not found on PATH or under /usr/local/cuda*." >&2
+    echo "Prerequisite missing: no CUDA toolkit containing nvcc, cublas_v2.h, libcublas, and libcublasLt was found (checked CUDA_HOME, /usr/local/cuda*, PATH, and jax[cuda13] pip wheels)." >&2
     exit 1
   fi
   if [[ -z "${CUDA_ARCHS}" ]]; then
@@ -178,15 +205,20 @@ elif [[ "${OS}" == "Linux" ]]; then
   export CUDA_HOME="${_nvcc_root}"
   echo "Using CUDA toolkit: ${_chosen_nvcc} (CUDA_HOME=${CUDA_HOME})"
   BUILD_ARGS+=("--cuda-home=${_nvcc_root}")
-  for _lib_dir in "${_nvcc_root}/lib64" "${_nvcc_root}/targets/x86_64-linux/lib" "${_nvcc_root}/targets/sbsa-linux/lib"; do
+  for _lib_dir in "${_nvcc_root}/lib64" "${_nvcc_root}/lib" "${_nvcc_root}/targets/x86_64-linux/lib" "${_nvcc_root}/targets/sbsa-linux/lib"; do
     if [[ -d "${_lib_dir}" ]]; then
-      if [[ -z "${CUDA_LIB_DIR}" ]] && compgen -G "${_lib_dir}/libcublas.so*" >/dev/null 2>&1; then
-        CUDA_LIB_DIR="${_lib_dir}"
-      fi
       export LIBRARY_PATH="${_lib_dir}${LIBRARY_PATH:+:${LIBRARY_PATH}}"
       export LD_LIBRARY_PATH="${_lib_dir}${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
     fi
   done
+  if [[ -n "${_cublas_suffix}" ]]; then
+    # Keep linker-only shims out of the toolkit and the parent JAX process.
+    STAGE_DIR="$(mktemp -d "${TOOLS_DIR}/.cf-af3.XXXXXXXX")"
+    for _lib in libcublas libcublasLt; do
+      ln -s "${CUDA_LIB_DIR}/${_lib}.so${_cublas_suffix}" "${STAGE_DIR}/${_lib}.so"
+    done
+    export LIBRARY_PATH="${STAGE_DIR}:${LIBRARY_PATH}"
+  fi
   if [[ -n "${CUDA_LIB_DIR}" ]]; then
     BUILD_ARGS+=("--rpath=${CUDA_LIB_DIR}")
   fi

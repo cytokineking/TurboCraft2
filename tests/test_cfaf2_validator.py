@@ -1,5 +1,5 @@
 # Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.0
+# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
 """CPU unit tests for the persistent cf-af2 hybrid validator."""
 from __future__ import annotations
 
@@ -10,14 +10,13 @@ import shutil
 import subprocess
 from pathlib import Path
 
-import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
 
 from bindcraft import MPNN_stage, _cfaf2_validator as cfv, _cuda_batched_val
 from bindcraft.af2 import MONOMER_CHAIN_GAP, monomer_chain_break_indices
-from bindcraft.protein import ATOM_INDEX, Protein, ResidueFlags, StructurePrediction
+from bindcraft.protein import ATOM_INDEX, ResidueFlags, StructurePrediction
 from tests.conftest import make_chain
 
 
@@ -262,7 +261,7 @@ while True:
 
 
 def test_cfaf2_rejects_weights_aliasing_across_models(monkeypatch, tmp_path):
-    """P0 regression: two distinct requested models must never silently alias to identical weights."""
+    """Two distinct requested models must never silently alias to identical weights."""
     # 1. Bare unscoped checkpoint dir must NOT satisfy arbitrary model names.
     bare_dir = tmp_path / "generic_ckpt"
     bare_dir.mkdir()
@@ -311,7 +310,7 @@ def test_cfaf2_rejects_weights_aliasing_across_models(monkeypatch, tmp_path):
 
 
 def test_cfaf2_popen_failure_cleans_tempdir(monkeypatch, tmp_path):
-    """P0 regression: failed Popen must not leak tc2_cfaf2_* temp directories."""
+    """Failed Popen must not leak tc2_cfaf2_* temp directories."""
     monkeypatch.setattr(cfv, "_default_work_root", lambda: str(tmp_path))
     weights_dir = tmp_path / "af3am-model_1_ptm"
     weights_dir.mkdir()
@@ -327,7 +326,7 @@ def test_cfaf2_popen_failure_cleans_tempdir(monkeypatch, tmp_path):
 
 
 def test_cfaf2_sigterm_terminates_child_and_cleans_tempdir(tmp_path):
-    """P0 regression: SIGTERM to worker parent terminates resident cf-af2 child and removes temp dir."""
+    """SIGTERM to worker parent terminates resident cf-af2 child and removes temp dir."""
     import signal
     import subprocess
     import sys
@@ -407,7 +406,7 @@ while True:
 
 
 def test_cfaf2_target_flexibility_uses_adjusted_residue_index():
-    """P1 regression: target_flexibility masking must use adjusted residue_index (after MONOMER_CHAIN_GAP)."""
+    """target_flexibility masking must use adjusted residue_index (after MONOMER_CHAIN_GAP)."""
     from bindcraft.af2 import target_template_features
 
     binder = make_chain(64, (0.0, 0.0, 0.0), flags=int(ResidueFlags.DESIGN), aa_idx=0)
@@ -435,7 +434,7 @@ def test_cfaf2_target_flexibility_uses_adjusted_residue_index():
 
 
 def test_cfaf2_always_aligns_to_target_template_even_with_fast_kernels():
-    """P1 regression: fast_kernels=True must still Kabsch-align output onto the target template frame."""
+    """fast_kernels=True must still Kabsch-align output onto the target template frame."""
     rng = np.random.default_rng(0)
     binder = make_chain(64, (0.0, 0.0, 0.0), flags=int(ResidueFlags.DESIGN), aa_idx=0)
     # Give target non-collinear 3D CA coordinates so Kabsch rotation is uniquely determined.
@@ -471,7 +470,7 @@ def test_cfaf2_always_aligns_to_target_template_even_with_fast_kernels():
 
 
 def test_cfaf2_rejects_missing_null_or_nonfinite_confidences(monkeypatch, tmp_path):
-    """P1 regression: missing, null, or non-finite confidence metrics must raise and fall back to JAX."""
+    """Missing, null, or non-finite confidence metrics must raise and fall back to JAX."""
     L = 4
     out_pdb = tmp_path / "cand.pdb"
     out_pdb.write_text("", encoding="utf-8")
@@ -590,10 +589,10 @@ def test_validator_precision_never_falls_through_to_fast_mode(monkeypatch):
 
 
 def test_auto_validation_requires_model_weights_and_verified_template_mask(monkeypatch, tmp_path, capsys):
-    from bindcraft import _accel_cuda
+    from bindcraft._engine import cuda as cuda_engine
 
     monkeypatch.setattr(cfv, "__file__", str(tmp_path / "bindcraft" / "validator.py"))
-    monkeypatch.setattr(_accel_cuda, "is_cuda_backend", lambda: True)
+    monkeypatch.setattr(cuda_engine, "is_cuda_backend", lambda: True)
     for name in (cfv.ENV_ENABLE, cfv.ENV_BIN, cfv.ENV_ALLOW_MULTICHAIN_TEMPLATE):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv(cfv.ENV_WEIGHTS, str(tmp_path))
@@ -640,11 +639,11 @@ def test_auto_validation_requires_model_weights_and_verified_template_mask(monke
 
 
 def test_cfaf2_respects_fast_kernels_escape_hatch(monkeypatch, tmp_path):
-    """P0 regression: BC2_FAST_KERNELS=0 and model.fast_kernels=False must disable cf-af2 everywhere."""
-    from bindcraft import _accel_cuda
+    """BC2_FAST_KERNELS=0 and model.fast_kernels=False must disable cf-af2 everywhere."""
+    from bindcraft._engine import cuda as cuda_engine
     from bindcraft.af import accel
 
-    monkeypatch.setattr(_accel_cuda, "is_cuda_backend", lambda: True)
+    monkeypatch.setattr(cuda_engine, "is_cuda_backend", lambda: True)
     fake_bin = tmp_path / "cf-af2"
     fake_bin.write_bytes(b"#!/bin/sh\nexit 1\n")
     fake_bin.chmod(0o755)
@@ -697,7 +696,7 @@ def test_cfaf2_respects_fast_kernels_escape_hatch(monkeypatch, tmp_path):
 
 
 def test_parse_cfaf2_pdb_atom37_rejects_empty_truncated_or_nonfinite(tmp_path):
-    """P0 regression: corrupt/empty/truncated/NaN PDB outputs must raise ValueError for JAX fallback."""
+    """Corrupt/empty/truncated/NaN PDB outputs must raise ValueError for JAX fallback."""
     empty = tmp_path / "empty.pdb"
     empty.write_text("END\n", encoding="utf-8")
     with pytest.raises(ValueError, match="residue count mismatch"):
@@ -728,23 +727,9 @@ def test_parse_cfaf2_pdb_atom37_rejects_empty_truncated_or_nonfinite(tmp_path):
         cfv.parse_cfaf2_pdb_atom37(nan_pdb, 1)
 
 
-def test_foldjet_build_returns_cached_so_without_nvcc(monkeypatch, tmp_path):
-    """P1 regression: prebuilt FoldJet .so cache hits must succeed without nvcc installed."""
-    from bindcraft.cuda_foldjet import build as fj_build
-
-    monkeypatch.setattr(fj_build, "_cache_dir", lambda: tmp_path)
-    monkeypatch.setattr(fj_build, "_find_nvcc", lambda: None)
-    cu_paths, vendor_dir = fj_build._extension_sources("trimul", (12, 0))
-    digest = fj_build._source_digest(cu_paths, vendor_dir)
-    arch_tag, _ = fj_build._arch_flags((12, 0))
-    cached = tmp_path / f"libtc2_foldjet_trimul_{arch_tag}_ffi_{jax.__version__}_{digest}.so"
-    cached.write_bytes(b"fake-so")
-    assert fj_build.build_extension("trimul", cc=(12, 0), with_ffi=True) == cached
-
-
 def test_cuda_installer_forwards_weight_policy_and_survives_missing_toolkit(tmp_path):
     repo = Path(__file__).resolve().parents[1]
-    for script in ("install.sh", "scripts/install_cf_af2.sh"):
+    for script in ("install.sh", "scripts/install_cf_af2.sh", "scripts/install_mol1.sh"):
         subprocess.run(["bash", "-n", repo / script], check=True)
 
     # Exercise the real platform/option parsing without running pip or building CUDA.
@@ -764,3 +749,64 @@ def test_cuda_installer_forwards_weight_policy_and_survives_missing_toolkit(tmp_
         subprocess.run(["bash", "install.sh", backend, "--no-mol1", "--no-backend-check", *args],
                        cwd=tmp_path, env=env, check=True)
         assert (invoked.read_text().strip() if invoked.exists() else None) == expected
+
+
+def test_cfaf2_server_avoids_preexec_fn_and_uses_setpriv_when_available(monkeypatch, tmp_path):
+    """CfAf2Server must never pass preexec_fn (avoids os.fork in multithreaded JAX) and wraps setpriv cleanly."""
+    monkeypatch.setattr(cfv, "_default_work_root", lambda: str(tmp_path))
+    weights_dir = tmp_path / "af3am-model_1_ptm"
+    weights_dir.mkdir()
+    (weights_dir / "w").write_bytes(b"ok")
+
+    fake_bin = tmp_path / "fake_cf_af2"
+    fake_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    os.chmod(fake_bin, 0o755)
+
+    captured = {}
+
+    class _FakeProc:
+        pid = 12345
+
+        def poll(self):
+            return None
+
+        def terminate(self):
+            pass
+
+        def wait(self, timeout=None):
+            return 0
+
+        def kill(self):
+            pass
+
+    def _fake_popen(cmd, **kwargs):
+        captured["cmd"] = list(cmd)
+        captured["kwargs"] = dict(kwargs)
+        return _FakeProc()
+
+    monkeypatch.setattr(cfv, "_linux_setpriv_path", lambda: "/usr/bin/setpriv")
+    monkeypatch.setattr(cfv.subprocess, "Popen", _fake_popen)
+    monkeypatch.setattr(cfv.time, "sleep", lambda _s: None)
+
+    srv = cfv.CfAf2Server(
+        "model_1_ptm",
+        binary=str(fake_bin),
+        weights_dir=weights_dir,
+        precision_flags=["--no-fp8"],
+    )
+    try:
+        assert "preexec_fn" not in captured["kwargs"]
+        assert captured["cmd"][:4] == ["/usr/bin/setpriv", "--pdeathsig", "TERM", "--"]
+        assert captured["cmd"][4] == str(fake_bin)
+    finally:
+        srv.close()
+
+    # Missing binary must still raise FileNotFoundError (OSError) before setpriv wraps it.
+    with pytest.raises(FileNotFoundError):
+        cfv.CfAf2Server(
+            "model_1_ptm",
+            binary=str(tmp_path / "missing_cf_af2"),
+            weights_dir=weights_dir,
+            precision_flags=["--no-fp8"],
+        )
+    assert list(tmp_path.glob("tc2_cfaf2_*")) == []

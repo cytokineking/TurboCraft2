@@ -4,7 +4,11 @@ First design (see Quickstart in the top-level README.md) · [Reference Documenta
 
 [Install](#install) · [Check it](#check-the-installation) · [Weights and caches](#model-weights-and-caches) · [Run a campaign](#run-a-campaign) · [GPU and memory](#gpu-and-memory-controls) · [Clusters](#slurm-and-other-schedulers) · [Containers](#containers) · [No internet](#machines-with-no-route-to-the-internet) · [Troubleshooting](#troubleshooting)
 
-TurboCraft2 (an independent accelerated fork derived from BindCraft2) supports **Linux with NVIDIA CUDA (12 or 13) GPUs**, **Google Cloud TPUs (`v5e`, `v5p`, `v6e`)**, and **macOS Apple Silicon (Metal)** on Python 3.12+. One command installs it on a workstation, Mac, TPU VM, login node, or container, and automatically chooses the right accelerator wheels (`cuda13`, `cuda12`, `tpu`, or `metal`). **There is no CPU installation**: `bash install.sh cpu` is refused rather than quietly built.
+TurboCraft2 (an independent accelerated fork derived from BindCraft2) supports **Linux with NVIDIA CUDA (12 or 13) GPUs**, **Google Cloud TPUs (`v5e`, `v5p`, `v6e`)**, and **macOS Apple Silicon (Metal)** on Python 3.12+. One command installs it on a workstation, Mac, TPU VM, login node, or container, and automatically chooses the right accelerator wheels (`cuda13`, `cuda12`, `tpu`, or `metal`).
+
+The base wheel supports CPU JAX without accelerator dependencies. From a checkout, run `python -m pip install .` to install it. The `install.sh` script targets accelerator environments.
+
+The `cuda12`, `cuda13`, `tpu` and `metal` extras install the external [`ariax-formers`](https://github.com/cytokineking/ariax-formers) engine from PyPI (integrated via `bindcraft._engine`). Each CUDA extra selects its own JAX and cuEquivariance versions. The wheel includes the settings, example targets and scaffolds used by the CLI. Run `turbocraft2 --list-core` and `turbocraft2 --list-settings` outside the checkout to check the installation.
 
 ## Install
 
@@ -21,7 +25,7 @@ source .venv/bin/activate
 | Your machine | What to run |
 | --- | --- |
 | NVIDIA GPU workstation (Linux) | `bash install.sh` |
-| Apple Silicon Mac (macOS 14–15 / 26.0–26.5 via `+fbc3`; macOS 26.6.2+ via `+fbc7` with M5 NAX) | `bash install.sh` (or `bash install.sh metal`) |
+| Apple Silicon Mac (macOS 14–15 / 26.0–26.5 via `+fbc3`; macOS 26.6.2+ via `+fbc8` with M5 NAX) | `bash install.sh` (or `bash install.sh metal`) |
 | Cluster login node with no visible GPU | `bash install.sh`, which assumes CUDA 13 for the card your job will get |
 | Compute nodes with V100 or CUDA 12 drivers | `bash install.sh cuda12` |
 | Google Cloud TPU VM (`v5e`, `v5p`, `v6e`) | `bash install.sh tpu` (auto-detected via VFIO `0x1ae0`) |
@@ -35,7 +39,7 @@ source .venv/bin/activate
 | Argument | Effect |
 | --- | --- |
 | none | Read the accelerator off the driver (or select `tpu` on Cloud TPU VFIO VMs, `metal` on native Apple Silicon). |
-| `metal` | Apple Silicon Metal backend (`metaljax 0.11.9+fbc7` on macOS 26.6.2+ with M5 NAX fused kernels, backward-compatible with `+fbc4`; `0.11.9+fbc3` on macOS 14–15 and 26.0–26.5). |
+| `metal` | Apple Silicon Metal backend (`metaljax 0.11.9+fbc8` on macOS 26.6.2+ with M5 NAX fused AriaxFormers kernels, backward-compatible with `+fbc7`/`+fbc4`; `0.11.9+fbc3` on macOS 14–15 and 26.0–26.5). |
 | `cuda13` | CUDA 13 wheels; needs compute capability 7.5 or newer. |
 | `cuda12` | CUDA 12 wheels; the choice for Volta, Pascal and Maxwell cards. |
 | `tpu` | Cloud TPU wheels (`jax[tpu]>=0.11,<0.12`). Qualified stack: CPython 3.12, `jax[tpu]==0.11.2`, `libtpu==0.0.48.1` (`v2-alpha-tpuv5` required on `v5p-8`; `v2-alpha-tpuv6e` on `v6e`; `v2-alpha-tpuv5-lite` on `v5e`). Avoid `jax 0.12.1` / `libtpu 0.0.53.3`. Installs native Cloud TPU Mol-1 (`colabfold-cpp` CPU featuriser + `bindcraft._mol1_tpu` + `mol1.int8.bin.zst`; standalone via `bash scripts/install_mol1.sh --tpu`). |
@@ -91,7 +95,7 @@ python -m bindcraft.selfcheck metal --check-backend          # Apple Silicon Met
 python -m bindcraft.selfcheck tpu --check-backend            # Cloud TPU runtime & bf16 matmul probe
 ```
 
-> **Cloud TPU runtime defaults (`v1.3.0`):** All verified Cloud TPU fast kernels are **enabled by default (opt-out)**: `BC2_TPU_REMAT_POLICY=auto` (`save_pallas` checkpointing) and `BC2_TPU_LN_IMPL=pallas` (`BC2_TPU_LN_FAST_VARIANCE=centered`), delivering **`1.20×–2.11×`** faster steps on `v5e`, `v5p`, and `v6e` with zero user environment variables required. To opt out to the portable baseline, set `BC2_TPU_REMAT_POLICY=block BC2_TPU_LN_IMPL=stock` (or `--set fast_kernels=false`). Always pin `jax>=0.11,<0.12` (qualified: `jax[tpu]==0.11.2`, `libtpu==0.0.48.1`); `jax 0.12.1` / `libtpu 0.0.53.3` exhibited a severe stock FP32 gradient regression on `v6e`. On GCP `v5p-8`, create VMs with `--version=v2-alpha-tpuv5` (`tpu-ubuntu2204-base` leaves PCI `1ae0:0062` unbound from VFIO).
+> **Cloud TPU runtime defaults (`v2.0.0`):** All verified Cloud TPU fast kernels are **enabled by default (opt-out)** via [`ariax-formers`](https://github.com/cytokineking/ariax-formers) Pallas Mosaic kernels (`BC2_TPU_REMAT_POLICY=auto` / `save_pallas` and `BC2_TPU_LN_IMPL=pallas`), delivering up to **`140.1 traj/hr`** `PD-L1` and **`24.9 traj/hr`** `IL-2R` on single-chip `v6e-1` (`1.65×–1.67×` over `v1.4.0`) with zero user environment variables required. To opt out to the portable baseline, set `BC2_TPU_REMAT_POLICY=block BC2_TPU_LN_IMPL=stock` (or `--set fast_kernels=false`). Always pin `jax>=0.11,<0.12` (qualified: `jax[tpu]==0.11.2`, `libtpu==0.0.48.1`); `jax 0.12.1` / `libtpu 0.0.53.3` exhibited a severe stock FP32 gradient regression on `v6e`. On GCP `v5p-8`, create VMs with `--version=v2-alpha-tpuv5` (`tpu-ubuntu2204-base` leaves PCI `1ae0:0062` unbound from VFIO).
 
 ## Model weights and caches
 
@@ -190,10 +194,10 @@ The first six carry an environment variable that takes precedence over the setti
 | `length_bucket_size` | — | 32 | Pad lengths to reuse compiled shapes; 1 disables padding. |
 | `compile_next_length` | `BC2_BG_COMPILE` (`0` disables bg thread) | true | Prepare the next length and validation graph in the background while the current trajectory runs (`v1.0.3` enables tiered background compilation on 16–24 GB GPUs as well as 48–96 GB cards). |
 | `attention_backend` | — | `auto` | Choose the attention implementation; options: 'auto', 'cudnn', 'chunked', 'stock'. With `fast_kernels=true` on CUDA, `auto` selects `cuEquivariance` Flash attention and refuses silent fallback to CUDA BF16 query-chunked attention unless opted in via `BC2_ALLOW_CUDA_CHUNKED_ATTENTION=1`. |
-| `use_cueq` | `BC2_CUDA_TRI_MUL_IMPL` (`pg4` / `val_cueq` / `cueq`) | false | Enable optional cuEquivariance triangle multiplication kernels (`pg4` is default when `fast_kernels=true`; `val_cueq` enables cuEq TriMul on validation only). |
+| `use_cueq` | `BC2_CUDA_TRI_MUL_IMPL` (`stock` / `val_cueq` / `cueq`) | false | Enable optional cuEquivariance triangle multiplication kernels for the fallback path (`stock` is default; `val_cueq` enables cuEq TriMul on validation only; native CUDA trunk kernels are provided by `ariax-formers`). |
 | *(CUDA allocator)* | `XLA_PYTHON_CLIENT_ALLOCATOR` | `cuda_async` (native Linux CUDA) | Defaults native Linux NVIDIA CUDA hosts to `cuda_async` (with `XLA_PYTHON_CLIENT_PREALLOCATE=false`) to eliminate BFC pool fragmentation and cut NVML peak VRAM by 22%–58%. Must be set **before Python imports `bindcraft`/`jax`**; set **`XLA_PYTHON_CLIENT_ALLOCATOR=default`** before launch on restricted vGPU, MIG, or pre-R460 hosts where CUDA stream-ordered memory pools are unsupported. |
-| *(CUDA `v1.3.0` kernel opt-out)* | `BC2_BF16_WEIGHT_RESIDENCY`, `BC2_CUDA_FUSED_TRANSITION`, `BC2_CUDA_SM90_CUDNN_TRI_ATTN`, `BC2_CUDA_VAL_BATCH_SIZE` | `1`, `auto`, `auto`, `auto` | All verified `v1.3.0` CUDA fast-kernel defaults are opt-out (`0` disables each kernel; `1` disables batched validation). |
-| *(CUDA `v1.4.0` FoldJet & `cf-af2` opt-out)* | `BC2_CUDA_FOLDJET_TRIMUL`, `BC2_CUDA_FOLDJET_TRIATTN`, `BC2_CUDA_FOLDJET_CMDBUF`, `BC2_CUDA_ASYNC_STEP`, `BC2_CUDA_CFAF2_VAL` | `1` (Blackwell/Hopper), `1`, `1`, `1`, `auto` | Lossless FoldJet FFI + CUDA Graphs default ON on `sm_120a`/`sm_90a` (`0` falls back to cuEquivariance); `cf-af2` uses upstream INT8-stored weights dequantized to `bf16` compute (`--no-fp8`) and reverts to JAX on `BC2_CUDA_CFAF2_VAL=0` or `fast_kernels=false` (`install.sh --no-cf-af2` skips building `cf-af2`). |
+| *(CUDA `v1.3.0` kernel opt-out)* | `BC2_BF16_WEIGHT_RESIDENCY`, `BC2_CUDA_SM90_CUDNN_TRI_ATTN`, `BC2_CUDA_VAL_BATCH_SIZE` | `1`, `auto`, `auto` | All verified `v1.3.0` CUDA fast-kernel defaults are opt-out (`0` disables each kernel; `1` disables batched validation). |
+| *(CUDA precision & validation)* | `BC2_CUDA_FP8`, `BC2_CUDA_ASYNC_STEP`, `BC2_CUDA_CFAF2_VAL` | `0`, `1`, `auto` | Exact 16-bit `BF16×BF16→FP32` is always default (`BC2_CUDA_FP8=1` enables experimental opt-in FP8/MXFP8). Set `BC2_CUDA_CFAF2_VAL=0` to use JAX validation or pass `--no-cf-af2` to skip building `cf-af2`. |
 | *(Cloud TPU opt-out)* | `BC2_TPU_REMAT_POLICY`, `BC2_TPU_LN_IMPL`, `BC2_TPU_LN_FAST_VARIANCE` | `auto` (`save_pallas`), `pallas`, `centered` | All verified `v1.3.0` Cloud TPU fast kernels are opt-out; set `block` / `stock` to revert to the portable baseline. |
 | *(Apple Metal batching)* | `TC2_METAL_DESIGN_BATCH_SIZE`, `TC2_METAL_VAL_BATCH_SIZE` | `auto` (`T=4` ≤ 256 aa) | Controls Metal batched design and validation throughput on Apple Silicon (`1` forces serial execution). |
 
@@ -201,7 +205,7 @@ The first six carry an environment variable that takes precedence over the setti
 
 ### How large a design your card will hold
 
-> **TurboCraft2 VRAM note (`v1.3.0`):** The multi-worker packing counts and conservative ceilings below reflect upstream BindCraft2's `fast_kernels=false` planner estimates. With TurboCraft2 `v1.3.0`'s default `fast_kernels=true`, BF16 weight residency, and `cuda_async` pooling, `workers_per_gpu="auto"` runs 1 worker per GPU, cuts peak GPU memory by **50%–58%** during `457 aa` `IL-2R` campaigns (`32.6–33.2 → 13.8–16.4 GiB`), runs unchunked single design steps up to **`768 aa`** on 16 GB (`RTX 5080`), **`896 aa`** on 24 GB (`RTX 4090`), **`1,280 aa`** on 48 GB (`L40S`), **`1,792 aa`** on 80 GB (`A100/H100`), and **`1,920 aa`** on 96 GB (`RTX PRO 6000`), and completes full `IL-2R` (`457 aa`) campaigns on 16–24 GB consumer cards and `hIL2R_large` (`544 aa`) on 24 GB (see [Benchmarks](benchmarks.md)). On Cloud TPU, single chips reach **`617/640 aa`** (`v5e-1` 16 GB), **`896 aa`** (`v6e-1` 32 GB), and **`1,280 aa`** HBM-resident (`1,664 aa` with host spill on `v5p-1` 95.7 GiB); Apple M5 Max (`128 GB`) reaches **`1,536 aa` unchunked (`1,664 aa` auto)**. Export `XLA_PYTHON_CLIENT_ALLOCATOR=default` before launch on hosts lacking CUDA stream-ordered memory pools.
+> **TurboCraft2 VRAM note (`v2.0.0`):** The multi-worker packing counts and conservative ceilings below reflect upstream BindCraft2's `fast_kernels=false` planner estimates. With TurboCraft2 `v2.0.0`'s default `fast_kernels=true`, `ariax-formers` native trunks, BF16 weight residency, and `cuda_async` pooling, `workers_per_gpu="auto"` runs 1 worker per GPU, runs unchunked single design steps up to **`768 aa`** on 16 GB (`RTX 5080`), **`896 aa`** on 24 GB (`RTX 4090`), **`1,024 aa`** on 32 GB (`RTX 5090`), **`1,280 aa`** on 48 GB (`L40S`), **`1,792 aa`** on 80 GB (`A100/H100`), and **`1,920 aa`** on 96 GB (`RTX PRO 6000`), and completes full `IL-2R` (`457 aa`) campaigns on 16–32 GB consumer cards (`37.2 traj/hr` on RTX 5090, `OOM → PASS`) and `hIL2R_large` (`544 aa`) on 24 GB (see [Benchmarks](benchmarks.md)). On Cloud TPU, single chips reach **`617/640 aa`** (`v5e-1` 16 GB), **`896 aa`** (`v6e-1` 32 GB), and **`1,280 aa`** HBM-resident (`1,664 aa` with host spill on `v5p-1` 95.7 GiB); Apple M5 Max (`128 GB`, `metaljax 0.11.9+fbc8`) reaches **`1,536 aa` unchunked with `0` swap pageouts (`1,664 aa` PASS)**. Export `XLA_PYTHON_CLIENT_ALLOCATOR=default` before launch on hosts lacking CUDA stream-ordered memory pools.
 
 Memory is sized from the **padded complex**: the longest target chain plus the longest binder,
 rounded up to `length_bucket_size` (32 by default). A 350-residue target with binders of 60-120
@@ -309,23 +313,23 @@ A campaign resumes by default: run it again against the same folder, repeating i
 One `Dockerfile` builds both x86-64 and aarch64. The CUDA 13 wheels carry their own CUDA and cuDNN, so the image is Ubuntu plus wheels and the host need only provide an NVIDIA driver and the container toolkit. ProteinMPNN is inside the image; the AlphaFold parameters are not unless the build is asked for them.
 
 ```bash
-bash containers/build.sh turbocraft2:1.4.0                # both architectures
-bash containers/build.sh turbocraft2:1.4.0 linux/arm64    # aarch64 alone, on an aarch64 build node
-docker run --gpus all -v "$PWD:/work" turbocraft2:1.4.0 design settings.json
+bash containers/build.sh turbocraft2:2.0.0                # both architectures
+bash containers/build.sh turbocraft2:2.0.0 linux/arm64    # aarch64 alone, on an aarch64 build node
+docker run --gpus all -v "$PWD:/work" turbocraft2:2.0.0 design settings.json
 ```
 
 The entry point is `bindcraft` itself and the working directory is `/work`, so arguments start at the subcommand. Mount the trees holding your settings file and your output folder.
 
 ```bash
-apptainer build turbocraft2.sif docker-daemon://turbocraft2:1.4.0
+apptainer build turbocraft2.sif docker-daemon://turbocraft2:2.0.0
 apptainer run --nv --bind "$PWD:/work" turbocraft2.sif design settings.json
 ```
 
 A site running enroot imports the image to squashfs and launches it through an environment definition; `containers/bindcraft.toml` is that file, and needs the image path and your mounts.
 
 ```bash
-podman build -t turbocraft2:1.4.0 -f containers/Dockerfile .
-enroot import -o /path/to/turbocraft2.sqsh podman://turbocraft2:1.4.0
+podman build -t turbocraft2:2.0.0 -f containers/Dockerfile .
+enroot import -o /path/to/turbocraft2.sqsh podman://turbocraft2:2.0.0
 srun --environment=/path/to/bindcraft.toml bindcraft design settings.json
 ```
 
@@ -354,12 +358,12 @@ The AlphaFold parameters are the only thing BindCraft2 downloads. Choose one of 
 | --- | --- |
 | Fetch once, share the cache | Run `bindcraft fetch-weights` on a login node, then point every job at the result with `BINDCRAFT_WEIGHTS`, or mount `~/.cache/bindcraft`. |
 | Use a copy your site already holds | Set `BINDCRAFT_AF2_PARAMS` to the directory holding `params_<model>.npz`. |
-| Bake them into the image | `bash containers/build.sh turbocraft2:1.4.0 --build-arg ALPHAFOLD_PARAMETERS=bake` |
+| Bake them into the image | `bash containers/build.sh turbocraft2:2.0.0 --build-arg ALPHAFOLD_PARAMETERS=bake` |
 
 Install with `bash install.sh --no-weights` when the installing machine should not download them either. The closing check automatically passes `--shipped-only` so the install exits `0` once the package and bundled ProteinMPNN weights are verified. You can re-run that package check anytime:
 
 ```bash
-python -m bindcraft.selfcheck cuda13 --shipped-only    # silence means the package is sound
+python -m bindcraft.selfcheck cuda13 --shipped-only    # prints ariax-formers status; exit 0 means the package is sound
 ```
 
 Verify the parameters before submitting, since a campaign otherwise meets a missing AlphaFold checkpoint when it builds the model and a missing ProteinMPNN one only when redesign begins, an hour of GPU time later:

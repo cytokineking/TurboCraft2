@@ -1,3 +1,6 @@
+# Portions Copyright (c) 2026 Martin Pacesa, University of Zurich, and the BindCraft2 contributors (see LICENSES/BindCraft2-SAL.txt).
+# Modifications and additions Copyright (c) 2026 Ariax Bio, LLC (see LICENSE).
+# SPDX-License-Identifier: LicenseRef-BindCraft2-SAL AND LicenseRef-AriaxBio-SAL-1.1
 from collections import OrderedDict
 import functools
 import inspect
@@ -250,6 +253,41 @@ def chain_group_rows(protein_complex: dict[str, Protein], chain_names: tuple[str
     chain_slices = chain_residue_slices(protein_complex)
     return jnp.concatenate([jnp.arange(chain_slices[name].start, chain_slices[name].stop) for name in chain_names])
 
+def _contiguous_chain_span(protein_complex: dict[str, Protein], chain_names: tuple[str, ...]) -> tuple[int, int] | None:
+    slices = chain_residue_slices(protein_complex)
+    spans = [slices[name] for name in chain_names]
+    if spans and all(left.stop == right.start for left, right in zip(spans, spans[1:])):
+        start = spans[0].start
+        return start, spans[-1].stop - start
+    return None
+
+def _chain_group_metric(metric: Array, protein_complex: dict[str, Protein], chain_names: tuple[str, ...], *, pair: bool=False) -> Array:
+    """Slice contiguous chain spans using static lengths, preserving gather order across gaps."""
+    span = _contiguous_chain_span(protein_complex, chain_names)
+    if span is not None:
+        start, length = span
+        axes = 2 if pair else 1
+        return jax.lax.dynamic_slice(metric, (start,) * axes + (0,) * (metric.ndim - axes),
+                                     (length,) * axes + metric.shape[axes:])
+    rows = chain_group_rows(protein_complex, chain_names)
+    return metric[rows[:, None], rows[None, :]] if pair else metric[rows]
+
+def _chain_pair_metric(metric: Array, protein_complex: dict[str, Protein], aligned_chains: tuple[str, ...], reference_chains: tuple[str, ...]) -> Array:
+    """Slice contiguous aligned/reference chain spans when both are contiguous, else preserve exact gather."""
+    aligned_span = _contiguous_chain_span(protein_complex, aligned_chains)
+    reference_span = _contiguous_chain_span(protein_complex, reference_chains)
+    if aligned_span is not None and reference_span is not None:
+        a_start, a_len = aligned_span
+        r_start, r_len = reference_span
+        return jax.lax.dynamic_slice(
+            metric,
+            (a_start, r_start) + (0,) * (metric.ndim - 2),
+            (a_len, r_len) + metric.shape[2:],
+        )
+    aligned_rows = chain_group_rows(protein_complex, aligned_chains)
+    reference_rows = chain_group_rows(protein_complex, reference_chains)
+    return metric[aligned_rows[:, None], reference_rows[None, :]]
+
 def chain_group_residue_weights(protein_complex: dict[str, Protein], chain_names: tuple[str, ...]) -> Array:
     return jnp.concatenate([real_residue_weights(protein_complex[name].flags) for name in chain_names])
 
@@ -292,7 +330,7 @@ def plddt_loss(protein_states: ProteinStates, predictions: StructurePredictions,
     prediction_state = resolve_prediction_state(predictions, prediction_state)
     protein_complex = protein_states[prediction_state]
     binder_chains = binder_copy_chains(protein_complex, chain)
-    confidence = predictions[prediction_state].metrics['plddt'][chain_group_rows(protein_complex, binder_chains)]
+    confidence = _chain_group_metric(predictions[prediction_state].metrics['plddt'], protein_complex, binder_chains)
     return _masked_mean(1 - confidence, jnp.concatenate([has_residue_flag(protein_complex[name].flags, ResidueFlags.DESIGN) for name in binder_chains]))
 
 @loss('target_plddt', target_weighting='every_target')
@@ -307,7 +345,7 @@ def experimentally_resolved_loss(protein_states: ProteinStates, predictions: Str
     prediction_state = resolve_prediction_state(predictions, prediction_state)
     protein_complex = protein_states[prediction_state]
     binder_chains = binder_copy_chains(protein_complex, chain)
-    resolved = predictions[prediction_state].metrics['experimentally_resolved_ca'][chain_group_rows(protein_complex, binder_chains)]
+    resolved = _chain_group_metric(predictions[prediction_state].metrics['experimentally_resolved_ca'], protein_complex, binder_chains)
     return _masked_mean(1 - resolved, jnp.concatenate([has_residue_flag(protein_complex[name].flags, ResidueFlags.DESIGN) for name in binder_chains]))
 
 @loss('sequence_entropy')
@@ -326,9 +364,8 @@ def chain_pair_pae_loss(protein_states: ProteinStates, predictions: StructurePre
     if aligned_chains is None and reference_chains is None:
         weights = complex_residue_weights(protein_complex)
         return _masked_mean(pae, weights[:, None] * weights[None, :])
-    aligned_rows, reference_rows = chain_group_rows(protein_complex, aligned_chains), chain_group_rows(protein_complex, reference_chains)
     aligned_weights, reference_weights = chain_group_residue_weights(protein_complex, aligned_chains), chain_group_residue_weights(protein_complex, reference_chains)
-    return _masked_mean(pae[aligned_rows[:, None], reference_rows[None, :]], aligned_weights[:, None] * reference_weights[None, :])
+    return _masked_mean(_chain_pair_metric(pae, protein_complex, aligned_chains, reference_chains), aligned_weights[:, None] * reference_weights[None, :])
 
 def soft_maximum(values: Array, temperature: float) -> Array:
     return (values * jax.nn.softmax(values / temperature)).sum()
@@ -675,8 +712,7 @@ def binder_contacts_loss(protein_states: ProteinStates, predictions: StructurePr
     prediction_state = resolve_prediction_state(predictions, prediction_state)
     protein_complex = protein_states[prediction_state]
     binder_chains = binder_copy_chains(protein_complex, chain)
-    binder_rows = chain_group_rows(protein_complex, binder_chains)
-    distogram = predictions[prediction_state].metrics['distogram'][binder_rows[:, None], binder_rows[None, :]]
+    distogram = _chain_group_metric(predictions[prediction_state].metrics['distogram'], protein_complex, binder_chains, pair=True)
     residue_mask = jnp.concatenate([real_residue_mask(protein_complex[name].flags) for name in binder_chains])
     pair_mask = residue_mask[:, None] & residue_mask[None, :]
     if sequence_separation is not None:
@@ -690,8 +726,7 @@ def binder_helicity_loss(protein_states: ProteinStates, predictions: StructurePr
     prediction_state = resolve_prediction_state(predictions, prediction_state)
     protein_complex = protein_states[prediction_state]
     binder_chains = binder_copy_chains(protein_complex, chain)
-    binder_rows = chain_group_rows(protein_complex, binder_chains)
-    distogram = predictions[prediction_state].metrics['distogram'][binder_rows[:, None], binder_rows[None, :]]
+    distogram = _chain_group_metric(predictions[prediction_state].metrics['distogram'], protein_complex, binder_chains, pair=True)
     return _masked_mean(distogram_pair_loss(distogram, distogram_bin_distances(distogram.shape[-1]) < cutoff, True), block_diag(*[helical_pair_mask(protein_complex[name]) for name in binder_chains]))
 
 @loss('target_helicity', target_weighting='every_target')
@@ -704,8 +739,7 @@ def non_helical_loss(protein_states: ProteinStates, predictions: StructurePredic
     prediction_state = resolve_prediction_state(predictions, prediction_state)
     protein_complex = protein_states[prediction_state]
     binder_chains = binder_copy_chains(protein_complex, chain)
-    binder_rows = chain_group_rows(protein_complex, binder_chains)
-    distogram = predictions[prediction_state].metrics['distogram'][binder_rows[:, None], binder_rows[None, :]].astype(jnp.float32)
+    distogram = _chain_group_metric(predictions[prediction_state].metrics['distogram'], protein_complex, binder_chains, pair=True).astype(jnp.float32)
     close_probability = (jax.nn.softmax(distogram) * (distogram_bin_distances(distogram.shape[-1]) < cutoff)).sum(-1)
     return _masked_mean(close_probability, block_diag(*[helical_pair_mask(protein_complex[name]) for name in binder_chains]))
 

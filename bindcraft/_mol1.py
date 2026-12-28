@@ -1,14 +1,14 @@
 # Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.0
-# Governed by the Ariax Bio Source-Available License 1.0 (see LICENSE).
+# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
+# Governed by the Ariax Bio Source-Available License 1.1 (see LICENSE).
 
 """Native cf-af3 Mol-1 runner, multi-sample metric aggregation, and epitope-aligned interface pose gate."""
 from __future__ import annotations
 
+from bindcraft._engine import metal as metal_engine
 import ctypes
 import fcntl
 import glob
-import importlib
 import itertools
 import json
 import math
@@ -489,12 +489,8 @@ class _MacOSRUsageInfoV4(ctypes.Structure):
 
 
 def _metal_memory_policy_attr(name: str):
-    """Gracefully look up a helper from `bindcraft._metal_memory_policy` when available."""
-    try:
-        mod = importlib.import_module("bindcraft._metal_memory_policy")
-    except Exception:
-        return None
-    return getattr(mod, name, None)
+    from bindcraft._engine.metal import memory
+    return getattr(memory, name, None)
 
 
 def _metal_reserve_gib(total_gib: float) -> float:
@@ -563,8 +559,7 @@ def metal_memory_ceiling_gib() -> float | None:
         except Exception:
             pass
     try:
-        from bindcraft import _apple
-        apple_ceiling = _apple.system_memory_ceiling_bytes()
+        apple_ceiling = metal_engine.system_memory_ceiling_bytes()
         if apple_ceiling is not None and apple_ceiling > 0:
             return float(apple_ceiling) / float(1 << 30)
     except Exception:
@@ -1582,18 +1577,6 @@ def _optimal_binder_assignment_global(
     return tuple(assignment), (rmsd if math.isfinite(rmsd) else None)
 
 
-def _optimal_binder_rmsd(
-    ref_b: list[ChainStructure],
-    pred_b: list[ChainStructure],
-    rot: np.ndarray,
-    p_center: np.ndarray,
-    r_center: np.ndarray,
-) -> float | None:
-    """Compute exact minimum binder CA RMSD across any identical-sequence binder copies via Hungarian assignment."""
-    _bp, rmsd = _optimal_binder_assignment_global(ref_b, pred_b, rot, p_center, r_center)
-    return rmsd
-
-
 def _global_binder_rmsd_for_assignment(
     ref_b: list[ChainStructure],
     pred_b: list[ChainStructure],
@@ -2376,18 +2359,18 @@ def _cleanup_superseded_outputs(
 
 def is_tpu_mol1_target(env: dict[str, str] | None = None) -> bool:
     """Return True when Mol-1 should target Google Cloud TPU (including CPU-only TPU parent)."""
-    from bindcraft import _tpu
+    from bindcraft._engine import tpu as tpu_platform
 
     mapping = os.environ if env is None else env
     if str(mapping.get("TC2_MOL1_FORCE_CPU", "")).strip().lower() in {"1", "yes", "true", "on"}:
         return False
-    platforms = _tpu._platform_selector_tokens(mapping)
+    platforms = tpu_platform.platform_selector_tokens(mapping)
     if any(platform not in ("cpu", "tpu") for platform in platforms):
         return False
-    if str(mapping.get("BINDCRAFT_TPU_PARENT_CHIPS") or "").strip() or _tpu.tpu_requested(env):
+    if str(mapping.get("BINDCRAFT_TPU_PARENT_CHIPS") or "").strip() or tpu_platform.tpu_requested(env):
         return True
     # Standalone scripts can reserve the TPU for children without CLI parent markers.
-    return bool(platforms) and _tpu.tpu_present(env)
+    return bool(platforms) and tpu_platform.tpu_present(env)
 
 
 def _prepare_mol1_subprocess_env(gpu_device: str | None) -> dict[str, str]:

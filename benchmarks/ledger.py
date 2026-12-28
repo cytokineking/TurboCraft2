@@ -1,11 +1,12 @@
 # Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.0
+# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
 """Append-only Epoch-Ledger storage, validation, canary evaluation, and pairing checks."""
 from __future__ import annotations
 
 import fcntl
 import json
 import os
+import re
 import statistics
 import uuid
 from datetime import datetime, timezone
@@ -20,6 +21,69 @@ from benchmarks.spec import (
     EXPECTED_DEFAULT_STAGE_ROUNDS,
     evaluate_canary_gate,
 )
+
+_RAW_GPU_UUID_RE = re.compile(r"GPU-[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
+_PRIVATE_BLOCK_KEY_RE = re.compile(r"^teardown.*cost$")
+_TMP_SCRATCH_RE = re.compile(
+    r"/tmp/[A-Za-z0-9_.-]+(?:/tmp/tc2_bench_w(?:ork|t)_[^/\s\"',}]+)?"
+    r"(?=/(?:af2_params|tmp/|jax_cache|triton_cache|cuda_compute_cache|xdg_cache|bindcraft|examples|settings|benchmarks|camp_|proj_))"
+    r"|/tmp/tc2_bench_w(?:ork|t)_[^/\s\"',}]+"
+)
+
+
+def sanitize_ledger_record(record: dict[str, Any]) -> dict[str, Any]:
+    """Return a copy of a ledger record safe for public export.
+
+    Drops rental/cost teardown blocks, anonymizes raw hostnames and NVIDIA GPU
+    UUIDs deterministically from `hardware_sku`, and normalizes local
+    scratch/home path prefixes in both dictionary keys and string values.
+    """
+    sku = str(record.get("hardware_sku") or "unknown").strip().lower()
+    host_tag = re.sub(r"[^a-z0-9]+", "-", sku).strip("-") or "host"
+    anon_host = f"{host_tag}-host"
+    uuid_map: dict[str, str] = {}
+
+    def _anon_uuid(match: re.Match[str]) -> str:
+        raw = match.group(0)
+        if raw not in uuid_map:
+            idx = len(uuid_map) + 1
+            uuid_map[raw] = f"GPU-{host_tag}-{idx}"
+        return uuid_map[raw]
+
+    def _clean_str(value: str) -> str:
+        out = _RAW_GPU_UUID_RE.sub(_anon_uuid, value)
+        # Preserve already-sanitized benchmark placeholders and repo-relative paths.
+        out = re.sub(r"/ephemeral/[^/\s\"',}]+(?:/[^/\s\"',}]+)?", "<BENCH_WORK_DIR>", out)
+        out = re.sub(r"/mnt/[^/\s\"',}]+(?:/tmp/tc2_bench_w(?:ork|t)_[^/\s\"',}]+)?", "<BENCH_WORK_DIR>", out)
+        out = _TMP_SCRATCH_RE.sub("<BENCH_WORK_DIR>", out)
+        out = re.sub(r"/(?:home|Users)/[^/\s\"',}]+", "<HOME>", out)
+        out = re.sub(r"/(?:root|scratch)/[^/\s\"',}]+", "<BENCH_WORK_DIR>", out)
+        out = re.sub(r"<BENCH_WORK_DIR>/tmp/tc2_bench_w(?:ork|t)_[^/\s\"',}]+", "<BENCH_WORK_DIR>", out)
+        return out
+
+    def _walk(obj: Any, *, key_name: str = "") -> Any:
+        if isinstance(obj, str):
+            if key_name == "hostname":
+                # Keep already-anonymized host tags (`*-host*`), redact raw pod/node names.
+                if re.fullmatch(r"[a-z0-9-]+-host(?:-[a-z0-9]+)?", obj):
+                    return obj
+                return anon_host
+            return _clean_str(obj)
+        if isinstance(obj, list):
+            return [_walk(item) for item in obj]
+        if isinstance(obj, dict):
+            cleaned: dict[str, Any] = {}
+            for k, v in obj.items():
+                if _PRIVATE_BLOCK_KEY_RE.match(k):
+                    continue
+                nk = _clean_str(k)
+                if nk in cleaned and nk != k:
+                    raise ValueError(f"Sanitized ledger key collision: {k!r} -> {nk!r}")
+                cleaned[nk] = _walk(v, key_name=k)
+            return cleaned
+        return obj
+
+    return _walk(record)
 
 
 def atomic_write_json(path: str | Path, data: dict[str, Any]) -> None:
@@ -78,12 +142,15 @@ def write_ledger_record(
     *,
     write_canonical: bool = True,
     preserve_canary_anchor: bool = True,
+    sanitize_public: bool = True,
 ) -> tuple[Path, Path | None]:
     """Write an immutable append-only replicate record and (optionally) update canonical summary.
 
     Canonical updates are file-locked (`fcntl.flock`), preserve per-tier provenance, raise
     loudly if an existing canonical JSON is malformed, and never silently overwrite an
     already-calibrated immutable `tiers.canary` block when `preserve_canary_anchor=True`.
+    When `sanitize_public=True` (default), canonical summaries are run through
+    `sanitize_ledger_record()` before writing.
     """
     errs = validate_ledger_record(record)
     if errs:
@@ -98,6 +165,7 @@ def write_ledger_record(
 
     canon_path: Path | None = None
     if write_canonical:
+        canon_rec = sanitize_ledger_record(record) if sanitize_public else record
         canon_path = root / f"{sku}.json"
         lock_path = root / f".{sku}.lock"
         lock_path.parent.mkdir(parents=True, exist_ok=True)
@@ -105,20 +173,20 @@ def write_ledger_record(
             fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
             try:
                 tier_prov_entry = {
-                    "timestamp_utc": record.get("timestamp_utc"),
-                    "git_sha": record.get("git_sha"),
+                    "timestamp_utc": canon_rec.get("timestamp_utc"),
+                    "git_sha": canon_rec.get("git_sha"),
                     "hardware_sku": sku,
                     "replicate_file": rep_path.name,
-                    "canary_status": (record.get("canary_gate") or {}).get("status"),
+                    "canary_status": (canon_rec.get("canary_gate") or {}).get("status"),
                 }
-                merged = dict(record)
+                merged = dict(canon_rec)
                 case_prov: dict[str, dict[str, Any]] = {}
                 if canon_path.is_file():
                     prev = json.loads(canon_path.read_text(encoding="utf-8"))
-                    if prev.get("git_sha") == record.get("git_sha") and prev.get("hardware_sku") == sku:
+                    if prev.get("git_sha") == canon_rec.get("git_sha") and prev.get("hardware_sku") == sku:
                         prev_tiers = dict(prev.get("tiers") or {})
                         case_prov = {k: dict(v) for k, v in (prev.get("case_provenance") or {}).items() if isinstance(v, dict)}
-                        for tname, tdata in (record.get("tiers") or {}).items():
+                        for tname, tdata in (canon_rec.get("tiers") or {}).items():
                             if tname == "canary" and preserve_canary_anchor and "canary" in prev_tiers:
                                 continue
                             if isinstance(tdata, dict):
@@ -139,14 +207,14 @@ def write_ledger_record(
                         prev_reps.append(rep_path.name)
                         merged["replicate_files"] = prev_reps
                     else:
-                        for tname, tdata in (record.get("tiers") or {}).items():
+                        for tname, tdata in (canon_rec.get("tiers") or {}).items():
                             if isinstance(tdata, dict):
                                 case_prov[tname] = {cname: tier_prov_entry for cname in tdata}
                             else:
                                 case_prov[tname] = {"_tier": tier_prov_entry}
                         merged["replicate_files"] = [rep_path.name]
                 else:
-                    for tname, tdata in (record.get("tiers") or {}).items():
+                    for tname, tdata in (canon_rec.get("tiers") or {}).items():
                         if isinstance(tdata, dict):
                             case_prov[tname] = {cname: tier_prov_entry for cname in tdata}
                         else:

@@ -1,5 +1,5 @@
 # Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.0
+# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
 """Behavioral tests for the TurboCraft2 Epoch-Ledger benchmark suite and SVG plot generator."""
 from __future__ import annotations
 
@@ -76,6 +76,7 @@ def test_four_cache_hermetic_env_and_preflight(tmp_path, monkeypatch):
     assert "XLA_PYTHON_CLIENT_ALLOCATOR" in POLLUTED_ENV_KEYS
     assert "XLA_CLIENT_MEM_FRACTION" in POLLUTED_ENV_KEYS
     for key, val in (
+        ("AFM_DISABLE", "1"),
         ("BC2_FAST_KERNELS", "0"),
         ("XLA_FLAGS", "--some_flag=1"),
         ("JAX_THREEFRY_GPU_KERNEL_LOWERING", "1"),
@@ -92,6 +93,7 @@ def test_four_cache_hermetic_env_and_preflight(tmp_path, monkeypatch):
         cuda_visible_devices="GPU-1234",
     )
     for k in (
+        "AFM_DISABLE",
         "BC2_FAST_KERNELS",
         "XLA_FLAGS",
         "JAX_THREEFRY_GPU_KERNEL_LOWERING",
@@ -467,3 +469,38 @@ def test_real_repo_ledger_generates_24_valid_svgs(tmp_path):
             text = written[fname].read_text(encoding="utf-8")
             assert "NaN" not in text and "Infinity" not in text, f"Non-finite token in {fname}"
             ET.fromstring(text)
+
+
+def test_v200_fleet_csv_generates_10_valid_svgs_and_docs_links(tmp_path):
+    """Verify v200_fleet.csv renders all 10 v2.0.0 SVGs and zero docs SVG links are broken."""
+    import re
+    from benchmarks.plot_v200 import generate_v200_plots
+
+    repo = Path(__file__).resolve().parent.parent
+    csv_path = repo / "benchmarks" / "ledger" / "v200_fleet.csv"
+    assert csv_path.is_file(), f"Missing {csv_path}"
+    written = generate_v200_plots(csv_path, tmp_path / "assets")
+    assert len(written) == 10
+    for pref in (
+        "turbocraft2_hero",
+        "turbocraft2_step_scaling",
+        "turbocraft2_fleet_throughput",
+        "turbocraft2_v20_ariax_speedup",
+        "turbocraft2_vs_upstream_speedup",
+    ):
+        for theme in ("light", "dark"):
+            fname = f"{pref}_{theme}.svg"
+            assert fname in written, f"Missing {fname}"
+            text = written[fname].read_text(encoding="utf-8")
+            assert "NaN" not in text and "Infinity" not in text, f"Non-finite token in {fname}"
+            ET.fromstring(text)
+
+    # Every .svg referenced in README.md and docs/source/*.md must exist on disk
+    svg_pat = re.compile(r"""(?:srcset=|src=|\()(["']?)([^"')\s]+\.svg)\1""")
+    for md in [repo / "README.md", *sorted((repo / "docs" / "source").glob("*.md"))]:
+        text = md.read_text(encoding="utf-8")
+        for _, rel in svg_pat.findall(text):
+            if rel.startswith(("http://", "https://")):
+                continue
+            target = (md.parent / rel).resolve()
+            assert target.is_file(), f"Broken SVG reference in {md.relative_to(repo)}: {rel}"

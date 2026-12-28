@@ -1,6 +1,7 @@
 # Portions Copyright (c) 2026 Martin Pacesa, University of Zurich, and the BindCraft2 contributors (see LICENSES/BindCraft2-SAL.txt).
 # Modifications and additions Copyright (c) 2026 Ariax Bio, LLC (see LICENSE).
-# SPDX-License-Identifier: LicenseRef-BindCraft2-SAL AND LicenseRef-AriaxBio-SAL-1.0
+# SPDX-License-Identifier: LicenseRef-BindCraft2-SAL AND LicenseRef-AriaxBio-SAL-1.1
+from bindcraft._engine import metal as metal_engine
 import os
 import jax
 from bindcraft.af2 import MONOMER_POOL, MULTIMER_POOL
@@ -121,26 +122,42 @@ def feature_conflict_problems(design_settings: BinderDesignSettings) -> list[str
 def modality_conflict_problems(design_settings: BinderDesignSettings) -> list[str]:
     return [f'modality {first} and modality {second} cannot both hold: {reason}. Name one' for first, second, reason in incompatible_modality_names(design_settings.settings)]
 
+def _metal_collective_softness_supported() -> bool:
+    """Exercise the actual QR and inverse path, including its reverse pass."""
+    import jax.numpy as jnp
+    from bindcraft.loss import elastic_network_covariance
+
+    def probe(x):
+        covariance = elastic_network_covariance(x, jnp.ones((6,), jnp.float32), 8.0, 0.01)
+        return jnp.sum(jnp.square(covariance))
+
+    try:
+        coords = jax.random.normal(jax.random.PRNGKey(0), (6, 3), dtype=jnp.float32) * 3.0
+        value, grad = jax.jit(jax.value_and_grad(probe))(coords)
+        return bool(jnp.isfinite(value) & jnp.all(jnp.isfinite(grad)))
+    except (RuntimeError, NotImplementedError):
+        return False
+
+
 def metal_backend_problems(design_settings: BinderDesignSettings) -> list[str]:
-    from bindcraft import _apple
-    if not _apple.is_metal_backend():
+    if not metal_engine.is_metal_backend():
         return []
     problems = []
     if design_settings.settings.get('use_cueq'):
         problems.append('use_cueq is not supported on Apple Silicon Metal; set use_cueq=false')
     active_losses = build_losses(design_settings.settings)
     if any(name.split('.')[0] == 'collective_softness' for name in active_losses):
-        from bindcraft import _accel_metal
-        if not _accel_metal.metal_collective_softness_supported():
+        if not _metal_collective_softness_supported():
             problems.append('collective_softness requires QR/LU linear algebra solves unsupported by the active Metal JAX plugin; upgrade to metaljax>=0.11.9+fbc4 or drop collective_softness')
     return problems
 
 def _is_target_tpu_backend() -> bool:
-    from bindcraft import _accel_tpu, _tpu
+    from bindcraft._engine import tpu
+    tpu_platform = tpu
     return bool(
-        _accel_tpu.is_tpu_backend()
+        tpu.is_tpu_backend()
         or os.environ.get('BINDCRAFT_TPU_PARENT_CHIPS', '').strip()
-        or _tpu.tpu_requested()
+        or tpu_platform.tpu_requested()
     )
 
 def tpu_backend_problems(design_settings: BinderDesignSettings) -> list[str]:
@@ -252,5 +269,5 @@ def preflight_campaign(settings: dict, project_folder: str, af2_weights: str | N
     unchecked_avoidance = undecided_avoidance(design_settings)
     if unchecked_avoidance:
         print(f'campaign negative selection: {unchecked_avoidance}', flush=True)
-    print(f"campaign preflight: design {','.join(selected_models.design_models)} | validation {(','.join(selected_models.validation_models) if redesigns_sequences else 'validation off')} | redesign {redesign_plan} | targets {','.join((target.name for target in design_settings.targets))} | output {project_folder}", flush=True)
+    print(f"campaign preflight: design {','.join(selected_models.design_models)} | validation {(','.join(selected_models.validation_models) if redesigns_sequences else 'validation off')} | redesign {redesign_plan} | targets {','.join((target.name for target in design_settings.targets))}", flush=True)
     return campaign_checkpoints(settings, af2_weights, mpnn_weights)

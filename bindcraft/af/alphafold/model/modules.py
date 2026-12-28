@@ -13,7 +13,7 @@
 # limitations under the License.
 #
 # Modifications Copyright (c) 2026 Ariax Bio, LLC.
-# SPDX-License-Identifier: Apache-2.0 AND LicenseRef-AriaxBio-SAL-1.0
+# SPDX-License-Identifier: Apache-2.0 AND LicenseRef-AriaxBio-SAL-1.1
 # Modified for TurboCraft2 (accelerated kernel dispatch hooks, dead extra-MSA
 # short-circuit, and cuEquivariance TriangleMultiplication fixes); Ariax Bio, LLC
 # modifications are governed by LICENSE; underlying AlphaFold 2 code
@@ -23,9 +23,15 @@
 
 The structure generation code is in 'folding.py'.
 """
+from bindcraft._engine import kernel_env
+from bindcraft._engine import cuda as cuda_engine
+from bindcraft import _gpu_memory
+from bindcraft.af import cuda_fallback
+from bindcraft._engine import metal as metal_engine
+import copy
 import functools
+import math
 import numbers
-import os
 from bindcraft.af.alphafold.common import residue_constants
 from bindcraft.af.alphafold.model import all_atom
 from bindcraft.af.alphafold.model import common_modules
@@ -42,104 +48,339 @@ import haiku as hk
 import jax
 from jax.ad_checkpoint import checkpoint_name
 import jax.numpy as jnp
+import numpy as np
 
+from bindcraft._engine import tpu
 from bindcraft.af.alphafold.model.r3 import Rigids, Rots, Vecs
 
-_TPU_REMAT_POLICIES = frozenset({'block', 'save_pallas', 'none', 'auto'})
+_resolve_tpu_remat_policy = tpu.resolve_tpu_remat_policy
+_wrap_tpu_remat = tpu.wrap_tpu_remat
+_run_tpu_layer_stack = tpu.run_tpu_layer_stack
+
+METAL_MONOMER_TEMPLATE_HOIST_ENV = 'TC2_METAL_MONOMER_TEMPLATE_HOIST'
+MONOMER_TEMPLATE_HOIST_ENV = 'TC2_CUDA_MONOMER_TEMPLATE_HOIST'
+MONOMER_SUBBATCH_ELIM_ENV = 'TC2_CUDA_MONOMER_SUBBATCH_ELIM'
+_FALSE_ENV_VALUES = frozenset({'0', 'false', 'f', 'no', 'n', 'off'})
+
+MONOMER_STATIC_EMBED_EXACT_SUFFIXES = (
+    'template_single_embedding',
+    'template_projection',
+)
+MONOMER_STATIC_EMBED_PREFIXES = (
+    'template_embedding',
+)
+
+# Conservative unchunked ceilings (residues) for CUDA monomer subbatch elimination.
+_CUDA_SUBBATCH_ELIM_MIN_VRAM_GIB = 12.0
+_CUDA_OPM_UNCHUNKED_MAX_RES_SMALL = 256
+_CUDA_OPM_UNCHUNKED_MAX_RES_LARGE = 512
+_CUDA_TMPL_PW_UNCHUNKED_MAX_RES = 512
+_CUDA_STOCK_ATTN_MAX_RES_SMALL = 192
+_CUDA_STOCK_ATTN_MAX_RES_MID = 256
+_CUDA_STOCK_ATTN_MAX_RES_LARGE = 384
+# Default AF2 monomer subbatch/chunk sizes; explicitly narrowed values (e.g. 1, 2, 32, 64)
+# are treated as OOM-recovery or caller overrides and are never overridden.
+_DEFAULT_MONOMER_SUBBATCH_SIZES = frozenset({4, 128, 256})
+_DEFAULT_MONOMER_OPM_TMPL_SIZES = frozenset({128, 256})
 
 
-def _TPU_POLICY_SAVE_PALLAS(prim, *avals, **params) -> bool:
-  """Save forward triangle-attention Pallas calls across rematerialization.
+def monomer_template_hoist_enabled() -> bool:
+  """Return True when AF2-Monomer static template hoisting is enabled.
 
-  In JAX 0.11.2, ``_pallas_call_dce_rule`` refuses to dead-code-eliminate
-  ``pallas_call`` even when its outputs are unused, so saving only a trailing
-  ``checkpoint_name`` leaves ``tc2_tpu_tri_*_fwdlse`` running inside ``remat2``.
-  Matching the ``pallas_call`` primitive directly keeps the forward kernel out
-  of the backward replay jaxpr altogether.
+  Default-ON on CUDA; opt out with ``TC2_CUDA_MONOMER_TEMPLATE_HOIST=0``
+  (or opt in explicitly on CPU for deterministic testing with ``=1``).
   """
-  if getattr(prim, 'name', '') == 'pallas_call':
-    kname = str(params.get('name', ''))
-    if '_bwd' not in kname and kname.startswith('tc2_tpu_tri_') and '_fwd' in kname:
-      return True
-  return False
+  if metal_engine.is_metal_backend():
+    return kernel_env(METAL_MONOMER_TEMPLATE_HOIST_ENV, '1').strip().lower() not in _FALSE_ENV_VALUES
+  raw = kernel_env(MONOMER_TEMPLATE_HOIST_ENV, '').strip().lower()
+  if raw:
+    return raw not in _FALSE_ENV_VALUES
+  return cuda_engine.is_cuda_backend()
 
 
-def _auto_select_tpu_remat_policy(global_config, seq_len: int | None) -> str:
-  """Select ``'save_pallas'`` for ``'auto'`` only on verified HBM-safe TPU shapes.
+def static_monomer_relpos_enabled() -> bool:
+  return metal_engine.is_metal_backend() and monomer_template_hoist_enabled()
 
-  Backed by Wave-5 live evidence:
-    - ``v6e-1`` (31.24 GiB HBM): ``save_pallas`` up to ``seq_len <= 512``
-      (N=192: 2.21 GiB, +10.14%; N=480: 11.36 GiB, +8.47%).
-    - ``v5p`` Megacore (95.73 GiB HBM, ``>= 80 GiB``): ``save_pallas`` up to
-      ``seq_len <= 768`` (measured Wave-5.1 auto-stock: N=640 20.44 GiB;
-      N=1024 stays on ``'block'`` at 25.51 GiB so admission passes).
-  Falls back to ``'block'`` on non-TPU, validation mode, unknown/oversized
-  ``seq_len``, or < 24 GiB HBM.
+
+def monomer_subbatch_elim_enabled() -> bool:
+  """Return True when CUDA monomer Evoformer/template subbatch elimination is enabled.
+
+  Default-ON on CUDA when ``fast_kernels=True`` and VRAM fits; opt out with
+  ``TC2_CUDA_MONOMER_SUBBATCH_ELIM=0``.
   """
-  if seq_len is None:
-    return 'block'
-  if global_config is not None and bool(global_config.get('validation_mode', False)):
-    return 'block'
+  raw = kernel_env(MONOMER_SUBBATCH_ELIM_ENV, '').strip().lower()
+  if raw:
+    return raw not in _FALSE_ENV_VALUES
+  return cuda_engine.is_cuda_backend()
+
+
+def _cuda_monomer_vram_gib() -> float:
+  """Return live/effective CUDA VRAM GiB for subbatch gating (0.0 if unavailable)."""
   try:
-    from bindcraft import _accel_tpu
-    if not _accel_tpu.is_tpu_backend():
-      return 'block'
-    hbm_gib = float(_accel_tpu.effective_tpu_hbm_gib())
-    n = int(seq_len)
-    if hbm_gib >= 80.0 and n <= 768:
-      return 'save_pallas'
-    if hbm_gib >= 24.0 and n <= 512:
-      return 'save_pallas'
+    if not cuda_engine.is_cuda_backend():
+      return 0.0
+    return max(0.0, float(_gpu_memory.effective_cuda_vram_gib()))
   except Exception:
-    return 'block'
-  return 'block'
+    return 0.0
 
 
-def _resolve_tpu_remat_policy(global_config, *, seq_len: int | None = None) -> str:
-  """Resolve effective TPU remat policy (default: ``'auto'`` when fast_kernels=True).
+def _resolve_monomer_subbatch(
+    configured_size,
+    global_config,
+    *,
+    kind: str = 'generic',
+    n_res: int | None = None,
+) -> tuple[object, bool]:
+  """Return ``(effective_subbatch_size, low_memory)`` eliminating chunking when safe on CUDA.
 
-  Checks ``global_config.get('tpu_remat_policy')`` first so ``af2.py`` cache
-  keys own the authoritative value, then falls back to ``BC2_TPU_REMAT_POLICY``.
-  ``'auto'`` resolves to ``'save_pallas'`` on TPU devices with >= 24 GiB HBM
-  when ``seq_len <= 512`` (or >= 80 GiB HBM when ``seq_len <= 768``), and
-  stays conservatively on ``'block'`` otherwise or when ``fast_kernels=False``.
+  Strictly scoped to AF2-Monomer (never touches multimer models). Preserves stock
+  ``mapping.inference_subbatch`` behavior whenever ``multimer_mode=True``,
+  ``hk.running_init()``, ``fast_kernels=False``, ``use_remat=True``, explicitly
+  narrowed recovery subbatches, non-CUDA (unless explicitly enabled), or when
+  VRAM / attention-backend ceilings do not fit comfortably.
   """
-  raw = None
-  if global_config is not None:
-    raw = global_config.get('tpu_remat_policy')
-  if raw is None or not str(raw).strip():
-    fk = True if global_config is None else bool(global_config.get('fast_kernels', True))
-    default_pol = 'auto' if fk else 'block'
-    raw = os.environ.get('BC2_TPU_REMAT_POLICY', default_pol)
-  policy = str(raw).strip().lower()
-  if policy in _TPU_REMAT_POLICIES:
-    if policy == 'auto':
-      return _auto_select_tpu_remat_policy(global_config, seq_len)
-    return policy
-  return 'block'
+  default_low_mem = True if kind == 'opm' else (configured_size is not None)
+  if configured_size is None:
+    return None, False
+  if global_config is None:
+    return configured_size, default_low_mem
+  # Never alter AF2-Multimer subbatching.
+  if bool(global_config.get('multimer_mode', False)):
+    return configured_size, default_low_mem
+  try:
+    if hk.running_init():
+      return configured_size, default_low_mem
+  except ValueError:
+    pass
+  if not bool(global_config.get('fast_kernels', True)):
+    return configured_size, default_low_mem
+  if not accel.fast_kernels_enabled():
+    return configured_size, default_low_mem
+  if not monomer_subbatch_elim_enabled():
+    return configured_size, default_low_mem
+  # Never override explicitly narrowed / OOM-recovery subbatch or chunk sizes.
+  if isinstance(configured_size, bool) or not isinstance(configured_size, numbers.Integral):
+    return configured_size, default_low_mem
+  allowed_defaults = (
+      _DEFAULT_MONOMER_OPM_TMPL_SIZES
+      if kind in ('opm', 'tmpl_pw')
+      else _DEFAULT_MONOMER_SUBBATCH_SIZES
+  )
+  if int(configured_size) not in allowed_defaults:
+    return configured_size, default_low_mem
+  on_cuda = cuda_engine.is_cuda_backend()
+  if not on_cuda:
+    # Only bypass on non-CUDA when explicitly forced via env var (e.g. CPU tests).
+    raw = kernel_env(MONOMER_SUBBATCH_ELIM_ENV, '').strip().lower()
+    if not raw or raw in _FALSE_ENV_VALUES:
+      return configured_size, default_low_mem
+    return None, False
+  if bool(global_config.get('use_remat', False)):
+    return configured_size, default_low_mem
+  vram_gib = _cuda_monomer_vram_gib()
+  if vram_gib < _CUDA_SUBBATCH_ELIM_MIN_VRAM_GIB:
+    return configured_size, default_low_mem
+  if kind == 'opm':
+    max_res = (
+        _CUDA_OPM_UNCHUNKED_MAX_RES_LARGE
+        if vram_gib >= 48.0
+        else _CUDA_OPM_UNCHUNKED_MAX_RES_SMALL
+    )
+    if n_res is not None and int(n_res) > max_res:
+      return configured_size, default_low_mem
+    return None, False
+  if kind == 'tmpl_pw':
+    if n_res is not None and int(n_res) > _CUDA_TMPL_PW_UNCHUNKED_MAX_RES:
+      return configured_size, default_low_mem
+    return None, False
+  attn_backend = str(global_config.get('attention_backend', 'stock') or 'stock').strip().lower()
+  use_cueq = bool(global_config.get('use_cueq', False))
+  has_flash_attn = (
+      attn_backend not in ('stock', 'xla')
+      and (
+          attn_backend in ('cudnn', 'cueq', 'flash')
+          or (attn_backend == 'auto' and (use_cueq or cuda_fallback.cueq_tri_attn_available()))
+      )
+  )
+  if has_flash_attn:
+    max_unchunked = cuda_fallback.recommended_cuda_unchunked_max_len(
+        effective_vram_gib=vram_gib, is_inference=True)
+  else:
+    if vram_gib >= 48.0:
+      max_unchunked = _CUDA_STOCK_ATTN_MAX_RES_LARGE
+    elif vram_gib >= 24.0:
+      max_unchunked = _CUDA_STOCK_ATTN_MAX_RES_MID
+    else:
+      max_unchunked = _CUDA_STOCK_ATTN_MAX_RES_SMALL
+  if n_res is not None and int(n_res) > max_unchunked:
+    return configured_size, default_low_mem
+  return None, False
 
 
-def _wrap_tpu_remat(fn, global_config, *, seq_len: int | None = None):
-  """Wrap a scan block with ``hk.remat`` according to the TPU remat policy."""
-  if not global_config.use_remat:
-    return fn
-  policy_name = _resolve_tpu_remat_policy(global_config, seq_len=seq_len)
-  if policy_name == 'none':
-    return fn
-  if policy_name == 'save_pallas':
-    return hk.remat(fn, policy=_TPU_POLICY_SAVE_PALLAS)
-  return hk.remat(fn)
+def _batch_has_nonzero_target_flexibility(batch) -> bool:
+  """Return True if ``target_flexibility`` is > 0, non-finite, array > 0, or traced."""
+  if 'target_flexibility' not in batch:
+    return False
+  tf = batch['target_flexibility']
+  if tf is None:
+    return False
+  if isinstance(tf, jax.core.Tracer):
+    return True
+  if isinstance(tf, (bool, int, float, numbers.Real)):
+    val = float(tf)
+    return (not math.isfinite(val)) or val > 0.0
+  try:
+    arr = np.asarray(tf)
+    if arr.dtype == np.bool_:
+      return bool(np.any(arr))
+    return bool(np.any(~np.isfinite(arr)) or np.any(arr > 0.0))
+  except Exception:
+    return True
+
+
+def extract_monomer_static_embed_params(
+    params,
+    param_prefix: str = 'alphafold/alphafold_iteration/evoformer',
+) -> dict:
+  """Extract AF2-Monomer static embedding parameter sub-dicts normalized to ``evoformer/...``."""
+  prefix = f'{param_prefix}/' if param_prefix else ''
+  exact_keys = {f'{prefix}{s}' for s in MONOMER_STATIC_EMBED_EXACT_SUFFIXES}
+  if static_monomer_relpos_enabled():
+    exact_keys.add(f'{prefix}pair_activiations')
+  scope_prefixes = tuple(f'{prefix}{p}' for p in MONOMER_STATIC_EMBED_PREFIXES)
+  out = {}
+  for key, val in params.items():
+    if key in exact_keys or any(key == p or key.startswith(f'{p}/') for p in scope_prefixes):
+      rel = key[len(prefix):] if prefix else key
+      out[f'evoformer/{rel}'] = val
+  return out
+
+
+def _maybe_run_metal_evo_trunk(
+    activations,
+    masks,
+    safe_key,
+    *,
+    num_blocks: int,
+    evo_config,
+    global_config,
+    use_dropout,
+    skip_all_dropout: bool,
+    bf16_slab,
+    f32_slab,
+    pair_only: bool,
+    opm_first: bool,
+):
+  """Run native Metal Evoformer trunk (T0 or EvoTrunkGrad) bypassing hk.remat.
+
+  Returns ``(output_dict, next_safe_key)`` when dispatched, or ``None`` to fall
+  back cleanly to stock Haiku ``layer_stack``.
+  """
+  if hk.running_init() or bf16_slab is None or f32_slab is None:
+    return None
+  if not (bool(global_config.get('fast_kernels', True)) and accel.fast_kernels_enabled()):
+    return None
+  if bool(global_config.get('use_cueq', False)):
+    return None
+  if not metal_engine.metal_native_available():
+    return None
+
+  msa_act = activations['msa']
+  pair_act = activations['pair']
+  if pair_act.ndim != 3 or pair_act.dtype != jnp.bfloat16 or int(pair_act.shape[-1]) != 128:
+    return None
+  if int(num_blocks) <= 0:
+    return None
+
+  caps = metal_engine.kernels.metal_plugin_capabilities()
+  has_t0 = metal_engine.trunk.trunk_t0_enabled(caps)
+  has_grad = metal_engine.trunk.trunk_grad_enabled(caps)
+  is_no_grad_pass = bool(
+      global_config.get('validation_mode', False)
+      or global_config.get('intermediate_recycle', False)
+  )
+
+  # Legacy caps=0x4000 only supports opm_first=True, pair_only=False, T=1 no-grad.
+  if pair_only:
+    if not bool(global_config.get('empty_extra_msa', False)):
+      return None
+    # The AF2 input builder supplies an all-zero mask for empty_extra_msa.
+    if not isinstance(masks['msa'], jax.core.Tracer):
+      metal_engine.trunk.validate_empty_extra_msa_mask(masks['msa'])
+    if not metal_engine.trunk.native_trunk_grad_available(caps):
+      return None
+  if not opm_first and not metal_engine.trunk.native_trunk_grad_available(caps):
+    return None
+
+  if is_no_grad_pass:
+    if not has_t0:
+      return None
+  else:
+    if not has_grad:
+      return None
+
+  seq_len = int(pair_act.shape[0])
+  if pair_only:
+    if msa_act.ndim != 3 or int(msa_act.shape[-1]) != 256 or int(msa_act.shape[1]) != seq_len:
+      msa_act = jnp.zeros((1, seq_len, 256), dtype=jnp.bfloat16)
+      msa_mask = jnp.zeros((1, seq_len), dtype=jnp.bfloat16)
+    else:
+      msa_mask = masks['msa'].astype(jnp.bfloat16)
+  else:
+    if msa_act.ndim != 3 or msa_act.dtype != jnp.bfloat16 or int(msa_act.shape[-1]) != 256:
+      return None
+    msa_mask = masks['msa'].astype(jnp.bfloat16)
+  pair_mask = masks['pair'].astype(jnp.bfloat16)
+
+  backend = metal_engine.backend
+  stage = 'extra_msa' if pair_only else 'evo_trunk'
+  if not backend.is_eligible(
+      stage, caps=caps, num_blocks=num_blocks, pair_only=pair_only, opm_first=opm_first,
+      use_dropout=False if skip_all_dropout else use_dropout,
+      require_grad=not is_no_grad_pass, dtype=msa_act.dtype,
+  ):
+    return None
+
+  # Dual-RNG invariant (560/560): consume hk.maybe_next_rng_key() ONCE exactly
+  # like layer_stack._LayerStack.__call__ when use_rng=True, and carry the exact
+  # 2-way SafeKey split across all num_blocks.
+  if skip_all_dropout:
+    rng_keys = jnp.zeros((int(num_blocks), 10, 2), dtype=jnp.uint32)
+    next_safe_key = None
+    eff_use_dropout = False
+  else:
+    hk.maybe_next_rng_key()
+    root_key = safe_key.get() if safe_key is not None else None
+    rng_keys, carry_u32 = metal_engine.trunk.pack_evoformer_rng_keys(
+        root_key, num_blocks=int(num_blocks), use_dropout=use_dropout
+    )
+    next_safe_key = prng.SafeKey(carry_u32)
+    eff_use_dropout = use_dropout
+
+  dropout_rate_msa = float(
+      getattr(evo_config.msa_row_attention_with_pair_bias, 'dropout_rate', 0.15)
+  )
+  dropout_rate_pair = float(
+      getattr(evo_config.triangle_multiplication_outgoing, 'dropout_rate', 0.25)
+  )
+  dispatch = backend.extra_msa if pair_only else backend.evo_trunk
+  msa_out, pair_out = dispatch(
+      msa_act, pair_act, msa_mask, pair_mask, bf16_slab, f32_slab, rng_keys, eff_use_dropout,
+      num_blocks=int(num_blocks), caps=caps, pair_only=pair_only, proven_empty=pair_only,
+      opm_first=opm_first, require_grad=not is_no_grad_pass, consume_once=True,
+      dropout_rate_msa=dropout_rate_msa, dropout_rate_pair=dropout_rate_pair, eps=1e-5,
+  )
+  return {'msa': msa_out, 'pair': pair_out}, next_safe_key
 
 
 def _run_evoformer_layer_stack(
     num_blocks, evoformer_fn, init_x, global_config, *, use_rng: bool = True
 ):
   """Run Evoformer ``layer_stack`` with the active backend's remat policy."""
-  from bindcraft import _accel_cuda, _apple
   if (
-      not _apple.is_metal_backend()
+      not metal_engine.is_metal_backend()
       and jax.default_backend().lower() != 'tpu'
-      and _accel_cuda.is_cuda_backend()
+      and cuda_engine.is_cuda_backend()
       and isinstance(init_x, tuple)
       and len(init_x) == 2
       and isinstance(init_x[0], dict)
@@ -162,8 +403,15 @@ def _run_evoformer_layer_stack(
     pair = init_x[0].get('pair')
     if pair is not None and getattr(pair, 'ndim', 0) >= 1:
       seq_len = int(pair.shape[0])
-  wrapped = _wrap_tpu_remat(evoformer_fn, global_config, seq_len=seq_len)
-  return layer_stack.layer_stack(num_blocks, use_rng=use_rng)(wrapped)(init_x)
+  return _run_tpu_layer_stack(
+      num_blocks,
+      evoformer_fn,
+      init_x,
+      global_config,
+      seq_len=seq_len,
+      use_rng=use_rng,
+      stack_kind='evoformer',
+  )
 
 def apply_dropout(*, tensor, safe_key, rate, broadcast_dim=None):
   """Applies dropout to a tensor."""
@@ -190,16 +438,25 @@ def dropout_wrapper(module,
   dropout_rate = getattr(module.config, 'dropout_rate', 0.0)
   skip_drop = prng.should_skip_dropout(dropout_rate, gc, use_dropout)
 
+  if isinstance(module, OuterProductMean) and not hk.running_init():
+    fused = tpu.tpu_outer_product_mean_forward(
+        module, input_act, mask, output_act, safe_key, use_dropout, **kwargs)
+    if fused is not None:
+      return fused
+
+  if output_act is input_act and isinstance(module, (TriangleMultiplication, TriangleAttention, Transition)):
+    fused = tpu.tpu_fused_pair_residual(module, input_act, mask, safe_key, use_dropout, **kwargs)
+    if fused is not None:
+      return fused
+
   if not skip_drop and bool(gc.get('fast_kernels', True)) and accel.fast_kernels_enabled():
-    from bindcraft import _apple
-    if _apple.is_metal_backend() and input_act.ndim == 3 and input_act.dtype == jnp.bfloat16:
-      from bindcraft import _accel_metal
-      if _accel_metal.evo_post_op_enabled():
+    if metal_engine.metal_native_available() and input_act.ndim == 3 and input_act.dtype == jnp.bfloat16:
+      if metal_engine.kernels.evo_post_op_enabled():
         if module.config.shared_dropout:
           broadcast_dim = 0 if module.config.orientation == 'per_row' else 1
         else:
           broadcast_dim = None
-        bcast_mode = _accel_metal.dropout_bcast_mode(broadcast_dim)
+        bcast_mode = metal_engine.kernels.dropout_bcast_mode(broadcast_dim)
         eff_rate = jnp.where(
             use_dropout, module.config.dropout_rate, 0.0
         ).astype(jnp.float32).reshape((1,))
@@ -223,12 +480,12 @@ def dropout_wrapper(module,
             and residual.shape == output_act.shape
             and residual.dtype == output_act.dtype
         ):
-          raw_key = _accel_metal.raw_rng_key_u32(
+          raw_key = metal_engine.kernels.raw_rng_key_u32(
               safe_key.get() if hasattr(safe_key, 'get') else safe_key
           )
           zeros_bias = jnp.zeros((int(residual.shape[-1]),), dtype=residual.dtype)
-          _accel_metal.record_kernel_dispatch('evo_fused_drop_res_add')
-          return _accel_metal.metal_fused_drop_res_add(
+          metal_engine.kernels.record_kernel_dispatch('evo_fused_drop_res_add')
+          return metal_engine.kernels.metal_fused_drop_res_add(
               output_act,
               residual,
               zeros_bias,
@@ -245,6 +502,11 @@ def dropout_wrapper(module,
         )
 
   residual = module(input_act, mask, **kwargs)
+  pair_pass = None
+  if kwargs.get('return_pair_passthrough') and isinstance(residual, tuple):
+    pair_pass, residual = residual
+  if isinstance(module, (MSARowAttentionWithPairBias, MSAColumnAttention, MSAColumnGlobalAttention)):
+    residual = remat_policy.maybe_tag_tpu_msa(residual, gc)
 
   if not skip_drop:
     if module.config.shared_dropout:
@@ -262,7 +524,7 @@ def dropout_wrapper(module,
 
   new_act = output_act + residual
 
-  return new_act
+  return new_act if pair_pass is None else (pair_pass, new_act)
 
 
 def create_extra_msa_feature(batch):
@@ -302,7 +564,7 @@ class AlphaFoldIteration(hk.Module):
 
     # Compute representations for each batch element and average.
     evoformer_module = EmbeddingsAndEvoformer(self.config.embeddings_and_evoformer, self.global_config)
-    representations = evoformer_module(batch)    
+    representations = evoformer_module(batch, is_training=kwargs.get('is_training', False))
     
     head_factory = {
           'masked_msa': MaskedMsaHead,
@@ -354,7 +616,7 @@ class AlphaFold(hk.Module):
 
     prev = batch.pop("prev")
     with accel.fast_kernels_context(bool(self.global_config.get('fast_kernels', True))):
-      ret = impl(batch={**batch, **prev})
+      ret = impl(batch={**batch, **prev}, **kwargs)
     ret["prev"] = get_prev(ret)
     return ret
 
@@ -404,6 +666,65 @@ class TemplatePairStack(hk.Module):
       safe_key, *sub_keys = prng.safe_split(safe_key, 6, skip=skip_all_dropout)
       sub_keys = iter(sub_keys)
 
+      use_tmpl_seams = False
+      if (
+          not hk.running_init()
+          and bool(gc.get('fast_kernels', True))
+          and accel.fast_kernels_enabled()
+          and pair_act.ndim == 3
+          and pair_act.dtype == jnp.bfloat16
+          and not bool(gc.get('use_cueq', False))
+      ):
+        if metal_engine.metal_native_available():
+          use_tmpl_seams = metal_engine.post.drop_res_add_ln_enabled()
+
+      if use_tmpl_seams:
+        from types import SimpleNamespace
+
+        def _tmpl_skip(cfg):
+          return prng.should_skip_dropout(getattr(cfg, 'dropout_rate', 0.0), gc, use_dropout)
+
+        pending = None
+        pair_act, pending = metal_engine.metal_tri_attn_seam(
+            SimpleNamespace(config=c.triangle_attention_starting_node, global_config=gc,
+                            name='triangle_attention_starting_node'),
+            pair_act, pair_mask, pending, next(sub_keys), use_dropout,
+            skip_drop=_tmpl_skip(c.triangle_attention_starting_node), kv_perm=kv_perm)
+        pair_act, pending = metal_engine.metal_tri_attn_seam(
+            SimpleNamespace(config=c.triangle_attention_ending_node, global_config=gc,
+                            name='triangle_attention_ending_node'),
+            pair_act, pair_mask, pending, next(sub_keys), use_dropout,
+            skip_drop=_tmpl_skip(c.triangle_attention_ending_node), kv_perm=kv_perm)
+        for tm_name, tm_cfg in (
+            ('triangle_multiplication_outgoing', c.triangle_multiplication_outgoing),
+            ('triangle_multiplication_incoming', c.triangle_multiplication_incoming),
+        ):
+          tm_spec = SimpleNamespace(config=tm_cfg, global_config=gc, name=tm_name)
+          tm_sk = next(sub_keys)
+          tm_res = metal_engine.post.metal_tri_mul_seam(
+              tm_spec, pair_act, pair_mask, pending, tm_sk, use_dropout,
+              skip_drop=_tmpl_skip(tm_cfg))
+          if tm_res is not None:
+            pair_act, pending = tm_res
+          else:
+            pair_act = metal_engine.post.materialize_pair_seam(pair_act, pending)
+            tm_mod = TriangleMultiplication(tm_cfg, gc, name=tm_name)
+            pending = metal_engine.post.make_drop_seam(
+                tm_mod(pair_act, pair_mask), None, False, tm_sk,
+                getattr(tm_cfg, 'dropout_rate', 0.0), use_dropout,
+                skip_drop=_tmpl_skip(tm_cfg),
+                orientation=str(tm_cfg.orientation),
+                shared_dropout=bool(tm_cfg.shared_dropout))
+        pt_sk = next(sub_keys)
+        if _tmpl_skip(c.pair_transition):
+          pt_spec = SimpleNamespace(config=c.pair_transition, global_config=gc, name='pair_transition')
+          pair_act = metal_engine.metal_pair_transition_seam(pt_spec, pair_act, pair_mask, pending)
+        else:
+          pair_act = metal_engine.post.materialize_pair_seam(pair_act, pending)
+          pt_mod = Transition(c.pair_transition, gc, name='pair_transition')
+          pair_act = dropout_wrapper_fn(pt_mod, pair_act, pair_mask, pt_sk)
+        return pair_act, safe_key
+
       pair_act = dropout_wrapper_fn(
           TriangleAttention(c.triangle_attention_starting_node, gc,
                             name='triangle_attention_starting_node'),
@@ -438,11 +759,15 @@ class TemplatePairStack(hk.Module):
 
       return pair_act, safe_key
 
-    block = _wrap_tpu_remat(block, gc)
-
-    res_stack = layer_stack.layer_stack(
-        c.num_block, use_rng=not skip_all_dropout)(block)
-    pair_act, safe_key = res_stack((pair_act, safe_key))
+    pair_act, safe_key = _run_tpu_layer_stack(
+        c.num_block,
+        block,
+        (pair_act, safe_key),
+        gc,
+        seq_len=int(pair_act.shape[0]),
+        use_rng=not skip_all_dropout,
+        stack_kind='template',
+    )
     return pair_act
 
 
@@ -472,10 +797,8 @@ class Transition(hk.Module):
     _, _, nc = act.shape
     if self.global_config.get('fast_kernels', True):
       if pre_delta is not None or return_updated_act:
-        from bindcraft import _apple
-        if _apple.is_metal_backend() and accel.fast_kernels_enabled():
-          from bindcraft import _accel_metal
-          fast = _accel_metal.metal_transition_forward(
+        if metal_engine.metal_native_available() and accel.fast_kernels_enabled():
+          fast = metal_engine.kernels.metal_transition_forward(
               self, act, mask, pre_delta=pre_delta, return_updated_act=return_updated_act
           )
           if fast is not None:
@@ -506,12 +829,17 @@ class Transition(hk.Module):
             name='transition2')
     ])
 
+    sb_size, sb_low_mem = _resolve_monomer_subbatch(
+        self.global_config.subbatch_size,
+        self.global_config,
+        kind='transition',
+        n_res=int(act.shape[1]) if act.ndim == 3 else None)
     act = mapping.inference_subbatch(
         transition_module,
-        self.global_config.subbatch_size,
+        sb_size,
         batched_args=[act],
         nonbatched_args=[],
-        low_memory=self.global_config.subbatch_size is not None)
+        low_memory=sb_low_mem)
 
     return (updated_act, act) if return_updated_act else act
 
@@ -553,13 +881,12 @@ class Attention(hk.Module):
         fast = accel.fast_attention_forward(
             self, q_data, m_data, bias, nonbatched_bias, role=self.role)
       elif accel.fast_kernels_enabled():
-        from bindcraft import _accel_cuda, _apple
         if (
-            not _apple.is_metal_backend()
+            not metal_engine.is_metal_backend()
             and jax.default_backend().lower() != 'tpu'
-            and _accel_cuda.is_cuda_backend()
+            and cuda_engine.is_cuda_backend()
         ):
-          fast = _accel_cuda.cuda_attention_forward(
+          fast = cuda_fallback.cuda_attention_forward(
               self, q_data, m_data, bias, nonbatched_bias, kv_perm=kv_perm
           )
         else:
@@ -751,7 +1078,9 @@ class MSARowAttentionWithPairBias(hk.Module):
   def __call__(self,
                msa_act,
                msa_mask,
-               pair_act):
+               pair_act,
+               *,
+               return_pair_passthrough: bool = False):
     """Builds MSARowAttentionWithPairBias module.
 
     Arguments:
@@ -775,20 +1104,18 @@ class MSARowAttentionWithPairBias(hk.Module):
         axis=[-1], create_scale=True, create_offset=True, name='query_norm')(
             msa_act)
 
-    use_fused_bias = False
+    use_tpu_bias = False
     if (
         not hk.running_init()
         and bool(self.global_config.get('fast_kernels', True))
         and accel.fast_kernels_enabled()
         and pair_act.dtype == jnp.bfloat16
     ):
-      from bindcraft import _accel_cuda
-      if _accel_cuda.msarow_fused_bias_enabled() and _accel_cuda.is_cuda_backend():
-        from bindcraft import _pallas_pair_bias
-        use_fused_bias = _pallas_pair_bias.supports_pair_ln_proj_bhs(pair_act, c.num_head)
+      use_tpu_bias = tpu.tpu_ln_proj_bias_enabled(
+          self.global_config, pair_act, c.num_head, msa_row=True)
 
     # Resolve the path first so Haiku allocates the feat_2d_norm name once.
-    if use_fused_bias:
+    if use_tpu_bias:
       with hk.experimental.name_scope('feat_2d_norm'):
         p_scale = hk.get_parameter(
             'scale', (int(pair_act.shape[-1]),), jnp.float32,
@@ -810,22 +1137,35 @@ class MSARowAttentionWithPairBias(hk.Module):
         shape=(pair_act.shape[-1], c.num_head),
         dtype=msa_act.dtype,
         init=hk.initializers.RandomNormal(stddev=init_factor))
-    if use_fused_bias:
-      nonbatched_bias = _pallas_pair_bias.pallas_fused_pair_ln_proj_bhs(
-          pair_act, p_scale, p_offset, weights, eps=1e-5)
+    if use_tpu_bias:
+      bias_out = tpu.pallas_ln_proj_bias_bf16(
+          pair_act, p_scale, p_offset, weights,
+          return_pair_passthrough=bool(return_pair_passthrough),
+          use_fast_variance=bool(tpu.active_ln_fast_variance_arg()))
+      if return_pair_passthrough:
+        pair_act, nonbatched_bias = bias_out
+      else:
+        nonbatched_bias = bias_out
     else:
       nonbatched_bias = jnp.einsum('qkc,ch->hqk', pair_act, weights)
+    nonbatched_bias = remat_policy.maybe_tag_tpu_msa(
+        nonbatched_bias, self.global_config, 'tpu_msa_pair_bias')
 
     attn_mod = Attention(
         c, self.global_config, msa_act.shape[-1], role='msa_row')
+    sb_size, sb_low_mem = _resolve_monomer_subbatch(
+        self.global_config.subbatch_size,
+        self.global_config,
+        kind='msa_row',
+        n_res=int(msa_act.shape[1]))
     msa_act = mapping.inference_subbatch(
         attn_mod,
-        self.global_config.subbatch_size,
+        sb_size,
         batched_args=[msa_act, msa_act, bias],
         nonbatched_args=[nonbatched_bias],
-        low_memory=self.global_config.subbatch_size is not None)
+        low_memory=sb_low_mem)
 
-    return msa_act
+    return (pair_act, msa_act) if return_pair_passthrough else msa_act
 
 
 class MSAColumnAttention(hk.Module):
@@ -910,7 +1250,7 @@ class MSAColumnAttention(hk.Module):
         out = jnp.matmul(
             weighted_avg,
             o_weights.reshape((num_head * value_dim_per_head, c_m))) + o_bias
-      from bindcraft._metal_dispatch_policy import record_kernel_dispatch
+      from bindcraft._engine.metal import record_kernel_dispatch
       record_kernel_dispatch('msacol_nseq1_collapse')
       return out.reshape((1, n_res, c_m))
 
@@ -920,8 +1260,7 @@ class MSAColumnAttention(hk.Module):
         and bool(self.global_config.get('fast_kernels', True))
         and accel.fast_kernels_enabled()
     ):
-      from bindcraft import _accel_cuda
-      if _accel_cuda.msacol2_opt_enabled():
+      if accel.msacol2_opt_enabled():
         # Exact N_seq == 2 collapse: native [2, N_res, C_m] layout (zero swapaxes),
         # fused QKVG flat-2D GEMM, and exact 2-key sigmoid(l0 - l1) lerp matching
         # AF2 bias = 1e9 * (mask - 1) clipped to [-1e8, 1e8] with zero grad on
@@ -1019,7 +1358,7 @@ class MSAColumnAttention(hk.Module):
           out = jnp.matmul(
               weighted_avg.reshape((2 * n_res, num_head * vd)),
               o_weights.reshape((num_head * vd, c_m))) + o_bias
-        from bindcraft._metal_dispatch_policy import record_kernel_dispatch
+        from bindcraft._engine.metal import record_kernel_dispatch
         record_kernel_dispatch('msacol_nseq2_collapse')
         return out.reshape((2, n_res, c_m))
 
@@ -1035,12 +1374,17 @@ class MSAColumnAttention(hk.Module):
 
     attn_mod = Attention(
         c, self.global_config, msa_act.shape[-1], role='msa_col')
+    sb_size, sb_low_mem = _resolve_monomer_subbatch(
+        self.global_config.subbatch_size,
+        self.global_config,
+        kind='msa_col',
+        n_res=int(msa_act.shape[0]))
     msa_act = mapping.inference_subbatch(
         attn_mod,
-        self.global_config.subbatch_size,
+        sb_size,
         batched_args=[msa_act, msa_act, bias],
         nonbatched_args=[],
-        low_memory=self.global_config.subbatch_size is not None)
+        low_memory=sb_low_mem)
 
     msa_act = jnp.swapaxes(msa_act, -2, -3)
 
@@ -1128,7 +1472,7 @@ class MSAColumnGlobalAttention(hk.Module):
               o_weights.reshape((num_head * value_dim_per_head, c_m))) + o_bias
         else:
           out = jnp.einsum('qc,hco->qo', v, o_weights) + o_bias
-      from bindcraft._metal_dispatch_policy import record_kernel_dispatch
+      from bindcraft._engine.metal import record_kernel_dispatch
       record_kernel_dispatch('msacol_global_nseq1_collapse')
       return out.reshape((1, n_res, c_m))
 
@@ -1147,12 +1491,17 @@ class MSAColumnGlobalAttention(hk.Module):
         name='attention')
     # [N_seq, N_res, 1]
     msa_mask = jnp.expand_dims(msa_mask, axis=-1)
+    sb_size, sb_low_mem = _resolve_monomer_subbatch(
+        self.global_config.subbatch_size,
+        self.global_config,
+        kind='msa_col_global',
+        n_res=int(msa_act.shape[0]))
     msa_act = mapping.inference_subbatch(
         attn_mod,
-        self.global_config.subbatch_size,
+        sb_size,
         batched_args=[msa_act, msa_act, msa_mask, bias],
         nonbatched_args=[],
-        low_memory=self.global_config.subbatch_size is not None)
+        low_memory=sb_low_mem)
 
     msa_act = jnp.swapaxes(msa_act, -2, -3)
 
@@ -1171,7 +1520,8 @@ class TriangleAttention(hk.Module):
     self.config = config
     self.global_config = global_config
 
-  def __call__(self, pair_act, pair_mask, kv_perm=None, *, pre_delta=None, return_updated_act=False):
+  def __call__(self, pair_act, pair_mask, kv_perm=None, *, pre_delta=None,
+               return_updated_act=False, tpu_update=None, tpu_residual_add=False, tpu_drop_scale=None):
     """Builds TriangleAttention module.
 
     Arguments:
@@ -1192,17 +1542,31 @@ class TriangleAttention(hk.Module):
 
     updated_pair_act = pair_act
     normed_pair_act = None
-    if pre_delta is not None:
+    nonbatched_bias = None
+    init_factor = 1. / jnp.sqrt(int(pair_act.shape[-1]))
+    weights = hk.get_parameter(
+        'feat_2d_weights',
+        shape=(pair_act.shape[-1], c.num_head),
+        dtype=pair_act.dtype,
+        init=hk.initializers.RandomNormal(stddev=init_factor))
+    fused = None
+    if pre_delta is None and not hk.running_init():
+      fused = tpu.tpu_triangle_ln_bias(
+          self.global_config, pair_act, weights, tpu_update, c.orientation == 'per_column')
+    if fused is not None:
+      updated_pair_act, normed_pair_act, nonbatched_bias = fused
+    elif tpu_update is not None:
+      updated_pair_act, normed_pair_act = tpu.tpu_pair_boundary(
+          pair_act, tpu_update, 'query_norm', transpose_norm_out=c.orientation == 'per_column')
+    elif pre_delta is not None:
       use_res_ln = (
           bool(self.global_config.get('fast_kernels', True))
           and accel.fast_kernels_enabled()
           and pair_act.dtype == jnp.bfloat16
       )
       if use_res_ln:
-        from bindcraft import _apple
-        if _apple.is_metal_backend():
-          from bindcraft import _accel_metal
-          if _accel_metal.evo_post_op_enabled():
+        if metal_engine.metal_native_available():
+          if metal_engine.kernels.evo_post_op_enabled():
             with hk.experimental.name_scope('query_norm'):
               ln_scale = hk.get_parameter(
                   'scale', (int(pair_act.shape[-1]),), jnp.float32,
@@ -1210,17 +1574,18 @@ class TriangleAttention(hk.Module):
               ln_offset = hk.get_parameter(
                   'offset', (int(pair_act.shape[-1]),), jnp.float32,
                   init=hk.initializers.Constant(0.0))
-            updated_pair_act, normed_pair_act = _accel_metal.metal_fused_res_ln(
+            updated_pair_act, normed_pair_act = metal_engine.kernels.metal_fused_res_ln(
                 pair_act, pre_delta, ln_scale, ln_offset,
                 jnp.asarray([1e-5], dtype=jnp.float32))
-            _accel_metal.record_kernel_dispatch('evo_fused_res_ln')
+            metal_engine.kernels.record_kernel_dispatch('evo_fused_res_ln')
       if normed_pair_act is None:
         updated_pair_act = pair_act + pre_delta
 
     if normed_pair_act is not None:
       pair_act = normed_pair_act
       if c.orientation == 'per_column':
-        pair_act = jnp.swapaxes(pair_act, -2, -3)
+        if tpu_update is None and fused is None:
+          pair_act = jnp.swapaxes(pair_act, -2, -3)
         pair_mask = jnp.swapaxes(pair_mask, -1, -2)
       bias = (1e9 * (pair_mask - 1.))[:, None, None, :]
       assert len(bias.shape) == 4
@@ -1237,26 +1602,37 @@ class TriangleAttention(hk.Module):
           axis=[-1], create_scale=True, create_offset=True, name='query_norm')(
               pair_act)
 
-    init_factor = 1. / jnp.sqrt(int(pair_act.shape[-1]))
-    weights = hk.get_parameter(
-        'feat_2d_weights',
-        shape=(pair_act.shape[-1], c.num_head),
-        dtype=pair_act.dtype,
-        init=hk.initializers.RandomNormal(stddev=init_factor))
-    nonbatched_bias = jnp.einsum('qkc,ch->hqk', pair_act, weights)
+    if nonbatched_bias is None:
+      nonbatched_bias = jnp.einsum('qkc,ch->hqk', pair_act, weights)
+
+    if not hk.running_init() and pair_act.dtype == jnp.bfloat16:
+      with remat_policy.tri_attn_checkpoint_scope(self.global_config):
+        out = tpu.tpu_triattn_fused_forward(
+            self, pair_act, nonbatched_bias, pair_mask,
+            x_res=updated_pair_act if tpu_residual_add else None, drop_scale=tpu_drop_scale)
+      if out is not None:
+        if c.orientation == 'per_column':
+          out = jnp.swapaxes(out, 0, 1)
+        return (updated_pair_act, out) if return_updated_act else out
+    assert not tpu_residual_add, "tpu_residual_add=True requires tpu_triattn_fused_forward to handle the call"
 
     attn_mod = Attention(
         c, self.global_config, pair_act.shape[-1], role='tri_attn')
     nonbatched_args = (
         [nonbatched_bias] if kv_perm is None else [nonbatched_bias, kv_perm]
     )
+    sb_size, sb_low_mem = _resolve_monomer_subbatch(
+        self.global_config.subbatch_size,
+        self.global_config,
+        kind='tri_attn',
+        n_res=int(pair_act.shape[0]))
     with remat_policy.tri_attn_checkpoint_scope(self.global_config):
       pair_act = mapping.inference_subbatch(
           attn_mod,
-          self.global_config.subbatch_size,
+          sb_size,
           batched_args=[pair_act, pair_act, bias],
           nonbatched_args=nonbatched_args,
-          low_memory=self.global_config.subbatch_size is not None)
+          low_memory=sb_low_mem)
 
     if c.orientation == 'per_column':
       pair_act = jnp.swapaxes(pair_act, -2, -3)
@@ -1459,7 +1835,8 @@ class TriangleMultiplication(hk.Module):
     self.config = config
     self.global_config = global_config
 
-  def __call__(self, left_act, left_mask, *, pre_delta=None, return_updated_act=False, fused_gate_post_op=None):
+  def __call__(self, left_act, left_mask, *, pre_delta=None, return_updated_act=False,
+               fused_gate_post_op=None, tpu_update=None):
     """Builds TriangleMultiplication module.
     Arguments:
       left_act: Pair activations, shape [N_res, N_res, c_z]
@@ -1469,12 +1846,17 @@ class TriangleMultiplication(hk.Module):
       ``return_updated_act=True``).
     """
 
+    if tpu_update is not None:
+      fused = self.config.fuse_projection_weights
+      updated, normalized = tpu.tpu_pair_boundary(
+          left_act, tpu_update, 'left_norm_input' if fused else 'layer_norm_input')
+      multiply = self._fused_triangle_multiplication if fused else self._triangle_multiplication
+      return updated, multiply(normalized, left_mask, normalized=True)
+
     if self.global_config.get('fast_kernels', True):
       if pre_delta is not None or return_updated_act or fused_gate_post_op is not None:
-        from bindcraft import _apple
-        if _apple.is_metal_backend() and accel.fast_kernels_enabled():
-          from bindcraft import _accel_metal
-          fast = _accel_metal.metal_tri_mul_forward(
+        if metal_engine.metal_native_available() and accel.fast_kernels_enabled():
+          fast = metal_engine.kernels.metal_tri_mul_forward(
               self,
               left_act,
               left_mask,
@@ -1497,15 +1879,15 @@ class TriangleMultiplication(hk.Module):
     return (updated_left_act, delta) if return_updated_act else delta
 
   @hk.transparent
-  def _triangle_multiplication(self, left_act, left_mask):
+  def _triangle_multiplication(self, left_act, left_mask, *, normalized=False):
     """Implementation of TriangleMultiplication used in AF2 and AF-M<2.3."""
     c = self.config
     gc = self.global_config
 
     mask = left_mask[..., None]
 
-    act = common_modules.LayerNorm(axis=[-1], create_scale=True, create_offset=True,
-                       name='layer_norm_input')(left_act)
+    act = left_act if normalized else common_modules.LayerNorm(
+        axis=[-1], create_scale=True, create_offset=True, name='layer_norm_input')(left_act)
     input_act = act
     output_channel = int(input_act.shape[-1])
     c_mid = int(c.num_intermediate_channel)
@@ -1595,22 +1977,22 @@ class TriangleMultiplication(hk.Module):
         left_act, left_mask.astype(dtype), parameters, outgoing=self.config.equation == 'ikc,jkc->ijc')
 
   @hk.transparent
-  def _fused_triangle_multiplication(self, left_act, left_mask):
+  def _fused_triangle_multiplication(self, left_act, left_mask, *, normalized=False):
     """TriangleMultiplication with fused projection weights."""
     mask = left_mask[..., None]
     c = self.config
     gc = self.global_config
 
-    from bindcraft import _accel_cuda
     if (int(c.num_intermediate_channel) == int(left_act.shape[-1])
-        and _accel_cuda.should_use_cueq_tri_mul(
+        and cuda_fallback.should_use_cueq_tri_mul(
             int(left_act.shape[0]),
             gc,
             fast_kernels_enabled=bool(gc.get('fast_kernels', True)),
         )):
       return self._cueq_triangle_multiplication(left_act, left_mask)
 
-    left_act = _layer_norm(axis=-1, name='left_norm_input')(left_act)
+    if not normalized:
+      left_act = _layer_norm(axis=-1, name='left_norm_input')(left_act)
     output_channel = int(left_act.shape[-1])
     c_mid = int(c.num_intermediate_channel)
 
@@ -1701,7 +2083,7 @@ class OuterProductMean(hk.Module):
     self.config = config
     self.num_output_channel = num_output_channel
 
-  def __call__(self, act, mask, opm_inv_norm=None):
+  def __call__(self, act, mask, opm_inv_norm=None, *, tpu_residual=None, tpu_drop_scale=None):
     """Builds OuterProductMean module.
 
     Arguments:
@@ -1714,7 +2096,9 @@ class OuterProductMean(hk.Module):
     gc = self.global_config
     c = self.config
 
-    if gc.get('fast_kernels', True):
+    mosaic = tpu.can_use_pallas_opm_epilogue(
+        gc, act, mask, c.num_outer_channel, self.num_output_channel)
+    if gc.get('fast_kernels', True) and not mosaic:
       fast = accel.fast_opm_forward(self, act, mask, opm_inv_norm=opm_inv_norm)
       if fast is not None:
         return fast
@@ -1722,15 +2106,16 @@ class OuterProductMean(hk.Module):
       mask = mask.astype(jnp.float32)
 
     mask = mask[..., None]
+    projection_mask = mask.astype(act.dtype) if mosaic else mask
     act = common_modules.LayerNorm([-1], True, True, name='layer_norm_input')(act)
 
-    left_act = mask * common_modules.Linear(
+    left_act = projection_mask * common_modules.Linear(
         c.num_outer_channel,
         initializer='linear',
         name='left_projection')(
             act)
 
-    right_act = mask * common_modules.Linear(
+    right_act = projection_mask * common_modules.Linear(
         c.num_outer_channel,
         initializer='linear',
         name='right_projection')(
@@ -1752,6 +2137,11 @@ class OuterProductMean(hk.Module):
         dtype=act.dtype,
         init=hk.initializers.Constant(0.0))
 
+    if mosaic:
+      return tpu.tpu_opm_epilogue_forward(
+          left_act, right_act, output_w, output_b, mask, opm_inv_norm,
+          x_res=tpu_residual, drop_scale=tpu_drop_scale)
+
     def compute_chunk(left_act):
       # This is equivalent to
       #
@@ -1764,14 +2154,22 @@ class OuterProductMean(hk.Module):
       act = jnp.einsum('dceb,cef->dbf', act, output_w) + output_b
       return jnp.transpose(act, [1, 0, 2])
 
-    act = mapping.inference_subbatch(
-        compute_chunk,
+    sb_size, sb_low_mem = _resolve_monomer_subbatch(
         c.chunk_size,
-        batched_args=[left_act],
-        nonbatched_args=[],
-        low_memory=True,
-        input_subbatch_dim=1,
-        output_subbatch_dim=0)
+        gc,
+        kind='opm',
+        n_res=int(left_act.shape[1]))
+    if not sb_low_mem:
+      act = compute_chunk(left_act)
+    else:
+      act = mapping.inference_subbatch(
+          compute_chunk,
+          sb_size,
+          batched_args=[left_act],
+          nonbatched_args=[],
+          low_memory=True,
+          input_subbatch_dim=1,
+          output_subbatch_dim=0)
 
     epsilon = 1e-3
     norm = jnp.einsum('abc,adc->bdc', mask, mask)
@@ -1894,20 +2292,35 @@ class EvoformerIteration(hk.Module):
     safe_key, *sub_keys = prng.safe_split(safe_key, 10, skip=skip_all_dropout)
     sub_keys = iter(sub_keys)
 
+    use_pair_seams = False
     use_res_ln = False
+    opm_skip_drop = prng.should_skip_dropout(
+        getattr(c.outer_product_mean, 'dropout_rate', 0.0), gc, use_dropout)
     if (
-        skip_all_dropout
+        not hk.running_init()
         and bool(gc.get('fast_kernels', True))
         and accel.fast_kernels_enabled()
         and pair_act.ndim == 3
         and pair_act.dtype == jnp.bfloat16
         and not bool(gc.get('use_cueq', False))
     ):
-      from bindcraft import _apple
-      if _apple.is_metal_backend():
-        from bindcraft import _accel_metal
-        use_res_ln = _accel_metal.evo_post_op_enabled()
+      if metal_engine.metal_native_available():
+        use_pair_seams = (
+            inner_remat_mode == 'none'
+            and metal_engine.post.drop_res_add_ln_enabled()
+        )
+        use_res_ln = skip_all_dropout and metal_engine.kernels.evo_post_op_enabled()
+    can_defer_opm = (
+        not c.outer_product_mean.first
+        or (self.is_extra_msa and bool(gc.get('empty_extra_msa', False)) and not hk.running_init())
+    )
+    defer_opm_add = can_defer_opm and (use_res_ln or (use_pair_seams and opm_skip_drop))
 
+    tpu_defer = (tpu.tpu_deferred_pair_updates(gc, pair_act, c, use_dropout)
+                 if inner_remat_mode == 'none' else ())
+    resident = (tpu.tpu_resident_trimul_inputs(gc, pair_act, pair_mask, c, use_dropout)
+                if inner_remat_mode == 'none' and not use_res_ln else None)
+    defer_opm = defer_opm_add or (resident is None and 'outer_product_mean' in tpu_defer)
     pending_pair_delta = None
     if self.is_extra_msa and gc.get('empty_extra_msa', False) and not hk.running_init():
       # Mathematically identical specialization when extra_msa_mask == 0 everywhere:
@@ -1939,7 +2352,7 @@ class EvoformerIteration(hk.Module):
             safe_key=opm_key,
             rate=jnp.where(use_dropout, c.outer_product_mean.dropout_rate, 0),
             broadcast_dim=opm_broadcast)
-      if use_res_ln:
+      if defer_opm:
         pending_pair_delta = opm_residual
       else:
         pair_act = pair_act + opm_residual
@@ -1950,7 +2363,7 @@ class EvoformerIteration(hk.Module):
           num_output_channel=int(pair_act.shape[-1]),
           name='outer_product_mean')
       if c.outer_product_mean.first:
-        if use_res_ln:
+        if defer_opm:
           next(sub_keys)
           pending_pair_delta = outer_module(msa_act, msa_mask, opm_inv_norm=masks.get('opm_inv_norm'))
         else:
@@ -1963,14 +2376,29 @@ class EvoformerIteration(hk.Module):
               output_act=pair_act,
               opm_inv_norm=masks.get('opm_inv_norm'))
 
-      msa_act = dropout_wrapper_fn(
+      use_msa_pass = (
+          pending_pair_delta is None
+          and not hk.running_init()
+          and bool(gc.get('fast_kernels', True))
+          and accel.fast_kernels_enabled()
+          and pair_act.dtype == jnp.bfloat16
+          and tpu.tpu_ln_proj_bias_passthrough_enabled()
+          and tpu.tpu_ln_proj_bias_enabled(
+              gc, pair_act, c.msa_row_attention_with_pair_bias.num_head, msa_row=True)
+      )
+      msa_res = dropout_wrapper_fn(
           MSARowAttentionWithPairBias(
               c.msa_row_attention_with_pair_bias, gc,
               name='msa_row_attention_with_pair_bias'),
           msa_act,
           msa_mask,
           safe_key=next(sub_keys),
-          pair_act=pair_act if pending_pair_delta is None else (pair_act + pending_pair_delta))
+          pair_act=pair_act if pending_pair_delta is None else (pair_act + pending_pair_delta),
+          **({'return_pair_passthrough': True} if use_msa_pass else {}))
+      if use_msa_pass:
+        pair_act, msa_act = msa_res
+      else:
+        msa_act = msa_res
 
       if not self.is_extra_msa:
         attn_mod = MSAColumnAttention(
@@ -1992,7 +2420,7 @@ class EvoformerIteration(hk.Module):
           safe_key=next(sub_keys))
 
       if not c.outer_product_mean.first:
-        if use_res_ln:
+        if defer_opm:
           next(sub_keys)
           pending_pair_delta = outer_module(msa_act, msa_mask, opm_inv_norm=masks.get('opm_inv_norm'))
         else:
@@ -2005,7 +2433,57 @@ class EvoformerIteration(hk.Module):
               output_act=pair_act,
               opm_inv_norm=masks.get('opm_inv_norm'))
 
-    if use_res_ln:
+    if use_pair_seams:
+      from types import SimpleNamespace
+
+      def _evo_skip(cfg):
+        return prng.should_skip_dropout(getattr(cfg, 'dropout_rate', 0.0), gc, use_dropout)
+
+      def _run_evo_tm(tm_name, tm_cfg, cur_act, pending, sk):
+        tm_spec = SimpleNamespace(config=tm_cfg, global_config=gc, name=tm_name)
+        out = metal_engine.post.metal_tri_mul_seam(
+            tm_spec, cur_act, pair_mask, pending, sk, use_dropout, skip_drop=_evo_skip(tm_cfg))
+        if out is not None:
+          return out
+        flushed = metal_engine.post.materialize_pair_seam(cur_act, pending)
+        mod = TriangleMultiplication(tm_cfg, gc, name=tm_name)
+        return flushed, metal_engine.post.make_drop_seam(
+            mod(flushed, pair_mask), None, False, sk,
+            getattr(tm_cfg, 'dropout_rate', 0.0), use_dropout,
+            skip_drop=_evo_skip(tm_cfg),
+            orientation=str(tm_cfg.orientation),
+            shared_dropout=bool(tm_cfg.shared_dropout))
+
+      pending = (
+          metal_engine.post.make_res_seam(pending_pair_delta)
+          if pending_pair_delta is not None
+          else None
+      )
+      pair_act, pending = _run_evo_tm(
+          'triangle_multiplication_outgoing', c.triangle_multiplication_outgoing,
+          pair_act, pending, next(sub_keys))
+      pair_act, pending = _run_evo_tm(
+          'triangle_multiplication_incoming', c.triangle_multiplication_incoming,
+          pair_act, pending, next(sub_keys))
+      pair_act, pending = metal_engine.metal_tri_attn_seam(
+          SimpleNamespace(config=c.triangle_attention_starting_node, global_config=gc,
+                          name='triangle_attention_starting_node'),
+          pair_act, pair_mask, pending, next(sub_keys), use_dropout,
+          skip_drop=_evo_skip(c.triangle_attention_starting_node), kv_perm=kv_perm)
+      pair_act, pending = metal_engine.metal_tri_attn_seam(
+          SimpleNamespace(config=c.triangle_attention_ending_node, global_config=gc,
+                          name='triangle_attention_ending_node'),
+          pair_act, pair_mask, pending, next(sub_keys), use_dropout,
+          skip_drop=_evo_skip(c.triangle_attention_ending_node), kv_perm=kv_perm)
+      pt_key = next(sub_keys)
+      if _evo_skip(c.pair_transition):
+        pt_spec = SimpleNamespace(config=c.pair_transition, global_config=gc, name='pair_transition')
+        pair_act = metal_engine.metal_pair_transition_seam(pt_spec, pair_act, pair_mask, pending)
+      else:
+        pair_act = metal_engine.post.materialize_pair_seam(pair_act, pending)
+        pt_mod = Transition(c.pair_transition, gc, name='pair_transition')
+        pair_act = dropout_wrapper_fn(pt_mod, pair_act, pair_mask, safe_key=pt_key)
+    elif use_res_ln:
       next(sub_keys)
       pair_act, pending_pair_delta = TriangleMultiplication(
           c.triangle_multiplication_outgoing, gc,
@@ -2027,172 +2505,153 @@ class EvoformerIteration(hk.Module):
           name='triangle_attention_ending_node')(
               pair_act, pair_mask, pre_delta=pending_pair_delta, return_updated_act=True)
       next(sub_keys)
-      pt_mod = Transition(c.pair_transition, gc, name='pair_transition')
-      pair_act, pt_delta = pt_mod(
-          pair_act, pair_mask, pre_delta=pending_pair_delta, return_updated_act=True)
-      pair_act = pair_act + pt_delta
+      if metal_engine.post.pair_trans_addres_enabled():
+        from types import SimpleNamespace
+        pt_spec = SimpleNamespace(config=c.pair_transition, global_config=gc, name='pair_transition')
+        pair_act = metal_engine.metal_pair_transition_seam(
+            pt_spec, pair_act, pair_mask, metal_engine.post.make_res_seam(pending_pair_delta))
+      else:
+        pt_mod = Transition(c.pair_transition, gc, name='pair_transition')
+        pair_act, pt_delta = pt_mod(
+            pair_act, pair_mask, pre_delta=pending_pair_delta, return_updated_act=True)
+        pair_act = pair_act + pt_delta
     else:
-      def _submod_residual_or_foldjet(submod_name, submod_cfg, make_module, input_act, mask, safe_key, *, foldjet_fn=None, can_fn=None, **kwargs):
-        pair_seq = masks.get('pair_seq')
-        if (
-            foldjet_fn is not None
-            and pair_seq is not None
-            and bool(gc.get('fast_kernels', True))
-            and accel.fast_kernels_enabled()
-            and input_act.dtype == jnp.bfloat16
-            and not hk.running_init()
-            and (can_fn is None or can_fn(submod_cfg, input_act, mask, pair_seq))
-        ):
-          if skip_all_dropout:
-            def _run_fj(inp, msk, pseq):
-              with hk.experimental.name_scope(submod_name):
-                return foldjet_fn(submod_cfg, inp, msk, pseq, add_residual=True)
-            if remat_policy.should_remat_submodule(submod_name, inner_remat_mode):
-              return hk.remat(_run_fj, prevent_cse=remat_policy.active_inner_prevent_cse(gc))(
-                  input_act, mask, pair_seq
-              )
-            return _run_fj(input_act, mask, pair_seq)
+      tpu_pending = None if pending_pair_delta is None else (pending_pair_delta, None)
 
-          _fj_kind = 'trimul' if 'triangle_multiplication' in submod_name else 'triattn'
-          _drop_rate = getattr(submod_cfg, 'dropout_rate', 0.0)
-          _can_fuse_drop = (
-              _fj_ops.foldjet_fused_dropout_enabled()
-              # Other weakly typed JAX keep rates may round to BF16 before division.
-              and isinstance(_drop_rate, numbers.Real)
-              and _drop_rate in (0.0, 0.25, 0.5)
-              and not _fj_ops._is_sm90_target(_fj_kind)
-              and bool(getattr(submod_cfg, 'shared_dropout', False))
-              and not prng.should_skip_dropout(_drop_rate, gc, use_dropout)
-              and (
-                  str(getattr(submod_cfg, 'orientation', '')) == 'per_row'
-                  or (
-                      _fj_kind == 'triattn'
-                      and str(getattr(submod_cfg, 'orientation', '')) == 'per_column'
-                  )
-              )
-          )
-          if _can_fuse_drop:
-            _bcast_dim = 0 if str(submod_cfg.orientation) == 'per_row' else 1
-            def _run_fj_drop(inp, msk, pseq, sk):
-              with hk.experimental.name_scope(submod_name):
-                # Preserve exact JAX apply_dropout RNG draw, broadcast axis, and f32 keep_rate.
-                eff_rate = jnp.where(use_dropout, submod_cfg.dropout_rate, 0)
-                keep_rate = 1.0 - eff_rate
-                dshape = list(inp.shape)
-                dshape[_bcast_dim] = 1
-                keep = jax.random.bernoulli(sk.get(), keep_rate, shape=dshape)
-                keep_u8 = jnp.squeeze(keep, axis=_bcast_dim).astype(jnp.uint8)
-                kr_arr = jnp.asarray(keep_rate, dtype=jnp.float32).reshape((1,))
-                return foldjet_fn(
-                    submod_cfg, inp, msk, pseq,
-                    add_residual=True, drop_keep=keep_u8, drop_kr=kr_arr,
-                )
-            if remat_policy.should_remat_submodule(submod_name, inner_remat_mode):
-              return hk.remat(_run_fj_drop, prevent_cse=remat_policy.active_inner_prevent_cse(gc))(
-                  input_act, mask, pair_seq, safe_key
-              )
-            return _run_fj_drop(input_act, mask, pair_seq, safe_key)
-
-          class _FoldJetDeltaModule:
-            def __init__(self, cfg):
-              self.config = cfg
-
-            def __call__(self, inp, msk, pseq=None, **_kw):
-              with hk.experimental.name_scope(submod_name):
-                return foldjet_fn(submod_cfg, inp, msk, pseq, add_residual=False)
-
-          fj_mod = _FoldJetDeltaModule(submod_cfg)
-          if remat_policy.should_remat_submodule(submod_name, inner_remat_mode):
-            def _rematted_fj(inp, msk, pseq, sk):
-              return dropout_wrapper_fn(
-                  fj_mod, inp, msk, safe_key=sk, output_act=inp, pseq=pseq)
-            return hk.remat(_rematted_fj, prevent_cse=remat_policy.active_inner_prevent_cse(gc))(
-                input_act, mask, pair_seq, safe_key
-            )
-          return dropout_wrapper_fn(
-              fj_mod, input_act, mask, safe_key=safe_key, output_act=input_act, pseq=pair_seq)
+      def _submod_residual(submod_name, make_module, input_act, mask, safe_key, **kwargs):
+        nonlocal tpu_pending
+        if tpu_pending is not None or submod_name in tpu_defer:
+          updated, tpu_pending = tpu.tpu_pair_step(
+              make_module(), input_act, mask, safe_key, use_dropout, tpu_pending,
+              submod_name in tpu_defer, **kwargs)
+          return updated
         return _submod_dropout_wrapper(submod_name, make_module(), input_act, mask, safe_key=safe_key, **kwargs)
 
-      from bindcraft import _accel_cuda
-      _fj_tm = (
-          (lambda cfg, inp, msk, pseq, add_residual=True, **drop_kw: _accel_cuda.maybe_foldjet_trimul_residual(
-              cfg, inp, msk, pseq, add_residual=add_residual, **drop_kw))
-          if _accel_cuda.foldjet_trimul_enabled() else None
-      )
-      _fj_ta = (
-          (lambda cfg, inp, msk, pseq, add_residual=True, **drop_kw: _accel_cuda.maybe_foldjet_triattn_residual(
-              cfg, inp, msk, pseq, global_config=gc, add_residual=add_residual, **drop_kw))
-          if _accel_cuda.foldjet_triattn_enabled() else None
-      )
-      _fj_tm_can = None
-      _fj_ta_can = None
-      from bindcraft.cuda_foldjet import foldjet_ops as _fj_ops
-      if _fj_tm is not None or _fj_ta is not None:
-        def _can_tm(cfg, inp, msk, pseq):
-          return _fj_ops._can_use_foldjet_trimul(cfg, inp, msk, pseq)
-        def _can_ta(cfg, inp, msk, pseq):
-          return _fj_ops._can_use_foldjet_triattn(
-              cfg, inp, msk, pseq, global_config=gc)
-        _fj_tm_can = _can_tm if _fj_tm is not None else None
-        _fj_ta_can = _can_ta if _fj_ta is not None else None
-
-      pair_act = remat_policy.maybe_tag_pair_boundary(pair_act, gc, 'pre_tm_out')
-      pair_act = _submod_residual_or_foldjet(
-          'triangle_multiplication_outgoing',
-          c.triangle_multiplication_outgoing,
-          lambda: TriangleMultiplication(c.triangle_multiplication_outgoing, gc,
-                                         name='triangle_multiplication_outgoing'),
-          pair_act,
-          pair_mask,
-          safe_key=next(sub_keys),
-          foldjet_fn=_fj_tm,
-          can_fn=_fj_tm_can)
-      pair_act = remat_policy.maybe_tag_pair_boundary(pair_act, gc, 'post_tm_out')
-      pair_act = _submod_residual_or_foldjet(
-          'triangle_multiplication_incoming',
-          c.triangle_multiplication_incoming,
-          lambda: TriangleMultiplication(c.triangle_multiplication_incoming, gc,
-                                         name='triangle_multiplication_incoming'),
-          pair_act,
-          pair_mask,
-          safe_key=next(sub_keys),
-          foldjet_fn=_fj_tm,
-          can_fn=_fj_tm_can)
+      res = None
+      if resident is not None:
+        # The resident pair owns both input norms, both dropouts and both adds.
+        res = tpu.tpu_resident_trimul_forward(
+            gc, pair_act, pair_mask, c, resident, sub_keys, use_dropout)
+      if res is not None:
+        pair_act = res
+      else:
+        pair_act = remat_policy.maybe_tag_pair_boundary(pair_act, gc, 'pre_tm_out')
+        pair_act = _submod_residual(
+            'triangle_multiplication_outgoing',
+            lambda: TriangleMultiplication(c.triangle_multiplication_outgoing, gc,
+                                           name='triangle_multiplication_outgoing'),
+            pair_act,
+            pair_mask,
+            safe_key=next(sub_keys))
+        pair_act = remat_policy.maybe_tag_pair_boundary(pair_act, gc, 'post_tm_out')
+        pair_act = _submod_residual(
+            'triangle_multiplication_incoming',
+            lambda: TriangleMultiplication(c.triangle_multiplication_incoming, gc,
+                                           name='triangle_multiplication_incoming'),
+            pair_act,
+            pair_mask,
+            safe_key=next(sub_keys))
       pair_act = remat_policy.maybe_tag_pair_boundary(pair_act, gc, 'post_tm_in')
 
-      pair_act = _submod_residual_or_foldjet(
+      pair_act = _submod_residual(
           'triangle_attention_starting_node',
-          c.triangle_attention_starting_node,
           lambda: TriangleAttention(c.triangle_attention_starting_node, gc,
                                     name='triangle_attention_starting_node'),
           pair_act,
           pair_mask,
           safe_key=next(sub_keys),
-          kv_perm=kv_perm,
-          foldjet_fn=_fj_ta,
-          can_fn=_fj_ta_can)
+          kv_perm=kv_perm)
       pair_act = remat_policy.maybe_tag_pair_boundary(pair_act, gc, 'post_ta_start')
-      pair_act = _submod_residual_or_foldjet(
+      pair_act = _submod_residual(
           'triangle_attention_ending_node',
-          c.triangle_attention_ending_node,
           lambda: TriangleAttention(c.triangle_attention_ending_node, gc,
                                     name='triangle_attention_ending_node'),
           pair_act,
           pair_mask,
           safe_key=next(sub_keys),
-          kv_perm=kv_perm,
-          foldjet_fn=_fj_ta,
-          can_fn=_fj_ta_can)
+          kv_perm=kv_perm)
       pair_act = remat_policy.maybe_tag_pair_boundary(pair_act, gc, 'post_ta_end')
 
-      pair_act = _submod_dropout_wrapper(
-          'pair_transition',
-          Transition(c.pair_transition, gc, name='pair_transition'),
-          pair_act,
-          pair_mask,
-          safe_key=next(sub_keys))
+      pt_key = next(sub_keys)
+      if (
+          not hk.running_init()
+          and bool(gc.get('fast_kernels', True))
+          and accel.fast_kernels_enabled()
+          and pair_act.ndim == 3
+          and pair_act.dtype == jnp.bfloat16
+          and not bool(gc.get('use_cueq', False))
+          and inner_remat_mode == 'none'
+          and prng.should_skip_dropout(getattr(c.pair_transition, 'dropout_rate', 0.0), gc, use_dropout)
+      ):
+        if metal_engine.metal_native_available():
+          if metal_engine.post.pair_trans_addres_enabled():
+            from types import SimpleNamespace
+            pt_spec = SimpleNamespace(config=c.pair_transition, global_config=gc, name='pair_transition')
+            pair_act = metal_engine.metal_pair_transition_seam(pt_spec, pair_act, pair_mask, None)
+          else:
+            pair_act = _submod_dropout_wrapper(
+                'pair_transition',
+                Transition(c.pair_transition, gc, name='pair_transition'),
+                pair_act,
+                pair_mask,
+                safe_key=pt_key)
+        else:
+          pair_act = _submod_dropout_wrapper(
+              'pair_transition',
+              Transition(c.pair_transition, gc, name='pair_transition'),
+              pair_act,
+              pair_mask,
+              safe_key=pt_key)
+      else:
+        pair_act = _submod_dropout_wrapper(
+            'pair_transition',
+            Transition(c.pair_transition, gc, name='pair_transition'),
+            pair_act,
+            pair_mask,
+            safe_key=pt_key)
 
     return {'msa': msa_act, 'pair': pair_act}
+
+
+def _is_training_flag_active(*flags) -> bool:
+  """Return True if any training flag is truthy OR a dynamic JAX tracer (fail closed)."""
+  for flag in flags:
+    if flag is None or flag is False:
+      continue
+    if isinstance(flag, jax.core.Tracer):
+      return True
+    if isinstance(flag, (bool, np.bool_, int, float, np.integer, np.floating)):
+      if bool(flag):
+        return True
+      continue
+    try:
+      if bool(np.any(np.asarray(flag))):
+        return True
+    except Exception:
+      return True
+  return False
+
+
+def _extract_haiku_subparams(child_name: str):
+  """Extract current Haiku frame params under ``<current_scope>/<child_name>`` re-rooted at ``<child_name>``."""
+  try:
+    from haiku._src import base as hk_base
+    frame = hk_base.current_frame()
+    cur_params = getattr(frame, 'params', None)
+    if cur_params is None:
+      return None
+    cur_name = hk.experimental.current_name()
+    full_prefix = f'{cur_name}/{child_name}' if cur_name and cur_name != '~' else child_name
+    strip_len = len(cur_name) + 1 if cur_name and cur_name != '~' else 0
+    prefix_slash = full_prefix + '/'
+    sub = {}
+    for mod_name, mod_params in cur_params.items():
+      if mod_name == full_prefix or mod_name.startswith(prefix_slash):
+        rel = mod_name[strip_len:] if strip_len else mod_name
+        sub[rel] = mod_params
+    return sub if sub else None
+  except Exception:
+    return None
 
 
 class EmbeddingsAndEvoformer(hk.Module):
@@ -2207,11 +2666,14 @@ class EmbeddingsAndEvoformer(hk.Module):
     self.config = config
     self.global_config = global_config
 
-  def __call__(self, batch, safe_key=None):
+  def __call__(self, batch, safe_key=None, *, is_training=False):
 
     c = self.config
     gc = self.global_config
     dtype = jnp.bfloat16 if gc.bfloat16 else jnp.float32
+    effective_is_training = _is_training_flag_active(
+        is_training, batch.get('is_training', False), gc.get('is_training', False)
+    )
     skip_all_dropout = (
         prng.should_skip_dropout(None, gc, batch.get('use_dropout', False))
         and not hk.running_init()
@@ -2279,74 +2741,218 @@ class EmbeddingsAndEvoformer(hk.Module):
       # Relative position encoding.
       # Jumper et al. (2021) Suppl. Alg. 4 "relpos"
       # Jumper et al. (2021) Suppl. Alg. 5 "one_hot"
+      hoist_allowed = (
+          not hk.running_init()
+          and monomer_template_hoist_enabled()
+          and (static_monomer_relpos_enabled()
+               or (bool(gc.get('fast_kernels', True)) and accel.fast_kernels_enabled()))
+          and not _batch_has_nonzero_target_flexibility(batch)
+      )
       if c.max_relative_feature:
-        # Add one-hot-encoded clipped residue distances to the pair activations.
-        if "rel_pos" in batch:
-          rel_pos = batch['rel_pos'].astype(dtype)
+        static_relpos = batch.get('static_relpos') if hoist_allowed else None
+        if static_relpos is not None:
+          if (
+              static_relpos.shape != pair_activations.shape
+              or static_relpos.dtype != dtype
+          ):
+            raise ValueError(
+                f'static_relpos mismatch: expected '
+                f'{pair_activations.shape} {dtype}, got '
+                f'{static_relpos.shape} {static_relpos.dtype}'
+            )
+        # Validate the shared input contract even on devices that recompute
+        # relative positions. Only Metal qualifies the precomputed projection.
+        if static_relpos is not None and static_monomer_relpos_enabled():
+          pair_activations += static_relpos
         else:
-          if "offset" in batch:
-            offset = batch['offset']
+          # Add one-hot-encoded clipped residue distances to the pair activations.
+          if "rel_pos" in batch:
+            rel_pos = batch['rel_pos'].astype(dtype)
           else:
-            pos = batch['residue_index']
-            offset = pos[:, None] - pos[None, :]
-          rel_pos = jax.nn.one_hot(
-              jnp.clip(
-                  offset + c.max_relative_feature,
-                  min=0,
-                  max=2 * c.max_relative_feature),
-              2 * c.max_relative_feature + 1).astype(dtype)
-        pair_activations += common_modules.Linear(c.pair_channel, name='pair_activiations')(rel_pos)
+            if "offset" in batch:
+              offset = batch['offset']
+            else:
+              pos = batch['residue_index']
+              offset = pos[:, None] - pos[None, :]
+            rel_pos = jax.nn.one_hot(
+                jnp.clip(
+                    offset + c.max_relative_feature,
+                    min=0,
+                    max=2 * c.max_relative_feature),
+                2 * c.max_relative_feature + 1).astype(dtype)
+          pair_activations += common_modules.Linear(c.pair_channel, name='pair_activiations')(rel_pos)
 
       # Embed templates into the pair activations.
       # Jumper et al. (2021) Suppl. Alg. 2 "Inference" lines 9-13
 
-      if c.template.enabled:
-        template_batch = {k: batch[k] for k in batch if k.startswith('template_')}
+      if c.template.enabled and 'hoisted_template_pair' in batch:
+        pair_activations += batch['hoisted_template_pair']
+      elif c.template.enabled:
+        static_tmpl_pair_out = (
+            batch.get('static_tmpl_pair_out')
+            if (
+                hoist_allowed
+                and skip_all_dropout
+                and tri_attn_kv_perm is None
+            )
+            else None
+        )
+        if static_tmpl_pair_out is not None:
+          if (
+              static_tmpl_pair_out.shape != pair_activations.shape
+              or static_tmpl_pair_out.dtype != dtype
+          ):
+            raise ValueError(
+                f'static_tmpl_pair_out mismatch: expected '
+                f'{pair_activations.shape} {dtype}, got '
+                f'{static_tmpl_pair_out.shape} {static_tmpl_pair_out.dtype}'
+            )
+          pair_activations += static_tmpl_pair_out
+        else:
+          template_batch = {k: batch[k] for k in batch if k.startswith('template_')}
 
-        multichain_mask = batch['asym_id'][:, None] == batch['asym_id'][None, :]
-        multichain_mask = jnp.where(batch["mask_template_interchain"], multichain_mask, True)
+          multichain_mask = batch['asym_id'][:, None] == batch['asym_id'][None, :]
+          multichain_mask = jnp.where(batch["mask_template_interchain"], multichain_mask, True)
 
-        template_pair_representation = TemplateEmbedding(c.template, gc)(
-            pair_activations,
-            template_batch,
-            mask_2d,
-            multichain_mask,
-            use_dropout=batch["use_dropout"],
-            kv_perm=tri_attn_kv_perm)
+          template_pair_representation = TemplateEmbedding(c.template, gc)(
+              pair_activations,
+              template_batch,
+              mask_2d,
+              multichain_mask,
+              use_dropout=batch["use_dropout"],
+              kv_perm=tri_attn_kv_perm)
 
-        pair_activations += template_pair_representation
+          pair_activations += template_pair_representation
 
       # Embed extra MSA features.
       # Jumper et al. (2021) Suppl. Alg. 2 "Inference" lines 14-16
       if c.use_extra_msa:
-        if gc.get('empty_extra_msa', False) and not hk.running_init():
-          extra_msa_activations = jnp.zeros((1, 1, 1), dtype=dtype)
-        else:
-          extra_msa_feat = create_extra_msa_feature(batch)
-          extra_msa_activations = common_modules.Linear(c.extra_msa_channel,
-                                                        name='extra_msa_activations')(extra_msa_feat).astype(dtype)
-        # Extra MSA Stack.
-        # Jumper et al. (2021) Suppl. Alg. 18 "ExtraMsaStack"
-        extra_msa_stack_input = {'msa': extra_msa_activations,
-                                 'pair': pair_activations}
-        extra_msa_stack_iteration = EvoformerIteration(c.evoformer, gc,
-                                                       is_extra_msa=True, name='extra_msa_stack')
-        def extra_msa_stack_fn(x):
-          act, safe_key = x
-          safe_key, safe_subkey = prng.safe_split(safe_key, 2, skip=skip_all_dropout)
-          extra_evoformer_output = extra_msa_stack_iteration(
-              activations=act,
-              masks={'msa': batch['extra_msa_mask'].astype(dtype),
-                     'pair': mask_2d},
-              safe_key=safe_subkey,
-              use_dropout=batch["use_dropout"],
-              kv_perm=tri_attn_kv_perm)
-          return (extra_evoformer_output, safe_key)
-        extra_msa_stack_fn = _wrap_tpu_remat(extra_msa_stack_fn, gc)
-        extra_msa_stack = layer_stack.layer_stack(
-            c.extra_msa_stack_num_block, use_rng=not skip_all_dropout)(extra_msa_stack_fn)
-        extra_msa_output, safe_key = extra_msa_stack((extra_msa_stack_input, safe_key))
-        pair_activations = extra_msa_output['pair']
+        _ran_native_extra = False
+        if (
+            not hk.running_init()
+            and not effective_is_training
+            and bool(gc.get('bfloat16', False))
+            and bool(gc.get('fast_kernels', True))
+            and not bool(gc.get('multimer_mode', False))
+            and bool(gc.get('empty_extra_msa', False))
+        ):
+          if cuda_engine.monomer_native_extra_enabled():
+            _extra_subparams = _extract_haiku_subparams('extra_msa_stack')
+
+            def _jax_extra_fallback(z_in_fb, fb_params, s_mask_fb, e_mask_fb, raw_key_fb, use_drop_fb, kv_perm_fb):
+              def _pure_extra(zi, smi, emi, rk, udrop, kvp):
+                with utils.bfloat16_context():
+                  m2d_fb = (smi[:, None] * smi[None, :]).astype(dtype)
+                  extra_msa_act_fb = jnp.zeros((1, 1, 1), dtype=dtype)
+                  sk_fb = None if skip_all_dropout else prng.SafeKey(rk)
+                  extra_iter_fb = EvoformerIteration(
+                      c.evoformer, gc, is_extra_msa=True, name='extra_msa_stack'
+                  )
+                  def _extra_step_fb(x):
+                    act_fb, sk_cur = x
+                    sk_cur, sk_sub = prng.safe_split(sk_cur, 2, skip=skip_all_dropout)
+                    out_fb = extra_iter_fb(
+                        activations=act_fb,
+                        masks={'msa': emi.astype(dtype), 'pair': m2d_fb},
+                        safe_key=sk_sub,
+                        use_dropout=udrop,
+                        kv_perm=kvp,
+                    )
+                    return (out_fb, sk_cur)
+                  _extra_step_fb = _wrap_tpu_remat(_extra_step_fb, gc)
+                  _extra_stack_fb = layer_stack.layer_stack(
+                      c.extra_msa_stack_num_block, use_rng=not skip_all_dropout
+                  )(_extra_step_fb)
+                  extra_out_fb, sk_end_fb = _extra_stack_fb(
+                      ({'msa': extra_msa_act_fb, 'pair': zi}, sk_fb)
+                  )
+                  carry_out_fb = None if skip_all_dropout else sk_end_fb.get()
+                  return extra_out_fb['pair'], carry_out_fb
+              return hk.transform(_pure_extra).apply(
+                  fb_params, None, z_in_fb, s_mask_fb, e_mask_fb, raw_key_fb, use_drop_fb, kv_perm_fb
+              )
+
+            try:
+              _nat_extra = cuda_engine.api.try_run_native_monomer_extra_msa_stack(
+                  pair_activations,
+                  batch['seq_mask'],
+                  batch['extra_msa_mask'],
+                  evoformer_config=c.evoformer,
+                  global_config=gc,
+                  num_blocks=int(c.extra_msa_stack_num_block),
+                  safe_key=safe_key,
+                  use_dropout=batch['use_dropout'],
+                  skip_all_dropout=skip_all_dropout,
+                  prepacked_slab=batch.get('_tc2_extra_slab'),
+                  extra_mask_proven_empty=batch.get('_tc2_extra_mask_proven_empty'),
+                  is_training=effective_is_training,
+                  jax_fallback=_jax_extra_fallback,
+                  fallback_params=_extra_subparams,
+                  tri_attn_kv_perm=tri_attn_kv_perm,
+              )
+            except RuntimeError as _exc:
+              if 'tape plan failed' not in str(_exc).lower():
+                raise
+              _nat_extra = None
+            if _nat_extra is not None:
+              pair_activations, _carried_extra_sk = _nat_extra
+              if not skip_all_dropout:
+                hk.maybe_next_rng_key()
+                safe_key = _carried_extra_sk
+              _ran_native_extra = True
+        if not _ran_native_extra:
+          if gc.get('empty_extra_msa', False) and not hk.running_init():
+            extra_msa_activations = jnp.zeros((1, 1, 1), dtype=dtype)
+          else:
+            extra_msa_feat = create_extra_msa_feature(batch)
+            extra_msa_activations = common_modules.Linear(c.extra_msa_channel,
+                                                          name='extra_msa_activations')(extra_msa_feat).astype(dtype)
+          # Extra MSA Stack.
+          # Jumper et al. (2021) Suppl. Alg. 18 "ExtraMsaStack"
+          extra_msa_stack_input = {'msa': extra_msa_activations,
+                                   'pair': pair_activations}
+          extra_masks = {'msa': batch['extra_msa_mask'].astype(dtype),
+                         'pair': mask_2d}
+          metal_extra_res = _maybe_run_metal_evo_trunk(
+              extra_msa_stack_input,
+              extra_masks,
+              safe_key,
+              num_blocks=c.extra_msa_stack_num_block,
+              evo_config=c.evoformer,
+              global_config=gc,
+              use_dropout=batch['use_dropout'],
+              skip_all_dropout=skip_all_dropout,
+              bf16_slab=None if hk.running_init() else batch.get('metal_extra_bf16'),
+              f32_slab=None if hk.running_init() else batch.get('metal_extra_f32'),
+              pair_only=True,
+              opm_first=bool(c.evoformer.outer_product_mean.first),
+          )
+          if metal_extra_res is not None:
+            extra_msa_output, safe_key = metal_extra_res
+          else:
+            extra_msa_stack_iteration = EvoformerIteration(c.evoformer, gc,
+                                                           is_extra_msa=True, name='extra_msa_stack')
+            def extra_msa_stack_fn(x):
+              act, safe_key = x
+              safe_key, safe_subkey = prng.safe_split(safe_key, 2, skip=skip_all_dropout)
+              extra_evoformer_output = extra_msa_stack_iteration(
+                  activations=act,
+                  masks={'msa': batch['extra_msa_mask'].astype(dtype),
+                         'pair': mask_2d},
+                  safe_key=safe_subkey,
+                  use_dropout=batch["use_dropout"],
+                  kv_perm=tri_attn_kv_perm)
+              return (extra_evoformer_output, safe_key)
+            extra_msa_output, safe_key = _run_tpu_layer_stack(
+                c.extra_msa_stack_num_block,
+                extra_msa_stack_fn,
+                (extra_msa_stack_input, safe_key),
+                gc,
+                seq_len=int(pair_activations.shape[0]),
+                use_rng=not skip_all_dropout,
+                stack_kind='extra_msa',
+            )
+          pair_activations = extra_msa_output['pair']
 
       evoformer_input = {'msa': msa_activations,'pair': pair_activations}
       evoformer_masks = {'msa': batch['msa_mask'].astype(dtype),
@@ -2357,34 +2963,63 @@ class EmbeddingsAndEvoformer(hk.Module):
       # Jumper et al. (2021) Suppl. Alg. 2 "Inference" lines 7-8
       if c.template.enabled and c.template.embed_torsion_angles:
         num_templ, num_res = batch['template_aatype'].shape
-        # Embed the templates aatypes.
-        aatype = batch['template_aatype']
-        aatype_one_hot = jax.nn.one_hot(batch['template_aatype'], 22, axis=-1)
+        static_tmpl_1d = batch.get('static_tmpl_1d') if hoist_allowed else None
+        static_tmpl_mask = batch.get('static_tmpl_mask') if hoist_allowed else None
+        if static_tmpl_1d is not None and static_tmpl_mask is not None:
+          if (
+              static_tmpl_1d.shape != (num_templ, num_res, c.msa_channel)
+              or static_tmpl_1d.dtype != dtype
+              or static_tmpl_mask.shape != (num_templ, num_res)
+              or static_tmpl_mask.dtype != evoformer_masks['msa'].dtype
+          ):
+            raise ValueError(
+                f'static_tmpl_1d/mask mismatch: expected '
+                f'({num_templ}, {num_res}, {c.msa_channel})/({num_templ}, {num_res}) '
+                f'{dtype}/{evoformer_masks["msa"].dtype}, got '
+                f'{static_tmpl_1d.shape} {static_tmpl_1d.dtype} / '
+                f'{static_tmpl_mask.shape} {static_tmpl_mask.dtype}'
+            )
+          template_activations = static_tmpl_1d
+          torsion_angle_mask = static_tmpl_mask
+        elif (static_tmpl_1d is None) != (static_tmpl_mask is None):
+          raise ValueError(
+              'static_tmpl_1d and static_tmpl_mask must both be provided or both be None'
+          )
+        elif 'hoisted_template_torsion' in batch:
+          template_activations, torsion_angle_mask = batch['hoisted_template_torsion']
+        else:
+          # Embed the templates aatypes.
+          aatype = batch['template_aatype']
+          aatype_one_hot = jax.nn.one_hot(batch['template_aatype'], 22, axis=-1)
 
-        # Embed the templates aatype, torsion angles and masks.
-        # Shape (templates, residues, msa_channels)
-        ret = all_atom.atom37_to_torsion_angles(
-            aatype=aatype,
-            all_atom_pos=batch['template_all_atom_positions'],
-            all_atom_mask=batch['template_all_atom_mask'],
-            # Ensure consistent behaviour during testing:
-            placeholder_for_undefined=not gc.zero_init)
+          # Embed the templates aatype, torsion angles and masks.
+          # Shape (templates, residues, msa_channels)
+          ret = all_atom.atom37_to_torsion_angles(
+              aatype=aatype,
+              all_atom_pos=batch['template_all_atom_positions'],
+              all_atom_mask=batch['template_all_atom_mask'],
+              # Ensure consistent behaviour during testing:
+              placeholder_for_undefined=not gc.zero_init)
 
-        template_features = jnp.concatenate([
-            aatype_one_hot,
-            jnp.reshape(ret['torsion_angles_sin_cos'], [num_templ, num_res, 14]),
-            jnp.reshape(ret['alt_torsion_angles_sin_cos'], [num_templ, num_res, 14]),
-            ret['torsion_angles_mask']], axis=-1).astype(dtype)
+          template_features = jnp.concatenate([
+              aatype_one_hot,
+              jnp.reshape(ret['torsion_angles_sin_cos'], [num_templ, num_res, 14]),
+              jnp.reshape(ret['alt_torsion_angles_sin_cos'], [num_templ, num_res, 14]),
+              ret['torsion_angles_mask']], axis=-1).astype(dtype)
 
-        template_activations = common_modules.Linear(
-            c.msa_channel,
-            initializer='relu',
-            name='template_single_embedding')(template_features)
-        template_activations = jax.nn.relu(template_activations)
-        template_activations = common_modules.Linear(
-            c.msa_channel,
-            initializer='relu',
-            name='template_projection')(template_activations)
+          template_activations = common_modules.Linear(
+              c.msa_channel,
+              initializer='relu',
+              name='template_single_embedding')(template_features)
+          template_activations = jax.nn.relu(template_activations)
+          template_activations = common_modules.Linear(
+              c.msa_channel,
+              initializer='relu',
+              name='template_projection')(template_activations)
+
+          # Use mask from the psi angle, as it only depends on the backbone atoms
+          # from a single residue.
+          torsion_angle_mask = ret['torsion_angles_mask'][:, :, 2]
 
         # Concatenate the templates to the msa.
         evoformer_input['msa'] = jnp.concatenate([evoformer_input['msa'], template_activations], axis=0)
@@ -2392,30 +3027,118 @@ class EmbeddingsAndEvoformer(hk.Module):
         # Concatenate templates masks to the msa masks.
         # Use mask from the psi angle, as it only depends on the backbone atoms
         # from a single residue.
-        torsion_angle_mask = ret['torsion_angles_mask'][:, :, 2]
         torsion_angle_mask = torsion_angle_mask.astype(evoformer_masks['msa'].dtype)
         evoformer_masks['msa'] = jnp.concatenate([evoformer_masks['msa'], torsion_angle_mask], axis=0)    
       ####################################################################
       if c.use_msa:
         # Main trunk of the network
         # Jumper et al. (2021) Suppl. Alg. 2 "Inference" lines 17-18
-        evoformer_iteration = EvoformerIteration(c.evoformer, gc, is_extra_msa=False, name='evoformer_iteration')
-        def evoformer_fn(x):
-          act, safe_key = x
-          safe_key, safe_subkey = prng.safe_split(safe_key, 2, skip=skip_all_dropout)
-          evoformer_output = evoformer_iteration(
-              activations=act,
-              masks=evoformer_masks,
-              safe_key=safe_subkey,
-              use_dropout=batch["use_dropout"],
-              kv_perm=tri_attn_kv_perm)
-          return (evoformer_output, safe_key)
-        evoformer_output, safe_key = _run_evoformer_layer_stack(
-            c.evoformer_num_block, evoformer_fn, (evoformer_input, safe_key), gc,
-            use_rng=not skip_all_dropout,
-        )
-        msa_activations = evoformer_output['msa']
-        pair_activations = evoformer_output['pair']
+        _ran_native_evo = False
+        if (
+            not hk.running_init()
+            and not effective_is_training
+            and bool(gc.get('bfloat16', False))
+            and bool(gc.get('fast_kernels', True))
+            and not bool(gc.get('multimer_mode', False))
+        ):
+          if cuda_engine.monomer_native_trunk_enabled():
+            _evo_subparams = _extract_haiku_subparams('evoformer_iteration')
+
+            def _jax_evo_fallback(m_in_fb, z_in_fb, fb_params, s_mask_fb, m_mask_fb, raw_key_fb, use_drop_fb, kv_perm_fb):
+              def _pure_evo(mi, zi, smi, mmi, rk, udrop, kvp):
+                with utils.bfloat16_context():
+                  m2d_fb = (smi[:, None] * smi[None, :]).astype(dtype)
+                  sk_fb = None if skip_all_dropout else prng.SafeKey(rk)
+                  evo_iter_fb = EvoformerIteration(
+                      c.evoformer, gc, is_extra_msa=False, name='evoformer_iteration'
+                  )
+                  def _evo_step_fb(x):
+                    act_fb, sk_cur = x
+                    sk_cur, sk_sub = prng.safe_split(sk_cur, 2, skip=skip_all_dropout)
+                    out_fb = evo_iter_fb(
+                        activations=act_fb,
+                        masks={'msa': mmi.astype(dtype), 'pair': m2d_fb},
+                        safe_key=sk_sub,
+                        use_dropout=udrop,
+                        kv_perm=kvp,
+                    )
+                    return (out_fb, sk_cur)
+                  evo_out_fb, sk_end_fb = _run_evoformer_layer_stack(
+                      c.evoformer_num_block, _evo_step_fb, ({'msa': mi, 'pair': zi}, sk_fb), gc,
+                      use_rng=not skip_all_dropout,
+                  )
+                  carry_out_fb = None if skip_all_dropout else sk_end_fb.get()
+                  return (evo_out_fb['msa'], evo_out_fb['pair']), carry_out_fb
+              return hk.transform(_pure_evo).apply(
+                  fb_params, None, m_in_fb, z_in_fb, s_mask_fb, m_mask_fb, raw_key_fb, use_drop_fb, kv_perm_fb
+              )
+
+            try:
+              _nat_evo = cuda_engine.api.try_run_native_monomer_evoformer_stack(
+                  evoformer_input['msa'],
+                  evoformer_input['pair'],
+                  batch['seq_mask'],
+                  evoformer_masks['msa'],
+                  evoformer_config=c.evoformer,
+                  global_config=gc,
+                  num_blocks=int(c.evoformer_num_block),
+                  safe_key=safe_key,
+                  use_dropout=batch['use_dropout'],
+                  skip_all_dropout=skip_all_dropout,
+                  prepacked_slab=batch.get('_tc2_trunk_slab'),
+                  is_training=effective_is_training,
+                  jax_fallback=_jax_evo_fallback,
+                  fallback_params=_evo_subparams,
+                  tri_attn_kv_perm=tri_attn_kv_perm,
+              )
+            except RuntimeError as _exc:
+              if 'tape plan failed' not in str(_exc).lower():
+                raise
+              _nat_evo = None
+            if _nat_evo is not None:
+              msa_activations, pair_activations, _carried_evo_sk = _nat_evo
+              if not skip_all_dropout:
+                hk.maybe_next_rng_key()
+                safe_key = _carried_evo_sk
+              _ran_native_evo = True
+        if not _ran_native_evo:
+          metal_main_res = _maybe_run_metal_evo_trunk(
+              evoformer_input,
+              evoformer_masks,
+              safe_key,
+              num_blocks=c.evoformer_num_block,
+              evo_config=c.evoformer,
+              global_config=gc,
+              use_dropout=batch['use_dropout'],
+              skip_all_dropout=skip_all_dropout,
+              bf16_slab=None if hk.running_init() else batch.get('metal_trunk_bf16'),
+              f32_slab=None if hk.running_init() else batch.get('metal_trunk_f32'),
+              pair_only=False,
+              opm_first=bool(c.evoformer.outer_product_mean.first),
+          )
+          if metal_main_res is not None:
+            evoformer_output, safe_key = metal_main_res
+            msa_activations = evoformer_output['msa']
+            pair_activations = evoformer_output['pair']
+            _ran_native_evo = True
+        if not _ran_native_evo:
+          evoformer_iteration = EvoformerIteration(c.evoformer, gc, is_extra_msa=False, name='evoformer_iteration')
+          def evoformer_fn(x):
+            act, safe_key = x
+            safe_key, safe_subkey = prng.safe_split(safe_key, 2, skip=skip_all_dropout)
+            evoformer_output = evoformer_iteration(
+                activations=act,
+                masks=evoformer_masks,
+                safe_key=safe_subkey,
+                use_dropout=batch["use_dropout"],
+                kv_perm=tri_attn_kv_perm)
+            return (evoformer_output, safe_key)
+          evoformer_output, safe_key = _run_evoformer_layer_stack(
+              c.evoformer_num_block, evoformer_fn, (evoformer_input, safe_key), gc,
+              use_rng=not skip_all_dropout,
+          )
+          msa_activations = evoformer_output['msa']
+          pair_activations = evoformer_output['pair']
 
       single_activations = common_modules.Linear(c.seq_channel, name='single_activations')(msa_activations[0])
       num_sequences = batch['msa_feat'].shape[0]
@@ -2508,8 +3231,8 @@ class SingleTemplateEmbedding(hk.Module):
 
       # compute unit_vector (not used by default)
       if self.config.use_template_unit_vector:
-        raw_atom_pos = template_batch["template_all_atom_positions"]
-        if gc.bfloat16:
+        raw_atom_pos = batch["template_all_atom_positions"]
+        if self.global_config.bfloat16:
           raw_atom_pos = raw_atom_pos.astype(jnp.float32)
 
         rot, trans = quat_affine.make_transform_from_reference(
@@ -2556,6 +3279,58 @@ class SingleTemplateEmbedding(hk.Module):
     return act
 
 
+class _SingleTemplatePointwiseProjection(hk.Module):
+  """Exact 0-ULP specialization of ungated TemplatePointwiseAttention for T=1.
+
+  For a single key (``num_templates == 1``) with ``gating == False``, softmax
+  over a length-1 finite logit vector is identically ``1.0``, so ``query_w``,
+  ``key_w``, bias addition, softmax, and ``inference_subbatch`` collapse to the
+  exact ``value_w`` -> ``output_w`` + ``output_b`` projection. The caller still
+  multiplies by ``(jnp.sum(template_mask) > 0.).astype(dtype)``.
+  """
+
+  def __init__(self, config, global_config, output_dim, name='attention'):
+    super().__init__(name=name)
+    self.config = config
+    self.global_config = global_config
+    self.output_dim = output_dim
+
+  def __call__(self, tmpl_pair_0, dtype):
+    num_res_0, num_res_1, num_channels = tmpl_pair_0.shape
+    num_channels = int(num_channels)
+    value_dim = self.config.get('value_dim', num_channels)
+    num_head = self.config.num_head
+    assert value_dim % num_head == 0
+    value_dim_per_head = value_dim // num_head
+
+    v_weights = hk.get_parameter(
+        'value_w',
+        shape=(num_channels, num_head, value_dim_per_head),
+        dtype=dtype,
+        init=glorot_uniform())
+    init = (
+        hk.initializers.Constant(0.0)
+        if self.global_config.zero_init
+        else glorot_uniform()
+    )
+    o_weights = hk.get_parameter(
+        'output_w',
+        shape=(num_head, value_dim_per_head, self.output_dim),
+        dtype=dtype,
+        init=init)
+    o_bias = hk.get_parameter(
+        'output_b',
+        shape=(self.output_dim,),
+        dtype=dtype,
+        init=hk.initializers.Constant(0.0))
+
+    # Match Attention.__call__ contraction shape exactly (0-ULP in FP32 & BF16).
+    flat_templates = jnp.reshape(tmpl_pair_0, [num_res_0 * num_res_1, 1, num_channels])
+    v = jnp.einsum('bka,ahc->bkhc', flat_templates, v_weights)
+    output = jnp.einsum('bqhc,hco->bqo', v, o_weights) + o_bias
+    return jnp.reshape(output, [num_res_0, num_res_1, self.output_dim])
+
+
 class TemplateEmbedding(hk.Module):
   """Embeds a set of templates.
   Jumper et al. (2021) Suppl. Alg. 2 "Inference" lines 9-12
@@ -2567,7 +3342,7 @@ class TemplateEmbedding(hk.Module):
     self.config = config
     self.global_config = global_config
 
-  def __call__(self, query_embedding, template_batch, mask_2d, multichain_mask_2d, use_dropout, kv_perm=None):
+  def __call__(self, query_embedding, template_batch, mask_2d, multichain_mask_2d, use_dropout, kv_perm=None, *, _collapse_single_template=False):
     """Build TemplateEmbedding module.
     Arguments:
       query_embedding: Query pair representation, shape [N_res, N_res, c_z].
@@ -2596,38 +3371,173 @@ class TemplateEmbedding(hk.Module):
     # Jumper et al. (2021) Suppl. Alg. 2 "Inference" lines 9-12
     template_embedder = SingleTemplateEmbedding(self.config, self.global_config)
 
-    def map_fn(batch):
-      return template_embedder(query_embedding, batch, mask_2d, multichain_mask_2d,
-        use_dropout=use_dropout, kv_perm=kv_perm)
+    use_single_tmpl_fast = (
+        not hk.running_init()
+        and num_templates == 1
+        and not bool(self.config.attention.gating)
+        and bool(self.global_config.get('fast_kernels', True))
+        and accel.fast_kernels_enabled()
+        and (_collapse_single_template or monomer_template_hoist_enabled())
+    )
+    if use_single_tmpl_fast:
+      single_template_batch = jax.tree_util.tree_map(lambda x: x[0], template_batch)
+      tmpl_pair_0 = template_embedder(
+          query_embedding,
+          single_template_batch,
+          mask_2d,
+          multichain_mask_2d,
+          use_dropout=use_dropout,
+          kv_perm=kv_perm)
+      embedding = _SingleTemplatePointwiseProjection(
+          self.config.attention, self.global_config, query_num_channels)(
+              tmpl_pair_0, dtype)
+    else:
+      def map_fn(batch):
+        return template_embedder(query_embedding, batch, mask_2d, multichain_mask_2d,
+          use_dropout=use_dropout, kv_perm=kv_perm)
 
-    template_pair_representation = mapping.sharded_map(map_fn, in_axes=0)(template_batch)
+      template_pair_representation = mapping.sharded_map(map_fn, in_axes=0)(template_batch)
 
-    # Cross attend from the query to the templates along the residue
-    # dimension by flattening everything else into the batch dimension.
-    # Jumper et al. (2021) Suppl. Alg. 17 "TemplatePointwiseAttention"
-    flat_query = jnp.reshape(query_embedding,[num_res * num_res, 1, query_num_channels])
+      # Cross attend from the query to the templates along the residue
+      # dimension by flattening everything else into the batch dimension.
+      # Jumper et al. (2021) Suppl. Alg. 17 "TemplatePointwiseAttention"
+      flat_query = jnp.reshape(query_embedding,[num_res * num_res, 1, query_num_channels])
 
-    flat_templates = jnp.reshape(
-        jnp.transpose(template_pair_representation, [1, 2, 0, 3]),
-        [num_res * num_res, num_templates, num_channels])
+      flat_templates = jnp.reshape(
+          jnp.transpose(template_pair_representation, [1, 2, 0, 3]),
+          [num_res * num_res, num_templates, num_channels])
 
-    bias = (1e9 * (template_mask[None, None, None, :] - 1.))
+      bias = (1e9 * (template_mask[None, None, None, :] - 1.))
 
-    template_pointwise_attention_module = Attention(
-        self.config.attention, self.global_config, query_num_channels)
-    nonbatched_args = [bias]
-    batched_args = [flat_query, flat_templates]
+      template_pointwise_attention_module = Attention(
+          self.config.attention, self.global_config, query_num_channels)
+      if tpu.is_tpu_backend() and accel.fast_kernels_enabled():
+        from bindcraft import _tpu_val_template
+        collapsed = _tpu_val_template.tpu_t1_template_pointwise_attention(
+            template_pointwise_attention_module, query_embedding, template_pair_representation, template_mask)
+        if collapsed is not None:
+          return collapsed
+      nonbatched_args = [bias]
+      batched_args = [flat_query, flat_templates]
 
-    embedding = mapping.inference_subbatch(
-        template_pointwise_attention_module,
-        self.config.subbatch_size,
-        batched_args=batched_args,
-        nonbatched_args=nonbatched_args,
-        low_memory=self.config.subbatch_size is not None)
-    embedding = jnp.reshape(embedding,[num_res, num_res, query_num_channels])
+      sb_size, sb_low_mem = _resolve_monomer_subbatch(
+          self.config.subbatch_size,
+          self.global_config,
+          kind='tmpl_pw',
+          n_res=int(num_res))
+      embedding = mapping.inference_subbatch(
+          template_pointwise_attention_module,
+          sb_size,
+          batched_args=batched_args,
+          nonbatched_args=nonbatched_args,
+          low_memory=sb_low_mem)
+      embedding = jnp.reshape(embedding,[num_res, num_res, query_num_channels])
 
     # No gradients if no templates.
     embedding *= (jnp.sum(template_mask) > 0.).astype(embedding.dtype)
 
     return embedding
+
+
+class _StaticMonomerEvoformerPrecomputer(hk.Module):
+  """Compute recycle- and candidate-invariant AF2-Monomer embedding tensors.
+
+  Matches exact Haiku parameter paths, op order, and BF16/FP32 rounding of
+  :class:`EmbeddingsAndEvoformer`.
+  """
+
+  def __init__(self, config, global_config, name='evoformer'):
+    super().__init__(name=name)
+    self.config = config
+    self.global_config = global_config
+
+  def __call__(self, batch):
+    c = self.config
+    gc = self.global_config
+    dtype = jnp.bfloat16 if gc.bfloat16 else jnp.float32
+    out = {}
+    with utils.bfloat16_context():
+      # Intentionally leave relpos inline inside EmbeddingsAndEvoformer: hoisting
+      # static_relpos into a separate BF16 operand broke XLA dot+add fusion on
+      # CUDA RTX 5090 (pair_maxdiff=16, CA RMSD=2.30 A), whereas template pair
+      # and torsion embeddings are bitwise 0.0 exact across 3 recycles + scan.
+      if c.max_relative_feature and static_monomer_relpos_enabled():
+        if 'rel_pos' in batch:
+          rel_pos = batch['rel_pos'].astype(dtype)
+        else:
+          if 'offset' in batch:
+            offset = batch['offset']
+          else:
+            pos = batch['residue_index']
+            offset = pos[:, None] - pos[None, :]
+          rel_pos = jax.nn.one_hot(
+              jnp.clip(
+                  offset + c.max_relative_feature,
+                  min=0,
+                  max=2 * c.max_relative_feature),
+              2 * c.max_relative_feature + 1).astype(dtype)
+        out['static_relpos'] = common_modules.Linear(
+            c.pair_channel, name='pair_activiations')(rel_pos)
+
+      if c.template.enabled:
+        num_templ = int(batch['template_mask'].shape[0])
+        if (
+            num_templ == 1
+            and not bool(c.template.attention.gating)
+            and not bool(c.template.use_template_unit_vector)
+        ):
+          template_batch = {k: batch[k] for k in batch if k.startswith('template_')}
+          mask_2d = (batch['seq_mask'][:, None] * batch['seq_mask'][None, :]).astype(dtype)
+          multichain_mask = batch['asym_id'][:, None] == batch['asym_id'][None, :]
+          multichain_mask = jnp.where(
+              batch['mask_template_interchain'], multichain_mask, True)
+          num_res = batch['seq_mask'].shape[0]
+          dummy_query = jnp.zeros((num_res, num_res, c.pair_channel), dtype=dtype)
+          out['static_tmpl_pair_out'] = TemplateEmbedding(c.template, gc)(
+              dummy_query,
+              template_batch,
+              mask_2d,
+              multichain_mask,
+              use_dropout=False,
+              kv_perm=None,
+              _collapse_single_template=True)
+
+        if c.template.embed_torsion_angles:
+          num_templ, num_res = batch['template_aatype'].shape
+          aatype = batch['template_aatype']
+          aatype_one_hot = jax.nn.one_hot(aatype, 22, axis=-1)
+          ret = all_atom.atom37_to_torsion_angles(
+              aatype=aatype,
+              all_atom_pos=batch['template_all_atom_positions'],
+              all_atom_mask=batch['template_all_atom_mask'],
+              placeholder_for_undefined=not gc.zero_init)
+          template_features = jnp.concatenate([
+              aatype_one_hot,
+              jnp.reshape(ret['torsion_angles_sin_cos'], [num_templ, num_res, 14]),
+              jnp.reshape(ret['alt_torsion_angles_sin_cos'], [num_templ, num_res, 14]),
+              ret['torsion_angles_mask']], axis=-1).astype(dtype)
+          template_activations = common_modules.Linear(
+              c.msa_channel,
+              initializer='relu',
+              name='template_single_embedding')(template_features)
+          template_activations = jax.nn.relu(template_activations)
+          template_activations = common_modules.Linear(
+              c.msa_channel,
+              initializer='relu',
+              name='template_projection')(template_activations)
+          out['static_tmpl_1d'] = template_activations
+          out['static_tmpl_mask'] = ret['torsion_angles_mask'][:, :, 2].astype(dtype)
+    return out
+
+
+def build_monomer_static_embed_precomputer(evo_config, global_config):
+  """Return a pure JAX ``jit``-able ``fn(static_params, static_batch) -> dict`` for AF2-Monomer."""
+  cfg = copy.deepcopy(evo_config)
+  gc = copy.deepcopy(global_config)
+  gc.deterministic = True
+
+  def _apply(batch):
+    return _StaticMonomerEvoformerPrecomputer(cfg, gc, name='evoformer')(batch)
+
+  return jax.jit(hk.without_apply_rng(hk.transform(_apply)).apply)
 ####################################################################

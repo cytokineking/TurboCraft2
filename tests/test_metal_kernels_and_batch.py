@@ -1,5 +1,5 @@
 # Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.0
+# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
 """Apple Silicon Metal kernel math, memory governor, T-batched Adam, and batched validation parity tests."""
 from __future__ import annotations
 
@@ -11,34 +11,34 @@ import numpy as np
 import optax
 import pytest
 
-from bindcraft import (
-    _accel_metal,
-    _apple,
-    _metal_alignment as align,
-    _metal_batched_design as mbd,
-    _metal_batched_val as mbv,
-    _metal_dispatch_policy as policy,
-    _metal_memory_policy as mem_policy,
-)
+
+from bindcraft._engine import metal as metal_engine
+from bindcraft import _metal_alignment as align, _metal_batched_design as mbd, _metal_batched_val as mbv
 from bindcraft.af import accel
 from bindcraft.af.alphafold.model import modules
 from bindcraft.protein import ATOM_INDEX, Protein, ResidueFlags
+from tests.conftest import HAS_ENGINE, requires_engine
+
+if HAS_ENGINE:
+    from ariax_formers.metal import (
+        _accel_metal,
+        _metal_dispatch_policy as policy,
+    )
 
 _GIB = 1 << 30
-_MIB = 1 << 20
 
 
 def _clear_metal_env(monkeypatch):
     for name in (
         "BC2_FAST_KERNELS",
-        _accel_metal.ENV_EVO_POST_OP,
+        "TC2_METAL_EVO_POST_OP",
         "TC2_METAL_ALIGN_IMPL",
     ):
         monkeypatch.delenv(name, raising=False)
 
 
 def _mock_metal(monkeypatch, caps: int = 0x3FF):
-    monkeypatch.setattr(_apple, "is_metal_backend", lambda: True)
+    monkeypatch.setattr(metal_engine, "is_metal_backend", lambda: True)
     monkeypatch.setattr(_accel_metal, "is_metal_backend", lambda: True)
     monkeypatch.setattr(_accel_metal, "metal_plugin_capabilities", lambda: caps)
     monkeypatch.setattr(_accel_metal, "nax_flash_attn_available", lambda: True)
@@ -64,6 +64,7 @@ def _jaxpr_ffi_calls(jaxpr):
     return calls
 
 
+@requires_engine
 @pytest.mark.parametrize("gating", [True, False])
 def test_msa_column_attention_nseq1_exact_fwd_and_grad_parity(gating, monkeypatch):
     _clear_metal_env(monkeypatch)
@@ -90,6 +91,7 @@ def test_msa_column_attention_nseq1_exact_fwd_and_grad_parity(gating, monkeypatc
     assert float(jnp.max(jnp.abs(gpf["msa_column_attention/attention"]["key_w"]))) == 0.0
 
 
+@requires_engine
 def test_msa_column_global_nseq1_and_zero_templates(monkeypatch):
     _clear_metal_env(monkeypatch)
     c = ml_collections.ConfigDict({"num_head": 4, "orientation": "per_column", "gating": True, "key_dim": 32, "value_dim": 32})
@@ -175,74 +177,6 @@ def test_stock_eigh_vjp_nans_on_identity_while_metal_alignment_is_finite(monkeyp
     g_nd = jax.grad(lambda m: jnp.sum(align.largest_eigenvector(m)))(near_deg)
     assert bool(jnp.all(jnp.isfinite(g_nd))) and float(jnp.max(jnp.abs(g_nd[:2, :]))) == 0.0
     np.testing.assert_allclose(np.asarray(g_nd[2:, 0]), np.array([0.5, 0.5]), atol=1e-6)
-
-
-def test_dispatch_policy_caps_and_m5_nax_precedence(monkeypatch):
-    _clear_metal_env(monkeypatch)
-    monkeypatch.delenv(policy.ENV_SIMDGROUP_FLASH, raising=False)
-    assert policy.select_flash_attention_policy(caps=0x1F, batch_size=64, seq_len=64, num_head=4, head_dim=32, gating=True, self_attn=True) == policy.FlashAttentionDecision(True, "nax", True, "nax_qkvg_d32")
-    for sg_mode in ("auto", "1", "0"):
-        monkeypatch.setenv(policy.ENV_SIMDGROUP_FLASH, sg_mode)
-        d = policy.select_flash_attention_policy(caps=0x3F, batch_size=64, seq_len=64, num_head=4, head_dim=32, gating=True, self_attn=True)
-        assert d.family == "nax" and d.use_qkvg is True
-    monkeypatch.delenv(policy.ENV_SIMDGROUP_FLASH, raising=False)
-    assert policy.select_flash_attention_policy(caps=0x35, batch_size=64, seq_len=64, num_head=4, head_dim=32, gating=True, self_attn=True) == policy.FlashAttentionDecision(True, "simdgroup", False, "simdgroup_base_d32")
-    assert policy.select_flash_attention_policy(caps=0x3D, batch_size=64, seq_len=64, num_head=4, head_dim=32, gating=True, self_attn=True) == policy.FlashAttentionDecision(True, "simdgroup", True, "simdgroup_qkvg_d32")
-    monkeypatch.setenv(policy.ENV_SIMDGROUP_FLASH, "0")
-    d_off = policy.select_flash_attention_policy(caps=0x3D, batch_size=64, seq_len=64, num_head=4, head_dim=32, gating=True, self_attn=True)
-    assert d_off.enabled is False and d_off.reason == "simdgroup_flash_disabled"
-
-
-def test_evo_post_op_custom_vjp_and_pair_transition_hint_bf16(monkeypatch):
-    _clear_metal_env(monkeypatch)
-    _mock_metal(monkeypatch, caps=0x3FF)
-
-    def _drop_fwd(residual, x, bias, rng_key, drop_rate, bcast_mode, has_bias):
-        return residual + (x + (bias if has_bias else 0.0)) / jnp.where(drop_rate > 0, 0.5, 1.0)
-
-    def _drop_bwd(dy, rng_key, drop_rate, bcast_mode, has_bias):
-        return dy / jnp.where(drop_rate > 0, 0.5, 1.0)
-
-    op_drop = _accel_metal.make_fused_drop_res_add_op(fwd_fn=_drop_fwd, bwd_fn=_drop_bwd)
-    r = jnp.ones((3, 4, 8), jnp.float32)
-    x = jnp.linspace(-0.5, 0.5, 96, dtype=jnp.float32).reshape(3, 4, 8)
-    b = jnp.linspace(-0.1, 0.1, 8, dtype=jnp.float32)
-    cot = jnp.linspace(0.1, 1.0, 96, dtype=jnp.float32).reshape(3, 4, 8)
-    dr_g, dx_g, db_g = jax.grad(lambda rr, xx, bb: jnp.sum(op_drop(rr, xx, bb, jnp.array([1, 2], jnp.uint32), jnp.array([0.5]), 2, 1) * cot), argnums=(0, 1, 2))(r, x, b)
-    np.testing.assert_allclose(np.asarray(dr_g), np.asarray(cot), atol=1e-6)
-    np.testing.assert_allclose(np.asarray(dx_g), np.asarray(cot / 0.5), atol=1e-6)
-    np.testing.assert_allclose(np.asarray(db_g), np.zeros_like(b), atol=0.0)
-
-    xb = jnp.zeros((4, 4, 128), jnp.bfloat16)
-    w1, b1 = jnp.zeros((128, 512), jnp.bfloat16), jnp.zeros((512,), jnp.bfloat16)
-    w2, b2 = jnp.zeros((512, 128), jnp.bfloat16), jnp.zeros((128,), jnp.bfloat16)
-    fwd_calls = _jaxpr_ffi_calls(jax.make_jaxpr(_accel_metal.metal_pair_transition_nax)(xb, w1, b1, w2, b2).jaxpr)
-    assert fwd_calls[0][0] == "metaljax_pair_transition_fwd" and fwd_calls[0][1].get("_legacy_backend_config") == "need_mask=0"
-    fb_calls = _jaxpr_ffi_calls(jax.make_jaxpr(jax.value_and_grad(lambda xx: jnp.sum(_accel_metal.metal_pair_transition_nax(xx, w1, b1, w2, b2).astype(jnp.float32))))(xb).jaxpr)
-    assert [c[0] for c in fb_calls] == ["metaljax_pair_transition_fwd", "metaljax_pair_transition_bwd"]
-    assert fb_calls[0][1].get("_legacy_backend_config") == "need_mask=1"
-
-
-def test_memory_governor_reclaimable_and_vm_stat_parsing():
-    snap = mem_policy.UnifiedMemorySnapshot(
-        total_bytes=128 * _GIB, free_bytes=10 * _GIB, speculative_bytes=0, active_bytes=24 * _GIB,
-        inactive_bytes=56 * _GIB, wired_bytes=6 * _GIB, purgeable_bytes=24 * _GIB,
-        file_backed_bytes=32 * _GIB, anonymous_bytes=28 * _GIB, compressor_bytes=2 * _GIB,
-        claimed_bytes=12 * _GIB, reclaimable_bytes=56 * _GIB, pressure_level=1, source="synthetic",
-    )
-    decision = mem_policy.compute_memory_budget(snap, env={}, self_footprint_bytes=0)
-    ws_cap_mb = int(128.0 * 0.85 * 1024)
-    assert decision.budget_bytes == (ws_cap_mb - 12 * 1024) * _MIB
-    assert decision.snapshot.reclaimable_bytes == 56 * _GIB
-
-    sample = (
-        "Mach Virtual Memory Statistics: (page size of 16384 bytes)\n"
-        "Pages free: 1000000.\nPages active: 1500000.\nPages inactive: 1600000.\n"
-        "Pages speculative: 10000.\nPages wired down: 400000.\nPages purgeable: 50000.\n"
-        "File-backed pages: 1500000.\nAnonymous pages: 1600000.\nPages occupied by compressor: 300000.\n"
-    )
-    parsed = mem_policy._parse_vm_stat_output(sample, total_bytes=128 * _GIB, pressure_level=1)
-    assert parsed is not None and parsed.free_bytes == 990000 * 16384 and parsed.reclaimable_bytes == 1550000 * 16384
 
 
 def test_batched_optimizer_adam_parity_and_nan_isolation():

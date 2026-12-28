@@ -11,8 +11,9 @@ IMPORTANT — DUAL SOURCE-AVAILABLE LICENSING:
 Each component's license applies to the material it covers, and any use
 restricted by either license requires written authorization from each licensor
 whose restriction that use triggers:
-  - Ariax Bio, LLC additions & modifications -> `LICENSE`
-    (Ariax Bio Source-Available License 1.0, `LicenseRef-AriaxBio-SAL-1.0`;
+  - Ariax Bio, LLC additions & modifications -> `LICENSE` and `AGENTS.md`
+    (Ariax Bio Source-Available License 1.1, `LicenseRef-AriaxBio-SAL-1.1`,
+     including Section 9 AI agent and AI model provider policy in `AGENTS.md`;
      commercial licensing: licensing@ariax.bio)
   - Upstream BindCraft2 codebase -> `LICENSES/BindCraft2-SAL.txt`
     (BindCraft2 Source-Available License (Hosting-Restricted),
@@ -22,72 +23,70 @@ whose restriction that use triggers:
 1. TurboCraft2 Additions & Modifications (Ariax Bio, LLC)
 ---------------------------------------------------------
 - Licensor / Copyright: Copyright (c) 2026 Ariax Bio, LLC
-- License: Ariax Bio Source-Available License 1.0
-  (`SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.0`) — verbatim in `LICENSE`.
+- License: Ariax Bio Source-Available License 1.1
+  (`SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1`) — verbatim in `LICENSE`.
 - Commercial licensing inquiries: licensing@ariax.bio
-- Covered newly authored files (`LicenseRef-AriaxBio-SAL-1.0`):
-    - LICENSE (Ariax Bio Source-Available License 1.0)
+- Covered newly authored files (`LicenseRef-AriaxBio-SAL-1.1`):
+    - LICENSE (Ariax Bio Source-Available License 1.1)
+    - AGENTS.md (Section 9 AI agent and AI model provider policy)
     - NOTICE
-    - bindcraft/_accel_cuda.py, bindcraft/_cfaf2_validator.py,
-      bindcraft/_cuda_batched_val.py, bindcraft/_cuda_triattn_layout.py,
-      bindcraft/_gpu_env.py, bindcraft/_pallas_cuda.py,
-      bindcraft/_pallas_transition_cuda.py, bindcraft/_pallas_trimul.py,
-      bindcraft/af/alphafold/model/remat_policy.py, bindcraft/cuda_foldjet/*,
-      scripts/install_cf_af2.sh, scripts/patches/cf_af2_mask_template_interchain.patch
-      (CUDA acceleration utilities derived in part from FreeBindCraft,
+    - bindcraft/_engine/__init__.py, bindcraft/_engine/cuda.py,
+      bindcraft/_engine/metal.py, bindcraft/_engine/tpu.py
+      (AriaxFormers integration and JAX reference path)
+    - bindcraft/_cfaf2_validator.py, bindcraft/_cuda_batched_val.py,
+      bindcraft/_gpu_env.py, bindcraft/_gpu_memory.py,
+      bindcraft/af/cuda_fallback.py,
+      bindcraft/af/alphafold/model/remat_policy.py,
+      bindcraft/_metal_batched_design.py, bindcraft/_metal_batched_val.py
+      (CUDA and Metal utilities derived in part from FreeBindCraft,
       https://github.com/cytokineking/FreeBindCraft, Ariax Bio, LLC,
-      LicenseRef-AriaxBio-SAL-1.0; earlier commits under Elastic License 2.0;
-      see bindcraft/cuda_foldjet/THIRD_PARTY_NOTICES.md for vendored FoldJet/Anthropic kernels)
-    - bindcraft/_accel_metal.py, bindcraft/_apple.py,
-      bindcraft/_metal_batched_design.py, bindcraft/_metal_batched_val.py,
-      bindcraft/_metal_dispatch_policy.py, bindcraft/_metal_memory_policy.py
-      (Metal acceleration utilities derived in part from FreeBindCraft,
-      https://github.com/cytokineking/FreeBindCraft, Ariax Bio, LLC,
-      LicenseRef-AriaxBio-SAL-1.0; earlier commits under Elastic License 2.0)
-    - bindcraft/_accel_tpu.py, bindcraft/_tpu.py, bindcraft/_tpu_tuning.py,
-      bindcraft/_pallas_tpu.py, bindcraft/_pallas_tpu_ops.py
-      (Google Cloud TPU Pallas Mosaic acceleration & VFIO isolation stack)
+      LicenseRef-AriaxBio-SAL-1.1. Earlier commits under Elastic License 2.0.)
+    - scripts/install_cf_af2.sh, scripts/patches/cf_af2_mask_template_interchain.patch
+      (see Section 6 for the upstream Beer-Ware license)
+    - bindcraft/_tpu_batched_design.py, bindcraft/_tpu_val_batch.py,
+      bindcraft/_tpu_val_template.py (Cloud TPU batching and validation)
     - bindcraft/_mol1.py, bindcraft/_mol1_inputs.py, bindcraft/_mol1_tpu/*
       (see Section 6 below regarding transcription provenance from
       sokrypton/colabfold-cuda under the Beerware License, Rev. 42),
-      bindcraft/_scaffold_edits.py, bindcraft/mol1_rank.py,
+      bindcraft/mol1_rank.py,
       scripts/install_mol1.sh, settings/property/mol1.json
-    - bindcraft/early_exit.py
     - benchmarks/ (Epoch-Ledger benchmark harness, Metal A/B harness, plotter &
       canonical ledger JSONs)
-    - docs/source/benchmarks.md, docs/source/early_exit.md, and
-      docs/.assets/turbocraft2_*.svg
+    - docs/CUDA_TRUNK_ARCHITECTURE.md, docs/source/benchmarks.md,
+      docs/source/early_exit.md, and docs/.assets/turbocraft2_*.svg
     - .dockerignore
     - tests/test_*.py (TurboCraft2 parity, CUDA/Metal/TPU acceleration, Mol-1
-      interface pose gate & TPU inference, early-exit, resume, 3-way merge, and
-      benchmark suite tests; `tests/test_monomer_model_input_indices.py` and the
+      interface pose gate & TPU inference, early-exit, resume, and
+      benchmark suite tests; `tests/test_af2_core_parity.py` and the
       associated monomer chain-break padding fix in `bindcraft/af2.py` were
-      ported from Aaron Ring's BindCraft2-SAL tree at commit
-      `cf01474fba614b11747ecd4a26c2a87895d3d108`: Ariax Bio, LLC contributions
-      governed by LICENSE while any pre-existing BindCraft2-SAL terms at that
-      revision remain unaffected)
-- Covered modified upstream files (`LicenseRef-BindCraft2-SAL AND LicenseRef-AriaxBio-SAL-1.0`
+      ported from an earlier Ariax Bio BindCraft2-SAL revision: Ariax Bio, LLC
+      contributions governed by LICENSE while any pre-existing BindCraft2-SAL
+      terms at that revision remain unaffected)
+- Covered modified upstream files (`LicenseRef-BindCraft2-SAL AND LicenseRef-AriaxBio-SAL-1.1`
   for source/scripts; upstream BindCraft2 content remains governed by
   `LICENSES/BindCraft2-SAL.txt` while Ariax Bio, LLC's additions and
   modifications are governed by `LICENSE`):
-    - README.md, README_licensing_section.md, bindcraft.ipynb, .gitignore,
+    - README.md, bindcraft.ipynb, .gitignore,
       install.sh, pyproject.toml, settings/core/default.json,
       settings/core/reference.json, docs/source/conf.py, docs/source/examples.md,
       docs/source/index.rst, docs/source/installation.md, docs/source/outputs.md,
       docs/source/reference.md
-    - bindcraft/__init__.py, bindcraft/MPNN_stage.py, bindcraft/af/accel.py,
-      bindcraft/af2.py, bindcraft/campaign.py, bindcraft/campaign_log.py,
-      bindcraft/campaign_output.py, bindcraft/cli.py, bindcraft/design_identity.py,
-      bindcraft/design_workers.py, bindcraft/desperation.py, bindcraft/filters.py,
-      bindcraft/loss.py, bindcraft/model_weights.py, bindcraft/parameter_sweep.py,
-      bindcraft/prediction.py, bindcraft/preflight.py, bindcraft/protein.py,
+    - bindcraft/__init__.py, bindcraft/MPNN_stage.py, bindcraft/_scaffold_edits.py,
+      bindcraft/af/accel.py, bindcraft/af2.py, bindcraft/campaign.py,
+      bindcraft/campaign_log.py, bindcraft/campaign_output.py, bindcraft/cli.py,
+      bindcraft/design_identity.py, bindcraft/design_workers.py,
+      bindcraft/desperation.py, bindcraft/early_exit.py,
+      bindcraft/epitope_targeting.py, bindcraft/filters.py, bindcraft/loss.py,
+      bindcraft/model_weights.py, bindcraft/mpnn/sample.py,
+      bindcraft/parameter_sweep.py, bindcraft/prediction.py,
+      bindcraft/preflight.py, bindcraft/protein.py,
       bindcraft/protein_preparation.py, bindcraft/proteinmpnn.py,
       bindcraft/rank.py, bindcraft/selfcheck.py,
       bindcraft/sequence_optimization.py, bindcraft/settings.py,
       bindcraft/target_schedule.py, bindcraft/trajectory.py,
       bindcraft/trajectory_output.py
     - Modified AlphaFold 2 files listed in Section 3 below
-      (`Apache-2.0 AND LicenseRef-AriaxBio-SAL-1.0`: Ariax Bio, LLC modifications
+      (`Apache-2.0 AND LicenseRef-AriaxBio-SAL-1.1`: Ariax Bio, LLC modifications
       are governed by `LICENSE`; underlying DeepMind code remains governed by
       Apache-2.0).
 
@@ -151,11 +150,17 @@ whose restriction that use triggers:
 
 6. External Optional Runtime Dependencies & Transcribed Mol-1 Graph Components
 ------------------------------------------------------------------------------
+- AriaxFormers (`ariax-formers`, https://github.com/cytokineking/ariax-formers)
+  provides the external CUDA, Metal and Cloud TPU acceleration engine for
+  AlphaFold 2. The accelerator extras depend on this separately distributed
+  package. Its code and third-party components retain the licenses and notices
+  supplied with AriaxFormers. The base CPU/JAX installation does not require
+  this package.
 - `cuequivariance-jax` (Apache-2.0, Copyright NVIDIA CORPORATION & AFFILIATES)
   and `cuequivariance-ops-cu{12,13}` / `cuequivariance-ops-jax-cu{12,13}`
   (License Agreement for NVIDIA Math Libraries Software Development Kits,
   `LicenseRef-NvidiaProprietary`; automatic cuDNN/stock fallback if omitted).
-- `metaljax` (`0.11.9+fbc3` / `0.11.9+fbc4` / `0.11.9+fbc7`):
+- `metaljax` (`0.11.9+fbc3` / `0.11.9+fbc4` / `0.11.9+fbc7` / `0.11.9+fbc8`):
   https://github.com/cytokineking/metaljax (upstream:
   https://github.com/eterevsky/metaljax), distributed separately under
   Apache-2.0 with vendored Apple `MLX` under MIT (`Copyright (c) 2023 Apple Inc.`).
@@ -171,7 +176,8 @@ whose restriction that use triggers:
   transcribes the Mol-1 computational graph, weight blob decoding, and
   confidence/mmCIF scoring algorithms from `sokrypton/colabfold-cuda` (Beerware
   License, Revision 42; Sergey Ovchinnikov) into JAX + Pallas Mosaic.
-- The CUDA installer builds the optional `cf-af2` executable from Sergey
+- `bindcraft/_cfaf2_validator.py` integrates the optional `cf-af2` executable.
+  The CUDA installer builds it from Sergey
   Ovchinnikov's `sokrypton/colabfold-cuda` (pinned commit
   `d872f8d3ad313fdace53d6fec3b1132754aaed62`) under THE BEER-WARE LICENSE
   (Revision 42) (`LICENSES/colabfold-cuda-BEERWARE.txt`).
@@ -179,11 +185,6 @@ whose restriction that use triggers:
   `af2/src/templates.cuh` to mask interchain template features.
   The executable and model weights are obtained separately. The upstream
   fetcher distributes INT8 checkpoints. BF16 and F32 refer to computation.
-- bindcraft/cuda_foldjet/vendor contains modified FoldJet Engine kernels
-  (Sanggeun Park, MIT) and Hopper TriMul kernels derived from Anthropic's
-  uplifting-biomolecular-modeling and FoldJet Engine (Apache-2.0).
-  See bindcraft/cuda_foldjet/THIRD_PARTY_NOTICES.md and the accompanying
-  MIT and Apache-2.0 license texts and Anthropic NOTICE.
 - When invoked with `--model=mol1`, `cf-af3` / `bindcraft._mol1_tpu` loads
   quantized weights for Mol-1 (https://github.com/molence/Mol-1;
   https://arxiv.org/abs/2612.08103; Molence Bio, https://www.molence.com,

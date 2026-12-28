@@ -13,7 +13,7 @@
 # limitations under the License.
 #
 # Modifications Copyright (c) 2026 Ariax Bio, LLC.
-# SPDX-License-Identifier: Apache-2.0 AND LicenseRef-AriaxBio-SAL-1.0
+# SPDX-License-Identifier: Apache-2.0 AND LicenseRef-AriaxBio-SAL-1.1
 # Modified for TurboCraft2 (split-stack hk.scan seam for adaptive rematerialization);
 # Ariax Bio, LLC modifications are governed by LICENSE; underlying AlphaFold 2 code
 # remains governed by the Apache License, Version 2.0 above.
@@ -323,7 +323,7 @@ class _SplitLayerStackNoState(_LayerStack):
 
     # Always use hk.scan (never raw jax.lax.scan): hk.remat and nested Haiku
     # modules inside `layer` require hk.scan's internal_state threading and
-    # push_jax_trace_level() to avoid leaking RNG tracers (Metal 65061e3).
+    # push_jax_trace_level() to avoid leaking RNG tracers on Metal.
     if head_count > 0:
       head_f = self._head_wrapper(self._f) if self._head_wrapper is not None else self._f
       scanned_head = LayerStackScanned(

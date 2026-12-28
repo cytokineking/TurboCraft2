@@ -1,12 +1,12 @@
 # Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.0
-# Governed by the Ariax Bio Source-Available License 1.0 (see LICENSE).
+# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
+# Governed by the Ariax Bio Source-Available License 1.1 (see LICENSE).
 
-"""Opt-in in-process ``jax.vmap`` candidate validation engine for NVIDIA CUDA.
+"""In-process ``jax.vmap`` candidate validation engine for NVIDIA CUDA.
 
 Unifies the shape/template-grouped T-batched validation design with strict
-OOM downgrade safety (``B -> B // 2 -> 1`` serial fallback), TPU's safe
-``_unwrap_jit`` helper, and ordered ``_build_cascade_plan`` survivor compaction.
+OOM downgrade safety (``B -> B // 2 -> 1`` serial fallback), safe
+``_unwrap_jit`` handling, and ordered ``_build_cascade_plan`` survivor compaction.
 
 Enabled by default (``BC2_CUDA_VAL_BATCH_SIZE=auto``) on CUDA for ``N <= 128``
 (``B=10`` on ``>= 48 GiB`` effective VRAM, ``B=5`` on ``< 48 GiB``, ``B=1`` above
@@ -16,11 +16,19 @@ and benchmarking.
 """
 from __future__ import annotations
 
+from bindcraft._engine import kernel_env
+from bindcraft._engine import cuda as cuda_engine
+from bindcraft import _gpu_memory
+from bindcraft._engine import metal as metal_engine
 from collections import OrderedDict
 from collections.abc import Callable, Sequence
+import contextlib
+import contextvars
+import ctypes
+import ctypes.util
 import hashlib
 import inspect
-import os
+import math
 import threading
 import time
 from typing import Any
@@ -29,20 +37,38 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-from bindcraft import _accel_cuda
-from bindcraft.protein import Protein, ProteinStates, StructurePrediction, StructurePredictions
+from bindcraft.protein import (
+    BINDER_ALONE,
+    Protein,
+    ProteinStates,
+    ResidueFlags,
+    StructurePrediction,
+    StructurePredictions,
+)
 
 ENV_VAL_BATCH_SIZE = "BC2_CUDA_VAL_BATCH_SIZE"
-ALLOWED_AUTO_BATCH_SIZES: tuple[int, ...] = (2, 4, 5, 10)
+ENV_VAL_COMPLEX_GT160_B = "BC2_CUDA_VAL_COMPLEX_GT160_B"
+ALLOWED_AUTO_BATCH_SIZES: tuple[int, ...] = (2, 3, 4, 5, 10)
+BINDER_ALONE_BUCKETS_SMALL_VRAM: tuple[int, ...] = (2, 3, 5)
+BINDER_ALONE_BUCKETS_LARGE_VRAM: tuple[int, ...] = (2, 3, 5, 10)
 _MAX_EXPLICIT_BATCH_SIZE = 16
 _CUDA_VMAP_PREDICT_CACHE_MAXSIZE = 16
+_CUDA_VAL_FREE_VRAM_SAFETY_FRACTION = 0.75
+_CUDA_VAL_RESERVED_HEADROOM_GIB = 1.5
+_DEFAULT_MONOMER_TEMPLATE_CACHE_MAX_ENTRIES = 8
+_MONOMER_PRECOMPUTER_CACHE_MAX_ENTRIES = 8
 _FALSE_VALUES = frozenset({"0", "false", "f", "no", "n", "off"})
 _FALLBACK_LOCK_INIT = threading.Lock()
+_MONOMER_PRECOMPUTER_LOCK = threading.Lock()
+_MONOMER_PRECOMPUTER_CACHE: OrderedDict[tuple, Callable] = OrderedDict()
+_ACTIVE_MONOMER_TEMPLATE_CACHE: contextvars.ContextVar[MonomerTemplateCache | None] = (
+    contextvars.ContextVar("tc2_cuda_monomer_template_cache", default=None)
+)
 
-# Predict arg order matches AlphaFoldDesignModel._compiled_complex_prediction (16 args, or 17 with tri_attn_kv_perm):
+# Predict arg order matches AlphaFoldDesignModel._compiled_complex_prediction (16 args, or 17/18 with tri_attn_kv_perm/static_embeds):
 #   (params, key, sequence, atoms, atom_mask, residue_index, asym_id, entity_id,
 #    interface_asym_id, seq_mask, flags, dropout, softmax_weight, one_hot_weight,
-#    temperature, logit_scale[, tri_attn_kv_perm])
+#    temperature, logit_scale[, tri_attn_kv_perm][, static_embeds])
 _PREDICT_STATIC_IN_AXES = (None, 0, 0, None, None, None, None, None, None, None, None, None, None, None, None, None)
 _PREDICT_DYNAMIC_SCALARS_IN_AXES = (None, 0, 0, None, None, None, None, None, None, None, None, None, 0, 0, 0, 0)
 _PREDICT_STATIC_KV_PERM_IN_AXES = _PREDICT_STATIC_IN_AXES + (None,)
@@ -75,11 +101,235 @@ def _unwrap_jit(fn: Callable) -> Callable:
 def _effective_vram_gib(vram_gib: float | None = None) -> float:
     if vram_gib is not None:
         val = float(vram_gib)
-        return val if val > 0.0 else 0.0
+        return val if (math.isfinite(val) and val > 0.0) else 0.0
     try:
-        return max(0.0, float(_accel_cuda.effective_cuda_vram_gib()))
+        val = float(_gpu_memory.effective_cuda_vram_gib())
+        return val if (math.isfinite(val) and val > 0.0) else 0.0
     except Exception:
         return 0.0
+
+
+def _query_cuda_mem_get_info() -> tuple[float, float] | None:
+    """Query ``(free_gib, total_gib)`` via ``cudaMemGetInfo`` (or driver ``cuMemGetInfo_v2``).
+
+    Returns ``None`` on any failure, non-zero status, invalid bounds, or non-finite value.
+    """
+    free_b = ctypes.c_size_t(0)
+    total_b = ctypes.c_size_t(0)
+    cudart_candidates: list[str] = []
+    found = ctypes.util.find_library("cudart")
+    if found:
+        cudart_candidates.append(found)
+    cudart_candidates.extend(("libcudart.so", "libcudart.so.13", "libcudart.so.12"))
+    for soname in cudart_candidates:
+        try:
+            rt = ctypes.CDLL(soname)
+            rt.cudaMemGetInfo.argtypes = [
+                ctypes.POINTER(ctypes.c_size_t),
+                ctypes.POINTER(ctypes.c_size_t),
+            ]
+            rt.cudaMemGetInfo.restype = ctypes.c_int
+            if rt.cudaMemGetInfo(ctypes.byref(free_b), ctypes.byref(total_b)) == 0:
+                fb = float(free_b.value)
+                tb = float(total_b.value)
+                if math.isfinite(fb) and math.isfinite(tb) and tb > 0.0 and 0.0 <= fb <= tb:
+                    return fb / float(1 << 30), tb / float(1 << 30)
+                return None
+        except Exception:
+            continue
+    try:
+        drv = ctypes.CDLL("libcuda.so.1")
+        drv.cuInit.argtypes = [ctypes.c_uint]
+        drv.cuInit.restype = ctypes.c_int
+        if drv.cuInit(0) != 0:
+            return None
+        drv.cuMemGetInfo_v2.argtypes = [
+            ctypes.POINTER(ctypes.c_size_t),
+            ctypes.POINTER(ctypes.c_size_t),
+        ]
+        drv.cuMemGetInfo_v2.restype = ctypes.c_int
+        if drv.cuMemGetInfo_v2(ctypes.byref(free_b), ctypes.byref(total_b)) == 0:
+            fb = float(free_b.value)
+            tb = float(total_b.value)
+            if math.isfinite(fb) and math.isfinite(tb) and tb > 0.0 and 0.0 <= fb <= tb:
+                return fb / float(1 << 30), tb / float(1 << 30)
+    except Exception:
+        pass
+    return None
+
+
+def live_cuda_free_vram_gib(
+    *,
+    query_mem_info: Callable[[], tuple[float, float] | None] | None = None,
+    allocator_stats: dict[str, Any] | None = None,
+    async_reserved_bytes: int | None = None,
+    allocator_name: str | None = None,
+) -> float | None:
+    """Return live free VRAM headroom in GiB via ``cudaMemGetInfo``, failing closed to ``None``.
+
+    Combines live ``cudaMemGetInfo`` with JAX allocator stats safely across both
+    preallocated BFC (``bytes_limit > 0``) and ``cuda_async`` (adding back only
+    reclaimable unused pool pages, never guessing from total card capacity).
+    Returns ``None`` whenever live telemetry fails or produces invalid/non-finite values.
+    """
+    mem_fn = _query_cuda_mem_get_info if query_mem_info is None else query_mem_info
+    try:
+        info = mem_fn()
+    except Exception:
+        return None
+    if info is None or len(info) != 2:
+        return None
+    try:
+        raw_free_gib = float(info[0])
+        total_gib = float(info[1])
+    except Exception:
+        return None
+    if (
+        not math.isfinite(raw_free_gib)
+        or not math.isfinite(total_gib)
+        or total_gib <= 0.0
+        or raw_free_gib < 0.0
+        or raw_free_gib > total_gib
+    ):
+        return None
+
+    stats: dict[str, Any] = {}
+    if allocator_stats is not None:
+        stats = dict(allocator_stats)
+    else:
+        try:
+            target_dev = _gpu_memory.target_device()
+            stats = dict((target_dev.memory_stats() if target_dev is not None else {}) or {})
+        except Exception:
+            stats = {}
+
+    if allocator_name is not None:
+        _ = allocator_name  # Retained for API compatibility; physical bound applies uniformly.
+    b_limit = int(stats.get("bytes_limit") or 0)
+    b_in_use = max(0, int(stats.get("bytes_in_use") or 0))
+    pool_bytes = max(0, int(stats.get("pool_bytes") or 0))
+
+    if async_reserved_bytes is None:
+        try:
+            reserved = max(0, int(_gpu_memory.cuda_default_mempool_reserved_bytes()))
+        except Exception:
+            reserved = 0
+    else:
+        reserved = max(0, int(async_reserved_bytes))
+
+    # Only credit already-allocated reusable pool bytes (never virtual bytes_limit).
+    # This handles preallocated BFC, non-preallocated BFC, and cuda_async uniformly
+    # without letting bytes_limit inflate a 0.125 GiB free reading to 20 GiB.
+    reclaim_gib = max(0.0, float(max(pool_bytes, reserved) - b_in_use) / float(1 << 30))
+    phys_avail = min(total_gib, raw_free_gib + reclaim_gib)
+    if b_limit > 0:
+        pool_free_gib = max(0.0, float(b_limit - b_in_use) / float(1 << 30))
+        val = min(pool_free_gib, phys_avail)
+    else:
+        val = phys_avail
+
+    if not math.isfinite(val) or val < 0.0:
+        return None
+    return val
+
+
+def _estimate_cuda_val_footprint_gib(
+    batch_size: int,
+    padded_len: int,
+    *,
+    is_monomer: bool = False,
+) -> float:
+    """Conservative peak incremental VRAM footprint estimate (GiB) for CUDA ``vmap`` validation."""
+    b = max(1, int(batch_size))
+    pl = max(1, int(padded_len))
+    if is_monomer:
+        return 0.5 + 0.12 * b * ((pl / 64.0) ** 2)
+    return 1.2 + 0.55 * b * ((pl / 192.0) ** 2)
+
+
+def select_binder_alone_bucket(
+    candidate_count: int,
+    *,
+    vram_gib: float = 0.0,
+    buckets: tuple[int, ...] | None = None,
+) -> int:
+    """Pick smallest survivor-matched ``binder_alone`` vmap bucket ``>= candidate_count``.
+
+    Uses ``{2, 3, 5, 10}`` on ``>= 48 GiB`` effective VRAM and ``{2, 3, 5}`` otherwise,
+    returning ``1`` for ``candidate_count < 2`` or unknown VRAM (when ``buckets`` is omitted).
+    """
+    n = int(candidate_count)
+    if n < 2:
+        return 1
+    if buckets is None:
+        if not math.isfinite(float(vram_gib)) or float(vram_gib) <= 0.0:
+            return 1
+        buckets = (
+            BINDER_ALONE_BUCKETS_LARGE_VRAM
+            if float(vram_gib) >= 48.0
+            else BINDER_ALONE_BUCKETS_SMALL_VRAM
+        )
+    ordered = sorted(int(b) for b in buckets if int(b) >= 2)
+    for b in ordered:
+        if b >= n:
+            return b
+    return ordered[-1] if ordered else 1
+
+
+def _admit_batch_width_for_free_vram(
+    requested_width: int,
+    padded_len: int | None,
+    *,
+    free_vram_gib: float | None,
+    is_monomer: bool = False,
+    buckets: tuple[int, ...] | None = None,
+) -> int:
+    """Clamp ``requested_width`` to fit live free VRAM with safety margin; fail closed to ``1``."""
+    req = max(1, int(requested_width))
+    if req <= 1:
+        return 1
+    if free_vram_gib is None:
+        return 1
+    try:
+        free_val = float(free_vram_gib)
+    except Exception:
+        return 1
+    if not math.isfinite(free_val) or free_val <= 0.0:
+        return 1
+    usable_gib = max(0.0, (free_val - _CUDA_VAL_RESERVED_HEADROOM_GIB) * _CUDA_VAL_FREE_VRAM_SAFETY_FRACTION)
+    if padded_len is None:
+        return req if usable_gib >= 2.0 else 1
+    pl = max(1, int(padded_len))
+    if buckets is not None:
+        candidates = sorted((int(b) for b in buckets if 2 <= int(b) <= req), reverse=True)
+    else:
+        candidates = sorted({req, *(b for b in ALLOWED_AUTO_BATCH_SIZES if 2 <= b < req)}, reverse=True)
+    for cand_b in candidates:
+        if _estimate_cuda_val_footprint_gib(cand_b, pl, is_monomer=is_monomer) <= usable_gib:
+            return cand_b
+    return 1
+
+
+def _is_binder_alone_call(
+    state_key: str | None,
+    protein_complexes: Sequence[dict[str, Protein]],
+) -> bool:
+    if state_key == BINDER_ALONE:
+        return True
+    if state_key is None and protein_complexes and all(len(comp) == 1 for comp in protein_complexes):
+        return True
+    return False
+
+
+def _complex_gt160_auto_b() -> int:
+    raw = kernel_env(ENV_VAL_COMPLEX_GT160_B, "").strip().lower()
+    if not raw or raw in _FALSE_VALUES:
+        return 1
+    try:
+        val = int(raw)
+    except ValueError:
+        return 1
+    return 1 if val <= 1 else min(4, val)
 
 
 def parse_cuda_val_batch_size(raw: str | None = None) -> int | str:
@@ -90,7 +340,7 @@ def parse_cuda_val_batch_size(raw: str | None = None) -> int | str:
       * ``'0'`` / ``'1'`` / ``'off'`` / ``'false'`` / ``'no'``: ``1`` (explicitly disabled)
       * Positive integer ``2..16``: explicit fixed static batch width (clamped to ``<= 16``)
     """
-    value = os.environ.get(ENV_VAL_BATCH_SIZE, "") if raw is None else raw
+    value = kernel_env(ENV_VAL_BATCH_SIZE, "") if raw is None else raw
     norm = str(value).strip().lower()
     if not norm or norm == "auto":
         return "auto"
@@ -111,15 +361,27 @@ def parse_cuda_val_batch_size(raw: str | None = None) -> int | str:
     return min(_MAX_EXPLICIT_BATCH_SIZE, parsed)
 
 
-def _auto_batch_width(padded_len: int | None, *, vram_gib: float) -> int:
-    """Pick calibrated static ``B_val`` per ``(VRAM, padded_len)`` tier from live sweeps.
+def _auto_batch_width(
+    padded_len: int | None,
+    *,
+    vram_gib: float,
+    candidate_count: int | None = None,
+    is_binder_alone: bool = False,
+) -> int:
+    """Pick calibrated static ``B_val`` per ``(VRAM, padded_len, state_kind)`` tier.
 
-    - ``N <= 128``: ``B=10`` on ``>= 48 GiB`` (2.94x speedup, +70 MiB), ``B=5`` on ``< 48 GiB`` (1.37x, +29 MiB).
-    - ``128 < N <= 160``: ``B=2`` on ``>= 16 GiB`` (6.2% win on VHH ``l=129 -> pad 160`` monomer).
-    - ``N > 160``: ``B=1`` on all cards (avoids vmap transpose/LayerNorm regression & compile penalty).
+    - ``binder_alone`` (``N <= 128``): survivor-matched buckets ``{2, 3, 5, 10}`` on
+      ``>= 48 GiB`` and ``{2, 3, 5}`` on ``< 48 GiB`` when ``candidate_count`` is provided.
+    - ``complex`` (``N <= 128``): ``B=10`` on ``>= 48 GiB``, ``B=5`` on ``< 48 GiB``.
+    - ``128 < N <= 160``: ``B=2`` on ``>= 16 GiB`` (only when ``cf-af2`` is not eligible).
+    - ``N > 160``: ``B=1`` by default (gated by ``BC2_CUDA_VAL_COMPLEX_GT160_B``).
     """
-    if vram_gib <= 0.0:
+    if not math.isfinite(float(vram_gib)) or vram_gib <= 0.0:
         return 1
+    if is_binder_alone and (padded_len is None or int(padded_len) <= 128):
+        if candidate_count is not None:
+            return select_binder_alone_bucket(candidate_count, vram_gib=vram_gib)
+        return 10 if vram_gib >= 48.0 else 5
     width = 10 if vram_gib >= 48.0 else 5
     if padded_len is None:
         return width
@@ -128,6 +390,9 @@ def _auto_batch_width(padded_len: int | None, *, vram_gib: float) -> int:
         return width
     if n <= 160 and vram_gib >= 16.0:
         return 2
+    gt160_b = _complex_gt160_auto_b()
+    if not is_binder_alone and n <= 256 and gt160_b >= 2 and vram_gib >= 24.0:
+        return gt160_b
     return 1
 
 
@@ -145,7 +410,7 @@ def cuda_val_chunk_size(
     mode = parse_cuda_val_batch_size(raw_mode)
     if isinstance(mode, int):
         return 1 if mode <= 1 else min(n_cands, mode)
-    on_cuda = _accel_cuda.is_cuda_backend() if is_cuda is None else bool(is_cuda)
+    on_cuda = cuda_engine.is_cuda_backend() if is_cuda is None else bool(is_cuda)
     if not on_cuda:
         return 1
     eff_gib = _effective_vram_gib(vram_gib)
@@ -159,15 +424,19 @@ def cuda_val_batch_size(
     is_cuda: bool | None = None,
     vram_gib: float | None = None,
     raw_mode: str | None = None,
+    is_binder_alone: bool = False,
+    free_vram_gib: float | None = None,
 ) -> int:
     """Return effective static per-state validation batch width ``B_val`` (``1`` = serial).
 
     Policy:
       * Unset / ``''`` / ``'auto'`` (default):
           - Non-CUDA backends: ``1``.
-          - CUDA with unknown VRAM: ``1`` (fail safe to serial).
-          - CUDA ``>=48 GiB``: ``B=10`` for ``N<=128``, ``B=1`` above.
-          - CUDA ``<48 GiB``: ``B=5`` for ``N<=128``, ``B=1`` above.
+          - CUDA with unknown or failed live VRAM telemetry: ``1`` (fail closed to serial).
+          - ``binder_alone`` (``N <= 128``): survivor-matched ``{2, 3, 5}`` (``{2, 3, 5, 10}``
+            on ``>= 48 GiB``), admitted against live free VRAM headroom.
+          - Complex: ``B=10``/``5`` for ``N <= 128``, ``B=2`` for ``129..160``, ``B=1`` above ``160``
+            (and ``cf-af2`` always takes priority when eligible).
       * Explicit ``'0'`` / ``'1'``: ``1`` (disabled).
       * Explicit integer ``2..16``: returned directly (clamped to ``[1, 16]``) on both CUDA and CPU.
     """
@@ -175,13 +444,57 @@ def cuda_val_batch_size(
     if n_cands < 2:
         return 1
     mode = parse_cuda_val_batch_size(raw_mode)
+    on_cuda = cuda_engine.is_cuda_backend() if is_cuda is None else bool(is_cuda)
     if isinstance(mode, int):
-        return 1 if mode <= 1 else mode
-    on_cuda = _accel_cuda.is_cuda_backend() if is_cuda is None else bool(is_cuda)
+        if mode <= 1:
+            return 1
+        if not on_cuda:
+            return mode
+        live_free_exp: float | None = free_vram_gib
+        if live_free_exp is None:
+            live_free_exp = live_cuda_free_vram_gib()
+            if live_free_exp is None:
+                return 1
+        return _admit_batch_width_for_free_vram(
+            mode,
+            padded_len,
+            free_vram_gib=live_free_exp,
+            is_monomer=is_binder_alone,
+        )
     if not on_cuda:
         return 1
+    live_free: float | None = free_vram_gib
+    if live_free is None:
+        live_free = live_cuda_free_vram_gib()
+        if live_free is None:
+            return 1
     eff_gib = _effective_vram_gib(vram_gib)
-    return _auto_batch_width(padded_len, vram_gib=eff_gib)
+    if eff_gib <= 0.0:
+        eff_gib = float(live_free)
+    width = _auto_batch_width(
+        padded_len,
+        vram_gib=eff_gib,
+        candidate_count=n_cands,
+        is_binder_alone=is_binder_alone,
+    )
+    if width <= 1:
+        return 1
+    buckets = (
+        (
+            BINDER_ALONE_BUCKETS_LARGE_VRAM
+            if eff_gib >= 48.0
+            else BINDER_ALONE_BUCKETS_SMALL_VRAM
+        )
+        if (is_binder_alone and (padded_len is None or int(padded_len) <= 128))
+        else None
+    )
+    return _admit_batch_width_for_free_vram(
+        width,
+        padded_len,
+        free_vram_gib=live_free,
+        is_monomer=is_binder_alone,
+        buckets=buckets,
+    )
 
 
 def supports_batched_validation(structure_predictor: Any) -> bool:
@@ -202,13 +515,14 @@ def build_vmapped_predict_fn(
     *,
     batch_dynamic_scalars: bool = False,
     has_tri_attn_kv_perm: bool = False,
+    has_static_embeds: bool = False,
+    has_native_trunk: bool = False,
 ) -> Callable:
     """Wrap a single-complex predict function into ``jax.jit(jax.vmap(...))``.
 
-    Shares frozen ``model_parameters``, templates, and static geometry/scalars
+    Shares frozen ``model_parameters``, templates, static geometry/scalars,
+    optional hoisted ``static_embeds``, and optional pre-packed ``native_trunk_slab``
     across ``B`` candidates while mapping ``key`` and ``sequence`` along axis 0.
-    When ``has_tri_attn_kv_perm`` is True, maps the trailing ``tri_attn_kv_perm``
-    argument as static (``None``).
     """
     inner = _unwrap_jit(predict_arrays_fn)
     if batch_dynamic_scalars:
@@ -223,6 +537,10 @@ def build_vmapped_predict_fn(
             if has_tri_attn_kv_perm
             else _PREDICT_STATIC_IN_AXES
         )
+    if has_static_embeds:
+        in_axes = in_axes + (None,)
+    if has_native_trunk:
+        in_axes = in_axes + (None,)
     return jax.jit(jax.vmap(inner, in_axes=in_axes))
 
 
@@ -309,8 +627,8 @@ def _maybe_reraise_cuda_graph_error(exc: BaseException) -> None:
 
 def _best_effort_trim_cuda_pool() -> None:
     try:
-        if _accel_cuda.is_cuda_backend():
-            _accel_cuda.trim_cuda_async_mempool()
+        if cuda_engine.is_cuda_backend():
+            _gpu_memory.trim_cuda_async_mempool()
     except Exception:
         pass
 
@@ -485,6 +803,14 @@ def _slice_batched_prediction_output(
     return StructurePrediction(protein_complex=predicted_complex, metrics=metrics)
 
 
+def _masked_template_sequence_np(arrs: dict[str, Any]) -> np.ndarray:
+    """Return candidate sequence masked to ``ResidueFlags.TEMPLATE`` residues only."""
+    flags_np = np.asarray(arrs["flags"], dtype=np.uint8)
+    tmpl_mask = (flags_np & int(ResidueFlags.TEMPLATE)) != 0
+    seq_np = np.asarray(arrs["sequence"])
+    return np.where(tmpl_mask[:, None], seq_np, np.zeros((), dtype=seq_np.dtype))
+
+
 def _group_compatible_prediction_entries(
     prepared: list[tuple[int, dict[str, Protein], tuple]],
     *,
@@ -496,14 +822,20 @@ def _group_compatible_prediction_entries(
 ) -> list[list[int]]:
     """Group candidate indices by ``(state_key, model_name, padded_len, sm90_layout, exact_template_content_signature)``.
 
-    Uses exact content equality (SHA-256 + array equality) rather than object identity
-    so copied identical templates batch together while distinct templates split cleanly.
+    Includes masked target sequence at ``ResidueFlags.TEMPLATE`` positions so
+    candidates with identical template coordinates/masks/shapes but distinct
+    template sequences can never share hoisted static template embeddings.
     """
     groups: list[list[int]] = []
     buckets: dict[tuple, list[int]] = {}
+    masked_tmpl_seqs: list[np.ndarray] = []
     for pos_idx, (orig_idx, _pcomp, meta) in enumerate(prepared):
         cnames, clens, tlens, res_cnt, pad_n, arrs = meta
-        content_sig = _template_content_signature(arrs)
+        masked_tseq = _masked_template_sequence_np(arrs)
+        masked_tmpl_seqs.append(masked_tseq)
+        hasher = hashlib.sha256(_template_content_signature(arrs).encode("ascii"))
+        _hash_named_array(hasher, "masked_tmpl_seq", masked_tseq)
+        content_sig = hasher.hexdigest()
         key_sig = _key_signature(keys[orig_idx]) if keys is not None else None
         prefix_flag = bool(contiguous_prefix_masks[pos_idx]) if contiguous_prefix_masks is not None else False
         kv_perm_flag = bool(tri_attn_kv_perm_flags[pos_idx]) if tri_attn_kv_perm_flags is not None else False
@@ -524,8 +856,12 @@ def _group_compatible_prediction_entries(
         )
         matched_group: int | None = None
         for g_idx in buckets.get(group_key, ()):
-            g_arrs = prepared[groups[g_idx][0]][2][5]
-            if all(_array_content_equal(g_arrs[k], arrs[k]) for k in _PACKED_TEMPLATE_KEYS):
+            g_pos = groups[g_idx][0]
+            g_arrs = prepared[g_pos][2][5]
+            if (
+                all(_array_content_equal(g_arrs[k], arrs[k]) for k in _PACKED_TEMPLATE_KEYS)
+                and _array_content_equal(masked_tmpl_seqs[g_pos], masked_tseq)
+            ):
                 matched_group = g_idx
                 break
         if matched_group is not None:
@@ -643,11 +979,20 @@ def _build_batched_shape_context(
     cyclic_offset_mode = getattr(model, "cyclic_offset_mode", None)
     bf16_pair_output = af_utils.bf16_pair_output_env_enabled()
     kernel_env_fn = getattr(model, "_cuda_kernel_env_identity", None)
-    kernel_env = kernel_env_fn() if callable(kernel_env_fn) else af2.AlphaFoldDesignModel._cuda_kernel_env_identity()
+    base_kernel_env = kernel_env_fn() if callable(kernel_env_fn) else af2.AlphaFoldDesignModel._cuda_kernel_env_identity()
+    monomer_env_sig = (
+        kernel_env("TC2_CUDA_MONOMER_TEMPLATE_HOIST", ""),
+        kernel_env("TC2_CUDA_MONOMER_SUBBATCH_ELIM", ""),
+        kernel_env("TC2_CUDA_MONOMER_FAST_SM", ""),
+        kernel_env("TC2_CUDA_MONOMER_NATIVE_TRUNK", ""),
+        kernel_env("TC2_CUDA_MONOMER_NATIVE_TRUNK_MIN_L", ""),
+        str(getattr(jax.config, "jax_default_matmul_precision", None)),
+    )
+    kernel_signature = (base_kernel_env, monomer_env_sig)
     use_cueq = getattr(model, "use_cueq", None)
     use_remat = getattr(model, "use_remat", None)
     scan_recycles = bool(
-        fast_kernels and is_validation and int(nr or 0) >= 2 and not af2._apple.is_metal_backend()
+        fast_kernels and is_validation and int(nr or 0) >= 2 and not metal_engine.is_metal_backend()
     )
     multi_chain_binders = tuple(getattr(model, "multi_chain_binders", ()))
     aab_sig = _amino_acid_bias_signature(getattr(model, "amino_acid_bias", None))
@@ -675,7 +1020,7 @@ def _build_batched_shape_context(
         "is_validation": is_validation,
         "cyclic_offset_mode": cyclic_offset_mode,
         "bf16_pair_output": bf16_pair_output,
-        "kernel_env": kernel_env,
+        "kernel_env": kernel_signature,
         "use_cueq": use_cueq,
         "use_remat": use_remat,
         "scan_recycles": scan_recycles,
@@ -714,6 +1059,532 @@ def _build_batched_shape_prefix(shape_ctx: dict[str, Any], padded_len: int) -> t
     )
 
 
+def _all_concrete_leaves(tree: Any) -> bool:
+    for leaf in jax.tree_util.tree_leaves(tree):
+        if isinstance(leaf, jax.core.Tracer):
+            return False
+        if not hasattr(leaf, "shape"):
+            return False
+    return True
+
+
+def _leaf_snapshot_matches(cached_leaves: tuple[Any, ...], current_leaves: tuple[Any, ...]) -> bool:
+    return len(cached_leaves) == len(current_leaves) and all(
+        a is b for a, b in zip(cached_leaves, current_leaves)
+    )
+
+
+def _hash_named_array(hasher: Any, label: str, arr: Any) -> None:
+    np_arr = np.ascontiguousarray(np.asarray(arr))
+    hasher.update(label.encode("ascii"))
+    hasher.update(b"\0")
+    hasher.update(str(np_arr.dtype).encode("ascii"))
+    hasher.update(b"\0")
+    hasher.update(repr(np_arr.shape).encode("ascii"))
+    hasher.update(b"\0")
+    hasher.update(np_arr.tobytes())
+    hasher.update(b"\0")
+
+
+class MonomerTemplateCache:
+    """Thread-safe bounded LRU cache for deterministic AF2-Monomer static embeddings.
+
+    Holds strong references to the immutable extracted template-parameter leaf
+    snapshot inside each bounded LRU entry so Python ``id()`` reuse after GC can
+    never produce a stale hit, and compares live leaves directly via ``is``.
+    """
+
+    def __init__(self, max_entries: int = _DEFAULT_MONOMER_TEMPLATE_CACHE_MAX_ENTRIES):
+        self.max_entries = max(1, int(max_entries))
+        self._lock = threading.Lock()
+        self._entries: OrderedDict[tuple, tuple[dict[str, Any], Any, tuple[Any, ...], Any]] = OrderedDict()
+        self.hits = 0
+        self.misses = 0
+
+    def get(
+        self,
+        key: tuple,
+        model_parameters: Any,
+        param_sig: Any,
+        *,
+        leaf_snapshot: tuple[Any, ...] | None = None,
+    ) -> dict[str, Any] | None:
+        cur_leaves = (
+            tuple(jax.tree_util.tree_leaves(model_parameters))
+            if leaf_snapshot is None
+            else leaf_snapshot
+        )
+        with self._lock:
+            entry = self._entries.get(key)
+            if entry is None:
+                return None
+            embeds, params_ref, cached_leaves, cached_param_sig = entry
+            if (
+                params_ref is not model_parameters
+                or cached_param_sig != param_sig
+                or not _leaf_snapshot_matches(cached_leaves, cur_leaves)
+            ):
+                self._entries.pop(key, None)
+                return None
+            self._entries.move_to_end(key)
+            self.hits += 1
+            return embeds
+
+    def put(
+        self,
+        key: tuple,
+        embeds: dict[str, Any],
+        model_parameters: Any,
+        param_sig: Any,
+        *,
+        leaf_snapshot: tuple[Any, ...] | None = None,
+    ) -> None:
+        snap = (
+            tuple(jax.tree_util.tree_leaves(model_parameters))
+            if leaf_snapshot is None
+            else leaf_snapshot
+        )
+        with self._lock:
+            self._entries[key] = (embeds, model_parameters, snap, param_sig)
+            self._entries.move_to_end(key)
+            self.misses += 1
+            while len(self._entries) > self.max_entries:
+                self._entries.popitem(last=False)
+
+    def clear(self) -> None:
+        with self._lock:
+            self._entries.clear()
+
+    def __len__(self) -> int:
+        with self._lock:
+            return len(self._entries)
+
+
+def active_monomer_template_cache() -> MonomerTemplateCache | None:
+    """Return the active context-local ``MonomerTemplateCache`` if any."""
+    return _ACTIVE_MONOMER_TEMPLATE_CACHE.get()
+
+
+@contextlib.contextmanager
+def monomer_template_cache_scope(
+    *,
+    clear_on_exit: bool = True,
+    max_entries: int = _DEFAULT_MONOMER_TEMPLATE_CACHE_MAX_ENTRIES,
+):
+    """Scope a bounded ``MonomerTemplateCache`` strictly via a context-local ``ContextVar``."""
+    existing = _ACTIVE_MONOMER_TEMPLATE_CACHE.get()
+    if existing is not None:
+        yield existing
+        return
+    cache = MonomerTemplateCache(max_entries=max_entries)
+    token = _ACTIVE_MONOMER_TEMPLATE_CACHE.set(cache)
+    try:
+        yield cache
+    finally:
+        if clear_on_exit:
+            cache.clear()
+        _ACTIVE_MONOMER_TEMPLATE_CACHE.reset(token)
+
+
+def _get_or_create_monomer_template_cache(model: Any) -> MonomerTemplateCache:
+    active = _ACTIVE_MONOMER_TEMPLATE_CACHE.get()
+    if active is not None:
+        return active
+    if hasattr(model, "__dict__"):
+        with _model_state_lock(model):
+            cache = model.__dict__.get("_tc2_cuda_monomer_template_cache")
+            if isinstance(cache, MonomerTemplateCache):
+                return cache
+            cache = MonomerTemplateCache(max_entries=_DEFAULT_MONOMER_TEMPLATE_CACHE_MAX_ENTRIES)
+            model.__dict__["_tc2_cuda_monomer_template_cache"] = cache
+            return cache
+    return MonomerTemplateCache(max_entries=_DEFAULT_MONOMER_TEMPLATE_CACHE_MAX_ENTRIES)
+
+
+def _get_monomer_precomputer(runner: Any) -> Callable:
+    from bindcraft.af.alphafold.model import modules as af_modules
+
+    evo_cfg = runner.config.model.embeddings_and_evoformer
+    gc = runner.config.model.global_config
+    key = (repr(evo_cfg.to_dict()), repr(gc.to_dict()), bool(jax.config.jax_enable_x64))
+    with _MONOMER_PRECOMPUTER_LOCK:
+        fn = _MONOMER_PRECOMPUTER_CACHE.get(key)
+        if fn is not None:
+            _MONOMER_PRECOMPUTER_CACHE.move_to_end(key)
+            return fn
+    compiled_fn = af_modules.build_monomer_static_embed_precomputer(evo_cfg, gc)
+    with _MONOMER_PRECOMPUTER_LOCK:
+        existing = _MONOMER_PRECOMPUTER_CACHE.get(key)
+        if existing is not None:
+            _MONOMER_PRECOMPUTER_CACHE.move_to_end(key)
+            return existing
+        _MONOMER_PRECOMPUTER_CACHE[key] = compiled_fn
+        _MONOMER_PRECOMPUTER_CACHE.move_to_end(key)
+        while len(_MONOMER_PRECOMPUTER_CACHE) > _MONOMER_PRECOMPUTER_CACHE_MAX_ENTRIES:
+            _MONOMER_PRECOMPUTER_CACHE.popitem(last=False)
+    return compiled_fn
+
+
+def _try_get_monomer_static_embeds(
+    model: Any,
+    model_name: str,
+    shape_ctx: dict[str, Any],
+    meta: tuple,
+    *,
+    contiguous_prefix_mask: bool,
+    tri_attn_kv_perm_enabled: bool,
+) -> dict[str, Any] | None:
+    """Compute or retrieve deterministic ``0-ULP`` hoisted AF2-Monomer static embeddings.
+
+    Returns ``None`` whenever hoisting is disabled or ineligible (multimer,
+    ``target_flexibility > 0``, active dropout, ``tri_attn_kv_perm``, ``rbg`` key,
+    ``TEMPLATE & DESIGN`` residue conflict, or missing runner/params hooks).
+    """
+    from bindcraft import af2
+    from bindcraft.af import accel
+    from bindcraft.af.alphafold.model import modules as af_modules
+
+    if not af_modules.monomer_template_hoist_enabled():
+        return None
+    if model_name not in model.model_families:
+        return None
+    if model.model_families[model_name][0] != "monomer":
+        return None
+    if not shape_ctx["fast_kernels"] or not accel.fast_kernels_enabled():
+        return None
+    tf_val = shape_ctx["target_flexibility"]
+    if tf_val is None:
+        tf_val = 0.0
+    if float(tf_val) != 0.0:
+        return None
+    if shape_ctx["effective_dropout"]:
+        return None
+    if tri_attn_kv_perm_enabled:
+        return None
+    if _is_rbg_key(shape_ctx["default_call_key"]):
+        return None
+    if not callable(getattr(model, "_alphafold_runner", None)):
+        return None
+    compiled_pred_fn = getattr(model, "_compiled_complex_prediction", None)
+    if not _callable_accepts_kwarg(compiled_pred_fn, "has_static_embeds"):
+        return None
+
+    cnames, clens, tlens, res_cnt, pad_n, arrs = meta
+    flags_np = np.asarray(arrs["flags"], dtype=np.uint8)
+    tmpl_mask_np = (flags_np & int(ResidueFlags.TEMPLATE)) != 0
+    design_mask_np = (flags_np & int(ResidueFlags.DESIGN)) != 0
+    if bool(np.any(tmpl_mask_np & design_mask_np)):
+        return None
+
+    params = model.model_parameters[model_name]
+    static_params = af_modules.extract_monomer_static_embed_params(params)
+    if not static_params or not _all_concrete_leaves(static_params):
+        return None
+    # Snapshot extracted template parameter leaves before precomputation so
+    # strong refs prevent id() reuse and concurrent mutation is detected.
+    static_leaf_snapshot = tuple(jax.tree_util.tree_leaves(static_params))
+
+    eff_sb = af2.resolve_subbatch_size(
+        pad_n,
+        shape_ctx["subbatch_cfg"],
+        fast_kernels=shape_ctx["fast_kernels"],
+        attention_backend=shape_ctx["eff_backend"],
+        is_inference=True,
+    )
+    runner = model._alphafold_runner(
+        shape_ctx["model_family"],
+        eff_sb,
+        shape_ctx["eff_backend"],
+        static_no_dropout=shape_ctx["static_no_dropout"],
+        contiguous_prefix_mask=contiguous_prefix_mask,
+        tri_attn_kv_perm_enabled=False,
+    )
+    evo_cfg = runner.config.model.embeddings_and_evoformer
+    gc = runner.config.model.global_config
+    if not (bool(evo_cfg.max_relative_feature) or bool(evo_cfg.template.enabled)):
+        return None
+
+    # Only include target sequence entries at TEMPLATE positions; DESIGN positions cannot
+    # affect template features because has_conflict was ruled out above.
+    seq_arr = arrs["sequence"]
+    tmpl_mask_j = jnp.asarray(tmpl_mask_np, dtype=seq_arr.dtype)[:, None]
+    masked_tmpl_seq = seq_arr * tmpl_mask_j
+    aatype = masked_tmpl_seq.argmax(-1).astype(jnp.int32)
+    offset = af2.cyclic_sequence_offsets(
+        arrs["residue_index"],
+        arrs["asym_id"],
+        arrs["flags"],
+        arrs["seq_mask"],
+        shape_ctx["cyclic_offset_mode"],
+    )
+    tmpl_feats = af2.target_template_features(
+        aatype,
+        arrs["atoms"],
+        arrs["atom_mask"],
+        arrs["flags"],
+        arrs["residue_index"],
+        0.0,
+    )
+    static_batch = {
+        "residue_index": arrs["residue_index"],
+        "offset": offset,
+        "seq_mask": arrs["seq_mask"],
+        "asym_id": arrs["asym_id"],
+        **tmpl_feats,
+    }
+
+    hasher = hashlib.sha256()
+    for field in ("atoms", "atom_mask", "flags", "residue_index", "asym_id", "entity_id", "seq_mask"):
+        _hash_named_array(hasher, field, arrs[field])
+    _hash_named_array(hasher, "offset", offset)
+    _hash_named_array(hasher, "masked_tmpl_seq", masked_tmpl_seq)
+    for tk in sorted(tmpl_feats):
+        _hash_named_array(hasher, tk, tmpl_feats[tk])
+    content_digest = hasher.hexdigest()
+
+    param_sig = shape_ctx["param_sig"]
+    matmul_prec = getattr(jax.config, "jax_default_matmul_precision", None)
+    cache_key = (
+        "monomer_static_embeds_v1",
+        model_name,
+        shape_ctx["model_family"],
+        param_sig,
+        content_digest,
+        cnames,
+        clens,
+        tlens,
+        int(res_cnt),
+        int(pad_n),
+        shape_ctx["cyclic_offset_mode"],
+        0.0,
+        bool(shape_ctx["large_complex_initialization"]),
+        int(shape_ctx["num_recycle"] or 0),
+        bool(shape_ctx["fast_kernels"]),
+        bool(shape_ctx["is_validation"]),
+        bool(shape_ctx["static_no_dropout"]),
+        bool(contiguous_prefix_mask),
+        False,
+        eff_sb,
+        shape_ctx["eff_backend"],
+        shape_ctx["use_cueq"],
+        shape_ctx["multi_chain_binders"],
+        bool(getattr(gc, "bfloat16", False)),
+        bool(getattr(gc, "bfloat16_output", False)),
+        bool(shape_ctx["bf16_pair_output"]),
+        bool(getattr(gc, "zero_init", True)),
+        bool(jax.config.jax_enable_x64),
+        str(matmul_prec),
+        shape_ctx["kernel_env"],
+    )
+
+    def _live_static_params_match() -> bool:
+        live_params = model.model_parameters.get(model_name)
+        live_param_sig = getattr(model, "_param_tree_sigs", {}).get(model_name)
+        if live_params is not params or live_param_sig != param_sig:
+            return False
+        live_static_leaves = tuple(
+            jax.tree_util.tree_leaves(af_modules.extract_monomer_static_embed_params(live_params))
+        )
+        return _leaf_snapshot_matches(static_leaf_snapshot, live_static_leaves)
+
+    cache = _get_or_create_monomer_template_cache(model)
+    cached = cache.get(cache_key, params, param_sig, leaf_snapshot=static_leaf_snapshot)
+    if cached is not None:
+        # Re-validate live parameter object and extracted leaves on cache hit too so
+        # a concurrent parameter swap between snapshot and hit cannot return stale embeds.
+        if not _live_static_params_match():
+            return None
+        return cached
+
+    precomputer = _get_monomer_precomputer(runner)
+    with accel.fast_kernels_context(shape_ctx["fast_kernels"]):
+        embeds = precomputer(static_params, static_batch)
+    embeds = {k: v for k, v in embeds.items() if v is not None}
+    if not embeds:
+        return None
+    # Re-validate live parameter object and extracted leaves before caching so
+    # a concurrent parameter swap during precomputation cannot poison the cache.
+    if not _live_static_params_match():
+        return None
+    cache.put(cache_key, embeds, params, param_sig, leaf_snapshot=static_leaf_snapshot)
+    return embeds
+
+
+def _try_get_monomer_static_embeds_oom_safe(
+    model: Any,
+    model_name: str,
+    shape_ctx: dict[str, Any],
+    meta: tuple,
+    *,
+    contiguous_prefix_mask: bool,
+    tri_attn_kv_perm_enabled: bool,
+) -> dict[str, Any] | None:
+    """Invoke ``_try_get_monomer_static_embeds`` recovering cleanly from OOM."""
+    try:
+        return _try_get_monomer_static_embeds(
+            model,
+            model_name,
+            shape_ctx,
+            meta,
+            contiguous_prefix_mask=contiguous_prefix_mask,
+            tri_attn_kv_perm_enabled=tri_attn_kv_perm_enabled,
+        )
+    except Exception as exc:
+        _maybe_reraise_cuda_graph_error(exc)
+        if not _is_oom_error(exc):
+            raise
+        _best_effort_trim_cuda_pool()
+        return None
+
+
+def _try_get_native_trunk_slab_oom_safe(
+    model: Any,
+    model_name: str,
+    shape_ctx: dict[str, Any],
+    padded_len: int,
+    *,
+    params_override: Any = None,
+    for_vmap: bool = False,
+) -> Any | None:
+    """Fetch pre-packed native CUDA T0 weight slab for validation, recovering cleanly from OOM.
+
+    When ``for_vmap=True``, monomer models intentionally return ``None`` because
+    ``tc2_trunk_evo_fwd_nosave`` lowers under ``vmap_method='sequential'`` and
+    serializes ``B`` candidates (which is slower than parallel batched JAX ``vmap``
+    at small ``L < 128``). Serial ``B=1`` validation (``for_vmap=False``) uses the
+    native T0 slab directly.
+    """
+    if not shape_ctx.get("fast_kernels", False):
+        return None
+    if for_vmap:
+        fams = getattr(model, "model_families", None)
+        if isinstance(fams, dict) and model_name in fams and fams[model_name][0] == "monomer":
+            return None
+    get_slab_fn = getattr(model, "_get_native_trunk_slab", None)
+    if not callable(get_slab_fn):
+        return None
+    compiled_pred_fn = getattr(model, "_compiled_complex_prediction", None)
+    if not _callable_accepts_kwarg(compiled_pred_fn, "has_native_trunk"):
+        return None
+    shapes = (("", ("padded",), (int(padded_len),)),) if int(padded_len) > 0 else ()
+    kwargs: dict[str, Any] = {"require_bwd": False, "complex_shapes": shapes}
+    if params_override is not None and _callable_accepts_kwarg(get_slab_fn, "params_override"):
+        kwargs["params_override"] = params_override
+    try:
+        return get_slab_fn(model_name, **kwargs)
+    except Exception as exc:
+        _maybe_reraise_cuda_graph_error(exc)
+        if not _is_oom_error(exc):
+            raise
+        _best_effort_trim_cuda_pool()
+        return None
+
+
+def _native_trunk_slab_sig(slab: Any) -> Any:
+    """Return a hashable pytree + leaf signature for a native trunk slab/bundle.
+
+    Includes the exact JAX ``PyTreeDef`` (which embeds ``_NativeTrunkSlab``
+    ``aux_data`` including ``_mxfp8_epoch``, ``stage_kind``, ``arch_id``,
+    ``num_blocks``, and ``_ext_owner``) and per-leaf shape/dtype/weak_type so
+    repacking an FP8 slab (``_mxfp8_epoch: 1 -> 2``) never collides in the
+    compiled vmap executable cache.
+    """
+    if slab is None:
+        return None
+    leaves, treedef = jax.tree_util.tree_flatten(slab)
+    leaf_sigs = tuple(
+        (
+            tuple(int(d) for d in getattr(leaf, "shape", ())),
+            str(getattr(leaf, "dtype", type(leaf))),
+            bool(getattr(getattr(leaf, "aval", leaf), "weak_type", False)),
+        )
+        if hasattr(leaf, "shape") and hasattr(leaf, "dtype")
+        else (type(leaf).__name__, repr(leaf))
+        for leaf in leaves
+    )
+    return (treedef, leaf_sigs)
+
+
+def _monomer_native_t0_prefers_serial(
+    model: Any,
+    model_name: str,
+    shape_ctx: dict[str, Any],
+    padded_len: int,
+    *,
+    params_override: Any = None,
+) -> bool:
+    """Return True iff monomer native T0 B=1 is eligible AND has a valid packable slab (L >= 128)."""
+    if not shape_ctx.get("fast_kernels", False) or int(padded_len) < 128:
+        return False
+    fams = getattr(model, "model_families", None)
+    if not (isinstance(fams, dict) and model_name in fams and fams[model_name][0] == "monomer"):
+        return False
+    elig_fn = getattr(model, "_native_trunk_model_eligible", None)
+    if not callable(elig_fn):
+        return False
+    try:
+        ok, _nb, _reason = elig_fn(
+            model_name,
+            require_bwd=False,
+            complex_shapes=(("", ("padded",), (int(padded_len),)),),
+        )
+    except Exception:
+        return False
+    if not ok:
+        return False
+    eff_params = params_override
+    if eff_params is None:
+        m_params = getattr(model, "model_parameters", None)
+        if isinstance(m_params, dict) and model_name in m_params:
+            eff_params = m_params[model_name]
+    slab = _try_get_native_trunk_slab_oom_safe(
+        model,
+        model_name,
+        shape_ctx,
+        int(padded_len),
+        params_override=eff_params,
+        for_vmap=False,
+    )
+    return slab is not None
+
+
+def _any_cfaf2_eligible_complex(
+    model: Any,
+    protein_complexes: Sequence[dict[str, Protein]],
+    model_name: str,
+    *,
+    softmax_weight: float,
+    one_hot_weight: float,
+) -> bool:
+    """Return True iff any complex in a validation batch is eligible for ``cf-af2``."""
+    if len(protein_complexes) < 2 or not bool(getattr(model, "is_validation", False)) or not bool(getattr(model, "fast_kernels", True)):
+        return False
+    from bindcraft import _cfaf2_validator
+
+    if not _cfaf2_validator.cfaf2_enabled(model_name):
+        return False
+    num_recycle = int(getattr(model, "num_recycle", 3) or 0)
+    dropout = bool(getattr(model, "dropout", False))
+    target_flexibility = float(getattr(model, "target_flexibility", 0.0) or 0.0)
+    large_complex_init = bool(getattr(model, "large_complex_initialization", False))
+    mcb = tuple(getattr(model, "multi_chain_binders", ()))
+    for comp in protein_complexes:
+        ok, _reason = _cfaf2_validator.can_route_complex_to_cfaf2(
+            comp,
+            model_name,
+            num_recycle=num_recycle,
+            dropout=dropout,
+            target_flexibility=target_flexibility,
+            large_complex_initialization=large_complex_init,
+            softmax_weight=softmax_weight,
+            one_hot_weight=one_hot_weight,
+            multi_chain_binders=mcb,
+        )
+        if ok:
+            return True
+    return False
+
+
 def _build_batched_shape_key(
     shape_ctx: dict[str, Any],
     ref_arrs: dict[str, Any],
@@ -722,6 +1593,9 @@ def _build_batched_shape_key(
     call_key: jax.Array,
     *,
     tri_attn_kv_perm_enabled: bool = False,
+    has_static_embeds: bool = False,
+    has_native_trunk: bool = False,
+    native_trunk_slab_sig: Any = None,
 ) -> tuple:
     arg_sig = (
         _array_sig(ref_arrs["sequence"]),
@@ -729,12 +1603,17 @@ def _build_batched_shape_key(
         shape_ctx["scalar_sigs"],
         _key_signature(call_key),
     )
-    # Keep prefix at [:19] and contiguous_prefix_mask as the trailing slot.
-    return _build_batched_shape_prefix(shape_ctx, padded_len) + (
+    # Keep prefix at [:19] and contiguous_prefix_mask at slot 21.
+    base = _build_batched_shape_prefix(shape_ctx, padded_len) + (
         arg_sig,
         bool(tri_attn_kv_perm_enabled),
         bool(contiguous_prefix_mask),
     )
+    if has_native_trunk:
+        return base + (bool(has_static_embeds), True, native_trunk_slab_sig)
+    if has_static_embeds:
+        return base + (True,)
+    return base
 
 
 def _get_or_compile_vmap_executable(
@@ -752,6 +1631,8 @@ def _get_or_compile_vmap_executable(
     *,
     compile_blocking: bool = True,
     tri_attn_kv_perm_enabled: bool = False,
+    has_static_embeds: bool = False,
+    has_native_trunk: bool = False,
 ) -> tuple[Callable | None, bool]:
     """Return ``(runnable, ready)`` under a per-``shape_key`` lock with LRU caching."""
     ctx = shape_ctx["ctx"]
@@ -781,11 +1662,20 @@ def _get_or_compile_vmap_executable(
         }
         if tri_attn_kv_perm_enabled:
             compile_kwargs["tri_attn_kv_perm_enabled"] = True
+        if has_static_embeds:
+            compile_kwargs["has_static_embeds"] = True
+        if has_native_trunk:
+            compile_kwargs["has_native_trunk"] = True
         single_fn = model._compiled_complex_prediction(model_name, pad_n, **compile_kwargs)
-        if tri_attn_kv_perm_enabled:
-            vmapped_fn = build_vmapped_predict_fn(
-                single_fn, batch_dynamic_scalars=False, has_tri_attn_kv_perm=True
-            )
+        if tri_attn_kv_perm_enabled or has_static_embeds or has_native_trunk:
+            vm_kwargs: dict[str, Any] = {
+                "batch_dynamic_scalars": False,
+                "has_tri_attn_kv_perm": tri_attn_kv_perm_enabled,
+                "has_static_embeds": has_static_embeds,
+            }
+            if has_native_trunk:
+                vm_kwargs["has_native_trunk"] = True
+            vmapped_fn = build_vmapped_predict_fn(single_fn, **vm_kwargs)
         else:
             vmapped_fn = build_vmapped_predict_fn(single_fn, batch_dynamic_scalars=False)
         if hasattr(vmapped_fn, "lower"):
@@ -921,11 +1811,29 @@ def compile_batched_prediction(
         return True
 
     with accel.fast_kernels_context(shape_ctx["fast_kernels"]):
-        _cnames, _clens, _tlens, _res_cnt, pad_n, ref_arrs = _prepare_padded_prediction_inputs(
-            model, protein_complex, model_name
-        )
+        meta = _prepare_padded_prediction_inputs(model, protein_complex, model_name)
+        _cnames, _clens, _tlens, _res_cnt, pad_n, ref_arrs = meta
         contiguous_prefix_mask, tri_attn_kv_perm = _resolve_sm90_tri_attn_layout(model, ref_arrs["seq_mask"])
         tri_attn_kv_perm_enabled = tri_attn_kv_perm is not None
+        static_embeds = _try_get_monomer_static_embeds_oom_safe(
+            model,
+            model_name,
+            shape_ctx,
+            meta,
+            contiguous_prefix_mask=contiguous_prefix_mask,
+            tri_attn_kv_perm_enabled=tri_attn_kv_perm_enabled,
+        )
+        has_static_embeds = static_embeds is not None
+        params = model.model_parameters[model_name]
+        native_trunk_slab = _try_get_native_trunk_slab_oom_safe(
+            model,
+            model_name,
+            shape_ctx,
+            pad_n,
+            params_override=params,
+            for_vmap=True,
+        )
+        has_native_trunk = native_trunk_slab is not None
         shape_key = _build_batched_shape_key(
             shape_ctx,
             ref_arrs,
@@ -933,13 +1841,15 @@ def compile_batched_prediction(
             contiguous_prefix_mask,
             call_key,
             tri_attn_kv_perm_enabled=tri_attn_kv_perm_enabled,
+            has_static_embeds=has_static_embeds,
+            has_native_trunk=has_native_trunk,
+            native_trunk_slab_sig=_native_trunk_slab_sig(native_trunk_slab),
         )
         with shape_ctx["ctx"]:
             shape_max_bs = model.__dict__.setdefault("_tc2_cuda_val_shape_max_bs", {})
             compile_bs = min(eff_bs, int(shape_max_bs.get(shape_key, eff_bs)))
         if compile_bs <= 1:
             return True
-        params = model.model_parameters[model_name]
         rest_args = (
             ref_arrs["atoms"],
             ref_arrs["atom_mask"],
@@ -957,6 +1867,10 @@ def compile_batched_prediction(
         )
         if tri_attn_kv_perm_enabled:
             rest_args = rest_args + (tri_attn_kv_perm,)
+        if has_static_embeds:
+            rest_args = rest_args + (static_embeds,)
+        if has_native_trunk:
+            rest_args = rest_args + (native_trunk_slab,)
         while compile_bs > 1:
             with shape_ctx["ctx"]:
                 shape_max_bs = model.__dict__.setdefault("_tc2_cuda_val_shape_max_bs", {})
@@ -984,6 +1898,8 @@ def compile_batched_prediction(
                     rest_args,
                     compile_blocking=compile_blocking,
                     tri_attn_kv_perm_enabled=tri_attn_kv_perm_enabled,
+                    has_static_embeds=has_static_embeds,
+                    has_native_trunk=has_native_trunk,
                 )
             except Exception as exc:
                 _maybe_reraise_cuda_graph_error(exc)
@@ -1083,6 +1999,105 @@ def _predict_single_complex_fallback(
             )
             if cf_pred is not None:
                 return cf_pred
+    if supports_batched_validation(model):
+        from bindcraft.af import accel
+        from bindcraft.af.alphafold.model import modules as af_modules
+
+        if af_modules.monomer_template_hoist_enabled() and model_name in model.model_families and model.model_families[model_name][0] == "monomer":
+            sc = _build_batched_shape_context(
+                model,
+                model_name,
+                dropout=dropout,
+                softmax_weight=softmax_weight,
+                one_hot_weight=one_hot_weight,
+                temperature=temperature,
+                logit_scale=logit_scale,
+                key=key,
+                compile_only_key=False,
+            )
+            eff_key = sc["default_call_key"] if key is None else key
+            with accel.fast_kernels_context(sc["fast_kernels"]):
+                meta = _prepare_padded_prediction_inputs(model, protein_complex, model_name)
+                cnames, clens, tlens, res_cnt, pad_n, arrs = meta
+                contiguous_prefix_mask, tri_attn_kv_perm = _resolve_sm90_tri_attn_layout(model, arrs["seq_mask"])
+                tri_attn_kv_perm_enabled = tri_attn_kv_perm is not None
+                static_embeds = _try_get_monomer_static_embeds_oom_safe(
+                    model,
+                    model_name,
+                    sc,
+                    meta,
+                    contiguous_prefix_mask=contiguous_prefix_mask,
+                    tri_attn_kv_perm_enabled=tri_attn_kv_perm_enabled,
+                )
+                if static_embeds is not None:
+                    params_snap = model.model_parameters[model_name]
+                    native_trunk_slab = _try_get_native_trunk_slab_oom_safe(
+                        model,
+                        model_name,
+                        sc,
+                        pad_n,
+                        params_override=params_snap,
+                    )
+                    has_native_trunk = native_trunk_slab is not None
+                    compile_kwargs: dict[str, Any] = {
+                        "num_recycle": sc["num_recycle"],
+                        "target_flexibility": sc["target_flexibility"],
+                        "large_complex_initialization": sc["large_complex_initialization"],
+                        "static_no_dropout": sc["static_no_dropout"],
+                        "subbatch_size": sc["subbatch_cfg"],
+                        "contiguous_prefix_mask": contiguous_prefix_mask,
+                        "has_static_embeds": True,
+                    }
+                    if has_native_trunk:
+                        compile_kwargs["has_native_trunk"] = True
+                    try:
+                        single_fn = model._compiled_complex_prediction(model_name, pad_n, **compile_kwargs)
+                        call_args = (
+                            params_snap,
+                            eff_key,
+                            arrs["sequence"],
+                            arrs["atoms"],
+                            arrs["atom_mask"],
+                            arrs["residue_index"],
+                            arrs["asym_id"],
+                            arrs["entity_id"],
+                            arrs["interface_asym_id"],
+                            arrs["seq_mask"],
+                            arrs["flags"],
+                            jnp.asarray(sc["effective_dropout"]),
+                            jnp.asarray(softmax_weight),
+                            jnp.asarray(one_hot_weight),
+                            jnp.asarray(temperature),
+                            jnp.asarray(logit_scale),
+                            static_embeds,
+                        )
+                        if has_native_trunk:
+                            call_args = call_args + (native_trunk_slab,)
+                        pos, mask, metrics = single_fn(*call_args)
+                    except Exception as exc:
+                        _maybe_reraise_cuda_graph_error(exc)
+                        if not _is_oom_error(exc):
+                            raise
+                        if has_native_trunk:
+                            inv_fn = getattr(model, "invalidate_native_trunk_slab_cache", None)
+                            if callable(inv_fn):
+                                inv_fn(model_name)
+                        _best_effort_trim_cuda_pool()
+                    else:
+                        return _slice_batched_prediction_output(
+                            protein_complex,
+                            cnames,
+                            clens,
+                            tlens,
+                            res_cnt,
+                            pos,
+                            mask,
+                            metrics,
+                            fast_kernels=sc["fast_kernels"],
+                            atoms=arrs["atoms"],
+                            atom_mask=arrs["atom_mask"],
+                            flags=arrs["flags"],
+                        )
     if key is not None:
         predict_complex_fn = getattr(model, "_predict_complex", None)
         if _callable_accepts_kwarg(predict_complex_fn, "key"):
@@ -1140,9 +2155,20 @@ def _predict_single_complex_fallback(
                 }
                 if tri_attn_kv_perm_enabled:
                     compile_kwargs["tri_attn_kv_perm_enabled"] = True
+                params_snap = model.model_parameters[model_name]
+                native_trunk_slab = _try_get_native_trunk_slab_oom_safe(
+                    model,
+                    model_name,
+                    {"fast_kernels": fast_kernels},
+                    pad_n,
+                    params_override=params_snap,
+                )
+                has_native_trunk = native_trunk_slab is not None
+                if has_native_trunk:
+                    compile_kwargs["has_native_trunk"] = True
                 single_fn = model._compiled_complex_prediction(model_name, pad_n, **compile_kwargs)
                 call_args = (
-                    model.model_parameters[model_name],
+                    params_snap,
                     key,
                     arrs["sequence"],
                     arrs["atoms"],
@@ -1161,6 +2187,8 @@ def _predict_single_complex_fallback(
                 )
                 if tri_attn_kv_perm_enabled:
                     call_args = call_args + (tri_attn_kv_perm,)
+                if has_native_trunk:
+                    call_args = call_args + (native_trunk_slab,)
                 pos, mask, metrics = single_fn(*call_args)
                 return _slice_batched_prediction_output(
                     protein_complex,
@@ -1256,17 +2284,75 @@ def _batched_predict_complexes(
             keys=keys,
         )
 
+    is_binder_alone = _is_binder_alone_call(state_key, protein_complexes)
+
+    # Protect cf-af2 unconditionally (both auto and explicit batch_size, and any multi-chain call).
+    if _any_cfaf2_eligible_complex(
+        model,
+        protein_complexes,
+        model_name,
+        softmax_weight=softmax_weight,
+        one_hot_weight=one_hot_weight,
+    ):
+        return _predict_serial_complexes(
+            model,
+            protein_complexes,
+            model_name,
+            softmax_weight,
+            one_hot_weight,
+            temperature,
+            logit_scale,
+            keys=keys,
+        )
+
     # Easy win: avoid packing and SHA-256 hashing all candidates when auto batch width is guaranteed to be 1.
-    # Call cuda_val_batch_size() once on min(padded_len) since auto width is monotonically non-increasing in length.
+    # Enforce fail-closed live-VRAM telemetry (cudaMemGetInfo) once per batch call on CUDA for BOTH auto and explicit widths.
     cached_vram_gib: float | None = None
+    cached_free_vram_gib: float | None = None
+    if cuda_engine.is_cuda_backend():
+        cached_free_vram_gib = live_cuda_free_vram_gib()
+        if cached_free_vram_gib is None:
+            return _predict_serial_complexes(
+                model,
+                protein_complexes,
+                model_name,
+                softmax_weight,
+                one_hot_weight,
+                temperature,
+                logit_scale,
+                keys=keys,
+            )
+        cached_vram_gib = _effective_vram_gib()
     if batch_size is None:
         cap_val = int(max_batch_cap) if (max_batch_cap is not None and int(max_batch_cap) >= 1) else _MAX_EXPLICIT_BATCH_SIZE
         min_pad_n = min((resolved_state_padded_length(model, comp) for comp in protein_complexes), default=None)
-        if _accel_cuda.is_cuda_backend():
-            cached_vram_gib = _effective_vram_gib()
-            top_auto_bs = cuda_val_batch_size(n_items, padded_len=min_pad_n, is_cuda=True, vram_gib=cached_vram_gib)
+        if min_pad_n is not None and _monomer_native_t0_prefers_serial(model, model_name, shape_ctx, min_pad_n):
+            return _predict_serial_complexes(
+                model,
+                protein_complexes,
+                model_name,
+                softmax_weight,
+                one_hot_weight,
+                temperature,
+                logit_scale,
+                keys=keys,
+            )
+        if cached_free_vram_gib is not None:
+            top_auto_bs = cuda_val_batch_size(
+                n_items,
+                padded_len=min_pad_n,
+                is_cuda=True,
+                vram_gib=cached_vram_gib,
+                is_binder_alone=is_binder_alone,
+                free_vram_gib=cached_free_vram_gib,
+            )
         else:
-            top_auto_bs = cuda_val_batch_size(n_items, padded_len=min_pad_n, is_cuda=False)
+            top_auto_bs = cuda_val_batch_size(
+                n_items,
+                padded_len=min_pad_n,
+                is_cuda=False,
+                is_binder_alone=is_binder_alone,
+            )
         if min(top_auto_bs, cap_val) <= 1:
             return _predict_serial_complexes(
                 model,
@@ -1328,6 +2414,8 @@ def _batched_predict_complexes(
             shape_key: tuple,
             contiguous_prefix_mask: bool = False,
             tri_attn_kv_perm: jax.Array | None = None,
+            static_embeds: dict[str, Any] | None = None,
+            native_trunk_slab: Any = None,
         ) -> None:
             real_count = len(chunk)
             if real_count == 0:
@@ -1347,6 +2435,8 @@ def _batched_predict_complexes(
                         shape_key,
                         contiguous_prefix_mask,
                         tri_attn_kv_perm,
+                        static_embeds,
+                        native_trunk_slab,
                     )
                 return
 
@@ -1356,6 +2446,8 @@ def _batched_predict_complexes(
             cnames, clens, tlens, res_cnt, pad_n, ref_arrs = ref_meta
             cache_key = (shape_key, eff_width)
             tri_attn_kv_perm_enabled = tri_attn_kv_perm is not None
+            has_static_embeds = static_embeds is not None
+            has_native_trunk = native_trunk_slab is not None
             seqs_batch = keys_batch = rest_args = runnable = None
             b_pos = b_mask = b_metrics = None
             chunk_outputs: list[tuple[int, StructurePrediction]] | None = None
@@ -1384,6 +2476,10 @@ def _batched_predict_complexes(
                 )
                 if tri_attn_kv_perm_enabled:
                     rest_args = rest_args + (tri_attn_kv_perm,)
+                if has_static_embeds:
+                    rest_args = rest_args + (static_embeds,)
+                if has_native_trunk:
+                    rest_args = rest_args + (native_trunk_slab,)
                 runnable, _ready = _get_or_compile_vmap_executable(
                     model,
                     model_name,
@@ -1398,6 +2494,8 @@ def _batched_predict_complexes(
                     rest_args,
                     compile_blocking=True,
                     tri_attn_kv_perm_enabled=tri_attn_kv_perm_enabled,
+                    has_static_embeds=has_static_embeds,
+                    has_native_trunk=has_native_trunk,
                 )
                 assert runnable is not None
                 b_pos, b_mask, b_metrics = runnable(params, keys_batch, seqs_batch, *rest_args)
@@ -1455,33 +2553,83 @@ def _batched_predict_complexes(
                 flush=True,
             )
             if next_width <= 1:
+                if has_native_trunk:
+                    inv_fn = getattr(model, "invalidate_native_trunk_slab_cache", None)
+                    if callable(inv_fn):
+                        inv_fn(model_name)
                 _run_serial_items(chunk)
             else:
+                retry_slab = native_trunk_slab
+                retry_shape_key = shape_key
+                if has_native_trunk:
+                    retry_slab = None
+                    inv_fn = getattr(model, "invalidate_native_trunk_slab_cache", None)
+                    if callable(inv_fn):
+                        inv_fn(model_name)
+                    retry_call_key = (
+                        keys[prepared[chunk[0]][0]] if keys is not None else default_call_key
+                    )
+                    assert retry_call_key is not None
+                    retry_shape_key = _build_batched_shape_key(
+                        shape_ctx,
+                        ref_arrs,
+                        pad_n,
+                        contiguous_prefix_mask,
+                        retry_call_key,
+                        tri_attn_kv_perm_enabled=tri_attn_kv_perm_enabled,
+                        has_static_embeds=has_static_embeds,
+                        has_native_trunk=False,
+                    )
                 for sub_start in range(0, real_count, next_width):
                     _run_chunk_with_oom_fallback(
                         chunk[sub_start : sub_start + next_width],
                         next_width,
-                        shape_key,
+                        retry_shape_key,
                         contiguous_prefix_mask,
                         tri_attn_kv_perm,
+                        static_embeds,
+                        retry_slab,
                     )
 
         for grp in groups:
             if len(grp) == 1:
                 _run_serial_items(grp)
                 continue
-            ref_arrs = prepared[grp[0]][2][5]
-            grp_pad_n = prepared[grp[0]][2][4]
+            ref_meta = prepared[grp[0]][2]
+            ref_arrs = ref_meta[5]
+            grp_pad_n = ref_meta[4]
             grp_contiguous_prefix_mask = bool(prefix_masks[grp[0]])
             grp_tri_attn_kv_perm = kv_perms[grp[0]]
             grp_tri_attn_kv_perm_enabled = grp_tri_attn_kv_perm is not None
             if batch_size is None:
-                if cached_vram_gib is not None:
-                    target_bs = cuda_val_batch_size(len(grp), padded_len=grp_pad_n, is_cuda=True, vram_gib=cached_vram_gib)
+                if _monomer_native_t0_prefers_serial(
+                    model, model_name, shape_ctx, grp_pad_n, params_override=params
+                ):
+                    target_bs = 1
+                elif cached_vram_gib is not None:
+                    target_bs = cuda_val_batch_size(
+                        len(grp),
+                        padded_len=grp_pad_n,
+                        is_cuda=True,
+                        vram_gib=cached_vram_gib,
+                        is_binder_alone=is_binder_alone,
+                        free_vram_gib=cached_free_vram_gib,
+                    )
                 else:
-                    target_bs = cuda_val_batch_size(len(grp), padded_len=grp_pad_n)
+                    target_bs = cuda_val_batch_size(
+                        len(grp),
+                        padded_len=grp_pad_n,
+                        is_binder_alone=is_binder_alone,
+                    )
             else:
                 target_bs = max(1, min(_MAX_EXPLICIT_BATCH_SIZE, int(batch_size)))
+                if cached_free_vram_gib is not None:
+                    target_bs = _admit_batch_width_for_free_vram(
+                        target_bs,
+                        grp_pad_n,
+                        free_vram_gib=cached_free_vram_gib,
+                        is_monomer=is_binder_alone,
+                    )
             if max_batch_cap is not None and int(max_batch_cap) >= 1:
                 target_bs = min(target_bs, int(max_batch_cap))
             if target_bs <= 1:
@@ -1492,6 +2640,24 @@ def _batched_predict_complexes(
             else:
                 assert default_call_key is not None
                 grp_call_key = default_call_key
+            grp_static_embeds = _try_get_monomer_static_embeds_oom_safe(
+                model,
+                model_name,
+                shape_ctx,
+                ref_meta,
+                contiguous_prefix_mask=grp_contiguous_prefix_mask,
+                tri_attn_kv_perm_enabled=grp_tri_attn_kv_perm_enabled,
+            )
+            grp_has_static_embeds = grp_static_embeds is not None
+            grp_native_trunk_slab = _try_get_native_trunk_slab_oom_safe(
+                model,
+                model_name,
+                shape_ctx,
+                grp_pad_n,
+                params_override=params,
+                for_vmap=True,
+            )
+            grp_has_native_trunk = grp_native_trunk_slab is not None
             shape_key = _build_batched_shape_key(
                 shape_ctx,
                 ref_arrs,
@@ -1499,6 +2665,9 @@ def _batched_predict_complexes(
                 grp_contiguous_prefix_mask,
                 grp_call_key,
                 tri_attn_kv_perm_enabled=grp_tri_attn_kv_perm_enabled,
+                has_static_embeds=grp_has_static_embeds,
+                has_native_trunk=grp_has_native_trunk,
+                native_trunk_slab_sig=_native_trunk_slab_sig(grp_native_trunk_slab),
             )
             pos = 0
             while pos < len(grp):
@@ -1511,7 +2680,13 @@ def _batched_predict_complexes(
                 chunk = grp[pos : pos + cur_bs]
                 pos += len(chunk)
                 _run_chunk_with_oom_fallback(
-                    chunk, cur_bs, shape_key, grp_contiguous_prefix_mask, grp_tri_attn_kv_perm
+                    chunk,
+                    cur_bs,
+                    shape_key,
+                    grp_contiguous_prefix_mask,
+                    grp_tri_attn_kv_perm,
+                    grp_static_embeds,
+                    grp_native_trunk_slab,
                 )
 
     if any(out is None for out in outputs):

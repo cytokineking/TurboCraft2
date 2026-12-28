@@ -1,6 +1,6 @@
 # Portions Copyright (c) 2026 Martin Pacesa, University of Zurich, and the BindCraft2 contributors (see LICENSES/BindCraft2-SAL.txt).
 # Modifications and additions Copyright (c) 2026 Ariax Bio, LLC (see LICENSE).
-# SPDX-License-Identifier: LicenseRef-BindCraft2-SAL AND LicenseRef-AriaxBio-SAL-1.0
+# SPDX-License-Identifier: LicenseRef-BindCraft2-SAL AND LicenseRef-AriaxBio-SAL-1.1
 import importlib.metadata
 import importlib.util
 import platform
@@ -76,7 +76,7 @@ def report(accelerator: str='', shipped_only: bool=False, check_backend: bool=Fa
     if check_backend and not (modules or extra_problems):
         if accelerator == 'metal':
             try:
-                from bindcraft._apple import verify_metal_backend
+                from bindcraft._engine.metal import verify_metal_backend
                 verify_metal_backend()
             except Exception as failure:
                 problems.append(f'backend check failed: {failure}')
@@ -112,6 +112,13 @@ def report(accelerator: str='', shipped_only: bool=False, check_backend: bool=Fa
                     raise RuntimeError(f'unexpected TPU probe result {result!r}')
             except Exception as failure:
                 problems.append(f'backend check failed: {failure}')
+    from bindcraft._engine import ariax_formers_available
+    engine_status = (
+        'installed (importable; native dispatch is hardware-verified at runtime)'
+        if ariax_formers_available()
+        else 'not installed (portable JAX fallback)'
+    )
+    print(f'ariax-formers: {engine_status}')
     for problem in problems:
         print(f'  {problem}', file=sys.stderr)
     for shadowed in shadowed_api_names():

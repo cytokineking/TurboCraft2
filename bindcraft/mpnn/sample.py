@@ -1,3 +1,6 @@
+# Portions Copyright (c) 2026 Martin Pacesa, University of Zurich, and the BindCraft2 contributors (see LICENSES/BindCraft2-SAL.txt).
+# Modifications and additions Copyright (c) 2026 Ariax Bio, LLC (see LICENSE).
+# SPDX-License-Identifier: LicenseRef-BindCraft2-SAL AND LicenseRef-AriaxBio-SAL-1.1
 import jax
 import jax.numpy as jnp
 import haiku as hk
@@ -103,3 +106,73 @@ class mpnn_sample:
     X = hk.scan(lambda x, xs: fwd(x, xs["t"], xs["key"]), X, XS)[0]
     
     return {"S":X["S"], "logits":X["logits"], "decoding_order":t}
+
+  def encode(self, I):
+    """Encode backbone/graph features once so multiple candidates can share encoder work."""
+    E, E_idx = self.features(I)
+    h_V = jnp.zeros((E.shape[0], E.shape[-1]), dtype=E.dtype)
+    h_E = self.W_e(E)
+    mask_attend = jnp.take_along_axis(I["mask"][:, None] * I["mask"][None, :], E_idx, 1)
+    for layer in self.encoder_layers:
+      h_V, h_E = layer(h_V, h_E, E_idx, I["mask"], mask_attend)
+    return {"h_V": h_V, "h_E": h_E, "E_idx": E_idx}
+
+  def decode_from_encoded(self, I, enc):
+    """Autoregressively decode one sequence reusing precomputed ``encode(I)`` tensors.
+
+    Preserves the exact Haiku RNG sequence, bias scaling, and tied Gumbel sampling
+    semantics of ``sample(I)``.
+    """
+    key = hk.next_rng_key()
+    L = I["mask"].shape[0]
+    temperature = I.get("temperature", 1.0)
+    h_V = enc["h_V"]
+    h_E = enc["h_E"]
+    E_idx = enc["E_idx"]
+
+    ar_mask = I.get("ar_mask", get_ar_mask(I["decoding_order"]))
+    mask_attend = jnp.take_along_axis(ar_mask, E_idx, 1)
+    mask_1D = I["mask"][:, None]
+    mask_bw = mask_1D * mask_attend
+    mask_fw = mask_1D * (1 - mask_attend)
+
+    h_EX_encoder = cat_neighbors_nodes(jnp.zeros_like(h_V), h_E, E_idx)
+    h_EXV_encoder = cat_neighbors_nodes(h_V, h_EX_encoder, E_idx)
+    h_EXV_encoder = mask_fw[..., None] * h_EXV_encoder
+
+    def fwd(x, t, key):
+      h_EXV_encoder_t = h_EXV_encoder[t]
+      E_idx_t         = E_idx[t]
+      mask_t          = I["mask"][t]
+      mask_bw_t       = mask_bw[t]
+      h_ES_t          = cat_neighbors_nodes(x["h_S"], h_E[t], E_idx_t)
+
+      for l, layer in enumerate(self.decoder_layers):
+        h_V_l = x["h_V"][l]
+        h_ESV_decoder_t = cat_neighbors_nodes(h_V_l, h_ES_t, E_idx_t)
+        h_ESV_t = mask_bw_t[..., None] * h_ESV_decoder_t + h_EXV_encoder_t
+        h_V_t = layer(h_V_l[t], h_ESV_t, mask_V=mask_t)
+        x["h_V"] = x["h_V"].at[l + 1, t].set(h_V_t)
+
+      logits_t = self.W_out(h_V_t)
+      x["logits"] = x["logits"].at[t].set(logits_t)
+
+      if "bias" in I: logits_t += I["bias"][t]
+      logits_t = logits_t.mean(0, keepdims=True) / temperature + jax.random.gumbel(key, (1, logits_t.shape[-1]))
+      S_t = jax.nn.one_hot(logits_t[..., :20].argmax(-1), 21)
+
+      x["h_S"] = x["h_S"].at[t].set(self.W_s(S_t))
+      x["S"]   = x["S"].at[t].set(S_t)
+      return x, None
+
+    X = {"h_S":    jnp.zeros_like(h_V),
+         "h_V":    jnp.array([h_V] + [jnp.zeros_like(h_V)] * len(self.decoder_layers)),
+         "S":      jnp.zeros((L, 21)),
+         "logits": jnp.zeros((L, 21))}
+
+    t = I["decoding_order"]
+    if t.ndim == 1: t = t[:, None]
+    XS = {"t": t, "key": jax.random.split(key, t.shape[0])}
+    X = hk.scan(lambda x, xs: fwd(x, xs["t"], xs["key"]), X, XS)[0]
+
+    return {"S": X["S"], "logits": X["logits"], "decoding_order": t}

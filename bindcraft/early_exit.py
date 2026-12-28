@@ -1,9 +1,10 @@
 # Portions Copyright (c) 2026 Martin Pacesa, University of Zurich, and the BindCraft2 contributors (see LICENSES/BindCraft2-SAL.txt).
 # Modifications and additions Copyright (c) 2026 Ariax Bio, LLC (see LICENSE).
-# SPDX-License-Identifier: LicenseRef-BindCraft2-SAL AND LicenseRef-AriaxBio-SAL-1.0
+# SPDX-License-Identifier: LicenseRef-BindCraft2-SAL AND LicenseRef-AriaxBio-SAL-1.1
 """Empirical early-exit trajectory pruning and shadow auditing for TurboCraft2."""
 from __future__ import annotations
 
+from bindcraft._engine import metal as metal_engine
 import json
 import math
 import os
@@ -23,7 +24,8 @@ EARLY_EXIT_POLICY_VERSION = 'v1'
 CALIBRATED_IPTM_FLOOR = 0.70
 SHADOW_LOG_FILENAME = 'early_exit_shadow.jsonl'
 
-_SHIPPED_SCAFFOLDS_DIR = Path(__file__).parent.parent / 'scaffolds'
+from bindcraft._engine import bundled_dir
+_SHIPPED_SCAFFOLDS_DIR = bundled_dir('scaffolds')
 _SHIPPED_SCAFFOLD_FILES = {
     'vhh': 'VHH.cif',
     'scfv': 'scFv.cif',
@@ -595,8 +597,7 @@ def extract_single_target_iptm(metrics: dict[str, float]) -> float | None:
 
 def should_evaluate_early_exit_synchronously() -> bool:
     """Return True on synchronous backends (Apple Silicon Metal) where 1-step pipeline lag wastes a full step."""
-    from bindcraft import _apple
-    return _apple.is_metal_backend()
+    return metal_engine.is_metal_backend()
 
 
 def extract_single_target_plddt(metrics: dict[str, float]) -> float | None:

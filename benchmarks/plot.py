@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.0
+# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
 """Deterministic pure-Python SVG & Markdown report generator from TurboCraft2 Epoch Ledgers.
 
 Generates light & dark publication-grade SVGs directly from

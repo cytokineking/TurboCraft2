@@ -47,7 +47,7 @@
       "started_utc": "2026-12-14T05:33:02.178328+00:00",
       "finished_utc": "2026-12-14T06:42:37.005714+00:00",
       "telemetry": {
-        "hostname": "vast-neon-rel-consumer-16gb",
+        "hostname": "rtx-5080-host-1",
         "os": "Linux-5.15.0-185-generic-x86_64-with-glibc2.39",
         "python": "3.12.3",
         "cpu_model": "AMD Ryzen 7 7700 8-Core Processor",
@@ -75,7 +75,7 @@
         "backend": "cuda",
         "gpu_index": 0,
         "gpu_name": "NVIDIA GeForce RTX 5080",
-        "gpu_uuid": "GPU-027c0491-9b81-84b7-5081-ed4002b849dd",
+        "gpu_uuid": "GPU-rtx-5080-host-1",
         "pci_bus_id": "00000000:01:00.0",
         "pci_device_id": "0x2C0210DE",
         "gpu_memory_total_mib": 16303.0,
@@ -90,7 +90,7 @@
         "max_sm_clock_mhz": 3090.0,
         "idle_sm_clock_mhz": 2610.0,
         "mig_mode": "[N/A]",
-        "pinned_cuda_visible_devices": "GPU-027c0491-9b81-84b7-5081-ed4002b849dd",
+        "pinned_cuda_visible_devices": "GPU-rtx-5080-host-1",
         "hardware_sku": "nvidia_geforce_rtx_5080_16gb_350w"
       },
       "preflight": {
@@ -7772,7 +7772,7 @@
       "started_utc": "2026-12-14T05:35:16.297666+00:00",
       "finished_utc": "2026-12-14T08:32:35.487534+00:00",
       "telemetry": {
-        "hostname": "vast-neon-rel-consumer-24gb",
+        "hostname": "rtx-4090-host-1",
         "os": "Linux-7.0.0-43-generic-x86_64-with-glibc2.39",
         "python": "3.12.3",
         "cpu_model": "AMD EPYC 7532 32-Core Processor",
@@ -7800,7 +7800,7 @@
         "backend": "cuda",
         "gpu_index": 0,
         "gpu_name": "NVIDIA GeForce RTX 4090",
-        "gpu_uuid": "GPU-86258c13-a2c5-41d7-01fb-4ccb3038fb64",
+        "gpu_uuid": "GPU-rtx-4090-host-1",
         "pci_bus_id": "00000000:E1:00.0",
         "pci_device_id": "0x268410DE",
         "gpu_memory_total_mib": 24564.0,
@@ -7815,7 +7815,7 @@
         "max_sm_clock_mhz": 3105.0,
         "idle_sm_clock_mhz": 2520.0,
         "mig_mode": "[N/A]",
-        "pinned_cuda_visible_devices": "GPU-86258c13-a2c5-41d7-01fb-4ccb3038fb64",
+        "pinned_cuda_visible_devices": "GPU-rtx-4090-host-1",
         "hardware_sku": "nvidia_geforce_rtx_4090_24gb_450w"
       },
       "preflight": {
@@ -18087,31 +18087,5 @@
     "v103_cold_vs_reload_self_paired": "7/7 (100% paired=true)",
     "effective_allocator_v102": "default",
     "effective_allocator_v103": "cuda_async"
-  },
-  "teardown_and_cost": {
-    "16gb_main": {
-      "instance_id": "65774412",
-      "gpu_name": "NVIDIA GeForce RTX 5080",
-      "memory_total_mib": 16303,
-      "driver_version": "580.95.05",
-      "dph_total": 0.2422,
-      "duration_min": 79.73,
-      "est_cost_usd": 0.3219,
-      "terminate_confirmed": true
-    },
-    "24gb_main": {
-      "instance_id": "65774930",
-      "gpu_name": "NVIDIA GeForce RTX 4090",
-      "memory_total_mib": 24564,
-      "driver_version": "595.99.02",
-      "dph_total": 0.4156,
-      "duration_min": 188.23,
-      "est_cost_usd": 1.3036,
-      "terminate_confirmed": true
-    },
-    "rejected_probes_usd": 0.1218,
-    "rejected_probes_count": 16,
-    "total_est_cost_usd": 1.7473,
-    "active_vast_instances_remaining": 0
   }
 }

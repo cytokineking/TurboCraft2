@@ -1,8 +1,8 @@
-# TurboCraft2 (v1.4.0) for any machine with an NVIDIA driver, x86-64 or aarch64. The jax cuda13 wheels
+# TurboCraft2 (v2.0.0) for any machine with an NVIDIA driver, x86-64 or aarch64. The jax cuda13 wheels
 # carry their own CUDA and cuDNN, so the base image is plain Ubuntu and one file builds both architectures.
 #
-#   docker buildx build --platform linux/amd64,linux/arm64 -t turbocraft2:1.4.0 -f containers/Dockerfile .
-#   docker run --gpus all -v "$PWD:/work" turbocraft2:1.4.0 design settings.json
+#   docker buildx build --platform linux/amd64,linux/arm64 -t turbocraft2:2.0.0 -f containers/Dockerfile .
+#   docker run --gpus all -v "$PWD:/work" turbocraft2:2.0.0 design settings.json
 #
 # Note: for native `--mol1` inside containers, either mount a pre-built `cf-af3` binary (`CF_AF3_BIN`)
 # and Mol-1 weight directory (`LOCALFOLD_WEIGHTS_DIR` / `~/.cache/localfold`), or build with
@@ -28,9 +28,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends python3 python3
     && rm -rf /var/lib/apt/lists/*
 ENV PIP_BREAK_SYSTEM_PACKAGES=1 PIP_NO_CACHE_DIR=1 PYTHONUNBUFFERED=1
 
-# Editable, like install.sh: the settings/ and scaffolds/ trees live at the repository root rather
-# than inside the package, and the runtime finds them relative to it, so the source tree has to stay
-# in place and on the import path -- a plain install would copy only the package and orphan them.
+# Editable, like install.sh, so /opt/bindcraft stays directly inspectable and patchable in place
+# (non-editable wheel installs also ship settings/ and scaffolds/ under share/turbocraft2/).
 COPY . /opt/bindcraft
 RUN python3 -m pip install -e "/opt/bindcraft[cuda13]"
 

@@ -1,5 +1,5 @@
 # Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.0
+# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
 """Host hardware telemetry, preflight gates, 4-cache hermetic isolation, and 50ms PID-scoped NVML polling."""
 from __future__ import annotations
 
@@ -73,6 +73,7 @@ POLLUTED_ENV_KEYS: tuple[str, ...] = (
 
 # Env prefixes stripped by make_hermetic_env unless explicitly passed via extra_env
 SANITIZED_ENV_PREFIXES: tuple[str, ...] = (
+    "AFM_",
     "BC2_",
     "TC2_",
     "JAX_",
@@ -82,6 +83,7 @@ SANITIZED_ENV_PREFIXES: tuple[str, ...] = (
 
 # Env prefixes recorded in Metal telemetry provenance snapshots
 METAL_PROVENANCE_ENV_PREFIXES: tuple[str, ...] = (
+    "AFM_",
     "METALJAX_",
     "MLX_",
     "TC2_METAL_",
@@ -99,17 +101,17 @@ _HEADER_TAIL_BYTES = 64 * 1024
 
 
 def snapshot_runtime_env(env: Mapping[str, str] | None = None) -> dict[str, str]:
-    """Capture sorted snapshot of LIBTPU_INIT_ARGS, XLA_FLAGS, and all BC2_*, TPU_*, JAX_*, and BINDCRAFT_* env vars."""
+    """Capture sorted snapshot of LIBTPU_INIT_ARGS, XLA_FLAGS, and all AFM_*, BC2_*, TPU_*, JAX_*, and BINDCRAFT_* env vars."""
     mapping = os.environ if env is None else env
     out: dict[str, str] = {}
     for k in sorted(mapping.keys()):
-        if k in ("LIBTPU_INIT_ARGS", "XLA_FLAGS") or k.startswith(("BC2_", "TPU_", "JAX_", "BINDCRAFT_")):
+        if k in ("LIBTPU_INIT_ARGS", "XLA_FLAGS") or k.startswith(("AFM_", "BC2_", "TPU_", "JAX_", "BINDCRAFT_")):
             out[k] = str(mapping[k])
     return out
 
 
 def collect_env_overrides(env: dict[str, str] | None = None) -> dict[str, str]:
-    """Return sorted active Metal/MLX/TC2_METAL environment overrides without mutating env."""
+    """Return sorted active AFM/Metal/MLX/TC2_METAL environment overrides without mutating env."""
     src = os.environ if env is None else env
     return {
         k: str(v)
@@ -229,13 +231,21 @@ def compute_checkpoint_fingerprint(
         return None
 
 
-def _metal_plugin_static_provenance(py_bin: str) -> dict[str, Any]:
+def _metal_plugin_static_provenance(
+    py_bin: str,
+    *,
+    plugin_path_override: str | None = None,
+) -> dict[str, Any]:
     """Locate and SHA-256 hash installed libmetal_pjrt_native.dylib WITHOUT initializing Metal."""
     out: dict[str, Any] = {
         "metal_plugin_path": None,
         "metal_plugin_sha256": None,
     }
-    override = os.environ.get("METALJAX_PLUGIN_PATH", "").strip()
+    override = (
+        plugin_path_override.strip()
+        if plugin_path_override is not None
+        else os.environ.get("METALJAX_PLUGIN_PATH", "").strip()
+    )
     cand_path: str | None = override if (override and os.path.isfile(override)) else None
     if cand_path is None:
         probe = _run_text([
@@ -371,8 +381,8 @@ def _git_provenance(repo_dir: str | None = None) -> dict[str, Any]:
 def _detect_tpu_marker() -> bool:
     """Return True if host exhibits Cloud TPU runtime markers (without initializing PJRT/JAX)."""
     try:
-        from bindcraft import _tpu
-        return bool(_tpu.tpu_requested())
+        from bindcraft._engine import tpu_requested
+        return bool(tpu_requested())
     except Exception:
         platforms = (os.environ.get("JAX_PLATFORMS") or os.environ.get("JAX_PLATFORM_NAME") or "").strip().lower()
         if platforms:
@@ -652,7 +662,7 @@ def collect_host_telemetry(
         "pkgs=['jax','jaxlib','libtpu','etils','gcsfs','jax-cuda13-plugin','jax-cuda13-pjrt','jax-cuda12-plugin',"
         "'cuequivariance','cuequivariance-jax','cuequivariance-ops-cu13','cuequivariance-ops-jax-cu13',"
         "'cuequivariance-ops-cu12','cuequivariance-ops-jax-cu12','triton','biotite','scipy','numpy',"
-        "'optax','dm-haiku','metaljax','nvidia-cudnn-cu13','nvidia-cublas-cu13','nvidia-cuda-nvrtc-cu13']; "
+        "'optax','dm-haiku','ariax-formers','metaljax','nvidia-cudnn-cu13','nvidia-cublas-cu13','nvidia-cuda-nvrtc-cu13']; "
         "out={}; "
         "\nfor p in pkgs:\n"
         "  try: out[p]=importlib.metadata.version(p)\n"
@@ -667,7 +677,12 @@ def collect_host_telemetry(
             info["packages"] = {}
     else:
         info["packages"] = {}
-    for pkg_key, out_key in (("jax", "jax_version"), ("jaxlib", "jaxlib_version"), ("libtpu", "libtpu_version")):
+    for pkg_key, out_key in (
+        ("jax", "jax_version"),
+        ("jaxlib", "jaxlib_version"),
+        ("libtpu", "libtpu_version"),
+        ("ariax-formers", "ariax_formers_version"),
+    ):
         if info["packages"].get(pkg_key):
             info[out_key] = info["packages"][pkg_key]
 
@@ -802,6 +817,40 @@ def check_host_preflight(telemetry: dict[str, Any], *, expected_epoch: str = "")
     return {"ok": len(issues) == 0, "issues": issues, "warnings": warnings_list}
 
 
+def verify_loaded_metal_plugin_sha256(
+    expected_plugin_path: str | None,
+    loaded_sha256: str | None,
+    loaded_path: str | None = None,
+) -> dict[str, Any]:
+    """Verify the actually loaded MetalJAX dylib matches `expected_plugin_path` by SHA-256.
+
+    Raises RuntimeError loudly on missing file, missing loaded digest, or SHA-256 mismatch.
+    """
+    if not expected_plugin_path:
+        return {"checked": False, "ok": True, "expected_path": None, "expected_sha256": None}
+    exp_real = os.path.realpath(expected_plugin_path)
+    if not os.path.isfile(exp_real):
+        raise RuntimeError(f"Expected METALJAX_PLUGIN_PATH does not exist: {exp_real!r}")
+    exp_sha = sha256_file(exp_real)
+    if not loaded_sha256:
+        raise RuntimeError(
+            f"Metal plugin SHA-256 unavailable inside worker; cannot confirm loaded dylib matches {exp_real} ({exp_sha})"
+        )
+    if str(loaded_sha256).lower() != exp_sha.lower():
+        raise RuntimeError(
+            f"Metal plugin SHA-256 mismatch! expected {exp_real} sha256={exp_sha}, "
+            f"but worker loaded {loaded_path or 'unknown'} sha256={loaded_sha256}"
+        )
+    return {
+        "checked": True,
+        "ok": True,
+        "expected_path": exp_real,
+        "expected_sha256": exp_sha,
+        "loaded_path": os.path.realpath(loaded_path) if loaded_path else None,
+        "loaded_sha256": str(loaded_sha256).lower(),
+    }
+
+
 def make_hermetic_env(
     *,
     repo_dir: str,
@@ -820,9 +869,12 @@ def make_hermetic_env(
 ) -> tuple[dict[str, str], dict[str, str]]:
     """Build a 4-cache hermetic subprocess environment with uniform persistent cache thresholds.
 
-    Explicitly clears LIBTPU_INIT_ARGS, XLA_FLAGS, BC2_*, BINDCRAFT_*, JAX_*, and non-topology
-    TPU_* knobs (preserving host TPU topology/visibility vars unless overridden via
-    `tpu_visible_chips` or `extra_env`), sets `BINDCRAFT_AF2_PARAMS` when `params_dir` is given
+    Explicitly clears LIBTPU_INIT_ARGS, XLA_FLAGS, AFM_*, BC2_*, TC2_*, BINDCRAFT_*, JAX_*,
+    METALJAX_*, MLX_*, and non-topology TPU_* knobs (preserving host TPU topology/visibility
+    vars unless overridden via `tpu_visible_chips` or `extra_env`). Note: ambient
+    `METALJAX_PLUGIN_PATH` is stripped for hermeticity; callers selecting a custom dylib MUST
+    pass it in `extra_env` and verify `loaded_sha256 == sha256(METALJAX_PLUGIN_PATH)` via
+    `verify_loaded_metal_plugin_sha256()`. Sets `BINDCRAFT_AF2_PARAMS` when `params_dir` is given
     (optionally failing fast if weights are missing/truncated), and sets uniform JAX persistent
     compilation cache thresholds.
     """
@@ -1218,7 +1270,7 @@ class GpuTelemetryMonitor:
 
         peak_phys_bytes = max(self.peak_phys_footprint_sampled_bytes, self.peak_phys_footprint_lifetime_bytes)
         pageouts_delta = (
-            max(0, self.macos_pageouts_after - self.macos_pageouts_before)
+            (self.macos_pageouts_after - self.macos_pageouts_before)
             if (self.macos_pageouts_before is not None and self.macos_pageouts_after is not None)
             else None
         )

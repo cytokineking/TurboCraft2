@@ -1,3 +1,6 @@
+# Portions Copyright (c) 2026 Martin Pacesa, University of Zurich, and the BindCraft2 contributors (see LICENSES/BindCraft2-SAL.txt).
+# Modifications and additions Copyright (c) 2026 Ariax Bio, LLC (see LICENSE).
+# SPDX-License-Identifier: LicenseRef-BindCraft2-SAL AND LicenseRef-AriaxBio-SAL-1.1
 import os
 import threading
 import time
@@ -159,6 +162,34 @@ def read_mpnn_checkpoint(path: str) -> tuple[dict[str, dict[str, np.ndarray]], i
 
 
 _TRUE_VALUES = frozenset({'1', 'true', 't', 'yes', 'y', 'on'})
+_FALSE_VALUES = frozenset({'0', 'false', 'f', 'no', 'n', 'off'})
+ENV_MPNN_SHARED_ENCODER = 'BC2_TPU_MPNN_SHARED_ENCODER'
+
+
+def mpnn_shared_encoder_enabled(*, env=None) -> bool:
+    """Return True when encoder-shared batched FP32 ProteinMPNN is enabled.
+
+    Default-ON on Cloud TPU (opt out with ``BC2_TPU_MPNN_SHARED_ENCODER=0``);
+    CUDA also reuses a deterministic, unmodified encoder by default.
+    """
+    mapping = os.environ if env is None else env
+    raw = str(mapping.get(ENV_MPNN_SHARED_ENCODER, '')).strip().lower()
+    if raw:
+        return raw not in _FALSE_VALUES
+    return True
+
+
+def _prng_supports_key_vmap(key: Array) -> bool:
+    """Return False for non-Threefry PRNG impls (e.g. rbg/unsafe_rbg) unsafe under outer key vmap."""
+    try:
+        if hasattr(jax.dtypes, 'prng_key') and jnp.issubdtype(key.dtype, jax.dtypes.prng_key) and hasattr(jax.random, 'key_impl'):
+            impl = jax.random.key_impl(key)
+            name = str(getattr(impl, 'name', impl)).lower()
+        else:
+            name = str(jax.config.jax_default_prng_impl).lower()
+    except Exception:
+        return False
+    return 'rbg' not in name
 
 
 def compile_logging_enabled() -> bool:
@@ -171,8 +202,8 @@ def expected_predicted_atoms_dtype(*, is_tpu: bool | None = None):
 
     Matches ``bindcraft/af2.py`` (``jnp.float32`` on TPU, ``jnp.float16`` otherwise).
     """
-    from bindcraft import _accel_tpu
-    on_tpu = _accel_tpu.is_tpu_backend() if is_tpu is None else bool(is_tpu)
+    from bindcraft._engine import tpu
+    on_tpu = tpu.is_tpu_backend() if is_tpu is None else bool(is_tpu)
     return jnp.dtype(jnp.float32 if on_tpu else jnp.float16)
 
 
@@ -181,8 +212,8 @@ def expected_mpnn_sequence_dtype(*, is_tpu: bool | None = None):
 
     On TPU, ProteinMPNN emits ``jnp.bfloat16``; on CUDA/Metal/CPU it emits ``jnp.float16``.
     """
-    from bindcraft import _accel_tpu
-    on_tpu = _accel_tpu.is_tpu_backend() if is_tpu is None else bool(is_tpu)
+    from bindcraft._engine import tpu
+    on_tpu = tpu.is_tpu_backend() if is_tpu is None else bool(is_tpu)
     return jnp.dtype(jnp.bfloat16 if on_tpu else jnp.float16)
 
 
@@ -228,36 +259,90 @@ class ProteinMPNNSequenceModel(ProteinPredictor):
         self.mpnn_config = {'num_letters': 21, 'node_features': 128, 'edge_features': 128, 'hidden_dim': 128, 'num_encoder_layers': 3, 'num_decoder_layers': 3, 'augment_eps': 0.0, 'k_neighbors': neighbor_count, 'dropout': 0.0}
         def sample_backbone_sequence(inputs: dict[str, Array]):
             return ProteinMPNN(**self.mpnn_config).sample(inputs)
+        def encode_backbone(inputs: dict[str, Array]):
+            return ProteinMPNN(**self.mpnn_config).encode(inputs)
+        def decode_backbone_from_encoded(inputs: dict[str, Array], enc: dict[str, Array]):
+            return ProteinMPNN(**self.mpnn_config).decode_from_encoded(inputs, enc)
         self.mpnn_sampler = hk.transform(sample_backbone_sequence)
+        self._default_sampler_apply = self.mpnn_sampler.apply
+        self.mpnn_encoder = hk.transform(encode_backbone)
+        self.mpnn_decoder = hk.transform(decode_backbone_from_encoded)
         self.prediction_compile_cache = CompiledModelCache(max_cache_size)
+        self._batch_encoded_cache = CompiledModelCache(max_cache_size)
         self._cache_lock = threading.Lock()
         self._compile_locks: dict[tuple, threading.Lock] = {}
         self._compiled_signatures: dict[tuple, Callable] = {}
 
-    def _compiled_complex_prediction(self, chain_lengths: tuple[int, ...], tied_residue_groups: tuple=()) -> Callable:
-        cache_key = chain_lengths, tied_residue_groups
+    def _finalize_decoded_candidate(
+        self,
+        mpnn_prediction: dict[str, Array],
+        resolved_ca_mask: Array,
+        fixed_residue_mask: Array,
+        sequence: Array,
+        seq_out_dtype,
+    ) -> tuple[Array, Array, Array]:
+        sampled_amino_acids = sequence_from_mpnn_alphabet(mpnn_prediction['S'])[..., :20].argmax(-1)
+        amino_acid_log_probabilities = jax.nn.log_softmax(sequence_from_mpnn_alphabet(mpnn_prediction['logits']), axis=-1)[..., :20]
+        redesigned_residue_mask = jnp.logical_not(fixed_residue_mask)
+        original_amino_acids = sequence.argmax(-1)
+        selected_amino_acids = jnp.where(redesigned_residue_mask, sampled_amino_acids, original_amino_acids)
+        residue_negative_log_likelihood = -jnp.take_along_axis(amino_acid_log_probabilities, selected_amino_acids[:, None], axis=-1)[:, 0]
+        sequence_negative_log_likelihood = (residue_negative_log_likelihood * resolved_ca_mask).sum() / (resolved_ca_mask.sum() + 1e-08)
+        recovered_residue_mask = (selected_amino_acids == original_amino_acids).astype(jnp.float32)
+        sequence_recovery = (recovered_residue_mask * resolved_ca_mask).sum() / (resolved_ca_mask.sum() + 1e-08)
+        updated_sequence = jax.nn.one_hot(selected_amino_acids, 20).astype(seq_out_dtype)
+        return updated_sequence, sequence_negative_log_likelihood, sequence_recovery
+
+    def _can_share_encoder(self) -> bool:
+        return (
+            self.mpnn_config.get('dropout', 0.0) == 0.0
+            and self.mpnn_config.get('augment_eps', 0.0) == 0.0
+            and self.mpnn_sampler.apply is getattr(self, '_default_sampler_apply', None)
+            and hasattr(ProteinMPNN, 'encode')
+            and hasattr(ProteinMPNN, 'decode_from_encoded')
+        )
+
+    def _compiled_complex_prediction(self, chain_lengths: tuple[int, ...], tied_residue_groups: tuple=(), *, shared_encoder: bool | None=None) -> Callable:
+        use_shared_encoder = (
+            mpnn_shared_encoder_enabled() if shared_encoder is None else bool(shared_encoder)
+        ) and self._can_share_encoder()
+        cache_key = chain_lengths, tied_residue_groups, use_shared_encoder
         with self._cache_lock:
             compiled_sequence_prediction = self.prediction_compile_cache.get(cache_key)
         if compiled_sequence_prediction is None:
-            chain_indices = residue_chain_ids(chain_lengths)
-            grouped_residues = jnp.asarray(tied_residue_groups, dtype=jnp.int32) if tied_residue_groups else None
+            # Materialize static topology arrays on host NumPy so cold-cache tracing
+            # inside jax.jit never captures an outer tracer in the cached callable.
+            chain_indices_np = np.concatenate([
+                np.full((int(cl),), ci, dtype=np.int32)
+                for ci, cl in enumerate(chain_lengths)
+            ])
+            chain_indices_np.setflags(write=False)
+            grouped_residues_np = np.asarray(tied_residue_groups, dtype=np.int32) if tied_residue_groups else None
+            if grouped_residues_np is not None:
+                grouped_residues_np.setflags(write=False)
             seq_out_dtype = expected_mpnn_sequence_dtype()
-            def predict_mpnn_sequence(model_parameters: Array, key: Array, atoms: Array, atom_mask: Array, residue_index: Array, sequence: Array, fixed_residue_mask: Array, temperature: Array):
-                resolved_ca_mask = has_resolved_atom(atom_mask, 'CA').astype(jnp.float32)
-                mpnn_inputs = proteinmpnn_input_features(atoms, resolved_ca_mask, residue_index, chain_indices, fixed_residue_mask, sequence, temperature, key, grouped_residues, self.redesigned_amino_acid_bias)
-                mpnn_prediction = self.mpnn_sampler.apply(model_parameters, key, mpnn_inputs)
-                sampled_amino_acids = sequence_from_mpnn_alphabet(mpnn_prediction['S'])[..., :20].argmax(-1)
-                amino_acid_log_probabilities = jax.nn.log_softmax(sequence_from_mpnn_alphabet(mpnn_prediction['logits']), axis=-1)[..., :20]
-                redesigned_residue_mask = jnp.logical_not(fixed_residue_mask)
-                original_amino_acids = sequence.argmax(-1)
-                selected_amino_acids = jnp.where(redesigned_residue_mask, sampled_amino_acids, original_amino_acids)
-                residue_negative_log_likelihood = -jnp.take_along_axis(amino_acid_log_probabilities, selected_amino_acids[:, None], axis=-1)[:, 0]
-                sequence_negative_log_likelihood = (residue_negative_log_likelihood * resolved_ca_mask).sum() / (resolved_ca_mask.sum() + 1e-08)
-                recovered_residue_mask = (selected_amino_acids == original_amino_acids).astype(jnp.float32)
-                sequence_recovery = (recovered_residue_mask * resolved_ca_mask).sum() / (resolved_ca_mask.sum() + 1e-08)
-                updated_sequence = jax.nn.one_hot(selected_amino_acids, 20).astype(seq_out_dtype)
-                return updated_sequence, sequence_negative_log_likelihood, sequence_recovery
-            compiled_sequence_prediction = jax.jit(jax.vmap(predict_mpnn_sequence, in_axes=(None, 0, None, None, None, None, None, None)))
+            if use_shared_encoder:
+                def predict_shared_encoder(model_parameters: Array, keys: Array, atoms: Array, atom_mask: Array, residue_index: Array, sequence: Array, fixed_residue_mask: Array, temperature: Array):
+                    chain_indices = jnp.asarray(chain_indices_np)
+                    grouped_residues = None if grouped_residues_np is None else jnp.asarray(grouped_residues_np)
+                    resolved_ca_mask = has_resolved_atom(atom_mask, 'CA').astype(jnp.float32)
+                    enc_inputs = proteinmpnn_input_features(atoms, resolved_ca_mask, residue_index, chain_indices, fixed_residue_mask, sequence, temperature, keys[0], grouped_residues, self.redesigned_amino_acid_bias)
+                    enc = self.mpnn_encoder.apply(model_parameters, keys[0], enc_inputs)
+                    def _decode_one(key: Array):
+                        mpnn_inputs = proteinmpnn_input_features(atoms, resolved_ca_mask, residue_index, chain_indices, fixed_residue_mask, sequence, temperature, key, grouped_residues, self.redesigned_amino_acid_bias)
+                        mpnn_prediction = self.mpnn_decoder.apply(model_parameters, key, mpnn_inputs, enc)
+                        return self._finalize_decoded_candidate(mpnn_prediction, resolved_ca_mask, fixed_residue_mask, sequence, seq_out_dtype)
+                    return jax.vmap(_decode_one)(keys)
+                compiled_sequence_prediction = jax.jit(predict_shared_encoder)
+            else:
+                def predict_mpnn_sequence(model_parameters: Array, key: Array, atoms: Array, atom_mask: Array, residue_index: Array, sequence: Array, fixed_residue_mask: Array, temperature: Array):
+                    chain_indices = jnp.asarray(chain_indices_np)
+                    grouped_residues = None if grouped_residues_np is None else jnp.asarray(grouped_residues_np)
+                    resolved_ca_mask = has_resolved_atom(atom_mask, 'CA').astype(jnp.float32)
+                    mpnn_inputs = proteinmpnn_input_features(atoms, resolved_ca_mask, residue_index, chain_indices, fixed_residue_mask, sequence, temperature, key, grouped_residues, self.redesigned_amino_acid_bias)
+                    mpnn_prediction = self.mpnn_sampler.apply(model_parameters, key, mpnn_inputs)
+                    return self._finalize_decoded_candidate(mpnn_prediction, resolved_ca_mask, fixed_residue_mask, sequence, seq_out_dtype)
+                compiled_sequence_prediction = jax.jit(jax.vmap(predict_mpnn_sequence, in_axes=(None, 0, None, None, None, None, None, None)))
             with self._cache_lock:
                 existing = self.prediction_compile_cache.get(cache_key)
                 if existing is not None:
@@ -265,6 +350,106 @@ class ProteinMPNNSequenceModel(ProteinPredictor):
                 else:
                     self.prediction_compile_cache.set(cache_key, compiled_sequence_prediction)
         return compiled_sequence_prediction
+
+    def _compiled_batch_encoded_fn(self, chain_lengths: tuple[int, ...], tied_residue_groups: tuple=()) -> Callable:
+        cache_key = chain_lengths, tied_residue_groups, 'batch_encoded'
+        with self._cache_lock:
+            compiled_fn = self._batch_encoded_cache.get(cache_key)
+        if compiled_fn is None:
+            # Materialize static topology arrays on host NumPy so cold-cache tracing
+            # inside jax.jit never captures an outer tracer in the cached callable.
+            chain_indices_np = np.concatenate([
+                np.full((int(cl),), ci, dtype=np.int32)
+                for ci, cl in enumerate(chain_lengths)
+            ])
+            chain_indices_np.setflags(write=False)
+            grouped_residues_np = np.asarray(tied_residue_groups, dtype=np.int32) if tied_residue_groups else None
+            if grouped_residues_np is not None:
+                grouped_residues_np.setflags(write=False)
+            seq_out_dtype = expected_mpnn_sequence_dtype()
+            def _one_slot(model_parameters: Array, slot_keys: Array, atoms: Array, atom_mask: Array, residue_index: Array, sequence: Array, fixed_residue_mask: Array, temperature: Array):
+                chain_indices = jnp.asarray(chain_indices_np)
+                grouped_residues = None if grouped_residues_np is None else jnp.asarray(grouped_residues_np)
+                resolved_ca_mask = has_resolved_atom(atom_mask, 'CA').astype(jnp.float32)
+                enc_inputs = proteinmpnn_input_features(atoms, resolved_ca_mask, residue_index, chain_indices, fixed_residue_mask, sequence, temperature, slot_keys[0], grouped_residues, self.redesigned_amino_acid_bias)
+                enc = self.mpnn_encoder.apply(model_parameters, slot_keys[0], enc_inputs)
+                def _decode_one(key: Array):
+                    mpnn_inputs = proteinmpnn_input_features(atoms, resolved_ca_mask, residue_index, chain_indices, fixed_residue_mask, sequence, temperature, key, grouped_residues, self.redesigned_amino_acid_bias)
+                    mpnn_prediction = self.mpnn_decoder.apply(model_parameters, key, mpnn_inputs, enc)
+                    return self._finalize_decoded_candidate(mpnn_prediction, resolved_ca_mask, fixed_residue_mask, sequence, seq_out_dtype)
+                return jax.vmap(_decode_one)(slot_keys)
+            compiled_fn = jax.jit(jax.vmap(_one_slot, in_axes=(None, 0, 0, 0, 0, 0, 0, None)))
+            with self._cache_lock:
+                existing = self._batch_encoded_cache.get(cache_key)
+                if existing is not None:
+                    compiled_fn = existing
+                else:
+                    self._batch_encoded_cache.set(cache_key, compiled_fn)
+        return compiled_fn
+
+    def sample_batch_encoded(
+        self,
+        atoms_batch: Array,
+        atom_mask_batch: Array,
+        residue_index_batch: Array,
+        sequence_batch: Array,
+        fixed_residue_mask_batch: Array,
+        keys_batch: Array,
+        *,
+        chain_lengths: tuple[int, ...],
+        tied_residue_groups: tuple=(),
+        temperature: Array | float | None=None,
+    ) -> tuple[Array, Array, Array]:
+        """Sample ``K`` candidates across ``B`` compatible slots, encoding each slot once.
+
+        ``keys_batch`` has shape ``(B, K, *key_shape)`` and all residue arrays have
+        leading slot dimension ``B``. Falls back cleanly to per-slot execution when
+        the active PRNG implementation is unsafe under outer key ``vmap`` (e.g.
+        ``rbg`` / ``unsafe_rbg``) or when ``BC2_TPU_MPNN_SHARED_ENCODER=0``.
+        """
+        # Cast to FP32 before either dispatch branch (matching _predict_complex)
+        # so FP16 one-hot sequences never overflow fixed-position bias into Inf/NaN.
+        sequence_batch = sequence_batch.astype(jnp.float32)
+        eff_temp = jnp.asarray(self.temperature if temperature is None else temperature)
+        num_slots = int(atoms_batch.shape[0])
+        if num_slots == 0:
+            raise ValueError('sample_batch_encoded requires at least 1 slot.')
+        if (
+            mpnn_shared_encoder_enabled()
+            and self._can_share_encoder()
+            and (num_slots == 1 or _prng_supports_key_vmap(keys_batch))
+        ):
+            fn = self._compiled_batch_encoded_fn(chain_lengths, tied_residue_groups)
+            return fn(
+                self.model_parameters,
+                keys_batch,
+                atoms_batch,
+                atom_mask_batch,
+                residue_index_batch,
+                sequence_batch,
+                fixed_residue_mask_batch,
+                eff_temp,
+            )
+        # Non-Threefry multi-slot or shared-encoder opt-out fallback: run each slot independently.
+        single_fn = self._compiled_complex_prediction(chain_lengths, tied_residue_groups, shared_encoder=False)
+        slot_outs = [
+            single_fn(
+                self.model_parameters,
+                keys_batch[i],
+                atoms_batch[i],
+                atom_mask_batch[i],
+                residue_index_batch[i],
+                sequence_batch[i],
+                fixed_residue_mask_batch[i],
+                eff_temp,
+            )
+            for i in range(num_slots)
+        ]
+        return (
+            jnp.stack([o[0] for o in slot_outs], axis=0),
+            jnp.stack([o[1] for o in slot_outs], axis=0),
+            jnp.stack([o[2] for o in slot_outs], axis=0),
+        )
 
     def _signature_lock(self, compile_sig: tuple) -> threading.Lock:
         with self._cache_lock:

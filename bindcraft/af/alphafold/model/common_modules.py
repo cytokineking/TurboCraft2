@@ -13,7 +13,7 @@
 # limitations under the License.
 #
 # Modifications Copyright (c) 2026 Ariax Bio, LLC.
-# SPDX-License-Identifier: Apache-2.0 AND LicenseRef-AriaxBio-SAL-1.0
+# SPDX-License-Identifier: Apache-2.0 AND LicenseRef-AriaxBio-SAL-1.1
 # Modified for TurboCraft2 (hardware-accelerated LayerNorm dispatch hook);
 # Ariax Bio, LLC modifications are governed by LICENSE; underlying
 # AlphaFold 2 code remains governed by the Apache License, Version 2.0 above.
@@ -163,8 +163,8 @@ class LayerNorm(hk.LayerNorm):
 
   def __call__(self, x: jnp.ndarray) -> jnp.ndarray:
     if 'prev' in (getattr(self, 'name', None) or ''):
-      from bindcraft import _accel_tpu
-      if _accel_tpu.tpu_needs_prev_layernorm_barrier():
+      from bindcraft._engine import tpu
+      if tpu.tpu_needs_prev_layernorm_barrier():
         x = jax.lax.optimization_barrier(x)
     from bindcraft.af import accel
     fast = accel.fast_layernorm_forward(self, x)
