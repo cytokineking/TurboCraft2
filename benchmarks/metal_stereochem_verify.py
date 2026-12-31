@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
+# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
 """Standalone raw-FP32 -> host-FP64 covalent stereochemistry verifier for Metal AF2.
 
 Captures `structure_module['final_atom_positions']` directly before `af2.py`

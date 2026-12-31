@@ -11,10 +11,10 @@ IMPORTANT — DUAL SOURCE-AVAILABLE LICENSING:
 Each component's license applies to the material it covers, and any use
 restricted by either license requires written authorization from each licensor
 whose restriction that use triggers:
-  - Ariax Bio, LLC additions & modifications -> `LICENSE` and `AGENTS.md`
-    (Ariax Bio Source-Available License 1.1, `LicenseRef-AriaxBio-SAL-1.1`,
-     including Section 9 AI agent and AI model provider policy in `AGENTS.md`;
-     commercial licensing: licensing@ariax.bio)
+  - Ariax Bio, LLC additions & modifications -> `LICENSE`, `AGENTS.md`, and `CLAUDE.md`
+    (Ariax Bio Source-Available License 1.2, `LicenseRef-AriaxBio-SAL-1.2`,
+     including Section 9 AI agent and AI model provider policy in `AGENTS.md`
+     and `CLAUDE.md`; commercial licensing: licensing@ariax.bio)
   - Upstream BindCraft2 codebase -> `LICENSES/BindCraft2-SAL.txt`
     (BindCraft2 Source-Available License (Hosting-Restricted),
      `LicenseRef-BindCraft2-SAL`, preserved verbatim)
@@ -23,12 +23,13 @@ whose restriction that use triggers:
 1. TurboCraft2 Additions & Modifications (Ariax Bio, LLC)
 ---------------------------------------------------------
 - Licensor / Copyright: Copyright (c) 2026 Ariax Bio, LLC
-- License: Ariax Bio Source-Available License 1.1
-  (`SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1`) — verbatim in `LICENSE`.
+- License: Ariax Bio Source-Available License 1.2
+  (`SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2`) — verbatim in `LICENSE`.
 - Commercial licensing inquiries: licensing@ariax.bio
-- Covered newly authored files (`LicenseRef-AriaxBio-SAL-1.1`):
-    - LICENSE (Ariax Bio Source-Available License 1.1)
-    - AGENTS.md (Section 9 AI agent and AI model provider policy)
+- Covered newly authored files (`LicenseRef-AriaxBio-SAL-1.2`):
+    - LICENSE (Ariax Bio Source-Available License 1.2)
+    - AGENTS.md, CLAUDE.md, .claude/settings.json, docs/AI_POLICY_RATIONALE.md
+      (Section 9 AI agent and AI model provider policy and default Claude guardrails)
     - NOTICE
     - bindcraft/_engine/__init__.py, bindcraft/_engine/cuda.py,
       bindcraft/_engine/metal.py, bindcraft/_engine/tpu.py
@@ -62,7 +63,7 @@ whose restriction that use triggers:
       ported from an earlier Ariax Bio BindCraft2-SAL revision: Ariax Bio, LLC
       contributions governed by LICENSE while any pre-existing BindCraft2-SAL
       terms at that revision remain unaffected)
-- Covered modified upstream files (`LicenseRef-BindCraft2-SAL AND LicenseRef-AriaxBio-SAL-1.1`
+- Covered modified upstream files (`LicenseRef-BindCraft2-SAL AND LicenseRef-AriaxBio-SAL-1.2`
   for source/scripts; upstream BindCraft2 content remains governed by
   `LICENSES/BindCraft2-SAL.txt` while Ariax Bio, LLC's additions and
   modifications are governed by `LICENSE`):
@@ -86,7 +87,7 @@ whose restriction that use triggers:
       bindcraft/target_schedule.py, bindcraft/trajectory.py,
       bindcraft/trajectory_output.py
     - Modified AlphaFold 2 files listed in Section 3 below
-      (`Apache-2.0 AND LicenseRef-AriaxBio-SAL-1.1`: Ariax Bio, LLC modifications
+      (`Apache-2.0 AND LicenseRef-AriaxBio-SAL-1.2`: Ariax Bio, LLC modifications
       are governed by `LICENSE`; underlying DeepMind code remains governed by
       Apache-2.0).
 

@@ -13,7 +13,7 @@
 # limitations under the License.
 #
 # Modifications Copyright (c) 2026 Ariax Bio, LLC.
-# SPDX-License-Identifier: Apache-2.0 AND LicenseRef-AriaxBio-SAL-1.1
+# SPDX-License-Identifier: Apache-2.0 AND LicenseRef-AriaxBio-SAL-1.2
 # Modified for TurboCraft2 (dead extra-MSA short-circuit); Ariax Bio, LLC
 # modifications are governed by LICENSE; underlying AlphaFold 2 code
 # remains governed by the Apache License, Version 2.0 above.

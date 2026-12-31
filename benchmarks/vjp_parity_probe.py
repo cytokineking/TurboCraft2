@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
+# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
 """Deterministic non-degenerate IEEE-FP32-oracle VJP parity probe for TurboCraft2.
 
 Compares TC2 fast-kernel candidates against an isolated stock IEEE-FP32 AlphaFold2

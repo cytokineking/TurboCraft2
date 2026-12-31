@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
+# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
 """Pure-Python SVG figure generator for TurboCraft2 v2.0.0 fidelity & quality validation.
 
 Renders matching light/dark 3-panel executive summary SVGs summarizing:

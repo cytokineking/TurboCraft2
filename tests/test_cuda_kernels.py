@@ -1,5 +1,5 @@
 # Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
+# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
 """CUDA kernel numerical parity, BF16 weight residency, selective remat, SM90 TriAttn, and kv_perm tests."""
 from __future__ import annotations
 

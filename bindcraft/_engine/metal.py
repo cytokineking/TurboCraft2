@@ -1,6 +1,6 @@
 # Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
-# Governed by the Ariax Bio Source-Available License 1.1 (see LICENSE).
+# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
+# Governed by the Ariax Bio Source-Available License 1.2 (see LICENSE).
 """Thin Metal adapter onto ariax_formers.af2 public Metal API (JAX-free at import time)."""
 
 from . import (

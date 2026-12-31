@@ -1,5 +1,5 @@
 # Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
+# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
 """CUDA memory budget policy, OOM ladder, finite-grad guard, rollback, and sequence-opt parity tests."""
 from __future__ import annotations
 

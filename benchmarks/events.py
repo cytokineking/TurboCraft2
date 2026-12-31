@@ -1,5 +1,5 @@
 # Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
+# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
 """Optional append-only benchmark diagnostics. No JAX dependency for reading.
 
 One JSON object per line. Identities are opaque labels or digests. Times are

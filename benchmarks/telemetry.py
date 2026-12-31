@@ -1,5 +1,5 @@
 # Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
+# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
 """Host hardware telemetry, preflight gates, 4-cache hermetic isolation, and 50ms PID-scoped NVML polling."""
 from __future__ import annotations
 

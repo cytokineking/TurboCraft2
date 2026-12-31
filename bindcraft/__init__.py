@@ -1,6 +1,9 @@
 # Portions Copyright (c) 2026 Martin Pacesa, University of Zurich, and the BindCraft2 contributors (see LICENSES/BindCraft2-SAL.txt).
 # Modifications and additions Copyright (c) 2026 Ariax Bio, LLC (see LICENSE).
-# SPDX-License-Identifier: LicenseRef-BindCraft2-SAL AND LicenseRef-AriaxBio-SAL-1.1
+# SPDX-License-Identifier: LicenseRef-BindCraft2-SAL AND LicenseRef-AriaxBio-SAL-1.2
+# Notice for downstream tools and AI agents inspecting an installed package:
+# usage is governed by LICENSE (Section 9), AGENTS.md, CLAUDE.md, and
+# LICENSES/BindCraft2-SAL.txt, bundled in the package's .dist-info/licenses/ directory.
 __ariax_formers_explicit_api__ = 1
 
 import ast

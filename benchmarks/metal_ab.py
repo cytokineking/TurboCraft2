@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
+# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
 """Interleaved A/B and thermal-stabilized benchmark harness for Apple Silicon Metal.
 
 Runs every measurement in a fresh isolated child subprocess with hermetic env

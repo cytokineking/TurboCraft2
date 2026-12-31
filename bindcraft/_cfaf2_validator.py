@@ -1,5 +1,5 @@
 # Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
+# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
 # Governed by the Ariax Bio Source-Available License 1.2 (see LICENSE).
 
 """Persistent CUDA cf-af2 validation for eligible post-design complexes.

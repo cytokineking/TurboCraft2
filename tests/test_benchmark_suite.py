@@ -1,5 +1,5 @@
 # Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
+# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
 """Behavioral tests for the TurboCraft2 Epoch-Ledger benchmark suite and SVG plot generator."""
 from __future__ import annotations
 

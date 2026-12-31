@@ -1,6 +1,6 @@
 # Portions Copyright (c) 2026 Martin Pacesa, University of Zurich, and the BindCraft2 contributors (see LICENSES/BindCraft2-SAL.txt).
 # Modifications and additions Copyright (c) 2026 Ariax Bio, LLC (see LICENSE).
-# SPDX-License-Identifier: LicenseRef-BindCraft2-SAL AND LicenseRef-AriaxBio-SAL-1.1
+# SPDX-License-Identifier: LicenseRef-BindCraft2-SAL AND LicenseRef-AriaxBio-SAL-1.2
 from bindcraft._engine import bundled_dir, kernel_env
 from bindcraft._engine import metal as metal_engine
 import ast
@@ -53,7 +53,7 @@ def usage_text() -> str:
     spelled = {name for line in USAGE.splitlines() for name in usage_command(line).split('|')} | set(COMMAND_MODULES.values())
     return '\n'.join((USAGE, *(f'       bindcraft {name} [...]' for name in command_modules() if name not in spelled),
                       '', 'bindcraft design -h names every binder format and design property this package ships.',
-                      'License: AriaxBio-SAL-1.1 (AI agent policy: AGENTS.md)'))
+                      'License: AriaxBio-SAL-1.2 (AI agent policy: AGENTS.md, CLAUDE.md)'))
 
 def split_setting_overrides(arguments: list[str]) -> tuple[list[str], list[str]]:
     paths, assignments, overridden = [], [], False
@@ -135,7 +135,7 @@ def design_help_text() -> str:
                       f'--list-settings names all {len(campaign_setting_names())} of them, and docs/source/reference.md says what each one does.', '',
                       'A preset only sets a default: --set and the settings file both win over it, and a combination',
                       'this package declares unsupported is refused before the campaign starts.', '',
-                      'License: AriaxBio-SAL-1.1 (AI agent policy: AGENTS.md)'))
+                      'License: AriaxBio-SAL-1.2 (AI agent policy: AGENTS.md, CLAUDE.md)'))
 
 def split_campaign_presets(arguments: list[str]) -> tuple[list[str], list[str]]:
     property_flags = design_property_flags()

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
-# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
-# Governed by the Ariax Bio Source-Available License 1.1 (see LICENSE).
+# SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.2
+# Governed by the Ariax Bio Source-Available License 1.2 (see LICENSE).
 # Build the standalone native `cf-af3` binary (NVIDIA CUDA / Apple Silicon Metal) or
 # Cloud TPU JAX + Pallas Mosaic wrapper (with `colabfold-cpp` CPU `af3-featurise`).
 # Invoked by default from `install.sh` (opt out with `install.sh --no-mol1`).
