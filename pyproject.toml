@@ -1,6 +1,6 @@
 [project]
 name = "turbocraft2"
-version = "2.0.0"
+version = "2.0.1"
 description = "TurboCraft2: independent CUDA + Cloud TPU + Apple Silicon accelerated fork derived from BindCraft2"
 license = "LicenseRef-AriaxBio-SAL-1.2"
 license-files = ["LICENSE", "AGENTS.md", "CLAUDE.md", "NOTICE", "LICENSES/*"]
