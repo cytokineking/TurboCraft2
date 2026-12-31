@@ -244,3 +244,15 @@ def test_scoring_interface_pdae_and_best_reachable_parity():
     got = best_reachable_ensemble(mp, 3, True, metric_names={"iptm"}, state_names={"complex"})
     assert list(got.keys()) == ["complex"] and list(got["complex"].metrics.keys()) == ["iptm"]
     np.testing.assert_allclose(np.asarray(got["complex"].metrics["iptm"]), np.float32((0.64 + 0.69 + 1.0) / 3.0), atol=1e-6)
+
+
+def test_design_residue_count_matches_single_pad_without_double_padding(monkeypatch):
+    target_115 = make_chain(115, (0, 0, 0), flags=int(ResidueFlags.TEMPLATE | ResidueFlags.SEQUENCE))
+    monkeypatch.setattr(protein_preparation, "prepare_targets", lambda *_a, **_kw: {"t": target_115})
+    assert protein_preparation.design_residue_count({"binder_lengths": [141, 141], "length_bucket_size": 16, "copies": 1}) == 256
+    assert protein_preparation.design_residue_count({"binder_lengths": [141, 141], "length_bucket_size": 32, "copies": 1}) == 256
+    # Multi-copy keeps per-copy padding matching af2.padded_prediction_complex.
+    assert protein_preparation.design_residue_count({"binder_lengths": [70, 70], "length_bucket_size": 32, "copies": 2}) == 320
+    # Monomer (no target) pads once.
+    monkeypatch.setattr(protein_preparation, "prepare_targets", lambda *_a, **_kw: {})
+    assert protein_preparation.design_residue_count({"binder_lengths": [141, 141], "length_bucket_size": 16, "copies": 1}) == 144

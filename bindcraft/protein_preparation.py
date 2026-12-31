@@ -176,7 +176,12 @@ def design_residue_count(settings: dict) -> int:
             )
         return sum(len(p) for p in padded_prediction_complex(binder_chains, bucket_size, 0).values())
     else:
-        binder_length = padded_prediction_length(max(design_settings.binder.lengths), bucket_size) * design_settings.binder.copies
+        max_binder_length = max(design_settings.binder.lengths)
+        binder_length = (
+            max_binder_length
+            if design_settings.binder.copies == 1
+            else padded_prediction_length(max_binder_length, bucket_size) * design_settings.binder.copies
+        )
     max_target_length = target_pad_length or max(target_lengths, default=0)
     return padded_prediction_length(max_target_length + binder_length, bucket_size)
 

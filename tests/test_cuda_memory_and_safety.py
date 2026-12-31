@@ -450,3 +450,165 @@ def test_fit_widest_shard_cuda_oom_two_tier_reclaim(monkeypatch):
     monkeypatch.delenv("XLA_PYTHON_CLIENT_MEM_FRACTION", raising=False)
     monkeypatch.delenv("XLA_CLIENT_MEM_FRACTION", raising=False)
     assert _gpu_memory.effective_cuda_vram_gib() == pytest.approx(24.0, abs=0.05)
+
+
+def test_fit_widest_shard_native_cuda_trunk_optimizations(monkeypatch):
+    """Native CUDA trunk collapses ladder, reclaims idle VRAM without recompile, skips chunked at L<=256, and resets prev_estimate_bytes after ext-tape release."""
+    import threading
+    from collections import OrderedDict
+    from bindcraft import _cfaf2_validator, _gpu_memory, af2 as af2_mod
+    from bindcraft._engine import cuda as cuda_engine
+
+    class _FakeExec:
+        def __init__(self, temp_bytes: int):
+            self._temp_bytes = temp_bytes
+
+        def memory_analysis(self):
+            return SimpleNamespace(temp_size_in_bytes=self._temp_bytes, argument_size_in_bytes=0, output_size_in_bytes=0)
+
+        def as_text(self):
+            return ""
+
+    def _make_model(compile_fn, *, native_eligible: bool, ladder=(None, 256, 128, 64, 32)):
+        m = af2_mod.AlphaFoldDesignModel.__new__(af2_mod.AlphaFoldDesignModel)
+        m._state_lock = threading.RLock()
+        m._tls = threading.local()
+        m.fast_kernels = True
+        m.use_remat = True
+        m.attention_backend = "cudnn"
+        m.requested_attention_backend = "cudnn"
+        m.subbatch_size = "auto"
+        m.model_families = {"model_1_multimer_v3": ("multimer",)}
+        m._param_tree_bytes = {"model_1_multimer_v3": 1e8}
+        m.tpu_kernel_config = ()
+        m.gradient_compile_cache = af2_mod._GradientCompileCache(4, on_evict=m._invalidate_grad_compile_key)
+        m._compiled_grad_exec_keys = af2_mod.CompiledModelCache(8)
+        m._grad_fence_tokens = {}
+        m.executed_lengths = set()
+        m._prepared_grad_dispatches = OrderedDict()
+        m._prepared_native_calls = OrderedDict()
+        m.shape_attention_backend = {}
+        m.shape_subbatch_size = {}
+        m._shape_tri_attn_override = {}
+        m._shape_tpu_remat_override = {}
+        m.subbatch_ladder = lambda _n, _b: ladder
+        m._effective_tpu_remat_policy = lambda _o=None: "auto"
+        m._retry_cuda_full_remat = lambda _m, _s: False
+        m._native_trunk_model_eligible = lambda *_a, **_kw: (native_eligible, 48, "ok" if native_eligible else "off")
+        m._compiled_sequence_gradients = compile_fn
+        return m
+
+    monkeypatch.setattr(cuda_engine, "is_cuda_backend", lambda: True)
+    monkeypatch.setattr(af2_mod.metal_engine, "is_metal_backend", lambda: False)
+    monkeypatch.setattr(af2_mod, "_default_backend_is_tpu_fail_closed", lambda: False)
+    monkeypatch.setattr(af2_mod, "_fits_monkeypatched", lambda: False)
+
+    # Case 1: Native CUDA trunk collapses ladder, shuts down cf-af2 + trims on budget rejection, and re-admits ALREADY-compiled executable with zero recompile.
+    state = {"compiles": [], "cfaf2": 0, "trims": 0, "admit_calls": 0}
+
+    def _compile_case1(_m, _cs, _rs, _l, backend, sb, **_kw):
+        def _do_compile():
+            state["compiles"].append((backend, sb))
+            return _FakeExec(8 << 30)
+        return SimpleNamespace(lower=lambda *_a: SimpleNamespace(compile=_do_compile))
+
+    def _make_adm(status: str, est: int, budget: int, reason: str):
+        return af2_mod.AdmissionDecision(
+            status=status,
+            metric="claimed_bytes",
+            estimate_bytes=est,
+            budget_bytes=budget,
+            threshold_bytes=budget,
+            reported_peak_bytes=None,
+            claimed_bytes=est,
+            io_floor_bytes=0,
+            peak_plausible=None,
+            overlap_bytes=0,
+            extra_resident_bytes=0,
+            headroom_bytes=budget - est,
+            reason=reason,
+        )
+
+    def _fake_admit_case1(_exe, **_kw):
+        state["admit_calls"] += 1
+        fits = state["admit_calls"] >= 2
+        adm = _make_adm(
+            "admitted" if fits else "rejected_over_budget",
+            8 << 30,
+            (10 << 30) if fits else (6 << 30),
+            "ok" if fits else "over_budget",
+        )
+        return adm, fits
+
+    monkeypatch.setattr(af2_mod, "_admit_executable", _fake_admit_case1)
+    monkeypatch.setattr(_cfaf2_validator, "shutdown_all_servers", lambda: (state.__setitem__("cfaf2", state["cfaf2"] + 1) or 1))
+    monkeypatch.setattr(_gpu_memory, "cuda_default_mempool_reserved_bytes", lambda: 0)
+    monkeypatch.setattr(_gpu_memory, "trim_cuda_async_mempool", lambda _n=0: (state.__setitem__("trims", state["trims"] + 1) or True))
+
+    m1 = _make_model(_compile_case1, native_eligible=True)
+    _, rec1 = m1._fit_widest_shard("model_1_multimer_v3", (), (), {}, (), ("sig",), "cudnn", 256, 256, allow_ext_tape_release=True)
+    assert state["compiles"] == [("cudnn", None)]  # collapsed ladder, zero recompile
+    assert state["cfaf2"] == 1 and state["trims"] == 1 and state["admit_calls"] == 2
+    assert rec1.admission_status == "admitted"
+    events1 = [ev.get("event") for ev in rec1.fallback_history]
+    assert "memory_budget_cuda_idle_reclaim" in events1
+    assert "selected_after_idle_reclaim" in events1
+
+    # Case 2: Native CUDA trunk at L=256 with allow_ext_tape_release=False must NOT shut down cf-af2 and must NOT recurse to 'chunked'.
+    state2 = {"compiles": [], "cfaf2": 0, "trims": 0}
+
+    def _compile_case2(_m, _cs, _rs, _l, backend, sb, **_kw):
+        def _do_compile():
+            state2["compiles"].append((backend, sb))
+            return _FakeExec(12 << 30)
+        return SimpleNamespace(lower=lambda *_a: SimpleNamespace(compile=_do_compile))
+
+    def _fake_admit_always_reject(_exe, **_kw):
+        adm = _make_adm("rejected_over_budget", 12 << 30, 8 << 30, "over_budget")
+        return adm, False
+
+    monkeypatch.setattr(af2_mod, "_admit_executable", _fake_admit_always_reject)
+    monkeypatch.setattr(_cfaf2_validator, "shutdown_all_servers", lambda: (state2.__setitem__("cfaf2", state2["cfaf2"] + 1) or 2))
+    monkeypatch.setattr(_gpu_memory, "trim_cuda_async_mempool", lambda _n=0: (state2.__setitem__("trims", state2["trims"] + 1) or True))
+
+    m2 = _make_model(_compile_case2, native_eligible=True)
+    _, rec2 = m2._fit_widest_shard("model_1_multimer_v3", (), (), {}, (), ("sig",), "cudnn", 256, 256, allow_ext_tape_release=False)
+    assert state2["compiles"] == [("cudnn", None)]
+    assert state2["cfaf2"] == 0 and state2["trims"] == 1
+    assert rec2.executed_attention_backend == "cudnn"
+    assert rec2.admission_status == "rejected_over_budget"
+    events2 = [ev.get("event") for ev in rec2.fallback_history]
+    assert "selected_best_over_budget_native_trunk" in events2
+    assert "fallback_to_chunked" not in events2
+
+    # Case 3: prev_estimate_bytes is reset alongside best_compiled after release_external_tape_pool().
+    state3 = {"compiles": [], "oomed_once": False}
+
+    def _compile_case3(_m, _cs, _rs, _l, backend, sb, **_kw):
+        def _do_compile():
+            state3["compiles"].append((backend, sb))
+            if sb == 256 and not state3["oomed_once"]:
+                state3["oomed_once"] = True
+                raise RuntimeError("Out of memory: simulated ext-tape pressure")
+            est = (10 << 30) if sb is None else ((12 << 30) if sb == 256 else (6 << 30))
+            return _FakeExec(est)
+        return SimpleNamespace(lower=lambda *_a: SimpleNamespace(compile=_do_compile))
+
+    def _fake_admit_case3(exe, **_kw):
+        est = exe._temp_bytes
+        fits = est <= (8 << 30)
+        return _make_adm("admitted" if fits else "rejected_over_budget", est, 8 << 30, "ok" if fits else "over_budget"), fits
+
+    monkeypatch.setattr(af2_mod, "_admit_executable", _fake_admit_case3)
+    monkeypatch.setattr(_cfaf2_validator, "shutdown_all_servers", lambda: 0)
+    monkeypatch.setattr(cuda_engine, "external_tape_mapped_bytes", lambda: 16 << 30)
+    monkeypatch.setattr(cuda_engine, "release_external_tape_pool", lambda: True)
+    monkeypatch.setattr(af2_mod.jax, "clear_caches", lambda: None)
+
+    m3 = _make_model(_compile_case3, native_eligible=False, ladder=(None, 256, 128))
+    _, rec3 = m3._fit_widest_shard("model_1_multimer_v3", (), (), {}, (), ("sig",), "cudnn", 384, 384, allow_ext_tape_release=True)
+    # sb=None rejected (10 GiB), sb=256 OOMs -> ext-tape release resets prev_estimate_bytes -> sb=256 retry (12 GiB) MUST NOT short-circuit sb=128.
+    assert state3["compiles"] == [("cudnn", None), ("cudnn", 256), ("cudnn", 256), ("cudnn", 128)]
+    assert rec3.executed_subbatch_size == 128
+    assert rec3.admission_status == "admitted"
+    assert not any(ev.get("event") == "subbatch_short_circuit_flat_estimate" for ev in rec3.fallback_history)

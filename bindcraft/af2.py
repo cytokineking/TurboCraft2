@@ -6515,6 +6515,16 @@ class AlphaFoldDesignModel(DifferentiableProteinPredictor):
         native_vmem_exhausted = False
         prev_estimate_bytes: int | None = None
         fits_patched = _fits_monkeypatched()
+        native_cuda_trunk = (
+            cuda_engine.is_cuda_backend()
+            and not has_trunk_slabs
+            and not fits_patched
+            and self._native_trunk_model_eligible(
+                model, require_bwd=True, complex_shapes=complex_shapes
+            )[0]
+        )
+        if native_cuda_trunk and ladder:
+            ladder = (ladder[0],)
         grad_on_tpu = _default_backend_is_tpu_fail_closed()
         use_remat = bool(getattr(self, 'use_remat', True))
         init_remat_policy = self._effective_tpu_remat_policy(_initial_remat_override)
@@ -6735,6 +6745,7 @@ class AlphaFoldDesignModel(DifferentiableProteinPredictor):
                                 'released_ext_tape_bytes': ext_mapped,
                             })
                             best_compiled = None
+                            prev_estimate_bytes = None
                             continue
                     if self._retry_cuda_full_remat(model, complex_shapes):
                         history.append({'event': 'compile_oom_full_remat', 'subbatch_size': subbatch_size})
@@ -6788,6 +6799,44 @@ class AlphaFoldDesignModel(DifferentiableProteinPredictor):
                     'rejected_memory_budget', subbatch_size, tri_override, cur_remat_policy, remat_override, admission, mem_report, hlo_report, compile_wall_s, dispatch_modes,
                     extra={'budget_bytes': admission.budget_bytes},
                 )
+                if native_cuda_trunk and not reclaimed_cuda_idle_vram:
+                    reclaimed_cuda_idle_vram = True
+                    closed_cfaf2 = 0
+                    if allow_ext_tape_release:
+                        try:
+                            from bindcraft import _cfaf2_validator
+                            closed_cfaf2 = int(_cfaf2_validator.shutdown_all_servers() or 0)
+                        except Exception:
+                            closed_cfaf2 = 0
+                    pool_before = _gpu_memory.cuda_default_mempool_reserved_bytes()
+                    _gpu_memory.trim_cuda_async_mempool(0)
+                    pool_after = _gpu_memory.cuda_default_mempool_reserved_bytes()
+                    gc.collect()
+                    pool_freed = max(0, pool_before - pool_after)
+                    history.append({
+                        'event': 'memory_budget_cuda_idle_reclaim',
+                        'subbatch_size': subbatch_size,
+                        'closed_cfaf2_servers': closed_cfaf2,
+                        'trimmed_mempool_bytes': pool_freed,
+                    })
+                    admission, fits = _admit_executable(
+                        executable, param_bytes=param_bytes, mem_report=mem_report,
+                        on_tpu=grad_on_tpu, fits_patched=fits_patched,
+                    )
+                    rank_bytes = admission.estimate_bytes if admission.estimate_bytes is not None else (
+                        mem_report['claimed_bytes'] if mem_report is not None else None
+                    )
+                    if best_compiled is None or best_compiled[0] is compiled_gradient or (
+                        rank_bytes is not None and (best_compiled[2] is None or rank_bytes < best_compiled[2])
+                    ):
+                        best_compiled = (
+                            compiled_gradient, subbatch_size, rank_bytes, mem_report,
+                            hlo_report, tri_override, admission, compile_wall_s, dispatch_modes,
+                            remat_override, cur_remat_policy, reusable_exec,
+                        )
+                    if fits:
+                        _append_candidate_event('selected_after_idle_reclaim', subbatch_size, tri_override, cur_remat_policy, remat_override, admission, mem_report, hlo_report, compile_wall_s, dispatch_modes)
+                        return compiled_gradient, _make_record(subbatch_size, tri_override, cur_remat_policy, remat_override, admission, admission.status, mem_report, hlo_report, compile_wall_s, compiled_exec=reusable_exec)
                 if self._retry_cuda_full_remat(model, complex_shapes):
                     history.append({'event': 'memory_budget_full_remat', 'subbatch_size': subbatch_size})
                     best_compiled = None
@@ -6861,6 +6910,13 @@ class AlphaFoldDesignModel(DifferentiableProteinPredictor):
             if best_compiled is not None:
                 if not grad_on_tpu:
                     return _over_budget_record(best_compiled, 'selected_best_fallback_over_budget')
+                raise MemoryError(_format_admission_memory_error('grad', residue_total, attention_backend, best_compiled[1], best_compiled[6]))
+            assert last_compile_oom is not None
+            raise last_compile_oom
+        if native_cuda_trunk:
+            if best_compiled is not None:
+                if not grad_on_tpu:
+                    return _over_budget_record(best_compiled, 'selected_best_over_budget_native_trunk')
                 raise MemoryError(_format_admission_memory_error('grad', residue_total, attention_backend, best_compiled[1], best_compiled[6]))
             assert last_compile_oom is not None
             raise last_compile_oom

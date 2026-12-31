@@ -1797,6 +1797,11 @@ def redesign_and_validate_binders(protein_complex: dict[str, Protein],
                             release_redesigned_sequence(project_folder, seq)
                         except Exception:
                             pass
+            try:
+                from bindcraft import _cfaf2_validator
+                _cfaf2_validator.release_if_low_vram()
+            except Exception:
+                pass
     kept = sorted(accepted_binders, key=lambda candidate: -ranking_value(candidate.metrics, RANKING_METRIC))[:kept_sequence_count]
     if candidate_number < candidate_count and len(accepted_binders) < accepted_sequence_limit:
         print(exhausted_redesign_window(candidate_number, candidate_count), flush=True)
@@ -2872,3 +2877,8 @@ def redesign_and_validate_binders_pooled(
                                 release_redesigned_sequence(pf, seq)
                             except Exception:
                                 pass
+        try:
+            from bindcraft import _cfaf2_validator
+            _cfaf2_validator.release_if_low_vram()
+        except Exception:
+            pass

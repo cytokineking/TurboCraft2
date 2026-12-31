@@ -1,6 +1,6 @@
 # Copyright (c) 2026 Ariax Bio, LLC. All rights reserved.
 # SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.1
-# Governed by the Ariax Bio Source-Available License 1.1 (see LICENSE).
+# Governed by the Ariax Bio Source-Available License 1.2 (see LICENSE).
 
 """Persistent CUDA cf-af2 validation for eligible post-design complexes.
 
@@ -52,6 +52,8 @@ ENV_PIPELINE_PARSE = "BC2_CUDA_CFAF2_PIPELINE"
 DEFAULT_MIN_LEN = 129
 DEFAULT_PRECISION = "bf16"
 DEFAULT_MAX_RESIDENT = 2
+_MIN_FREE_VRAM_GIB_FOR_SPAWN = 4.5
+_MIN_FREE_VRAM_GIB_POST_VALIDATION = 2.5
 _TRUE_VALUES = frozenset({"1", "true", "t", "yes", "y", "on"})
 _FALSE_VALUES = frozenset({"0", "false", "f", "no", "n", "off"})
 _MONOMER_CHAIN_GAP = 49
@@ -131,6 +133,27 @@ def cfaf2_max_resident() -> int:
     if not raw:
         return DEFAULT_MAX_RESIDENT
     return max(0, int(raw))
+
+
+def _trim_cuda_async_mempool() -> bool:
+    try:
+        from bindcraft import _gpu_memory
+        return bool(_gpu_memory.trim_cuda_async_mempool(0))
+    except Exception:
+        return False
+
+
+def _live_cuda_free_vram_gib() -> float | None:
+    try:
+        from bindcraft import _cuda_batched_val
+        return _cuda_batched_val.live_cuda_free_vram_gib()
+    except Exception:
+        return None
+
+
+def _is_cuda_oom_error(exc: BaseException) -> bool:
+    text = str(exc).lower()
+    return "out of memory" in text or "out of device memory" in text
 
 
 def cfaf2_use_raw_confidences() -> bool:
@@ -914,6 +937,18 @@ class _CfAf2ServerPool:
                 while len(self._servers) >= max_res:
                     _old_k, old_srv = self._servers.popitem(last=False)
                     old_srv.close()
+            _trim_cuda_async_mempool()
+            if not os.environ.get(ENV_MAX_RESIDENT, "").strip() and len(self._servers) >= 1:
+                evicted = 0
+                while self._servers:
+                    free_gib = _live_cuda_free_vram_gib()
+                    if free_gib is None or free_gib >= _MIN_FREE_VRAM_GIB_FOR_SPAWN:
+                        break
+                    _old_k, old_srv = self._servers.popitem(last=False)
+                    old_srv.close()
+                    evicted += 1
+                if evicted > 0:
+                    _trim_cuda_async_mempool()
             srv = CfAf2Server(
                 model_name,
                 binary=binary,
@@ -950,6 +985,10 @@ class _CfAf2ServerPool:
         finally:
             with self._lock:
                 self._transient.discard(srv)
+
+    def resident_count(self) -> int:
+        with self._lock:
+            return len(self._servers) + len(self._transient)
 
     def shutdown_all(self) -> int:
         with self._lock:
@@ -1031,6 +1070,24 @@ atexit.register(_POOL.shutdown_all)
 def shutdown_all_servers() -> int:
     """Terminate all resident ``cf-af2`` daemons and clean up temp serve directories."""
     return _POOL.shutdown_all()
+
+
+def release_if_low_vram(min_free_gib: float = _MIN_FREE_VRAM_GIB_POST_VALIDATION) -> int:
+    """Evict resident ``cf-af2`` servers after validation if free VRAM is below *min_free_gib*.
+
+    Protects the subsequent JAX design step (e.g. ``_get_or_compute_static_embeds``)
+    from ``RESOURCE_EXHAUSTED`` on tight 24-32 GB GPUs without disturbing warm
+    multi-server residency on 48-96 GB GPUs or short-L runs.
+    """
+    if _POOL.resident_count() <= 0:
+        return 0
+    free_gib = _live_cuda_free_vram_gib()
+    if free_gib is None or free_gib >= min_free_gib:
+        return 0
+    closed = _POOL.shutdown_all()
+    if closed > 0:
+        _trim_cuda_async_mempool()
+    return closed
 
 
 def _prediction_from_cfaf2_outputs(
@@ -1131,60 +1188,68 @@ def try_predict_complex_cfaf2(
     mcb = tuple(getattr(model, "multi_chain_binders", ()))
     fast_kernels = bool(getattr(model, "fast_kernels", True))
 
-    srv: CfAf2Server | None = None
-    in_dir: Path | None = None
-    out_pdb: Path | None = None
-    try:
-        srv = _POOL.get(
-            model_name,
-            binary=binary,
-            weights_dir=weights_dir,
-            precision_flags=prec_flags,
-            extra_flags=extra_flags,
-        )
-        job_root = Path(tempfile.mkdtemp(prefix="tc2_cfjob_", dir=srv.work_root))
-        in_dir = job_root / "in"
-        out_pdb = job_root / "out.pdb"
-        length, slices, chain_names, _chain_lengths = write_cfaf2_input(
-            in_dir,
-            protein_complex,
-            is_multimer=is_multimer,
-            recycles=recycles,
-            target_flexibility=target_flex,
-            multi_chain_binders=mcb,
-        )
-        srv.run_job(in_dir, out_pdb, recycles=recycles, raw_confidences=use_raw)
-        atoms_np, mask_np = parse_cfaf2_pdb_atom37(out_pdb, length)
-        plddt_np, pae_sym_np, ptm, iptm = parse_cfaf2_confidences(
-            out_pdb, length, raw_confidences=use_raw, atom_mask=mask_np, require_iptm=True
-        )
-        return _prediction_from_cfaf2_outputs(
-            protein_complex,
-            chain_names,
-            slices,
-            atoms_np,
-            mask_np,
-            plddt_np,
-            pae_sym_np,
-            ptm,
-            iptm,
-            fast_kernels=fast_kernels,
-        )
-    except Exception as exc:
-        if srv is not None:
-            _POOL.drop(srv)
-        _warn_once(
-            f"fallback:{model_name}:{type(exc).__name__}",
-            f"falling back to JAX for {model_name}: {exc}",
-            always=True,
-        )
-        return None
-    finally:
-        if out_pdb is not None:
-            _cleanup_job_artifacts(out_pdb, in_dir)
-            shutil.rmtree(out_pdb.parent, ignore_errors=True)
-        if srv is not None:
-            _POOL.close_one(srv)
+    _trim_cuda_async_mempool()
+    for attempt in range(2):
+        srv: CfAf2Server | None = None
+        in_dir: Path | None = None
+        out_pdb: Path | None = None
+        try:
+            srv = _POOL.get(
+                model_name,
+                binary=binary,
+                weights_dir=weights_dir,
+                precision_flags=prec_flags,
+                extra_flags=extra_flags,
+            )
+            job_root = Path(tempfile.mkdtemp(prefix="tc2_cfjob_", dir=srv.work_root))
+            in_dir = job_root / "in"
+            out_pdb = job_root / "out.pdb"
+            length, slices, chain_names, _chain_lengths = write_cfaf2_input(
+                in_dir,
+                protein_complex,
+                is_multimer=is_multimer,
+                recycles=recycles,
+                target_flexibility=target_flex,
+                multi_chain_binders=mcb,
+            )
+            srv.run_job(in_dir, out_pdb, recycles=recycles, raw_confidences=use_raw)
+            atoms_np, mask_np = parse_cfaf2_pdb_atom37(out_pdb, length)
+            plddt_np, pae_sym_np, ptm, iptm = parse_cfaf2_confidences(
+                out_pdb, length, raw_confidences=use_raw, atom_mask=mask_np, require_iptm=True
+            )
+            return _prediction_from_cfaf2_outputs(
+                protein_complex,
+                chain_names,
+                slices,
+                atoms_np,
+                mask_np,
+                plddt_np,
+                pae_sym_np,
+                ptm,
+                iptm,
+                fast_kernels=fast_kernels,
+            )
+        except Exception as exc:
+            if srv is not None:
+                _POOL.drop(srv)
+                srv = None
+            if attempt == 0 and _is_cuda_oom_error(exc) and _POOL.resident_count() > 0:
+                _POOL.shutdown_all()
+                _trim_cuda_async_mempool()
+                continue
+            _warn_once(
+                f"fallback:{model_name}:{type(exc).__name__}",
+                f"falling back to JAX for {model_name}: {exc}",
+                always=True,
+            )
+            return None
+        finally:
+            if out_pdb is not None:
+                _cleanup_job_artifacts(out_pdb, in_dir)
+                shutil.rmtree(out_pdb.parent, ignore_errors=True)
+            if srv is not None:
+                _POOL.close_one(srv)
+    return None
 
 
 def _parse_and_cleanup_job(
@@ -1313,61 +1378,103 @@ def predict_complexes_cfaf2_pipelined(
                 always=True,
             )
 
+    _trim_cuda_async_mempool()
     _PIPELINE.sigterm = None
+    oom_eviction_retried = False
+    abort_batch = False
     try:
         if use_pipeline and len(eligible) >= 2:
             pool = concurrent.futures.ThreadPoolExecutor(max_workers=1, thread_name_prefix="cfaf2_parse")
 
         for idx in eligible:
-            if _PIPELINE.sigterm:
+            if _PIPELINE.sigterm or abort_batch:
                 break
-            if srv is None:
-                srv = _POOL.get(
-                    model_name,
-                    binary=binary,
-                    weights_dir=weights_dir,
-                    precision_flags=prec_flags,
-                    extra_flags=extra_flags,
-                )
             comp = protein_complexes[idx]
-            job_root = Path(tempfile.mkdtemp(prefix="tc2_cfjob_", dir=srv.work_root))
-            in_dir = job_root / "in"
-            out_pdb = job_root / "out.pdb"
-            try:
-                length, slices, chain_names, _chain_lengths = write_cfaf2_input(
-                    in_dir,
-                    comp,
-                    is_multimer=is_multimer,
-                    recycles=num_recycle,
-                    target_flexibility=target_flex,
-                    multi_chain_binders=mcb,
-                )
-            except Exception as exc:
-                _cleanup_job_artifacts(out_pdb, in_dir)
-                shutil.rmtree(job_root, ignore_errors=True)
-                _warn_once(
-                    f"ser_fallback:{model_name}:{type(exc).__name__}",
-                    f"falling back to JAX after cf-af2 input write failure for {model_name}: {exc}",
-                    always=True,
-                )
-                continue
-
-            try:
-                srv.run_job(in_dir, out_pdb, recycles=num_recycle, raw_confidences=use_raw)
-            except Exception as exc:
-                _cleanup_job_artifacts(out_pdb, in_dir)
-                shutil.rmtree(job_root, ignore_errors=True)
-                if _PIPELINE.sigterm:
+            job_ready = False
+            while True:
+                if srv is None:
+                    try:
+                        srv = _POOL.get(
+                            model_name,
+                            binary=binary,
+                            weights_dir=weights_dir,
+                            precision_flags=prec_flags,
+                            extra_flags=extra_flags,
+                        )
+                    except Exception as exc:
+                        if _is_cuda_oom_error(exc):
+                            _drain_pending()
+                            if not oom_eviction_retried and _POOL.resident_count() > 0:
+                                oom_eviction_retried = True
+                                _POOL.shutdown_all()
+                                _trim_cuda_async_mempool()
+                                continue
+                            _warn_once(
+                                f"fallback:{model_name}:{type(exc).__name__}",
+                                f"falling back to JAX for {model_name}: {exc}",
+                                always=True,
+                            )
+                            abort_batch = True
+                            break
+                        raise
+                job_root = Path(tempfile.mkdtemp(prefix="tc2_cfjob_", dir=srv.work_root))
+                in_dir = job_root / "in"
+                out_pdb = job_root / "out.pdb"
+                try:
+                    length, slices, chain_names, _chain_lengths = write_cfaf2_input(
+                        in_dir,
+                        comp,
+                        is_multimer=is_multimer,
+                        recycles=num_recycle,
+                        target_flexibility=target_flex,
+                        multi_chain_binders=mcb,
+                    )
+                except Exception as exc:
+                    _cleanup_job_artifacts(out_pdb, in_dir)
+                    shutil.rmtree(job_root, ignore_errors=True)
+                    _warn_once(
+                        f"ser_fallback:{model_name}:{type(exc).__name__}",
+                        f"falling back to JAX after cf-af2 input write failure for {model_name}: {exc}",
+                        always=True,
+                    )
                     break
-                # A transient server owns the preceding job's files too.
-                _drain_pending()
-                _POOL.drop(srv)
-                srv = None
-                _warn_once(
-                    f"fallback:{model_name}:{type(exc).__name__}",
-                    f"falling back to JAX for {model_name}: {exc}",
-                    always=True,
-                )
+
+                try:
+                    srv.run_job(in_dir, out_pdb, recycles=num_recycle, raw_confidences=use_raw)
+                    job_ready = True
+                    break
+                except Exception as exc:
+                    _cleanup_job_artifacts(out_pdb, in_dir)
+                    shutil.rmtree(job_root, ignore_errors=True)
+                    if _PIPELINE.sigterm:
+                        abort_batch = True
+                        break
+                    # A transient server owns the preceding job's files too.
+                    _drain_pending()
+                    _POOL.drop(srv)
+                    srv = None
+                    if _is_cuda_oom_error(exc):
+                        if not oom_eviction_retried and _POOL.resident_count() > 0:
+                            oom_eviction_retried = True
+                            _POOL.shutdown_all()
+                            _trim_cuda_async_mempool()
+                            continue
+                        _warn_once(
+                            f"fallback:{model_name}:{type(exc).__name__}",
+                            f"falling back to JAX for {model_name}: {exc}",
+                            always=True,
+                        )
+                        abort_batch = True
+                        break
+                    _warn_once(
+                        f"fallback:{model_name}:{type(exc).__name__}",
+                        f"falling back to JAX for {model_name}: {exc}",
+                        always=True,
+                    )
+                    break
+            if abort_batch:
+                break
+            if not job_ready:
                 continue
 
             if pool is not None:

@@ -810,3 +810,268 @@ def test_cfaf2_server_avoids_preexec_fn_and_uses_setpriv_when_available(monkeypa
             precision_flags=["--no-fp8"],
         )
     assert list(tmp_path.glob("tc2_cfaf2_*")) == []
+
+
+def test_cfaf2_trims_mempool_and_adaptive_vram_eviction(monkeypatch, tmp_path):
+    """Trim idle async pages before validation/spawn; adaptively evict LRU only when env unset and free < 4.5 GiB."""
+    from bindcraft import _gpu_memory
+
+    idle_bin = tmp_path / "idle_cf_af2.py"
+    idle_bin.write_text("#!/usr/bin/env python3\nimport time\nwhile True:\n    time.sleep(0.05)\n", encoding="utf-8")
+    os.chmod(idle_bin, 0o755)
+    wroot = tmp_path / "weights"
+    for name in ("model_1_ptm", "model_2_ptm"):
+        wd = wroot / f"af3am-{name}"
+        wd.mkdir(parents=True)
+        (wd / "params").write_bytes(b"ok")
+
+    events: list[str] = []
+
+    def _fake_trim(min_bytes: int = 0) -> bool:
+        assert min_bytes == 0
+        events.append("trim")
+        return True
+
+    free_seq: list[float | None] = []
+
+    def _fake_free_gib() -> float | None:
+        return free_seq.pop(0) if free_seq else None
+
+    monkeypatch.setattr(_gpu_memory, "trim_cuda_async_mempool", _fake_trim)
+    monkeypatch.setattr(_cuda_batched_val, "live_cuda_free_vram_gib", _fake_free_gib)
+    monkeypatch.delenv(cfv.ENV_MAX_RESIDENT, raising=False)
+
+    try:
+        # 1. First spawn trims mempool before launch.
+        cfv._POOL.get("model_1_ptm", binary=str(idle_bin), weights_dir=wroot / "af3am-model_1_ptm", precision_flags=["--no-fp8"])
+        assert events == ["trim"]
+        assert len(cfv._POOL._servers) == 1
+
+        # 2. Free VRAM >= 4.5 GiB keeps model_1_ptm resident when spawning model_2_ptm.
+        events.clear()
+        free_seq[:] = [5.0]
+        cfv._POOL.get("model_2_ptm", binary=str(idle_bin), weights_dir=wroot / "af3am-model_2_ptm", precision_flags=["--no-fp8"])
+        assert events == ["trim"]
+        assert {k[0] for k in cfv._POOL._servers} == {"model_1_ptm", "model_2_ptm"}
+
+        # 3. Free VRAM < 4.5 GiB (e.g. 3.0 GiB on 32 GB GPU) with env unset evicts LRU server and trims once post-eviction.
+        cfv.shutdown_all_servers()
+        events.clear()
+        cfv._POOL.get("model_1_ptm", binary=str(idle_bin), weights_dir=wroot / "af3am-model_1_ptm", precision_flags=["--no-fp8"])
+        events.clear()
+        free_seq[:] = [3.0]
+        cfv._POOL.get("model_2_ptm", binary=str(idle_bin), weights_dir=wroot / "af3am-model_2_ptm", precision_flags=["--no-fp8"])
+        assert events == ["trim", "trim"]
+        assert {k[0] for k in cfv._POOL._servers} == {"model_2_ptm"}
+
+        # 3b. release_if_low_vram keeps resident servers when free >= 2.5 GiB, evicts + trims when < 2.5 GiB.
+        events.clear()
+        free_seq[:] = [3.2]
+        assert cfv.release_if_low_vram() == 0
+        assert events == []
+        assert len(cfv._POOL._servers) == 1
+        free_seq[:] = [1.4]
+        assert cfv.release_if_low_vram() == 1
+        assert events == ["trim"]
+        assert len(cfv._POOL._servers) == 0
+        assert cfv.release_if_low_vram() == 0
+
+        # 4. Explicit BC2_CUDA_CFAF2_MAX_RESIDENT=2 disables adaptive eviction even when free < 4.5 GiB.
+        cfv.shutdown_all_servers()
+        monkeypatch.setenv(cfv.ENV_MAX_RESIDENT, "2")
+        cfv._POOL.get("model_1_ptm", binary=str(idle_bin), weights_dir=wroot / "af3am-model_1_ptm", precision_flags=["--no-fp8"])
+        events.clear()
+        free_seq[:] = [1.1]
+        cfv._POOL.get("model_2_ptm", binary=str(idle_bin), weights_dir=wroot / "af3am-model_2_ptm", precision_flags=["--no-fp8"])
+        assert events == ["trim"]
+        assert free_seq == [1.1]  # not even consulted when env var explicitly set
+        assert {k[0] for k in cfv._POOL._servers} == {"model_1_ptm", "model_2_ptm"}
+    finally:
+        cfv.shutdown_all_servers()
+
+    # 5. Entry to try_predict_complex_cfaf2 and predict_complexes_cfaf2_pipelined trims mempool.
+    monkeypatch.setenv(cfv.ENV_ENABLE, "1")
+    monkeypatch.setenv(cfv.ENV_BIN, str(idle_bin))
+    monkeypatch.setenv(cfv.ENV_WEIGHTS, str(wroot))
+    monkeypatch.setenv(cfv.ENV_PIPELINE_PARSE, "0")
+    binder = make_chain(64, (0.0, 0.0, 0.0), flags=int(ResidueFlags.DESIGN), aa_idx=0)
+    target = make_chain(115, (8.0, 0.0, 0.0), flags=int(ResidueFlags.TEMPLATE | ResidueFlags.SEQUENCE), aa_idx=2)
+    comp = {"binder": binder, "target_p": target}
+
+    class _FakeSrv:
+        def __init__(self):
+            self.work_root = tmp_path
+
+        def is_alive(self):
+            return True
+
+        def close(self):
+            pass
+
+        def run_job(self, *_a, **_kw):
+            raise RuntimeError("stop after entry")
+
+    class _M:
+        fast_kernels = True
+        dropout = False
+        num_recycle = 3
+        target_flexibility = 0.0
+        large_complex_initialization = False
+        multi_chain_binders = ()
+
+    monkeypatch.setattr(cfv._POOL, "get", lambda *_a, **_kw: _FakeSrv())
+    events.clear()
+    assert cfv.try_predict_complex_cfaf2(_M(), comp, "model_1_ptm") is None
+    assert events == ["trim"]
+    events.clear()
+    assert cfv.predict_complexes_cfaf2_pipelined(_M(), [comp, comp], "model_1_ptm") == [None, None]
+    assert events == ["trim"]
+
+
+def test_cfaf2_oom_evicts_sibling_once_and_breaks_loop(monkeypatch, tmp_path):
+    """OOM evicts sibling resident servers once and retries; persistent OOM breaks without 10x crash loop."""
+    from bindcraft import _gpu_memory
+
+    fake_bin = tmp_path / "cf-af2"
+    fake_bin.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+    fake_bin.chmod(0o755)
+    wroot = tmp_path / "weights"
+    wd = wroot / "af3am-model_2_ptm"
+    wd.mkdir(parents=True)
+    (wd / "params").write_bytes(b"ok")
+
+    monkeypatch.setenv(cfv.ENV_ENABLE, "1")
+    monkeypatch.setenv(cfv.ENV_BIN, str(fake_bin))
+    monkeypatch.setenv(cfv.ENV_WEIGHTS, str(wroot))
+    monkeypatch.setenv(cfv.ENV_PIPELINE_PARSE, "0")
+
+    binder = make_chain(64, (0.0, 0.0, 0.0), flags=int(ResidueFlags.DESIGN), aa_idx=0)
+    target = make_chain(115, (8.0, 0.0, 0.0), flags=int(ResidueFlags.TEMPLATE | ResidueFlags.SEQUENCE), aa_idx=2)
+    comp = {"binder": binder, "target_p": target}
+    dummy_pred = StructurePrediction(
+        comp,
+        {"plddt": np.full((179,), 0.9, np.float32), "pae": np.zeros((179, 179), np.float32), "ptm": np.float32(0.8), "iptm": np.float32(0.8)},
+    )
+
+    class _M:
+        fast_kernels = True
+        dropout = False
+        num_recycle = 3
+        target_flexibility = 0.0
+        large_complex_initialization = False
+        multi_chain_binders = ()
+
+    class _SiblingSrv:
+        closed = False
+
+        def is_alive(self):
+            return not self.closed
+
+        def close(self):
+            self.closed = True
+
+    monkeypatch.setattr(cfv, "_prediction_from_cfaf2_outputs", lambda *_a, **_kw: dummy_pred)
+    monkeypatch.setattr(
+        cfv,
+        "_parse_and_cleanup_job",
+        lambda *_a, **_kw: (
+            np.zeros((179, 37, 3), np.float32),
+            np.zeros((179, 37), bool),
+            np.full((179,), 0.9, np.float32),
+            np.zeros((179, 179), np.float32),
+            0.8,
+            0.8,
+        ),
+    )
+    monkeypatch.setattr(cfv, "parse_cfaf2_pdb_atom37", lambda *_a, **_kw: (np.zeros((179, 37, 3), np.float32), np.zeros((179, 37), bool)))
+    monkeypatch.setattr(cfv, "parse_cfaf2_confidences", lambda *_a, **_kw: (np.full((179,), 0.9, np.float32), np.zeros((179, 179), np.float32), 0.8, 0.8))
+
+    trim_calls = []
+    monkeypatch.setattr(_gpu_memory, "trim_cuda_async_mempool", lambda _n=0: (trim_calls.append(_n), True)[1])
+
+    # Case 1: pipelined run_job OOMs while sibling alive -> evicts sibling, trims, retries once, succeeds for all 3.
+    sib = _SiblingSrv()
+    cfv._POOL._servers[("model_1_ptm", str(fake_bin), ("--no-fp8",), (), "w1")] = sib
+    launches = {"n": 0}
+
+    class _RunOomOnceSrv:
+        def __init__(self, idx):
+            self.idx = idx
+            self.work_root = tmp_path
+
+        def is_alive(self):
+            return True
+
+        def close(self):
+            pass
+
+        def run_job(self, *_a, **_kw):
+            if self.idx == 1:
+                raise RuntimeError("cf-af2 job 000001 failed (rc=1):\nCUDA error: out of memory")
+            return 1.0, 1.0, ""
+
+    def _fake_get_once(*_a, **_kw):
+        launches["n"] += 1
+        return _RunOomOnceSrv(launches["n"])
+
+    monkeypatch.setattr(cfv._POOL, "get", _fake_get_once)
+    trim_calls.clear()
+    out = cfv.predict_complexes_cfaf2_pipelined(_M(), [comp, comp, comp], "model_2_ptm")
+    assert launches["n"] == 2
+    assert sib.closed is True
+    assert len(cfv._POOL._servers) == 0
+    assert len(trim_calls) == 2  # entry + post-eviction
+    assert all(p is not None for p in out)
+
+    # Case 2: _POOL.get OOMs with 0 siblings -> breaks immediately after 1 attempt across 10 candidates.
+    get_calls = {"n": 0}
+
+    def _fake_get_oom(*_a, **_kw):
+        get_calls["n"] += 1
+        raise RuntimeError("cf-af2 failed to start for model_2_ptm (rc=1):\nCUDA error: out of device memory")
+
+    monkeypatch.setattr(cfv._POOL, "get", _fake_get_oom)
+    out2 = cfv.predict_complexes_cfaf2_pipelined(_M(), [comp] * 10, "model_2_ptm")
+    assert get_calls["n"] == 1
+    assert out2 == [None] * 10
+
+    # Case 3: persistent run_job OOM after sibling eviction -> exactly 2 launches across 10 candidates.
+    sib3 = _SiblingSrv()
+    cfv._POOL._servers[("model_1_ptm", str(fake_bin), ("--no-fp8",), (), "w1")] = sib3
+    launches3 = {"n": 0}
+
+    class _RunAlwaysOomSrv:
+        def __init__(self):
+            self.work_root = tmp_path
+
+        def is_alive(self):
+            return True
+
+        def close(self):
+            pass
+
+        def run_job(self, *_a, **_kw):
+            raise RuntimeError("cf-af2 job 000001 failed (rc=1):\ncudaErrorMemoryAllocation: out of memory")
+
+    monkeypatch.setattr(cfv._POOL, "get", lambda *_a, **_kw: (launches3.__setitem__("n", launches3["n"] + 1), _RunAlwaysOomSrv())[1])
+    out3 = cfv.predict_complexes_cfaf2_pipelined(_M(), [comp] * 10, "model_2_ptm")
+    assert launches3["n"] == 2
+    assert sib3.closed is True
+    assert out3 == [None] * 10
+
+    # Case 4: try_predict_complex_cfaf2 mirrors single sibling-eviction + retry, and returns None on persistent OOM.
+    sib4 = _SiblingSrv()
+    cfv._POOL._servers[("model_1_ptm", str(fake_bin), ("--no-fp8",), (), "w1")] = sib4
+    launches4 = {"n": 0}
+    monkeypatch.setattr(cfv._POOL, "get", lambda *_a, **_kw: (launches4.__setitem__("n", launches4["n"] + 1), _RunOomOnceSrv(launches4["n"]))[1])
+    trim_calls.clear()
+    res4 = cfv.try_predict_complex_cfaf2(_M(), comp, "model_2_ptm")
+    assert res4 is not None
+    assert launches4["n"] == 2
+    assert sib4.closed is True
+    assert len(trim_calls) == 2
+
+    launches5 = {"n": 0}
+    monkeypatch.setattr(cfv._POOL, "get", lambda *_a, **_kw: (launches5.__setitem__("n", launches5["n"] + 1), _RunAlwaysOomSrv())[1])
+    assert cfv.try_predict_complex_cfaf2(_M(), comp, "model_2_ptm") is None
+    assert launches5["n"] == 1
